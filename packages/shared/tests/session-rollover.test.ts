@@ -102,19 +102,90 @@ describe('session-rollover shared contracts', () => {
     ).toBe(false);
   });
 
-  it('computes thresholds across window sizes and fallback', () => {
+  it('computes thresholds across window sizes, fallback, and explicit settings', () => {
+    // Default formula: min(floor(size * 0.75), max(300_000, min(350_000, floor(size * 0.40))))
+    expect(sessionRolloverThreshold(200_000)).toBe(150_000);
+    expect(sessionRolloverThreshold(256_000)).toBe(192_000);
+    expect(sessionRolloverThreshold(262_144)).toBe(196_608);
+    expect(sessionRolloverThreshold(400_000)).toBe(300_000);
+    expect(sessionRolloverThreshold(475_000)).toBe(300_000);
+    expect(sessionRolloverThreshold(800_000)).toBe(320_000);
     expect(sessionRolloverThreshold(1_000_000)).toBe(350_000);
-    expect(sessionRolloverThreshold(200_000)).toBe(70_000);
-    expect(sessionRolloverThreshold(400_000)).toBe(140_000);
+    expect(sessionRolloverThreshold(1_048_576)).toBe(350_000);
     expect(sessionRolloverThreshold(2_000_000)).toBe(350_000);
+
+    // Absent or non-positive window size falls back to maxTokens
     expect(sessionRolloverThreshold(undefined)).toBe(350_000);
     expect(sessionRolloverThreshold(0)).toBe(350_000);
+    expect(sessionRolloverThreshold(-100)).toBe(350_000);
+    expect(sessionRolloverThreshold(Number.NaN)).toBe(350_000);
+    expect(sessionRolloverThreshold(undefined, { maxTokens: 100_000 })).toBe(100_000);
+
+    // Explicit maxTokens < default minTokens must never be pushed up to 300k
+    expect(sessionRolloverThreshold(475_000, { maxTokens: 100_000 })).toBe(100_000);
     expect(sessionRolloverThreshold(1_000_000, { maxTokens: 200_000, windowRatio: 0.4 })).toBe(
       200_000
     );
+    // Explicit minTokens > maxTokens clamps to maxTokens
+    expect(
+      sessionRolloverThreshold(1_000_000, { minTokens: 400_000, maxTokens: 350_000 })
+    ).toBe(350_000);
+    // Explicit minTokens: 0 disables the floor for pure ratio behavior
+    expect(
+      sessionRolloverThreshold(400_000, { minTokens: 0, maxTokens: 200_000, windowRatio: 0.3 })
+    ).toBe(120_000);
+
+    // Custom minTokens, windowPercent, and maxWindowRatio clamping
+    expect(
+      sessionRolloverThreshold(475_000, {
+        minTokens: 250_000,
+        maxTokens: 450_000,
+        windowRatio: 0.4,
+        maxWindowRatio: 0.7,
+      })
+    ).toBe(250_000);
+    expect(
+      sessionRolloverThreshold(800_000, { windowPercent: 50, maxTokens: 500_000 })
+    ).toBe(400_000);
+    expect(sessionRolloverThreshold(256_000, { maxWindowRatio: 0.8 })).toBe(204_800);
+    // maxWindowRatio is clamped to (0, 1] and never below effective windowRatio
+    expect(sessionRolloverThreshold(256_000, { maxWindowRatio: 1.5 })).toBe(256_000);
+    expect(sessionRolloverThreshold(256_000, { maxWindowRatio: 0 })).toBe(192_000);
+    expect(sessionRolloverThreshold(256_000, { maxWindowRatio: -0.5 })).toBe(192_000);
+    expect(sessionRolloverThreshold(400_000, { windowRatio: 0.85 })).toBe(340_000);
+    expect(
+      sessionRolloverThreshold(600_000, { windowRatio: 0.5, maxWindowRatio: 0.3 })
+    ).toBe(300_000);
   });
 
   it('enforces all auto-rollover safety gates and min 80k delta', () => {
+    // 475k window (Codex) stays open at 186k and triggers at 300k; 256k triggers at 192k
+    expect(
+      decideSessionAutoRollover({
+        usage: { size: 475_000, used: 186_000 },
+      })
+    ).toMatchObject({ shouldRollover: false, reason: 'below_threshold', threshold: 300_000 });
+    expect(
+      decideSessionAutoRollover({
+        usage: { size: 475_000, used: 300_000 },
+      })
+    ).toEqual({
+      shouldRollover: true,
+      threshold: 300_000,
+      used: 300_000,
+      delta: 300_000,
+    });
+    expect(
+      decideSessionAutoRollover({
+        usage: { size: 256_000, used: 192_000 },
+      })
+    ).toEqual({
+      shouldRollover: true,
+      threshold: 192_000,
+      used: 192_000,
+      delta: 192_000,
+    });
+
     const base = {
       usage: { size: 1_000_000, used: 360_000 },
       usedAfterLastRollover: 30_000,

@@ -123,27 +123,42 @@ export function readSessionRolloverNotice(
 export const isSilentSessionRollover = (meta: SessionRolloverNoticeMeta): boolean =>
   (meta.trigger === 'auto' || meta.trigger === 'recovery') && meta.status === 'interrupted';
 
+/** Default minimum token floor for proactive linear rollover on medium/large windows. */
+export const DEFAULT_SESSION_ROLLOVER_MIN_TOKENS = 300_000;
 /** Default absolute context ceiling (tokens) for proactive linear rollover. */
 export const DEFAULT_SESSION_ROLLOVER_MAX_TOKENS = 350_000;
-/** Default context-window ratio (35%) before absolute ceiling kicks in. */
-export const DEFAULT_SESSION_ROLLOVER_WINDOW_RATIO = 0.35;
+/** Default context-window ratio (40%) between `minTokens` and `maxTokens`. */
+export const DEFAULT_SESSION_ROLLOVER_WINDOW_RATIO = 0.4;
+/** Default upper safety ratio (75%) of the context window so small windows still trigger. */
+export const DEFAULT_SESSION_ROLLOVER_MAX_WINDOW_RATIO = 0.75;
 /** Minimum token growth since the last rollover before auto-rollover may trigger again. */
 export const DEFAULT_SESSION_ROLLOVER_MIN_DELTA_TOKENS = 80_000;
 
 export type SessionRolloverThresholdSettings = {
+  /**
+   * Minimum token floor (default 300,000; pass 0 to disable).
+   * Clamped to `maxTokens` and capped by `maxWindowRatio` of the window.
+   */
+  minTokens?: number;
   /** Absolute token cap (default 350,000). */
   maxTokens?: number;
-  /** Fraction of context window in (0, 1] (default 0.35). */
+  /** Fraction of context window in (0, 1] (default 0.40). */
   windowRatio?: number;
-  /** Alternative integer percentage form (e.g. 35 -> 0.35); ignored if `windowRatio` is set. */
+  /** Alternative integer percentage form (e.g. 40 -> 0.40); ignored if `windowRatio` is set. */
   windowPercent?: number;
+  /**
+   * Upper safety fraction of context window in (0, 1] (default 0.75),
+   * always at least the effective `windowRatio`.
+   */
+  maxWindowRatio?: number;
   /** Minimum net token increase since last rollover (default 80,000). */
   minDeltaTokens?: number;
 };
 
 /**
  * Context-window token threshold for proactive rollover:
- * `min(maxTokens, floor(size * windowRatio))` (default `min(350_000, floor(size * 0.35))`).
+ * `min(floor(size * effectiveMaxWindowRatio), max(effectiveMinTokens, min(maxTokens, floor(size * windowRatio))))`
+ * (default `min(floor(size * 0.75), max(300_000, min(350_000, floor(size * 0.40))))`).
  * Falls back to `maxTokens` (350,000) when `size` is absent or non-positive.
  */
 export function sessionRolloverThreshold(
@@ -151,10 +166,19 @@ export function sessionRolloverThreshold(
   settings?: SessionRolloverThresholdSettings
 ): number {
   const maxTokens =
-    settings?.maxTokens !== undefined && Number.isFinite(settings.maxTokens) && settings.maxTokens > 0
+    settings?.maxTokens !== undefined &&
+    Number.isFinite(settings.maxTokens) &&
+    settings.maxTokens >= 1
       ? Math.floor(settings.maxTokens)
       : DEFAULT_SESSION_ROLLOVER_MAX_TOKENS;
-  const ratio =
+  const rawMinTokens =
+    settings?.minTokens !== undefined &&
+    Number.isFinite(settings.minTokens) &&
+    settings.minTokens >= 0
+      ? Math.floor(settings.minTokens)
+      : DEFAULT_SESSION_ROLLOVER_MIN_TOKENS;
+  const effectiveMinTokens = Math.min(rawMinTokens, maxTokens);
+  const rawRatio =
     settings?.windowRatio !== undefined &&
     Number.isFinite(settings.windowRatio) &&
     settings.windowRatio > 0
@@ -164,10 +188,19 @@ export function sessionRolloverThreshold(
           settings.windowPercent > 0
         ? settings.windowPercent / 100
         : DEFAULT_SESSION_ROLLOVER_WINDOW_RATIO;
+  const ratio = Math.min(1, rawRatio);
+  const rawMaxWindowRatio =
+    settings?.maxWindowRatio !== undefined &&
+    Number.isFinite(settings.maxWindowRatio) &&
+    settings.maxWindowRatio > 0
+      ? Math.min(1, settings.maxWindowRatio)
+      : DEFAULT_SESSION_ROLLOVER_MAX_WINDOW_RATIO;
+  const effectiveMaxWindowRatio = Math.max(ratio, rawMaxWindowRatio);
   if (!size || !Number.isFinite(size) || size <= 0) {
     return maxTokens;
   }
-  return Math.min(maxTokens, Math.floor(size * ratio));
+  const target = Math.max(effectiveMinTokens, Math.min(maxTokens, Math.floor(size * ratio)));
+  return Math.min(Math.floor(size * effectiveMaxWindowRatio), target);
 }
 
 export type SessionAutoRolloverSkipReason =
