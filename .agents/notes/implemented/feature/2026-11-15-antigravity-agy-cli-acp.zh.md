@@ -119,7 +119,7 @@ Linux x86_64 及一个 macOS 会话，从 `~/.gemini/antigravity-cli/conversatio
 固定到 agy 1.5.10。启动参数为 `acp --process-per-session --disable-telemetry`，
 禁用自动更新；`antigravityPath` 可指定用户维护的可执行文件。已有 registry Provider 在
 `setting.ts` 保留 fork 使用的 agy GitHub 分发，从新建列表隐藏，并通过
-`ANTIGRAVITY_ACP_REGISTRY_VERSION`（1.5.16）独立固定版本，使 LAN fork 能在上游 `.tar.zst`
+`ANTIGRAVITY_ACP_REGISTRY_VERSION`（1.5.22）独立固定版本，使 LAN fork 能在上游 `.tar.zst`
 镜像更新前率先采用上游 agy ACP 修复，同时保持 `antigravity-runtime-manifest.json`
 不变；不改写身份或已存会话。
 

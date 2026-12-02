@@ -177,7 +177,7 @@ New Providers use the upstream managed builtin Antigravity, pinned by
 `acp --process-per-session --disable-telemetry` with automatic updates disabled;
 `antigravityPath` selects a user-managed executable. Persisted registry Providers
 keep the fork's agy GitHub distribution in `setting.ts`, hidden from new-Provider
-discovery and pinned independently via `ANTIGRAVITY_ACP_REGISTRY_VERSION` (1.5.16),
+discovery and pinned independently via `ANTIGRAVITY_ACP_REGISTRY_VERSION` (1.5.22),
 so the LAN fork can adopt upstream agy ACP fixes ahead of upstream `.tar.zst`
 runtime-mirror updates without modifying `antigravity-runtime-manifest.json`. Their
 identities and stored conversations are not rewritten.

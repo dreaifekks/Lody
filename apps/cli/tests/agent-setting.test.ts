@@ -924,7 +924,7 @@ describe('resolveBuiltinACPSetting', () => {
     // The creation catalog hides this provider; the compatibility resolver still knows it
     // and runs the fork's GitHub agy release independently of the managed builtin manifest.
     const sourceVersion = getAcpCapabilitySourceVersion(plain);
-    expect(ANTIGRAVITY_ACP_REGISTRY_VERSION).toBe('1.5.16');
+    expect(ANTIGRAVITY_ACP_REGISTRY_VERSION).toBe('1.5.22');
     expect(sourceVersion).toBe(`antigravity-acp@${ANTIGRAVITY_ACP_REGISTRY_VERSION}+agy-usage:1`);
     expect(getAcpCapabilitySourceVersion(withLegacyEnv)).toBe(sourceVersion);
     const oldCache = {
@@ -943,6 +943,15 @@ describe('resolveBuiltinACPSetting', () => {
         {
           ...oldCache,
           sourceVersion: `antigravity-acp@${ANTIGRAVITY_RUNTIME_VERSION}+agy-usage:1`,
+        },
+        sourceVersion
+      )
+    ).toBe('source-version-mismatch');
+    expect(
+      getAcpCapabilityCacheStaleReason(
+        {
+          ...oldCache,
+          sourceVersion: 'antigravity-acp@1.5.16+agy-usage:1',
         },
         sourceVersion
       )

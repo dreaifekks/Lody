@@ -224,7 +224,7 @@ const registryAgentsById: Record<string, RegistryAcpAgent> = Object.fromEntries(
  * {@link ANTIGRAVITY_RUNTIME_VERSION} (`antigravity-runtime-manifest.json`)
  * until upstream mirrors newer `.tar.zst` runtime artifacts.
  */
-export const ANTIGRAVITY_ACP_REGISTRY_VERSION = '1.5.16';
+export const ANTIGRAVITY_ACP_REGISTRY_VERSION = '1.5.22';
 // Keep existing providers and stored turns runnable until their owner chooses
 // migration. This compatibility entry is deliberately absent from the catalog.
 // It runs agy from GitHub Releases at ANTIGRAVITY_ACP_REGISTRY_VERSION so the
