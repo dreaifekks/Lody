@@ -9,7 +9,7 @@ import { StreamsClient, type Result, type StreamError } from '@loro-dev/streams-
 import { createLoroDocAdapter } from '@loro-dev/streams-crdt/loro';
 import { createFlockAdapter } from '@loro-dev/streams-crdt/flock';
 import { Flock } from '@loro-dev/flock-wasm';
-import { LoroDoc } from 'loro-crdt';
+import { LoroDoc, decodeImportBlobMeta } from 'loro-crdt';
 import {
   createLoroStreamUrl,
   getLoroMetaStreamId,
@@ -67,6 +67,35 @@ function checkMeta(meta: Flock, entry: MigrationDocument, manifest: Manifest) {
   const owner = meta.get(['m', entry.id, 'ossMigrationId']);
   if (existence !== undefined && owner !== manifest.migrationId)
     throw new Error(`Document ID collision: ${entry.id}. Existing cloud data is unchanged.`);
+}
+function importSnapshotSafely(doc: LoroDoc, snapshot: Uint8Array): void {
+  const currentVersion = doc.oplogVersion();
+  try {
+    if (currentVersion.length() === 0) {
+      doc.import(snapshot);
+      return;
+    }
+    let isFastSnapshot = false;
+    try {
+      isFastSnapshot = decodeImportBlobMeta(snapshot, false).mode === 'snapshot';
+    } catch {
+      isFastSnapshot = false;
+    }
+    if (!isFastSnapshot) {
+      doc.import(snapshot);
+      return;
+    }
+    let delta: Uint8Array | undefined;
+    const tmp = LoroDoc.fromSnapshot(snapshot);
+    try {
+      if (!tmp.isShallow()) delta = tmp.export({ mode: 'update', from: currentVersion });
+    } finally {
+      tmp.free?.();
+    }
+    doc.import(delta ?? snapshot);
+  } finally {
+    currentVersion.free?.();
+  }
 }
 export type MigrationTarget = {
   preflight(manifest: Manifest, reserved: readonly string[], signal?: AbortSignal): Promise<void>;
@@ -244,7 +273,7 @@ export async function openMigrationTarget(
       const remote = await readDoc(entry, signal);
       if (!remote.exists) throw new Error(`Migration reservation disappeared: ${entry.id}`);
       assertOwnedDocument(remote.doc, entry, manifest.migrationId);
-      remote.doc.import(bytes);
+      importSnapshotSafely(remote.doc, bytes);
       const stream = make(
         getLoroStreamIdForDocId(workspaceId, entry.id),
         createLoroDocAdapter(remote.doc),

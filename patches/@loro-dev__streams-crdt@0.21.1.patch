@@ -1,6 +1,57 @@
+diff --git a/dist/loro.js b/dist/loro.js
+index ae60b27348067e8ab261c1b26517909f90ebc330..7eafd5af1275613ee9673da4431a6fcf1d953e29 100644
+--- a/dist/loro.js
++++ b/dist/loro.js
+@@ -183,6 +183,35 @@ const replicaUnresolved = /* @__PURE__ */ new WeakMap();
+ * const transport = new StreamsCrdt({ streamUrl, adapter, auth });
+ * ```
+ */
++// Lody fork: avoid loro-crdt fast-snapshot import panic (change_store.rs:
++// "counter should be continuous") when merging a FastSnapshot with differing
++// SSTable block boundaries onto a non-empty LoroDoc.
++function importSnapshotIntoDoc(doc, snapshot) {
++	const currentVersion = doc.oplogVersion();
++	try {
++		if (currentVersion.length() === 0) return doc.import(snapshot);
++		let isFastSnapshot = false;
++		try {
++			isFastSnapshot = decodeImportBlobMeta(snapshot, false).mode === "snapshot";
++		} catch {
++			isFastSnapshot = false;
++		}
++		if (!isFastSnapshot) return doc.import(snapshot);
++		let delta;
++		const tmp = LoroDoc.fromSnapshot(snapshot);
++		try {
++			if (!tmp.isShallow()) delta = tmp.export({
++				mode: "update",
++				from: currentVersion
++			});
++		} finally {
++			tmp.free?.();
++		}
++		return doc.import(delta ?? snapshot);
++	} finally {
++		currentVersion.free?.();
++	}
++}
+ function createLoroDocAdapter(doc) {
+ 	if (typeof doc.exportPendingUpdates !== "function" && !warnedMissingPendingObservation) {
+ 		warnedMissingPendingObservation = true;
+@@ -213,7 +242,7 @@ function createLoroDocAdapter(doc) {
+ 		applySnapshot: (snapshot) => {
+ 			assertDocAttached(doc);
+ 			refreshAppliedSpans(doc, tracker);
+-			const status = doc.import(snapshot);
++			const status = importSnapshotIntoDoc(doc, snapshot);
+ 			trackImportStatus(tracker, status);
+ 			return applyOutcome(versionFromSnapshotImport(snapshot, status, tracker), tracker);
+ 		},
+diff --git a/dist/shared-CtFYX7A0.js b/dist/shared-CtFYX7A0.js
+index 9084a94ad10a4897737df3b3cece408ffcfa5fab..43a06194e30f97d3cac132803ce2b9e8c03f9e63 100644
 --- a/dist/shared-CtFYX7A0.js
 +++ b/dist/shared-CtFYX7A0.js
-@@ -876,8 +876,15 @@
+@@ -876,8 +876,15 @@ var TransportSnapshotManager = class {
  			}
  		});
  	}
@@ -18,7 +69,7 @@
  		if (config == null) return;
  		const snapshotId = createDiagnosticId();
  		const workflowStartedAt = performance.now();
-@@ -951,18 +958,18 @@
+@@ -951,18 +958,18 @@ var TransportSnapshotManager = class {
  				});
  				return;
  			}
@@ -40,7 +91,7 @@
  				snapshotOffset = offset;
  				const startedAt = performance.now();
  				emit({
-@@ -1013,7 +1020,7 @@
+@@ -1013,7 +1020,7 @@ var TransportSnapshotManager = class {
  				snapshotByteLength = bytes.byteLength;
  				return bytes;
  			});
@@ -49,7 +100,7 @@
  				emit({
  					stage: "put",
  					outcome: "skipped",
-@@ -1022,6 +1029,7 @@
+@@ -1022,6 +1029,7 @@ var TransportSnapshotManager = class {
  				return;
  			}
  			await observe("put", () => this.putSnapshotAt(capture.offset, encoded, requestDiagnostics("put")));
@@ -57,7 +108,7 @@
  		} catch (error) {
  			this.onUploadError?.(error);
  			this.logError("snapshot upload failed", void 0, {
-@@ -1031,11 +1039,11 @@
+@@ -1031,11 +1039,11 @@ var TransportSnapshotManager = class {
  			});
  		}
  	}

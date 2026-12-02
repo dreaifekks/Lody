@@ -8,6 +8,7 @@ import { IDBFactory } from 'fake-indexeddb';
 import { IndexedDBStorageAdaptor } from 'loro-repo/storage/indexeddb';
 import { adoptEagerSyncCheckpoint } from '../src/providers/eager-sync-checkpoint';
 import type { EagerSyncSnapshot } from '../src/providers/eager-sync-snapshot-cache';
+import { createRequire } from 'node:module';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { LoroRepo, type StorageAdapter } from 'loro-repo';
 import { LoroDoc } from 'loro-crdt';
@@ -358,6 +359,115 @@ describe('session snapshot adoption', () => {
     const handle = await open(repo, 'session-one', async () => new Uint8Array([1, 2, 3]));
     expect(handle.doc.toJSON()).toEqual({ fields: { local: 'unsent' } });
     await repo.destroy();
+  });
+
+  it('merges FastSnapshots with mismatched SSTable block boundaries in cold open, live open, and IndexedDB storage', async () => {
+    const peerA = new LoroDoc();
+    peerA.setPeerId('1');
+    const peerB = new LoroDoc();
+    peerB.setPeerId('2');
+    const updates: Uint8Array[] = [];
+    for (let round = 0; round < 6; round++) {
+      const beforeA = peerA.oplogVersion();
+      const textA = peerA.getText('t');
+      for (let i = 0; i < 50; i++) textA.insert(textA.length, `a${round}_${i};`);
+      peerA.commit();
+      const ua = peerA.export({ mode: 'update', from: beforeA });
+      beforeA.free();
+      updates.push(ua);
+      peerB.import(ua);
+
+      const beforeB = peerB.oplogVersion();
+      const textB = peerB.getText('t');
+      for (let i = 0; i < 50; i++) textB.insert(textB.length, `b${round}_${i};`);
+      peerB.commit();
+      const ub = peerB.export({ mode: 'update', from: beforeB });
+      beforeB.free();
+      updates.push(ub);
+      peerA.import(ub);
+    }
+    let r1 = new LoroDoc();
+    for (let i = 0; i < 6; i++) {
+      r1.import(updates[i]!);
+      if (i === 0 || i === 3 || i === 5) {
+        const snap = r1.export({ mode: 'snapshot' });
+        r1.free();
+        r1 = LoroDoc.fromSnapshot(snap);
+      }
+    }
+    const r1Snap = r1.export({ mode: 'snapshot' });
+    let r2 = new LoroDoc();
+    for (let i = 0; i < updates.length; i++) {
+      r2.import(updates[i]!);
+      if (i === 1 || i === 4 || i === 8 || i === 11) {
+        const snap = r2.export({ mode: 'snapshot' });
+        r2.free();
+        r2 = LoroDoc.fromSnapshot(snap);
+      }
+    }
+    const r2Snap = r2.export({ mode: 'snapshot' });
+    const expectedJson = r2.toJSON();
+    peerA.free();
+    peerB.free();
+    r1.free();
+    r2.free();
+
+    // 1. Direct IndexedDBStorageAdaptor.mergeSnapshots (ESM + CJS) + cold open merge
+    vi.stubGlobal('indexedDB', new IDBFactory());
+    try {
+      const CjsIndexedDBStorageAdaptor = (
+        createRequire(import.meta.url)('loro-repo/storage/indexeddb') as {
+          IndexedDBStorageAdaptor: typeof IndexedDBStorageAdaptor;
+        }
+      ).IndexedDBStorageAdaptor;
+      for (const [label, Ctor] of [
+        ['esm', IndexedDBStorageAdaptor],
+        ['cjs', CjsIndexedDBStorageAdaptor],
+      ] as const) {
+        const idbMerge = new Ctor({ dbName: `mismatched-sstable-idb-${label}` });
+        await idbMerge.save({ type: 'doc-snapshot', docId: 'session-idb-merge', snapshot: r1Snap });
+        await idbMerge.save({ type: 'doc-snapshot', docId: 'session-idb-merge', snapshot: r2Snap });
+        const mergedIdbDoc = await idbMerge.loadDoc('session-idb-merge');
+        expect(mergedIdbDoc?.toJSON()).toEqual(expectedJson);
+        mergedIdbDoc?.free();
+      }
+
+      const idb = new IndexedDBStorageAdaptor({ dbName: 'mismatched-sstable-bootstrap' });
+      await idb.save({ type: 'doc-snapshot', docId: 'session-cold', snapshot: r1Snap });
+      const repoCold = await LoroRepo.create({ storageAdapter: idb });
+      const openCold = createSessionSnapshotLoader(idb);
+      try {
+        const handle = await openCold(repoCold, 'session-cold', async () => r2Snap);
+        expect(handle.doc.toJSON()).toEqual(expectedJson);
+        handle.doc.setPeerId('3');
+        handle.doc.getMap('probe').set('coldOk', true);
+        handle.doc.commit();
+        expect(handle.doc.getMap('probe').get('coldOk')).toBe(true);
+      } finally {
+        await repoCold.destroy();
+      }
+    } finally {
+      vi.unstubAllGlobals();
+    }
+
+    // 2. Live already-owned replica merge via createSessionSnapshotLoader
+    const { storage, snapshots } = storageFixture();
+    snapshots.set('session-live', r1Snap);
+    const repoLive = await LoroRepo.create({ storageAdapter: storage });
+    const openLive = createSessionSnapshotLoader(storage);
+    try {
+      const owned = await repoLive.acquireDoc('session-live');
+      const handle = await openLive(repoLive, 'session-live', async () => r2Snap);
+      expect(handle.doc).toBe(owned.doc);
+      expect(handle.doc.toJSON()).toEqual(expectedJson);
+      handle.doc.setPeerId('4');
+      handle.doc.getMap('probe').set('liveOk', true);
+      handle.doc.commit();
+      expect(handle.doc.getMap('probe').get('liveOk')).toBe(true);
+      await owned.release();
+    } finally {
+      await repoLive.destroy();
+    }
   });
 });
 

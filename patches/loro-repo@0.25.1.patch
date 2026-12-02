@@ -1,6 +1,241 @@
+diff --git a/dist/storage/indexeddb.cjs b/dist/storage/indexeddb.cjs
+index 158490b9b7d05f1b7f08edd29a15c5946d4ebdfe..0744c6c97b8f0aab83dd90f114eb8e65e06f7d5d 100644
+--- a/dist/storage/indexeddb.cjs
++++ b/dist/storage/indexeddb.cjs
+@@ -11,6 +11,35 @@ let loro_crdt = require("loro-crdt");
+ loro_crdt = require_chunk.__toESM(loro_crdt);
+ 
+ //#region src/storage/indexeddb.ts
++// Lody fork: avoid loro-crdt fast-snapshot import panic (change_store.rs:
++// "counter should be continuous") when merging a FastSnapshot with differing
++// SSTable block boundaries onto a non-empty LoroDoc.
++function importSnapshotIntoDoc(doc, snapshot) {
++	const currentVersion = doc.oplogVersion();
++	try {
++		if (currentVersion.length() === 0) return doc.import(snapshot);
++		let isFastSnapshot = false;
++		try {
++			isFastSnapshot = loro_crdt.decodeImportBlobMeta(snapshot, false).mode === "snapshot";
++		} catch {
++			isFastSnapshot = false;
++		}
++		if (!isFastSnapshot) return doc.import(snapshot);
++		let delta;
++		const tmp = loro_crdt.LoroDoc.fromSnapshot(snapshot);
++		try {
++			if (!tmp.isShallow()) delta = tmp.export({
++				mode: "update",
++				from: currentVersion
++			});
++		} finally {
++			tmp.free?.();
++		}
++		return doc.import(delta ?? snapshot);
++	} finally {
++		currentVersion.free?.();
++	}
++}
+ const DEFAULT_DB_NAME = "loro-repo";
+ const DEFAULT_DB_VERSION = 4;
+ const CHECKPOINT_STORE = "replica-checkpoints";
+@@ -744,8 +773,12 @@ var IndexedDBStorageAdaptor = class {
+ 	mergeSnapshots(docId, existing, incoming) {
+ 		try {
+ 			const doc = existing ? loro_crdt.LoroDoc.fromSnapshot(existing) : new loro_crdt.LoroDoc();
+-			doc.import(incoming);
+-			return doc.export({ mode: "snapshot" });
++			try {
++				importSnapshotIntoDoc(doc, incoming);
++				return doc.export({ mode: "snapshot" });
++			} finally {
++				doc.free?.();
++			}
+ 		} catch (error) {
+ 			throw this.createError(`Failed to merge snapshot for "${docId}"`, error);
+ 		}
+diff --git a/dist/storage/indexeddb.js b/dist/storage/indexeddb.js
+index 272af5f700877830aa9d058bd2dce5f3fb52630d..917dd3e87e447d9384a3b2fe3d038a186ef4d43a 100644
+--- a/dist/storage/indexeddb.js
++++ b/dist/storage/indexeddb.js
+@@ -5,9 +5,38 @@ import { t as logAsyncError } from "../logging.js";
+ import { t as exportFlockFileSnapshot } from "../flock-snapshot.js";
+ import { t as createWriteFailureReporter } from "../write-failure.js";
+ import { Flock } from "@loro-dev/flock-wasm";
+-import { LoroDoc } from "loro-crdt";
++import { LoroDoc, decodeImportBlobMeta } from "loro-crdt";
+ 
+ //#region src/storage/indexeddb.ts
++// Lody fork: avoid loro-crdt fast-snapshot import panic (change_store.rs:
++// "counter should be continuous") when merging a FastSnapshot with differing
++// SSTable block boundaries onto a non-empty LoroDoc.
++function importSnapshotIntoDoc(doc, snapshot) {
++	const currentVersion = doc.oplogVersion();
++	try {
++		if (currentVersion.length() === 0) return doc.import(snapshot);
++		let isFastSnapshot = false;
++		try {
++			isFastSnapshot = decodeImportBlobMeta(snapshot, false).mode === "snapshot";
++		} catch {
++			isFastSnapshot = false;
++		}
++		if (!isFastSnapshot) return doc.import(snapshot);
++		let delta;
++		const tmp = LoroDoc.fromSnapshot(snapshot);
++		try {
++			if (!tmp.isShallow()) delta = tmp.export({
++				mode: "update",
++				from: currentVersion
++			});
++		} finally {
++			tmp.free?.();
++		}
++		return doc.import(delta ?? snapshot);
++	} finally {
++		currentVersion.free?.();
++	}
++}
+ const DEFAULT_DB_NAME = "loro-repo";
+ const DEFAULT_DB_VERSION = 4;
+ const CHECKPOINT_STORE = "replica-checkpoints";
+@@ -741,8 +770,12 @@ var IndexedDBStorageAdaptor = class {
+ 	mergeSnapshots(docId, existing, incoming) {
+ 		try {
+ 			const doc = existing ? LoroDoc.fromSnapshot(existing) : new LoroDoc();
+-			doc.import(incoming);
+-			return doc.export({ mode: "snapshot" });
++			try {
++				importSnapshotIntoDoc(doc, incoming);
++				return doc.export({ mode: "snapshot" });
++			} finally {
++				doc.free?.();
++			}
+ 		} catch (error) {
+ 			throw this.createError(`Failed to merge snapshot for "${docId}"`, error);
+ 		}
+diff --git a/dist/storage/sqlite.cjs b/dist/storage/sqlite.cjs
+index 3cdd914e81a3a7fc81542772b7da95a206888967..2041ba716cfcf6f93029ad7beeab40c71c691327 100644
+--- a/dist/storage/sqlite.cjs
++++ b/dist/storage/sqlite.cjs
+@@ -28,6 +28,35 @@ function isStorageBusyError(error) {
+ 
+ //#endregion
+ //#region src/storage/sqlite.ts
++// Lody fork: avoid loro-crdt fast-snapshot import panic (change_store.rs:
++// "counter should be continuous") when merging a FastSnapshot with differing
++// SSTable block boundaries onto a non-empty LoroDoc.
++function importSnapshotIntoDoc(doc, snapshot) {
++	const currentVersion = doc.oplogVersion();
++	try {
++		if (currentVersion.length() === 0) return doc.import(snapshot);
++		let isFastSnapshot = false;
++		try {
++			isFastSnapshot = loro_crdt.decodeImportBlobMeta(snapshot, false).mode === "snapshot";
++		} catch {
++			isFastSnapshot = false;
++		}
++		if (!isFastSnapshot) return doc.import(snapshot);
++		let delta;
++		const tmp = loro_crdt.LoroDoc.fromSnapshot(snapshot);
++		try {
++			if (!tmp.isShallow()) delta = tmp.export({
++				mode: "update",
++				from: currentVersion
++			});
++		} finally {
++			tmp.free?.();
++		}
++		return doc.import(delta ?? snapshot);
++	} finally {
++		currentVersion.free?.();
++	}
++}
+ /**
+ * A storage failure worth reporting: a classified `RepoStorageError`, a
+ * driver error (`SQLITE_*`), or a Node system error (`ENOSPC`, `EIO`, …).
+@@ -614,8 +643,12 @@ var SqliteRepoStore = class SqliteRepoStore {
+ 		let merged;
+ 		try {
+ 			const doc = loro_crdt.LoroDoc.fromSnapshot(toUint8(fullRow.snapshot));
+-			doc.import(incoming);
+-			merged = doc.export({ mode: "snapshot" });
++			try {
++				importSnapshotIntoDoc(doc, incoming);
++				merged = doc.export({ mode: "snapshot" });
++			} finally {
++				doc.free?.();
++			}
+ 		} catch (error) {
+ 			throw new Error(`Failed to merge doc-snapshot for "${docId}"`, { cause: error });
+ 		}
+diff --git a/dist/storage/sqlite.js b/dist/storage/sqlite.js
+index 886b85520c07a096e18df8a46423d1366f91185b..3afbb5594fe0a865e2f38d37dd76007788f8ca52 100644
+--- a/dist/storage/sqlite.js
++++ b/dist/storage/sqlite.js
+@@ -6,7 +6,7 @@ import { t as exportFlockFileSnapshot } from "../flock-snapshot.js";
+ import { t as createWriteFailureReporter } from "../write-failure.js";
+ import { i as writerRecoveryStatus, n as assertDeadWriterSync, r as newWriterToken, t as assertDeadWriter } from "../writer-recovery.js";
+ import { Flock } from "@loro-dev/flock-wasm";
+-import { LoroDoc } from "loro-crdt";
++import { LoroDoc, decodeImportBlobMeta } from "loro-crdt";
+ import { createHash, randomUUID } from "node:crypto";
+ import BetterSqlite3 from "better-sqlite3";
+ 
+@@ -23,6 +23,35 @@ function isStorageBusyError(error) {
+ 
+ //#endregion
+ //#region src/storage/sqlite.ts
++// Lody fork: avoid loro-crdt fast-snapshot import panic (change_store.rs:
++// "counter should be continuous") when merging a FastSnapshot with differing
++// SSTable block boundaries onto a non-empty LoroDoc.
++function importSnapshotIntoDoc(doc, snapshot) {
++	const currentVersion = doc.oplogVersion();
++	try {
++		if (currentVersion.length() === 0) return doc.import(snapshot);
++		let isFastSnapshot = false;
++		try {
++			isFastSnapshot = decodeImportBlobMeta(snapshot, false).mode === "snapshot";
++		} catch {
++			isFastSnapshot = false;
++		}
++		if (!isFastSnapshot) return doc.import(snapshot);
++		let delta;
++		const tmp = LoroDoc.fromSnapshot(snapshot);
++		try {
++			if (!tmp.isShallow()) delta = tmp.export({
++				mode: "update",
++				from: currentVersion
++			});
++		} finally {
++			tmp.free?.();
++		}
++		return doc.import(delta ?? snapshot);
++	} finally {
++		currentVersion.free?.();
++	}
++}
+ /**
+ * A storage failure worth reporting: a classified `RepoStorageError`, a
+ * driver error (`SQLITE_*`), or a Node system error (`ENOSPC`, `EIO`, …).
+@@ -609,8 +638,12 @@ var SqliteRepoStore = class SqliteRepoStore {
+ 		let merged;
+ 		try {
+ 			const doc = LoroDoc.fromSnapshot(toUint8(fullRow.snapshot));
+-			doc.import(incoming);
+-			merged = doc.export({ mode: "snapshot" });
++			try {
++				importSnapshotIntoDoc(doc, incoming);
++				merged = doc.export({ mode: "snapshot" });
++			} finally {
++				doc.free?.();
++			}
+ 		} catch (error) {
+ 			throw new Error(`Failed to merge doc-snapshot for "${docId}"`, { cause: error });
+ 		}
+diff --git a/dist/streams.d.cts b/dist/streams.d.cts
+index c9ce063f38778a4ad75f8797dc363b1746bc8a4c..176e29a9c8de72b3b88cab1edda0eef0ed90be03 100644
 --- a/dist/streams.d.cts
 +++ b/dist/streams.d.cts
-@@ -414,6 +414,14 @@
+@@ -423,6 +423,14 @@ declare class StreamsTransportAdapter implements TransportAdapter {
    getLatency(): number | undefined;
    onLatency(_listener: (latencyMs: number) => void): () => void;
    reconnect(): Promise<void>;
@@ -15,9 +250,11 @@
    syncMeta(flock: Flock, options?: {
      timeout?: number;
      signal?: AbortSignal;
+diff --git a/dist/streams.d.ts b/dist/streams.d.ts
+index a90fc0741ca55bbd24c36baa73efb70174f0d735..0186f45a3e51a28933cd5afcf74312051b77604f 100644
 --- a/dist/streams.d.ts
 +++ b/dist/streams.d.ts
-@@ -414,6 +414,14 @@
+@@ -423,6 +423,14 @@ declare class StreamsTransportAdapter implements TransportAdapter {
    getLatency(): number | undefined;
    onLatency(_listener: (latencyMs: number) => void): () => void;
    reconnect(): Promise<void>;
@@ -32,9 +269,11 @@
    syncMeta(flock: Flock, options?: {
      timeout?: number;
      signal?: AbortSignal;
+diff --git a/dist/transport/streams.cjs b/dist/transport/streams.cjs
+index 78ce995247ce3c21fd1b0ef6165ff5013ef98739..f47f1d1209d0cff45c6dc638f6533dadeda78141 100644
 --- a/dist/transport/streams.cjs
 +++ b/dist/transport/streams.cjs
-@@ -1831,6 +1831,21 @@
+@@ -1845,6 +1845,21 @@ var StreamsTransportAdapter = class {
  		this.flockDocSessions.set(flockDocId, session);
  		return session;
  	}
@@ -56,9 +295,11 @@
  	getFlockDocStreamUrl(flockDocId) {
  		return this.getStreamUrl(this.getFlockDocStreamAddress(flockDocId));
  	}
+diff --git a/dist/transport/streams.js b/dist/transport/streams.js
+index e316e0e4a9c10eca4b62d2e07dbe4d221542e1c6..86f02daa6dc60cb040900e1927ea734ceac05fbd 100644
 --- a/dist/transport/streams.js
 +++ b/dist/transport/streams.js
-@@ -1825,6 +1825,21 @@
+@@ -1839,6 +1839,21 @@ var StreamsTransportAdapter = class {
  		this.flockDocSessions.set(flockDocId, session);
  		return session;
  	}

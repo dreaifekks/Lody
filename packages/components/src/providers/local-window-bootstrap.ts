@@ -155,6 +155,40 @@ function containsSnapshot(doc: LoroDoc, snapshot: Uint8Array): boolean {
   }
 }
 
+/**
+ * Import a FastSnapshot onto a possibly non-empty LoroDoc via an incremental update
+ * delta so mismatched ChangeStore SSTable block boundaries cannot trigger a WASM panic.
+ */
+function importSnapshotSafely(doc: LoroDoc, snapshot: Uint8Array): void {
+  const currentVersion = doc.oplogVersion();
+  try {
+    if (currentVersion.length() === 0) {
+      doc.import(snapshot);
+      return;
+    }
+    let isFastSnapshot = false;
+    try {
+      isFastSnapshot = decodeImportBlobMeta(snapshot, false).mode === 'snapshot';
+    } catch {
+      isFastSnapshot = false;
+    }
+    if (!isFastSnapshot) {
+      doc.import(snapshot);
+      return;
+    }
+    let delta: Uint8Array | undefined;
+    const tmp = LoroDoc.fromSnapshot(snapshot);
+    try {
+      if (!tmp.isShallow()) delta = tmp.export({ mode: 'update', from: currentVersion });
+    } finally {
+      tmp.free?.();
+    }
+    doc.import(delta ?? snapshot);
+  } finally {
+    currentVersion.free?.();
+  }
+}
+
 /** Seed cold replicas before Repo subscribes, avoiding a full-history import diff. */
 export function createSessionSnapshotLoader(storage: Pick<StorageAdapter, 'loadDoc' | 'save'>) {
   const pending = new Map<
@@ -183,7 +217,7 @@ export function createSessionSnapshotLoader(storage: Pick<StorageAdapter, 'loadD
       // rebuilt copy decodes the whole history twice more on the UI thread and
       // drops received updates still waiting for missing causal dependencies.
       const seeded = persisted ?? LoroDoc.fromSnapshot(snapshot);
-      if (persisted) seeded.import(snapshot);
+      if (persisted) importSnapshotSafely(seeded, snapshot);
       // Repo treats storage-loaded versions as durable. Save the merged state
       // before adoption so a later cursor cannot outrun its document.
       await storage.save({
@@ -227,7 +261,7 @@ export function createSessionSnapshotLoader(storage: Pick<StorageAdapter, 'loadD
       ) {
         try {
           // Already-owned replicas keep their identity, edits and subscribers.
-          handle.doc.import(snapshot);
+          importSnapshotSafely(handle.doc as LoroDoc, snapshot);
         } catch {
           // Foreground sync repairs unusable bootstrap state.
         }
