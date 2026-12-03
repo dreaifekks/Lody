@@ -308,16 +308,12 @@ function createRolloverExecutionHarness(
       };
     }
   );
-  const markAcpSessionReplacedSpy = vi.fn(async () => {
-    currentMeta = { ...currentMeta, acpSessionReplaced: true };
-  });
 
   const sessionDoc = withHistoryPort({
     sessionId,
     getMetaState: async () => currentMeta,
     getHistory: () => history,
     setACPSessionId: setACPSessionIdSpy,
-    markAcpSessionReplaced: markAcpSessionReplacedSpy,
     setStatus: async () => {},
     setBaseBranch: async () => {},
     setLastMessageAt: async () => {},
@@ -2426,7 +2422,19 @@ describe('Session linear rollover end-to-end execution (Form B & hard-trap regre
       },
     });
     noResumeReplayHarness.dropLiveAgent();
+    const noResumeCreateGuardObserved: boolean[] = [];
+    const baseNoResumeCreate = noResumeReplayHarness.createSessionSpy.getMockImplementation()!;
+    noResumeReplayHarness.createSessionSpy.mockImplementation(async (config, opts) => {
+      noResumeCreateGuardObserved.push(
+        noResumeReplayHarness.service.hasRebuiltUnderlyingAcpSession(SESSION_ID)
+      );
+      return await baseNoResumeCreate(config, opts);
+    });
     await noResumeReplayHarness.sendContinue('Continue after earlier pre-ACP failure');
+    expect(noResumeCreateGuardObserved).toEqual([true]);
+    expect(noResumeReplayHarness.createSessionSpy.mock.calls[0]?.[1]?.markAcpSessionReplaced).toBe(
+      true
+    );
     expect(
       noResumeReplayHarness.service.hasRebuiltUnderlyingAcpSession(
         SESSION_ID,

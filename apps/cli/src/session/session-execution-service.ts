@@ -8715,6 +8715,21 @@ export class SessionExecutionService {
         if (resumeSessionId) {
           yield* acpReplaySuppression.acquire;
         }
+        // An earlier turn can fail before ACP owns its prompt (for example
+        // while its process is starting). There is then no ACP session id
+        // to resume, even though the user turn is durable in Loro history.
+        // Build the replay before creating the fresh ACP session so the
+        // first `setACPSessionId` write atomically marks `acpSessionReplaced`.
+        let preCreateReplayResult: ReplayPromptResult | null = null;
+        if (!resumeSessionId && !effectiveFreshAgentSession) {
+          const candidateReplay = yield* self.tryPromise(() =>
+            self.buildHistoryReplay(sessionDoc, message.userTurnId)
+          );
+          if (candidateReplay.stats.messagesIncluded > 0) {
+            preCreateReplayResult = candidateReplay;
+          }
+        }
+        const markReplacedOnCreate = effectiveFreshAgentSession || preCreateReplayResult !== null;
         self.deps.logger.debug(
           `[${sessionId}] Session restore createSession started (resumeSessionId=${resumeSessionId ?? 'none'})`
         );
@@ -8729,12 +8744,12 @@ export class SessionExecutionService {
                 self.deps.sessionManager.createSession(restoreConfig, {
                   resumeSessionId,
                   requireExactResume: !!pinnedNativeSessionId,
-                  ...(effectiveFreshAgentSession ? { markAcpSessionReplaced: true } : {}),
+                  ...(markReplacedOnCreate ? { markAcpSessionReplaced: true } : {}),
                 }),
               { terminateOnCancel: true }
             ),
         });
-        const restoredSession = yield* effectiveFreshAgentSession
+        const restoredSession = yield* markReplacedOnCreate
           ? self.withRebuiltUnderlyingSessionGuard(sessionId, startRestoredSession)
           : startRestoredSession;
         self.deps.logger.debug(
@@ -8759,37 +8774,18 @@ export class SessionExecutionService {
             `[${sessionId}] Session restore result (requestedAcpSessionId=none actualAcpSessionId=${actual ?? 'null'})`
           );
 
-          // An earlier turn can fail before ACP owns its prompt (for example
-          // while its process is starting). There is then no ACP session id
-          // to resume, even though the user turn is durable in Loro history.
-          // This freshly created ACP session has no knowledge of that turn,
-          // so reconstruct its context before sending the current request.
-          if (!effectiveFreshAgentSession) {
-            replayPromptResult = yield* self.tryPromise(() =>
-              self.buildHistoryReplay(sessionDoc, message.userTurnId)
-            );
-            if (replayPromptResult.stats.messagesIncluded > 0) {
-              usedHistoryReplay = true;
-              self.markUnderlyingAcpSessionRebuilt(sessionId, actual ?? undefined);
-              yield* self
-                .tryPromise(() =>
-                  actual
-                    ? sessionDoc.setACPSessionId(actual, { markReplaced: true })
-                    : sessionDoc.markAcpSessionReplaced()
-                )
-                .pipe(Effect.catch(() => Effect.void));
-              if (
-                !isHiddenSystemDispatchSource(dispatchOptions?.dispatchSource) &&
-                (preTurnMeta?.boardId ?? meta?.boardId)
-              ) {
-                yield* self.tryPromise(() => self.boardCompactReinject.markPending(sessionId));
-              }
-              self.deps.logger.debug(
-                `[${sessionId}] Built replay prompt for fresh ACP restore (chars=${replayPromptResult.stats.usedChars} messages=${replayPromptResult.stats.messagesIncluded} paths=${replayPromptResult.stats.pathsCount} truncated=${replayPromptResult.stats.truncated} terminalOmitted=${replayPromptResult.stats.terminalOmitted} thinkingOmitted=${replayPromptResult.stats.thinkingOmitted})`
-              );
-            } else {
-              replayPromptResult = null;
+          if (preCreateReplayResult) {
+            replayPromptResult = preCreateReplayResult;
+            usedHistoryReplay = true;
+            if (
+              !isHiddenSystemDispatchSource(dispatchOptions?.dispatchSource) &&
+              (preTurnMeta?.boardId ?? meta?.boardId)
+            ) {
+              yield* self.tryPromise(() => self.boardCompactReinject.markPending(sessionId));
             }
+            self.deps.logger.debug(
+              `[${sessionId}] Built replay prompt for fresh ACP restore (chars=${replayPromptResult.stats.usedChars} messages=${replayPromptResult.stats.messagesIncluded} paths=${replayPromptResult.stats.pathsCount} truncated=${replayPromptResult.stats.truncated} terminalOmitted=${replayPromptResult.stats.terminalOmitted} thinkingOmitted=${replayPromptResult.stats.thinkingOmitted})`
+            );
           }
         }
         return restoredSession;

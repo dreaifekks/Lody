@@ -4205,15 +4205,6 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
     this.logger.debug(`[${this.sessionId}] setACPSessionId: upsertDocMeta complete`);
   }
 
-  async markAcpSessionReplaced() {
-    if (!this.mirror) {
-      throw new Error('SessionDocument not initialized');
-    }
-    const current = await this.repo.getDocMeta(this.roomId);
-    if (isLoroRepoDocDeleted(current)) return;
-    await this.repo.upsertDocMeta(this.roomId, { acpSessionReplaced: true });
-  }
-
   async setTitle(title: string, source?: SessionTitleSource) {
     if (!this.mirror) {
       throw new Error('SessionDocument not initialized');
