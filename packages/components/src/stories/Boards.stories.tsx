@@ -43,6 +43,100 @@ import { createPortal } from 'react-dom';
 import { PopupContainerProvider } from '@lody/ui/popup-container';
 import { X } from 'lucide-react';
 import { BoardArticleDialog } from '@/components/boards/board-article-dialog';
+import { themeColors } from '../style/theme-colors.stylex';
+import {
+  themeFontSize,
+  themeFontWeight,
+  themeLineHeight,
+  themeSpace,
+} from '../style/theme-scale.stylex';
+
+const boardStoryLayout = stylex.create({
+  colFill: {
+    display: 'flex',
+    height: '100%',
+    minHeight: 0,
+    flexDirection: 'column',
+  },
+  flexGrowMin0: {
+    minHeight: 0,
+    flex: '1 1 0%',
+  },
+  composerWrap: {
+    marginInline: 'auto',
+    width: '100%',
+    maxWidth: '48rem',
+    paddingInline: themeSpace[4],
+    paddingBottom: themeSpace[3],
+  },
+  pad2: {
+    padding: themeSpace[2],
+  },
+  pad6: {
+    padding: themeSpace[6],
+  },
+  toolbar: {
+    display: 'flex',
+    height: '100%',
+    flexShrink: 0,
+    alignItems: 'center',
+    gap: themeSpace[1],
+    paddingLeft: themeSpace[1],
+    paddingRight: themeSpace[2],
+  },
+  itemsCenter: {
+    alignItems: 'center',
+  },
+  pageShellRow: {
+    display: 'flex',
+    height: '100dvh',
+    width: '100%',
+    overflow: 'hidden',
+    backgroundColor: themeColors.background,
+    color: themeColors.foreground,
+  },
+  pageShellCol: {
+    display: 'flex',
+    height: '100dvh',
+    width: '100%',
+    flexDirection: 'column',
+    overflow: 'hidden',
+    backgroundColor: themeColors.background,
+    color: themeColors.foreground,
+  },
+  pageShellBox: {
+    height: '100dvh',
+    width: '100%',
+    backgroundColor: themeColors.background,
+    color: themeColors.foreground,
+  },
+  mainFill: {
+    minWidth: 0,
+    flex: '1 1 0%',
+    overflow: 'hidden',
+  },
+  mobileHeader: {
+    display: 'flex',
+    height: themeSpace[12],
+    flexShrink: 0,
+    alignItems: 'center',
+    paddingInline: themeSpace[4],
+    fontWeight: themeFontWeight.semibold,
+  },
+  fullHeight: {
+    height: '100%',
+  },
+  articleTriggersBar: {
+    display: 'flex',
+    gap: themeSpace[2],
+    borderTopWidth: '1px',
+    borderTopStyle: 'solid',
+    borderTopColor: themeColors.border,
+    padding: themeSpace[2],
+    fontSize: themeFontSize.sm,
+    lineHeight: themeLineHeight.sm,
+  },
+});
 import {
   createRelocatableHost,
   RelocatableSlot,
@@ -471,11 +565,11 @@ function ChatSurface({
   placeholder: string;
 }) {
   return (
-    <div className="flex h-full min-h-0 flex-col">
-      <div className="min-h-0 flex-1">
+    <div {...stylex.props(boardStoryLayout.colFill)}>
+      <div {...stylex.props(boardStoryLayout.flexGrowMin0)}>
         <Conversation sessionId={sessionId} messages={messages} />
       </div>
-      <div className="mx-auto w-full max-w-3xl px-4 pb-3">
+      <div {...stylex.props(boardStoryLayout.composerWrap)}>
         <Composer sessionId={sessionId} placeholder={placeholder} />
       </div>
     </div>
@@ -618,7 +712,7 @@ function BoardPanel({ initial, narrow = false }: { initial: PanelState; narrow?:
           <BoardNotesEditor notes={notes} onSave={async (text) => setNotes(text)} />
         </BoardFileEditorView>
       ) : panel.file ? (
-        <div className="p-2">
+        <div {...stylex.props(boardStoryLayout.pad2)}>
           <Provider store={previewStore}>
             <BoardFilePreview
               board={board}
@@ -826,8 +920,13 @@ function BoardStoryProvider({
 function BoardHeaderToolbar() {
   const { t } = useTranslation();
   return (
-    <div className="flex h-full shrink-0 items-center gap-1 pl-1 pr-2">
-      <div className={cn(SESSION_PAGE_HEADER_PILLS_CLASS, 'items-center')}>
+    <div {...stylex.props(boardStoryLayout.toolbar)}>
+      <div
+        className={cn(
+          SESSION_PAGE_HEADER_PILLS_CLASS,
+          stylex.props(boardStoryLayout.itemsCenter).className
+        )}
+      >
         <SessionAccessControl
           publicShare={{ status: 'none', renderEditor: () => <div>LAN share editor</div> }}
         />
@@ -866,12 +965,12 @@ function CoordinatorPage({ initial }: { initial: PanelState }) {
   return (
     <SettingsStoryProviders>
       <BoardStoryProvider>
-        <div className="flex h-dvh w-full overflow-hidden bg-background text-foreground">
+        <div {...stylex.props(boardStoryLayout.pageShellRow)}>
           <Sidebar
             selectedId={entry.board}
             onOpen={(id) => setEntry({ board: id, seq: entry.seq + 1 })}
           />
-          <main className="min-w-0 flex-1 overflow-hidden">
+          <main {...stylex.props(boardStoryLayout.mainFill)}>
             <DesktopSessionDetailLayout
               defaultSizes={{ main: 50, sidebar: 50 }}
               layoutStorageId={null}
@@ -898,7 +997,7 @@ function CoordinatorPage({ initial }: { initial: PanelState }) {
               }
               terminalDock={null}
               secondaryPanel={
-                <div className="flex h-full min-h-0 flex-col">
+                <div {...stylex.props(boardStoryLayout.colFill)}>
                   <SessionSidePanelTabBar
                     tabs={sidePanelTabs}
                     activeTabId="board"
@@ -906,7 +1005,7 @@ function CoordinatorPage({ initial }: { initial: PanelState }) {
                     onTabClose={() => {}}
                     closeTabLabel={(label) => `关闭 ${label}`}
                   />
-                  <div className="min-h-0 flex-1">
+                  <div {...stylex.props(boardStoryLayout.flexGrowMin0)}>
                     <BoardPanel initial={initial} />
                   </div>
                 </div>
@@ -927,9 +1026,9 @@ function PhoneBoard({ initial = { kind: 'tabs', tab: 'threads' } }: { initial?: 
   return (
     <SettingsStoryProviders>
       <ForceMobileLayoutProvider force>
-        <div className="flex h-dvh w-full flex-col overflow-hidden bg-background text-foreground">
-          <div className="flex h-12 shrink-0 items-center px-4 font-semibold">{board.name}</div>
-          <div className="min-h-0 flex-1">
+        <div {...stylex.props(boardStoryLayout.pageShellCol)}>
+          <div {...stylex.props(boardStoryLayout.mobileHeader)}>{board.name}</div>
+          <div {...stylex.props(boardStoryLayout.flexGrowMin0)}>
             <BoardPanel initial={initial} narrow />
           </div>
         </div>
@@ -1053,9 +1152,9 @@ function ArticleDialogPage({
   return (
     <SettingsStoryProviders>
       <BoardStoryProvider articles annotations={annotations}>
-        <div className="flex h-dvh w-full overflow-hidden bg-background text-foreground">
+        <div {...stylex.props(boardStoryLayout.pageShellRow)}>
           <Sidebar selectedId={BOARD} onOpen={() => {}} />
-          <main className="min-w-0 flex-1 overflow-hidden">
+          <main {...stylex.props(boardStoryLayout.mainFill)}>
             <DesktopSessionDetailLayout
               defaultSizes={{ main: 50, sidebar: 50 }}
               layoutStorageId={null}
@@ -1081,7 +1180,7 @@ function ArticleDialogPage({
               }
               terminalDock={null}
               secondaryPanel={
-                <div className="flex h-full min-h-0 flex-col">
+                <div {...stylex.props(boardStoryLayout.colFill)}>
                   <SessionSidePanelTabBar
                     tabs={[{ id: 'board', label: '看板', kind: 'board', closeable: true }]}
                     activeTabId="board"
@@ -1089,8 +1188,12 @@ function ArticleDialogPage({
                     onTabClose={() => {}}
                     closeTabLabel={(label) => `关闭 ${label}`}
                   />
-                  <div className="min-h-0 flex-1">
-                    <RelocatableSlot key={threadId} host={host} className="h-full" />
+                  <div {...stylex.props(boardStoryLayout.flexGrowMin0)}>
+                    <RelocatableSlot
+                      key={threadId}
+                      host={host}
+                      className={stylex.props(boardStoryLayout.fullHeight).className}
+                    />
                   </div>
                 </div>
               }
@@ -1103,7 +1206,7 @@ function ArticleDialogPage({
         <Fragment key={threadId}>
           {createPortal(
             <PopupContainerProvider container={inArticle ? panel : undefined}>
-              <div className="flex h-full min-h-0 flex-col">
+              <div {...stylex.props(boardStoryLayout.colFill)}>
                 <BoardThreadHeader
                   title={thread.title ?? ''}
                   location={archived ? 'homeN100 · algorithm-practice' : 'devnuc · Lody'}
@@ -1143,7 +1246,7 @@ function ArticleDialogPage({
                     )
                   }
                 />
-                <div className="min-h-0 flex-1">
+                <div {...stylex.props(boardStoryLayout.flexGrowMin0)}>
                   <ChatSurface
                     sessionId={thread.id}
                     messages={threadMessages}
@@ -1151,7 +1254,7 @@ function ArticleDialogPage({
                   />
                 </div>
                 {open ? null : (
-                  <div className="flex gap-2 border-t border-border p-2 text-sm">
+                  <div {...stylex.props(boardStoryLayout.articleTriggersBar)}>
                     <Button
                       size="small"
                       variant="secondary"
@@ -1200,7 +1303,7 @@ function ArticleDialogPage({
                   fileProvider={provider}
                   fileProviderRole="read"
                   article={{ onOpenInTab: close, annotationThreadId: inArticle ? threadId : null }}
-                  className="h-full"
+                  className={stylex.props(boardStoryLayout.fullHeight).className}
                 />
               )
             }
@@ -1526,7 +1629,7 @@ export const NarrowSidebar: Story = {
   render: () => (
     <SettingsStoryProviders>
       <ForceMobileLayoutProvider force>
-        <div className="h-dvh w-full bg-background text-foreground">
+        <div {...stylex.props(boardStoryLayout.pageShellBox)}>
           <Sidebar selectedId={BOARD} onOpen={() => {}} />
         </div>
       </ForceMobileLayoutProvider>
@@ -1537,7 +1640,7 @@ export const NarrowSidebar: Story = {
 /** Archived Boards on the Archive page. */
 export const Archived: Story = {
   render: () => (
-    <div className="p-6">
+    <div {...stylex.props(boardStoryLayout.pad6)}>
       <ArchivedBoardsView boards={[{ ...board, archivedAtMs: NOW }]} onRestore={() => {}} />
     </div>
   ),

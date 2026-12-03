@@ -7,10 +7,10 @@ import { splitTextIntoFilePathSegments } from '@/lib/linkify-file-paths';
 // `readTerminalUrlLinks`) and the bare file paths chat already linkifies
 // (`splitTextIntoFilePathSegments`, so `src/foo.ts:32` reads the same in both places).
 //
-// Cmd (macOS) / Ctrl + click opens links deliberately (guarding against stray clicks
-// and active text selections). When a side-panel handler is available, Cmd/Ctrl + click
-// opens URLs (and remote loopback URLs via Managed Preview) in the Browser panel and
-// file paths in the side-panel editor; otherwise URLs open in the system browser.
+// Plain left-click (no selection) opens HTTP(S) URLs in the system browser, or in
+// the side-panel Browser for remote loopback URLs via Managed Preview. Cmd (macOS) /
+// Ctrl + click opens HTTP(S) URLs in the side-panel Browser (when available) and is
+// required to open file paths in the side-panel editor.
 
 export type TerminalLinkKind = 'url' | 'path';
 

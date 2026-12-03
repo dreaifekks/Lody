@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import type { Meta, StoryObj } from '@storybook/react';
+import * as stylex from '@stylexjs/stylex';
 import type { SessionId } from '@lody/shared';
 import { Provider, useAtom, useSetAtom } from 'jotai';
 import { ArrowUp, Files, MessagesSquare, PanelRight } from 'lucide-react';
@@ -12,7 +13,6 @@ import { ConversationColumn } from '@/components/shared/conversation-column';
 import { SessionInfoBar } from '@/components/sessions/session-info-bar';
 import type { SessionMachineInfo } from '@/components/sessions/session-machine-info';
 import {
-  BTW_SURFACE_BG_CLASS,
   BtwComposerFooter,
   BtwInfoBarClearButton,
   BtwInfoBarToggle,
@@ -20,6 +20,7 @@ import {
   BtwSidePanel,
   BtwStreamView,
   btwDraftAtomFamily,
+  btwSharedStyles,
   resolveBtwPresentationMode,
   useBtwContainerWidth,
   type BtwSelectionAttachment,
@@ -27,8 +28,445 @@ import {
   type MainConversationStatus,
 } from '@/components/sessions/btw';
 import { cn } from '@/lib/utils';
+import { themeColors } from '../style/theme-colors.stylex';
+import {
+  themeFontSize,
+  themeFontWeight,
+  themeLineHeight,
+  themeRadius,
+  themeShadow,
+  themeSpace,
+} from '../style/theme-scale.stylex';
 import { useResolvedTheme, useTheme } from '@/theme-provider';
 import { SettingsStoryProviders } from './settings-story-shell';
+
+const DARK =
+  ':where(.dark, .dark *, .dark-scope, .dark-scope *):not(:where(.light-scope, .light-scope *))';
+
+const styles = stylex.create({
+  relationsBtn: {
+    display: 'flex',
+    height: themeSpace[6],
+    flexShrink: 0,
+    userSelect: 'none',
+    alignItems: 'center',
+    gap: themeSpace[1],
+    borderRadius: themeRadius.md,
+    paddingInline: themeSpace[1],
+    fontSize: themeFontSize.xs,
+    lineHeight: themeLineHeight.xs,
+    color: themeColors.mutedForeground,
+    backgroundColor: {
+      default: 'transparent',
+      ':hover': 'hsl(var(--muted-foreground) / 0.1)',
+    },
+    transitionProperty: 'color, background-color',
+    transitionDuration: '150ms',
+  },
+  icon14: {
+    width: themeSpace[3.5],
+    height: themeSpace[3.5],
+    flexShrink: 0,
+  },
+  icon16: {
+    width: themeSpace[4],
+    height: themeSpace[4],
+    flexShrink: 0,
+  },
+  tabularNums: {
+    fontVariantNumeric: 'tabular-nums',
+  },
+  composerPreviewWrap: {
+    paddingBottom: themeSpace[3],
+  },
+  bgBackground: {
+    backgroundColor: themeColors.background,
+  },
+  composerPreviewBox: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: themeSpace[2],
+    borderRadius: themeRadius['2xl'],
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: {
+      default: 'hsl(var(--foreground) / 0.1)',
+      [DARK]: 'hsl(var(--input-border) / 0.7)',
+    },
+    backgroundColor: {
+      default: 'hsl(var(--composer))',
+      [DARK]: 'hsl(var(--input) / 0.9)',
+    },
+    paddingInline: themeSpace[3],
+    paddingBlock: themeSpace[2.5],
+    boxShadow: themeShadow.xs,
+  },
+  composerPreviewPrompt: {
+    minHeight: '38px',
+    fontSize: themeFontSize.sm,
+    lineHeight: themeLineHeight.sm,
+    color: {
+      default: 'hsl(var(--foreground) / 0.7)',
+      [DARK]: themeColors.mutedForeground,
+    },
+  },
+  composerPreviewFooter: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: themeSpace[2],
+  },
+  modelPill: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    borderRadius: themeRadius.md,
+    backgroundColor: {
+      default: 'hsl(var(--foreground) / 0.06)',
+      [DARK]: 'rgb(255 255 255 / 0.07)',
+    },
+    paddingInline: themeSpace[2],
+    paddingBlock: themeSpace[0.5],
+    fontSize: '11px',
+    color: {
+      default: 'hsl(var(--foreground) / 0.75)',
+      [DARK]: themeColors.mutedForeground,
+    },
+  },
+  previewSendBadge: {
+    display: 'inline-flex',
+    width: themeSpace[7],
+    height: themeSpace[7],
+    flexShrink: 0,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderRadius: themeRadius.full,
+    fontSize: themeFontSize.xs,
+    fontWeight: themeFontWeight.semibold,
+  },
+  previewSendBadgeBtw: {
+    backgroundColor: themeColors.primary,
+    color: themeColors.primaryForeground,
+  },
+  previewSendBadgeMain: {
+    backgroundColor: themeColors.foreground,
+    color: themeColors.background,
+  },
+  panelCard: {
+    width: '100%',
+    maxWidth: '440px',
+    overflow: 'hidden',
+    borderRadius: themeRadius.xl,
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: themeColors.border,
+    backgroundColor: themeColors.background,
+    color: themeColors.foreground,
+    boxShadow: themeShadow.sm,
+  },
+  streamBox: {
+    position: 'relative',
+    height: '320px',
+    width: '100%',
+    overflow: 'hidden',
+  },
+  mainStreamStub: {
+    display: 'flex',
+    height: '100%',
+    flexDirection: 'column',
+    gap: themeSpace[3],
+    padding: themeSpace[4],
+    fontSize: '13px',
+  },
+  userBubbleCompact: {
+    alignSelf: 'flex-end',
+    borderRadius: themeRadius.xl,
+    borderBottomRightRadius: themeRadius.sm,
+    backgroundColor: {
+      default: 'hsl(var(--foreground) / 0.06)',
+      [DARK]: 'rgb(255 255 255 / 0.07)',
+    },
+    paddingInline: themeSpace[3],
+    paddingBlock: themeSpace[2],
+  },
+  toolBannerStub: {
+    borderRadius: themeRadius.lg,
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: themeColors.border,
+    backgroundColor: 'hsl(var(--muted) / 0.4)',
+    paddingInline: themeSpace[3],
+    paddingBlock: themeSpace[2],
+    fontSize: themeFontSize.xs,
+    color: themeColors.mutedForeground,
+  },
+  matrixStack: {
+    display: 'flex',
+    width: 'min(560px, calc(100vw - 32px))',
+    maxWidth: '100%',
+    flexDirection: 'column',
+    gap: themeSpace[4],
+  },
+  matrixRow: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: themeSpace[1],
+  },
+  matrixCaption: {
+    paddingInline: themeSpace[1],
+    fontSize: '11px',
+    color: themeColors.mutedForeground,
+  },
+  colGap3: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: themeSpace[3],
+  },
+  controlsBar: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: themeSpace[1.5],
+    fontSize: themeFontSize.xs,
+  },
+  controlsBarSpaced: {
+    marginBottom: themeSpace[3],
+  },
+  controlBtn: {
+    borderRadius: themeRadius.md,
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: themeColors.border,
+    backgroundColor: 'transparent',
+    paddingInline: themeSpace[2],
+    paddingBlock: themeSpace[1],
+    cursor: 'pointer',
+  },
+  controlBtnFilled: {
+    backgroundColor: themeColors.background,
+    paddingInline: themeSpace[2.5],
+  },
+  controlBtnActive: {
+    borderColor: themeColors.primary,
+    backgroundColor: 'hsl(var(--primary) / 0.12)',
+    color: themeColors.primary,
+  },
+  controlModeReadout: {
+    paddingInline: themeSpace[1.5],
+    fontFamily: 'var(--font-mono)',
+    fontSize: '11px',
+    color: themeColors.mutedForeground,
+  },
+  primaryBtnShadow: {
+    boxShadow: themeShadow.xs,
+  },
+  mainPrimaryBtn: {
+    backgroundColor: {
+      default: themeColors.foreground,
+      ':hover': 'hsl(var(--foreground) / 0.9)',
+    },
+    color: {
+      default: themeColors.background,
+      ':hover': themeColors.background,
+    },
+  },
+  stopSquare: {
+    width: themeSpace[2.5],
+    height: themeSpace[2.5],
+    borderRadius: '2px',
+    backgroundColor: 'currentColor',
+  },
+  desktopCanvas: {
+    display: 'flex',
+    height: '100%',
+    minHeight: '100vh',
+    width: '100%',
+    flexDirection: 'column',
+    alignItems: 'center',
+    backgroundColor: 'hsl(var(--muted) / 0.2)',
+    padding: themeSpace[4],
+    color: themeColors.foreground,
+  },
+  desktopFrame: {
+    display: 'flex',
+    overflow: 'hidden',
+    borderRadius: themeRadius.xl,
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: themeColors.border,
+    backgroundColor: themeColors.background,
+    boxShadow: themeShadow.sm,
+  },
+  desktopMainShell: {
+    display: 'flex',
+    minHeight: 0,
+    minWidth: 0,
+    flex: '1 1 0%',
+    flexDirection: 'column',
+  },
+  desktopTopBar: {
+    display: 'flex',
+    height: themeSpace[11],
+    flexShrink: 0,
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    borderBottomWidth: '1px',
+    borderBottomStyle: 'solid',
+    borderBottomColor: themeColors.border,
+    paddingInline: themeSpace[3],
+    fontSize: themeFontSize.xs,
+  },
+  desktopTopBarLeft: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: themeSpace[2],
+  },
+  desktopTabChip: {
+    borderRadius: themeRadius.md,
+    backgroundColor: {
+      default: 'hsl(var(--foreground) / 0.06)',
+      [DARK]: 'rgb(255 255 255 / 0.08)',
+    },
+    paddingInline: themeSpace[2.5],
+    paddingBlock: themeSpace[1],
+    fontWeight: themeFontWeight.medium,
+    color: themeColors.foreground,
+  },
+  mutedText: {
+    color: themeColors.mutedForeground,
+  },
+  sidebarToggleBtn: {
+    display: 'inline-flex',
+    width: themeSpace[7],
+    height: themeSpace[7],
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderRadius: themeRadius.md,
+    color: {
+      default: themeColors.mutedForeground,
+      ':hover': themeColors.foreground,
+    },
+    backgroundColor: {
+      default: 'transparent',
+      ':hover': 'hsl(var(--muted-foreground) / 0.1)',
+    },
+    transitionProperty: 'color, background-color',
+    transitionDuration: '150ms',
+  },
+  sidebarToggleBtnActive: {
+    backgroundColor: 'hsl(var(--foreground) / 0.1)',
+    color: themeColors.foreground,
+  },
+  desktopLayoutRow: {
+    display: 'flex',
+    minHeight: 0,
+    minWidth: 0,
+    flex: '1 1 0%',
+    overflow: 'hidden',
+  },
+  desktopMainColumn: {
+    position: 'relative',
+    display: 'flex',
+    minHeight: 0,
+    minWidth: 0,
+    flex: '1 1 0%',
+    flexDirection: 'column',
+  },
+  desktopStreamSlot: {
+    position: 'relative',
+    minHeight: 0,
+    flex: '1 1 0%',
+    overflow: 'hidden',
+  },
+  mainScroller: {
+    height: '100%',
+    overflowY: 'auto',
+    paddingBlock: themeSpace[5],
+  },
+  mainMessagesColumn: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: themeSpace[4],
+    fontSize: '13.5px',
+    lineHeight: 1.625,
+  },
+  userBubbleWide: {
+    alignSelf: 'flex-end',
+    maxWidth: '82%',
+    borderRadius: themeRadius['2xl'],
+    borderBottomRightRadius: themeRadius.sm,
+    backgroundColor: {
+      default: 'hsl(var(--foreground) / 0.06)',
+      [DARK]: 'rgb(255 255 255 / 0.07)',
+    },
+    paddingInline: themeSpace[3.5],
+    paddingBlock: themeSpace[2.5],
+  },
+  assistantBlock: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: themeSpace[2],
+    color: 'hsl(var(--foreground) / 0.9)',
+  },
+  readToolStub: {
+    borderRadius: themeRadius.lg,
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: 'hsl(var(--border) / 0.8)',
+    backgroundColor: 'hsl(var(--muted) / 0.35)',
+    paddingInline: themeSpace[3],
+    paddingBlock: themeSpace[2],
+    fontFamily: 'var(--font-mono)',
+    fontSize: themeFontSize.xs,
+    color: themeColors.mutedForeground,
+  },
+  workspaceSidebar: {
+    display: 'flex',
+    width: '340px',
+    flexShrink: 0,
+    flexDirection: 'column',
+    borderLeftWidth: '1px',
+    borderLeftStyle: 'solid',
+    borderLeftColor: themeColors.border,
+    backgroundColor: themeColors.background,
+  },
+  workspaceSidebarHeader: {
+    display: 'flex',
+    height: themeSpace[11],
+    flexShrink: 0,
+    alignItems: 'center',
+    gap: themeSpace[1.5],
+    borderBottomWidth: '1px',
+    borderBottomStyle: 'solid',
+    borderBottomColor: themeColors.border,
+    paddingInline: themeSpace[3],
+    fontSize: themeFontSize.xs,
+    fontWeight: themeFontWeight.medium,
+  },
+  workspaceSidebarBody: {
+    display: 'flex',
+    flex: '1 1 0%',
+    flexDirection: 'column',
+    gap: themeSpace[1.5],
+    padding: themeSpace[3],
+    fontFamily: 'var(--font-mono)',
+    fontSize: themeFontSize.xs,
+    color: themeColors.mutedForeground,
+  },
+  workspaceFileActive: {
+    borderRadius: themeRadius.md,
+    backgroundColor: {
+      default: 'hsl(var(--foreground) / 0.05)',
+      [DARK]: 'rgb(255 255 255 / 0.06)',
+    },
+    paddingInline: themeSpace[2],
+    paddingBlock: themeSpace[1],
+    color: themeColors.foreground,
+  },
+  workspaceFileRow: {
+    paddingInline: themeSpace[2],
+    paddingBlock: themeSpace[1],
+  },
+});
 
 const DEMO_MACHINE: SessionMachineInfo = {
   machineId: 'machine-story-dev' as SessionMachineInfo['machineId'],
@@ -66,11 +504,11 @@ function RelationsStub({ count = 9 }: { readonly count?: number }) {
   return (
     <button
       type="button"
-      className="flex h-6 shrink-0 select-none items-center gap-1 rounded-md px-1 text-xs text-muted-foreground transition-colors hover:bg-muted-foreground/10"
+      {...stylex.props(styles.relationsBtn)}
       aria-label={`Related sessions (${count})`}
     >
-      <MessagesSquare className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-      <span className="tabular-nums">{count}</span>
+      <MessagesSquare {...stylex.props(styles.icon14)} aria-hidden="true" />
+      <span {...stylex.props(styles.tabularNums)}>{count}</span>
     </button>
   );
 }
@@ -89,34 +527,32 @@ function SharedComposerPreview({
   readonly onClearSelection?: () => void;
 }) {
   return (
-    <div className={cn('pb-3', isBtw ? BTW_SURFACE_BG_CLASS : 'bg-background')}>
+    <div
+      {...stylex.props(
+        styles.composerPreviewWrap,
+        isBtw ? btwSharedStyles.surfaceBg : styles.bgBackground
+      )}
+    >
       <ConversationColumn>
         <div
-          className={cn(
-            'flex flex-col gap-2 rounded-2xl border bg-[hsl(var(--composer))] px-3 py-2.5 shadow-xs dark:bg-input/90',
-            isBtw
-              ? 'border-primary/40 dark:border-primary/40'
-              : 'border-foreground/[0.10] dark:border-input-border/70'
-          )}
+          {...stylex.props(styles.composerPreviewBox, isBtw && btwSharedStyles.composerBoxBorder)}
         >
           {isBtw && pendingSelection ? (
             <BtwPendingSelectionChip selection={pendingSelection} onRemove={onClearSelection} />
           ) : null}
-          <div className="min-h-[38px] text-sm text-foreground/70 dark:text-muted-foreground">
+          <div {...stylex.props(styles.composerPreviewPrompt)}>
             {isBtw ? '顺便问一句…' : '输入消息，或 /btw …'}
           </div>
-          <div className="flex items-center justify-between gap-2">
+          <div {...stylex.props(styles.composerPreviewFooter)}>
             {isBtw ? (
               <BtwComposerFooter modelLabel={modelLabel} articleFileName={articleFileName} />
             ) : (
-              <span className="inline-flex items-center rounded-md bg-foreground/[0.06] px-2 py-0.5 text-[11px] text-foreground/75 dark:bg-white/[0.07] dark:text-muted-foreground">
-                Neon · High
-              </span>
+              <span {...stylex.props(styles.modelPill)}>Neon · High</span>
             )}
             <span
-              className={cn(
-                'inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-xs font-semibold',
-                isBtw ? 'bg-primary text-primary-foreground' : 'bg-foreground text-background'
+              {...stylex.props(
+                styles.previewSendBadge,
+                isBtw ? styles.previewSendBadgeBtw : styles.previewSendBadgeMain
               )}
             >
               ↑
@@ -162,11 +598,11 @@ function BtwPanelScenario({
   return (
     <Tooltip.Provider>
       <div
-        className="w-full max-w-[440px] overflow-hidden rounded-xl border border-border bg-background text-foreground shadow-sm"
+        {...stylex.props(styles.panelCard)}
         style={{ width: `min(${width}px, calc(100vw - 32px))`, maxWidth: `${width}px` }}
       >
         {showStream ? (
-          <div className="relative h-[320px] w-full overflow-hidden">
+          <div {...stylex.props(styles.streamBox)}>
             {isOpen ? (
               <BtwStreamView
                 turns={DEMO_TURNS}
@@ -179,11 +615,11 @@ function BtwPanelScenario({
                 onToggleReadOnlyTools={() => setReadOnly((v) => !v)}
               />
             ) : (
-              <div className="flex h-full flex-col gap-3 p-4 text-[13px]">
-                <div className="self-end rounded-xl rounded-br-sm bg-foreground/[0.06] px-3 py-2 dark:bg-white/[0.07]">
+              <div {...stylex.props(styles.mainStreamStub)}>
+                <div {...stylex.props(styles.userBubbleCompact)}>
                   帮我核查一下 lan-rpc-channel 和 Streams RPC 的流式推送差异。
                 </div>
-                <div className="rounded-lg border border-border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
+                <div {...stylex.props(styles.toolBannerStub)}>
                   Running read_file · 3 tools · 14s
                 </div>
               </div>
@@ -243,7 +679,7 @@ export const MainViewInfoBarStates: Story = {
   },
   render: () => (
     <Tooltip.Provider>
-      <div className="flex w-[min(560px,calc(100vw-32px))] max-w-full flex-col gap-4">
+      <div {...stylex.props(styles.matrixStack)}>
         {(
           [
             { label: '/btw 空闲', isBtwStreaming: false, hasBtwUnread: false, btwTurnCount: 0 },
@@ -262,8 +698,8 @@ export const MainViewInfoBarStates: Story = {
             { label: '/btw 已有历史', isBtwStreaming: false, hasBtwUnread: false, btwTurnCount: 2 },
           ] as const
         ).map((item) => (
-          <div key={item.label} className="flex flex-col gap-1">
-            <span className="px-1 text-[11px] text-muted-foreground">{item.label}</span>
+          <div key={item.label} {...stylex.props(styles.matrixRow)}>
+            <span {...stylex.props(styles.matrixCaption)}>{item.label}</span>
             <SessionInfoBar
               status={null}
               machine={DEMO_MACHINE}
@@ -296,7 +732,7 @@ export const ExpandedMainStatusMatrix: Story = {
   },
   render: () => (
     <Tooltip.Provider>
-      <div className="flex w-[min(560px,calc(100vw-32px))] max-w-full flex-col gap-4">
+      <div {...stylex.props(styles.matrixStack)}>
         {(
           [
             {
@@ -310,8 +746,8 @@ export const ExpandedMainStatusMatrix: Story = {
             { kind: 'idle', tooltip: '返回主对话', caption: '主对话空闲' },
           ] as const
         ).map((status) => (
-          <div key={status.kind} className="flex flex-col gap-1">
-            <span className="px-1 text-[11px] text-muted-foreground">{status.caption}</span>
+          <div key={status.kind} {...stylex.props(styles.matrixRow)}>
+            <span {...stylex.props(styles.matrixCaption)}>{status.caption}</span>
             <SessionInfoBar
               status={null}
               machine={DEMO_MACHINE}
@@ -381,11 +817,11 @@ function InteractiveBtwHarness() {
   };
 
   return (
-    <div className="flex flex-col gap-3">
-      <div className="flex flex-wrap items-center gap-1.5 text-xs">
+    <div {...stylex.props(styles.colGap3)}>
+      <div {...stylex.props(styles.controlsBar)}>
         <button
           type="button"
-          className="rounded-md border border-border px-2 py-1"
+          {...stylex.props(styles.controlBtn)}
           onClick={() => setIsOpen((v) => !v)}
         >
           {isOpen ? '切回主对话' : '切入 /btw'}
@@ -394,10 +830,7 @@ function InteractiveBtwHarness() {
           <button
             key={kind}
             type="button"
-            className={cn(
-              'rounded-md border px-2 py-1',
-              statusKind === kind ? 'border-primary bg-primary/12 text-primary' : 'border-border'
-            )}
+            {...stylex.props(styles.controlBtn, statusKind === kind && styles.controlBtnActive)}
             onClick={() => setStatusKind(kind)}
           >
             {kind}
@@ -405,7 +838,7 @@ function InteractiveBtwHarness() {
         ))}
         <button
           type="button"
-          className="rounded-md border border-border px-2 py-1"
+          {...stylex.props(styles.controlBtn)}
           onClick={() => setDark((v) => !v)}
         >
           {dark ? '亮色' : '暗色'}
@@ -474,8 +907,7 @@ function MainComposerReal({
       data-btw-composer-active={isBtwOverlay ? 'true' : undefined}
       className={cn(
         getSessionChatInputAreaShellClassName(),
-        isBtwOverlay &&
-          '!bg-[color-mix(in_srgb,hsl(var(--primary))_3.5%,hsl(var(--background)))] dark:!bg-[color-mix(in_srgb,hsl(var(--primary))_5%,hsl(var(--background)))]'
+        isBtwOverlay && stylex.props(btwSharedStyles.surfaceBg).className
       )}
     >
       <ConversationColumn>
@@ -490,7 +922,7 @@ function MainComposerReal({
           promptRows={2}
           imageDropDisabled
           hideFocusHint
-          boxClassName={isBtwOverlay ? 'border-primary/40 dark:border-primary/40' : undefined}
+          boxXstyle={isBtwOverlay ? btwSharedStyles.composerBoxBorder : undefined}
           boxHeader={
             isBtwOverlay && pendingSelection ? (
               <BtwPendingSelectionChip selection={pendingSelection} onRemove={onClearSelection} />
@@ -500,9 +932,7 @@ function MainComposerReal({
             isBtwOverlay ? (
               <BtwComposerFooter modelLabel={modelLabel} articleFileName={articleFileName} />
             ) : (
-              <span className="inline-flex items-center rounded-md bg-foreground/[0.06] px-2 py-0.5 text-[11px] text-foreground/75 dark:bg-white/[0.07] dark:text-muted-foreground">
-                Neon · High
-              </span>
+              <span {...stylex.props(styles.modelPill)}>Neon · High</span>
             )
           }
           primaryAction={
@@ -515,9 +945,9 @@ function MainComposerReal({
                 shape="pill"
                 icon
                 aria-label="停止 /btw"
-                className="bg-primary text-primary-foreground shadow-xs hover:bg-primary/90 hover:text-primary-foreground"
+                xstyle={[styles.primaryBtnShadow, btwSharedStyles.primaryActionButton]}
               >
-                <span className="h-2.5 w-2.5 rounded-[2px] bg-current" aria-hidden="true" />
+                <span {...stylex.props(styles.stopSquare)} aria-hidden="true" />
               </Button>
             ) : (
               <Button
@@ -529,14 +959,12 @@ function MainComposerReal({
                 shape="pill"
                 icon
                 aria-label="发送"
-                className={cn(
-                  'shadow-xs',
-                  isBtwOverlay
-                    ? 'bg-primary text-primary-foreground hover:bg-primary/90 hover:text-primary-foreground'
-                    : 'bg-foreground text-background hover:bg-foreground/90 hover:text-background'
-                )}
+                xstyle={[
+                  styles.primaryBtnShadow,
+                  isBtwOverlay ? btwSharedStyles.primaryActionButton : styles.mainPrimaryBtn,
+                ]}
               >
-                <ArrowUp className="h-4 w-4" aria-hidden="true" />
+                <ArrowUp {...stylex.props(styles.icon16)} aria-hidden="true" />
               </Button>
             )
           }
@@ -658,25 +1086,26 @@ function DesktopAdaptiveScenarioInner({
         ? '100%'
         : `min(${frameWidth}px, 100vw)`;
 
+  const scrollerProps = stylex.props(styles.mainScroller);
+
   return (
     <Tooltip.Provider>
-      <div className="flex h-full min-h-screen w-full flex-col items-center bg-muted/20 p-4 text-foreground">
+      <div {...stylex.props(styles.desktopCanvas)}>
         {showControls ? (
-          <div className="mb-3 flex flex-wrap items-center gap-1.5 text-xs">
+          <div {...stylex.props(styles.controlsBar, styles.controlsBarSpaced)}>
             <button
               type="button"
-              className="rounded-md border border-border bg-background px-2.5 py-1"
+              {...stylex.props(styles.controlBtn, styles.controlBtnFilled)}
               onClick={() => setIsBtwOpen((v) => !v)}
             >
               {isBtwOpen ? '关闭 /btw' : '打开 /btw'}
             </button>
             <button
               type="button"
-              className={cn(
-                'rounded-md border px-2.5 py-1',
-                rightSidebarOpen
-                  ? 'border-primary bg-primary/12 text-primary'
-                  : 'border-border bg-background'
+              {...stylex.props(
+                styles.controlBtn,
+                styles.controlBtnFilled,
+                rightSidebarOpen && styles.controlBtnActive
               )}
               onClick={() => setRightSidebarOpen((v) => !v)}
             >
@@ -684,11 +1113,10 @@ function DesktopAdaptiveScenarioInner({
             </button>
             <button
               type="button"
-              className={cn(
-                'rounded-md border px-2.5 py-1',
-                narrowPreview
-                  ? 'border-primary bg-primary/12 text-primary'
-                  : 'border-border bg-background'
+              {...stylex.props(
+                styles.controlBtn,
+                styles.controlBtnFilled,
+                narrowPreview && styles.controlBtnActive
               )}
               onClick={() => setNarrowPreview((v) => !v)}
             >
@@ -696,66 +1124,67 @@ function DesktopAdaptiveScenarioInner({
             </button>
             <button
               type="button"
-              className="rounded-md border border-border bg-background px-2.5 py-1"
+              {...stylex.props(styles.controlBtn, styles.controlBtnFilled)}
               onClick={() => previewTheme(isDark ? 'light' : 'dark')}
             >
               {isDark ? '亮色' : '暗色'}
             </button>
-            <span className="px-1.5 font-mono text-[11px] text-muted-foreground">
+            <span {...stylex.props(styles.controlModeReadout)}>
               mode={presentationMode} ({containerWidth ?? '—'}px)
             </span>
           </div>
         ) : null}
 
         <div
-          className="flex overflow-hidden rounded-xl border border-border bg-background shadow-sm"
+          {...stylex.props(styles.desktopFrame)}
           style={{ width: effectiveWidth, height: `${frameHeight}px`, maxWidth: '100%' }}
         >
           {/* Main desktop session column (top tab bar + conversation surface) */}
-          <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-            <div className="flex h-11 shrink-0 items-center justify-between border-b border-border px-3 text-xs">
-              <div className="flex items-center gap-2">
-                <span className="rounded-md bg-foreground/[0.06] px-2.5 py-1 font-medium text-foreground dark:bg-white/[0.08]">
-                  优化 /btw 侧栏与默认主对话
-                </span>
-                <span className="text-muted-foreground">Lody</span>
+          <div {...stylex.props(styles.desktopMainShell)}>
+            <div {...stylex.props(styles.desktopTopBar)}>
+              <div {...stylex.props(styles.desktopTopBarLeft)}>
+                <span {...stylex.props(styles.desktopTabChip)}>优化 /btw 侧栏与默认主对话</span>
+                <span {...stylex.props(styles.mutedText)}>Lody</span>
               </div>
               <button
                 type="button"
                 aria-label="Toggle right workspace panel"
                 onClick={() => setRightSidebarOpen((v) => !v)}
-                className={cn(
-                  'inline-flex h-7 w-7 items-center justify-center rounded-md transition-colors',
-                  rightSidebarOpen
-                    ? 'bg-foreground/10 text-foreground'
-                    : 'text-muted-foreground hover:bg-muted-foreground/10 hover:text-foreground'
+                {...stylex.props(
+                  styles.sidebarToggleBtn,
+                  rightSidebarOpen && styles.sidebarToggleBtnActive
                 )}
               >
-                <PanelRight className="h-4 w-4" aria-hidden="true" />
+                <PanelRight {...stylex.props(styles.icon16)} aria-hidden="true" />
               </button>
             </div>
 
             <div
               ref={setLayoutRoot}
               data-btw-layout-mode={presentationMode}
-              className="flex min-h-0 min-w-0 flex-1 overflow-hidden"
+              {...stylex.props(styles.desktopLayoutRow)}
             >
               {/* Main conversation column */}
-              <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
-                <div className="relative flex-1 min-h-0 overflow-hidden">
-                  <div className="input-scrollbar h-full overflow-y-auto py-5">
-                    <ConversationColumn className="flex flex-col gap-4 text-[13.5px] leading-relaxed">
-                      <div className="self-end max-w-[82%] rounded-2xl rounded-br-sm bg-foreground/[0.06] px-3.5 py-2.5 dark:bg-white/[0.07]">
+              <div {...stylex.props(styles.desktopMainColumn)}>
+                <div {...stylex.props(styles.desktopStreamSlot)}>
+                  <div
+                    {...scrollerProps}
+                    className={cn(scrollerProps.className, 'input-scrollbar')}
+                  >
+                    <ConversationColumn
+                      className={stylex.props(styles.mainMessagesColumn).className}
+                    >
+                      <div {...stylex.props(styles.userBubbleWide)}>
                         帮我核查一下 lan-rpc-channel 和 Streams RPC
                         的流式推送差异，顺便确认一下重连退避逻辑。
                       </div>
-                      <div className="flex flex-col gap-2 text-foreground/90">
+                      <div {...stylex.props(styles.assistantBlock)}>
                         <p>
                           已完成排查：`lan-rpc-channel` 通过单向控制帧做请求-响应，而 Loro Streams
                           RPC 支持 SSE 增量帧推送，可以在 80–120ms
                           窗口内合帧以兼顾首字响应与写入开销。
                         </p>
-                        <div className="rounded-lg border border-border/80 bg-muted/35 px-3 py-2 font-mono text-xs text-muted-foreground">
+                        <div {...stylex.props(styles.readToolStub)}>
                           Read packages/components/src/components/sessions/btw/use-btw-controller.ts
                         </div>
                         <p>
@@ -850,21 +1279,16 @@ function DesktopAdaptiveScenarioInner({
           </div>
 
           {rightSidebarOpen ? (
-            <aside
-              data-story-workspace-sidebar=""
-              className="flex w-[340px] shrink-0 flex-col border-l border-border bg-background"
-            >
-              <div className="flex h-11 shrink-0 items-center gap-1.5 border-b border-border px-3 text-xs font-medium">
-                <Files className="h-3.5 w-3.5 text-muted-foreground" aria-hidden="true" />
+            <aside data-story-workspace-sidebar="" {...stylex.props(styles.workspaceSidebar)}>
+              <div {...stylex.props(styles.workspaceSidebarHeader)}>
+                <Files {...stylex.props(styles.icon14, styles.mutedText)} aria-hidden="true" />
                 <span>Files</span>
               </div>
-              <div className="flex flex-1 flex-col gap-1.5 p-3 font-mono text-xs text-muted-foreground">
-                <div className="rounded-md bg-foreground/[0.05] px-2 py-1 text-foreground dark:bg-white/[0.06]">
-                  btw-side-panel.tsx
-                </div>
-                <div className="px-2 py-1">btw-layout.ts</div>
-                <div className="px-2 py-1">use-btw-controller.ts</div>
-                <div className="px-2 py-1">session-chat-interface.tsx</div>
+              <div {...stylex.props(styles.workspaceSidebarBody)}>
+                <div {...stylex.props(styles.workspaceFileActive)}>btw-side-panel.tsx</div>
+                <div {...stylex.props(styles.workspaceFileRow)}>btw-layout.ts</div>
+                <div {...stylex.props(styles.workspaceFileRow)}>use-btw-controller.ts</div>
+                <div {...stylex.props(styles.workspaceFileRow)}>session-chat-interface.tsx</div>
               </div>
             </aside>
           ) : null}

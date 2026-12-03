@@ -559,9 +559,11 @@ function SupportedSchedulesWorkspace({
     { kind: 'none' } | { kind: 'checked'; sessionId: SessionId; result: BoundSessionRunCheckResult }
   > => {
     const allSessions = [...store.get(sessionListAtom), ...store.get(archivedSessionListAtom)];
-    const sessionIds = new Set(allSessions.map((entry) => entry.id));
     const target = resolveScheduleBoundSessionTarget(item, {
-      hasSession: (id) => sessionIds.has(id),
+      sessions: allSessions,
+      isDeletedSession: (id) =>
+        latestRunContextRef.current.runtime?.repo.getMeta().get(['e', getSessionRoomId(id)]) ===
+        false,
       hasLiveStatus: (id) => store.get(sessionLiveStatusAtomFamily(id)) != null,
     });
     if (!target) return { kind: 'none' };

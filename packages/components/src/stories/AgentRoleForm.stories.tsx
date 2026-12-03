@@ -11,8 +11,26 @@ import { SettingsEditorDialogFrame } from './settings-editor-dialog-frame';
 import type { AcpSelectorOptions } from '@/components/shared/acp-selector-options';
 import { EMPTY_AGENT_ROLE_FORM_VALUE, type AgentRoleFormValue } from '@lody/shared';
 
+import { themeColors } from '../style/theme-colors.stylex';
+import {
+  themeFontSize,
+  themeLineHeight,
+  themeRadius,
+  themeSpace,
+} from '../style/theme-scale.stylex';
+
 const storyLayout = stylex.create({
   form: { minHeight: 0, flex: '1 1 0%' },
+  memoryStandIn: {
+    borderRadius: themeRadius.md,
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: themeColors.border,
+    paddingInline: themeSpace[3],
+    paddingBlock: themeSpace[2],
+    fontSize: themeFontSize.sm,
+    lineHeight: themeLineHeight.sm,
+  },
 });
 
 const selectorOptions: AcpSelectorOptions = {
@@ -152,7 +170,7 @@ const instanceRows = new Map<AgentRoleInstanceId, AgentRoleInstanceRowModel>([
 
 /** Stands in for the memory picker, which reads a machine's imported identities. */
 const memoryStandIn = (): ReactNode => (
-  <div className="rounded-md border px-3 py-2 text-sm">ui-style · Nowledge Mem</div>
+  <div {...stylex.props(storyLayout.memoryStandIn)}>ui-style · Nowledge Mem</div>
 );
 
 /** The dialog owns the value and the open instance in the product; the story owns them here. */

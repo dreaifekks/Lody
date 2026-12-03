@@ -4,6 +4,11 @@ import { registerBuiltInCommands, unregisterBuiltInCommands } from '@/lib/comman
 import { __resetPlatformCacheForTests } from '@/lib/commands/platform';
 import type { Meta, StoryObj } from '@storybook/react';
 import { TodayColumnSash, TodayPinnedCard } from '@/components/today/today-pinned-column';
+import { themeSpace } from '../style/theme-scale.stylex';
+
+const pinnedProjectsStoryStyles = stylex.create({
+  stack: { display: 'flex', flexDirection: 'column', gap: themeSpace[0.5] },
+});
 import todayDayStreamMeta, {
   PinnedTodayToolbar,
   TodayWithEarlierDay,
@@ -460,7 +465,7 @@ function DemoPinnedProjects({ isMobile }: { isMobile: boolean }) {
     },
   ];
   return (
-    <div className="space-y-0.5" data-sidebar-pinned-projects="">
+    <div {...stylex.props(pinnedProjectsStoryStyles.stack)} data-sidebar-pinned-projects="">
       {rows.map(({ machineId, machineName, project }) => {
         const key = `${machineId}:${project.id}`;
         return (
@@ -1592,37 +1597,37 @@ function ProductionLikeTopContent({
               )}
             >
               <div className={SIDEBAR_STICKY_SECTION_HEADER_CLASS}>
-              <SidebarSectionHeader
-                label={group.label}
-                collapsed={groupCollapsed}
-                isMobile={isMobile}
-                toggleLabel="Toggle"
-                onToggleCollapsed={() =>
-                  setCollapsedMachineGroups((previous) => ({
-                    ...previous,
-                    [group.machineId]: !groupCollapsed,
-                  }))
-                }
-                action={
-                  groupIndex === 0 ? (
-                    <div {...stylex.props(storyLayout.row2)}>
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="mini"
-                        icon
-                        aria-label="Import local project folder"
-                      >
-                        <FolderPlus
-                          {...stylex.props(storyLayoutStylesStylesStyles.frame)}
-                          strokeWidth={1.5}
-                        />
-                      </Button>
-                      {filterAction}
-                    </div>
-                  ) : undefined
-                }
-              />
+                <SidebarSectionHeader
+                  label={group.label}
+                  collapsed={groupCollapsed}
+                  isMobile={isMobile}
+                  toggleLabel="Toggle"
+                  onToggleCollapsed={() =>
+                    setCollapsedMachineGroups((previous) => ({
+                      ...previous,
+                      [group.machineId]: !groupCollapsed,
+                    }))
+                  }
+                  action={
+                    groupIndex === 0 ? (
+                      <div {...stylex.props(storyLayout.row2)}>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="mini"
+                          icon
+                          aria-label="Import local project folder"
+                        >
+                          <FolderPlus
+                            {...stylex.props(storyLayoutStylesStylesStyles.frame)}
+                            strokeWidth={1.5}
+                          />
+                        </Button>
+                        {filterAction}
+                      </div>
+                    ) : undefined
+                  }
+                />
               </div>
               {groupCollapsed ? null : (
                 <div {...stylex.props(storySpacing.children)}>
@@ -2057,19 +2062,16 @@ const stickyStoryProjectSessions: MachineProjectSessions = Object.fromEntries(
   stickyStoryProjectGroups.flatMap((group) =>
     group.projects.map((project) => [
       `${group.machineId}:${project.id}`,
-      Array.from(
-        { length: 5 },
-        (_, index): SessionMeta => ({
-          id: `${project.id}-session-${index + 1}` as SessionId,
-          machineId: group.machineId,
-          createdAt: new Date(NOW - (index + 1) * 60 * 60 * 1000).toISOString(),
-          userId: 'user-demo',
-          cliType: 'builtin',
-          agentType: 'claude',
-          title: `${project.name}: conversation ${index + 1}`,
-          lastMessageAt: NOW - (index + 1) * 60 * 60 * 1000,
-        })
-      ),
+      Array.from({ length: 5 }, (_, index): SessionMeta => ({
+        id: `${project.id}-session-${index + 1}` as SessionId,
+        machineId: group.machineId,
+        createdAt: new Date(NOW - (index + 1) * 60 * 60 * 1000).toISOString(),
+        userId: 'user-demo',
+        cliType: 'builtin',
+        agentType: 'claude',
+        title: `${project.name}: conversation ${index + 1}`,
+        lastMessageAt: NOW - (index + 1) * 60 * 60 * 1000,
+      })),
     ])
   )
 );

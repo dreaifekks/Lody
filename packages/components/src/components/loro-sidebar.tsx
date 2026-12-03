@@ -2025,7 +2025,7 @@ export const LoroSidebar = memo(function LoroSidebar({
         </Menu.Content>
       </Menu.Root>
     ) : lanSettingsShortcut ? (
-      <div className="min-w-0 flex-1">
+      <div {...stylex.props(shellStyles.flexFill)}>
         {isMobile ? (
           <button
             type="button"

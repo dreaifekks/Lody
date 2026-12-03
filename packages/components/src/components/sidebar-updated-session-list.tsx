@@ -1005,7 +1005,7 @@ export const SidebarUpdatedSessionList = memo(function SidebarUpdatedSessionList
                 <div
                   role="separator"
                   aria-orientation="horizontal"
-                  className="mx-2 my-1 border-t border-dashed border-sidebar-border/70"
+                  {...stylex.props(updatedStyles.pinnedProjectsDivider)}
                 />
               ) : null}
               {!collapsed ? (
@@ -2061,6 +2061,13 @@ const updatedStyles = stylex.create({
     marginBottom: { default: themeSpace[4], ':last-child': 0 },
   },
   collapsedBucket: { marginBottom: { default: themeSpace[1], ':last-child': 0 } },
+  pinnedProjectsDivider: {
+    marginInline: themeSpace[2],
+    marginBlock: themeSpace[1],
+    borderTopWidth: '1px',
+    borderTopStyle: 'dashed',
+    borderTopColor: 'hsl(var(--sidebar-border) / 0.7)',
+  },
   showMore: {
     display: 'flex',
     userSelect: 'none',

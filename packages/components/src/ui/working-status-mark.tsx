@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 
 import { cn } from '@/lib/utils';
 import * as stylex from '@stylexjs/stylex';
+import { themeColors } from '../style/theme-colors.stylex';
 import { themeSpace } from '../style/theme-scale.stylex';
 
 import { WorkingGrid } from './working-grid';
@@ -21,27 +22,51 @@ export type BackgroundStatusMarkProps = {
  * 3×3 {@link WorkingGrid} / tab spinner.
  */
 export function BackgroundStatusMark({ still = false, className }: BackgroundStatusMarkProps) {
+  const wrapProps = stylex.props(styles.backgroundWrap);
+  const ringProps = stylex.props(styles.backgroundRing);
   return (
     <span
       data-session-background-indicator={still ? 'still' : ''}
       aria-hidden="true"
-      className={cn(
-        'relative inline-flex h-3 w-3 shrink-0 items-center justify-center text-muted-foreground',
-        className
-      )}
+      {...wrapProps}
+      className={cn(wrapProps.className, className)}
     >
       <span
-        className={cn(
-          'h-[10px] w-[10px] rounded-full border-[1.4px] border-current opacity-75',
-          !still && 'animate-bg-calm-breath'
-        )}
+        {...ringProps}
+        className={cn(ringProps.className, !still && 'animate-bg-calm-breath')}
       />
-      <span className="absolute h-[3.5px] w-[3.5px] rounded-full bg-current" />
+      <span {...stylex.props(styles.backgroundDot)} />
     </span>
   );
 }
 
 const styles = stylex.create({
+  backgroundWrap: {
+    position: 'relative',
+    display: 'inline-flex',
+    width: themeSpace[3],
+    height: themeSpace[3],
+    flexShrink: 0,
+    alignItems: 'center',
+    justifyContent: 'center',
+    color: themeColors.mutedForeground,
+  },
+  backgroundRing: {
+    width: '10px',
+    height: '10px',
+    borderRadius: 'calc(infinity * 1px)',
+    borderWidth: '1.4px',
+    borderStyle: 'solid',
+    borderColor: 'currentColor',
+    opacity: 0.75,
+  },
+  backgroundDot: {
+    position: 'absolute',
+    width: '3.5px',
+    height: '3.5px',
+    borderRadius: 'calc(infinity * 1px)',
+    backgroundColor: 'currentColor',
+  },
   unread: {
     height: themeSpace[2],
     width: themeSpace[2],

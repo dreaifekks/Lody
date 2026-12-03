@@ -49,6 +49,15 @@ const storyLayoutStyles = stylex.create({
     height: 'calc(var(--spacing) * 3.5)',
     width: 'calc(var(--spacing) * 3.5)',
   },
+  linkStatusBanner: {
+    position: 'fixed',
+    left: 'calc(var(--spacing) * 3)',
+    top: 'calc(var(--spacing) * 12)',
+    zIndex: 10,
+    fontSize: 'var(--text-xs)',
+    lineHeight: 'var(--text-xs--line-height)',
+    color: 'hsl(var(--muted-foreground) / 1)',
+  },
 });
 
 const storyLayout = stylex.create({
@@ -277,7 +286,7 @@ function LinkHarness({ sessionIsRemote }: { sessionIsRemote?: boolean }) {
   const [request, setRequest] = useState('');
   return (
     <>
-      <div className="fixed left-3 top-12 z-10 text-xs text-muted-foreground">
+      <div {...stylex.props(storyLayoutStyles.linkStatusBanner)}>
         {request || 'Cmd/Ctrl + click a link to request the side panel'}
       </div>
       <DockHarness

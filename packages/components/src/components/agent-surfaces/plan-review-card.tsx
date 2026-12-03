@@ -1,10 +1,19 @@
 import { useAtomValue } from 'jotai';
+import * as stylex from '@stylexjs/stylex';
 import { ClipboardCheck, PanelRight } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import type { LodyRequestReviewInput } from '@lody/shared';
 import { SessionRelationCard } from '@/components/shared/session-relation-card';
+import { themeFontSize, themeLineHeight } from '../../style/theme-scale.stylex';
 import { useAgentSurfaceActions } from './agent-surface-context';
 import { planReviewIndexAtomFamily, type PlanReviewStatus } from './plan-review-model';
+
+const styles = stylex.create({
+  status: {
+    fontSize: themeFontSize.xs,
+    lineHeight: themeLineHeight.xs,
+  },
+});
 
 /** One line in the conversation; the plan itself opens in the side panel. */
 export function PlanReviewCard({
@@ -53,7 +62,7 @@ export function PlanReviewCardView({
       onAction={onOpen}
       status={
         statusLabel ? (
-          <span role="status" data-plan-review-status={status} className="text-xs">
+          <span role="status" data-plan-review-status={status} {...stylex.props(styles.status)}>
             {statusLabel}
           </span>
         ) : undefined

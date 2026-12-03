@@ -201,7 +201,7 @@ function BoardSidebarRowView({
   return (
     <ContextMenu.Root onOpenChange={setMenuOpen}>
       <ContextMenu.Trigger>{row}</ContextMenu.Trigger>
-      <ContextMenu.Content className="min-w-[180px]">
+      <ContextMenu.Content minWidth={180}>
         <ContextMenu.Item icon={Pencil} onClick={() => actions.onRename(board)}>
           {t('boards.rename', 'Rename Board')}
         </ContextMenu.Item>

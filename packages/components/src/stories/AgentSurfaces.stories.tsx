@@ -1,6 +1,14 @@
 import { useState } from 'react';
 import type { Meta, StoryObj } from '@storybook/react';
+import * as stylex from '@stylexjs/stylex';
 import type { SessionId } from '@lody/shared';
+import { themeColors } from '../style/theme-colors.stylex';
+import {
+  themeFontSize,
+  themeLineHeight,
+  themeRadius,
+  themeSpace,
+} from '../style/theme-scale.stylex';
 import {
   AgentSurfaceContext,
   routeWidgetPrompt,
@@ -104,6 +112,37 @@ const FLOW = `<svg width="100%" viewBox="0 0 680 220" role="img">
  * land in the widget, so outside the desktop clicks ask nothing unless a
  * stand-in desktop bridge answers `widgets.takeClick`.
  */
+const styles = stylex.create({
+  sideColumn: {
+    display: 'flex',
+    height: '100%',
+    flexDirection: 'column',
+    overflow: 'hidden',
+    borderLeftWidth: '1px',
+    borderLeftStyle: 'solid',
+    borderLeftColor: 'hsl(var(--border) / 0.7)',
+    backgroundColor: themeColors.background,
+  },
+  tabBarBorder: {
+    borderBottomWidth: '1px',
+    borderBottomStyle: 'solid',
+    borderBottomColor: 'hsl(var(--border) / 0.6)',
+  },
+  questionRow: {
+    display: 'flex',
+    justifyContent: 'flex-end',
+    padding: themeSpace[4],
+  },
+  questionBubble: {
+    borderRadius: themeRadius.lg,
+    backgroundColor: themeColors.muted,
+    paddingInline: themeSpace[3],
+    paddingBlock: themeSpace[2],
+    fontSize: themeFontSize.sm,
+    lineHeight: themeLineHeight.sm,
+  },
+});
+
 function WidgetHarness() {
   const [tabs, setTabs] = useState<{ id: string; key: string; question: string }[]>([]);
   const [activeTabId, setActiveTabId] = useState<string | null>(null);
@@ -134,7 +173,7 @@ function WidgetHarness() {
     >
       <div style={{ display: 'grid', gridTemplateColumns: '720px 420px', gap: 16, height: 360 }}>
         <WidgetFrame code={FLOW} title="Request flow" />
-        <div className="flex h-full flex-col overflow-hidden border-l border-border/70 bg-background">
+        <div {...stylex.props(styles.sideColumn)}>
           <SessionSidePanelTabBar
             tabs={tabs.map((tab) => ({
               id: tab.id,
@@ -148,11 +187,11 @@ function WidgetHarness() {
             onTabClose={(tabId) => setTabs((current) => current.filter((tab) => tab.id !== tabId))}
             addPanelLabel="Add panel"
             closeTabLabel={(label) => `Close ${label}`}
-            className="border-b border-border/60"
+            className={stylex.props(styles.tabBarBorder).className}
           />
           {active ? (
-            <div className="flex justify-end p-4">
-              <div className="rounded-lg bg-muted px-3 py-2 text-sm">{active.question}</div>
+            <div {...stylex.props(styles.questionRow)}>
+              <div {...stylex.props(styles.questionBubble)}>{active.question}</div>
             </div>
           ) : null}
         </div>

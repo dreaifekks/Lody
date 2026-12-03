@@ -44,8 +44,6 @@ vi.mock('@xterm/addon-fit', () => ({
   },
 }));
 
-vi.mock('../src/lib/native-browser', () => ({ openExternalUrl: vi.fn() }));
-
 vi.mock('@xterm/xterm', () => ({
   Terminal: class {
     options: Record<string, unknown>;
@@ -431,5 +429,66 @@ describe('LocalTerminalPanel', () => {
     });
     expect(terminal.customKeyEventHandler?.(ctrlPaste)).toBe(true);
     expect(terminal.pasted).toEqual(['mac paste']);
+  });
+
+  it('opens URLs on plain click in system browser, modifier click in side panel, remote loopback on plain click, and paths only with modifier', async () => {
+    vi.stubGlobal('__LODY_PLATFORM__', { os: 'darwin' });
+    __resetPlatformCacheForTests();
+    const channel = createChannel();
+    const onOpenUrlInSidePanel = vi.fn();
+    const onOpenFileInSidePanel = vi.fn();
+
+    await act(async () => {
+      root?.render(
+        <LocalTerminalPanel
+          channel={channel}
+          terminalId="terminal-1"
+          sessionIsRemote
+          onOpenUrlInSidePanel={onOpenUrlInSidePanel}
+          onOpenFileInSidePanel={onOpenFileInSidePanel}
+        />
+      );
+      await Promise.resolve();
+    });
+
+    const terminal = mocks.terminalInstances[0];
+    const links = provideLinks(
+      terminal,
+      'see https://example.com and http://0.0.0.0:3000/app in src/index.ts:12'
+    );
+    const publicUrl = links.find((l) => l.text === 'https://example.com')!;
+    const loopbackUrl = links.find((l) => l.text === 'http://0.0.0.0:3000/app')!;
+    const filePath = links.find((l) => l.text === 'src/index.ts:12')!;
+    expect(publicUrl).toBeDefined();
+    expect(loopbackUrl).toBeDefined();
+    expect(filePath).toBeDefined();
+
+    expect(publicUrl.decorations?.pointerCursor).toBe(true);
+    expect(publicUrl.decorations?.underline).toBe(true);
+    expect(filePath.decorations?.pointerCursor).toBe(false);
+    expect(filePath.decorations?.underline).toBe(false);
+
+    click(publicUrl);
+    expect(mocks.openedExternalUrls).toEqual(['https://example.com']);
+    expect(onOpenUrlInSidePanel).not.toHaveBeenCalled();
+
+    click(publicUrl, { metaKey: true });
+    expect(onOpenUrlInSidePanel).toHaveBeenLastCalledWith('https://example.com');
+
+    click(loopbackUrl);
+    expect(onOpenUrlInSidePanel).toHaveBeenLastCalledWith('http://localhost:3000/app');
+    expect(mocks.openedExternalUrls).toEqual(['https://example.com']);
+
+    click(filePath);
+    expect(onOpenFileInSidePanel).not.toHaveBeenCalled();
+    click(filePath, { metaKey: true });
+    expect(onOpenFileInSidePanel).toHaveBeenCalledExactlyOnceWith('src/index.ts:12');
+
+    click(publicUrl, { button: 2 });
+    click(publicUrl, { altKey: true });
+    terminal.selection = 'selected';
+    click(publicUrl);
+    terminal.selection = '';
+    expect(mocks.openedExternalUrls).toEqual(['https://example.com']);
   });
 });

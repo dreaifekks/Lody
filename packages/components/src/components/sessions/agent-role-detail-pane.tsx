@@ -132,6 +132,13 @@ const styles = stylex.create({
     height: themeSpace[3.5],
   },
   glyphWarning: { color: themeColors.statusWarning },
+  incompatibleNotice: {
+    paddingInline: themeSpace[4],
+    paddingTop: themeSpace[3],
+    fontSize: '11px',
+    lineHeight: 1.625,
+    color: themeColors.statusWarning,
+  },
   promptBlock: {
     borderTopWidth: '1px',
     borderTopStyle: 'solid',
@@ -453,7 +460,7 @@ export function AgentRoleDetailPane({
       <div {...scrollProps} className={cn(scrollProps.className, 'scrollbar-pro')}>
         {/* Before the values, so a short pane cannot scroll it out of sight. */}
         {issues.length > 0 ? (
-          <p className="px-4 pt-3 text-[11px] leading-relaxed text-status-warning">
+          <p {...stylex.props(styles.incompatibleNotice)}>
             {t('settings.agentRoles.form.incompatibleTitle')}{' '}
             {issues.map((issue) => describeAgentRoleRunConfigIssue(issue, t)).join(', ')}
           </p>

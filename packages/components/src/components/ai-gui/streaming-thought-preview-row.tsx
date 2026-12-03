@@ -4,7 +4,6 @@ import * as stylex from '@stylexjs/stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { text } from '@lody/ui/tokens/scales.stylex';
 import { lowStimulusModeEnabledAtom } from '@/atoms/settings';
-import { cn } from '@/lib/utils';
 import type { AssistantActivityRenderItem } from './assistant-turn-render-blocks';
 import { conversation } from './conversation.tokens.stylex';
 import {
@@ -15,6 +14,10 @@ import {
 
 const previewStyles = stylex.create({
   root: {
+    display: '-webkit-box',
+    WebkitBoxOrient: 'vertical',
+    WebkitLineClamp: 2,
+    overflow: 'hidden',
     paddingInline: conversation.railInset,
     paddingTop: '1px',
     paddingBottom: conversation.activityPadding,
@@ -144,10 +147,7 @@ export function StreamingThoughtPreview({
   }
 
   return (
-    <div
-      data-streaming-thought-preview=""
-      className={cn(stylex.props(previewStyles.root).className, 'line-clamp-2 select-none')}
-    >
+    <div data-streaming-thought-preview="" {...stylex.props(previewStyles.root)}>
       {preview}
     </div>
   );

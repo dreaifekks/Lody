@@ -28,6 +28,30 @@ import {
   DesktopRunConfigMenu,
 } from '@/components/sessions/desktop-run-config-menu';
 import { resolvePermissionModeFace } from '@/lib/permission-mode-face';
+import { themeColors } from '../style/theme-colors.stylex';
+import { themeRadius, themeSpace } from '../style/theme-scale.stylex';
+
+const storyShell = stylex.create({
+  backdrop: {
+    display: 'flex',
+    minHeight: '100dvh',
+    alignItems: 'flex-end',
+    backgroundColor: themeColors.background,
+    padding: themeSpace[8],
+  },
+  bar: {
+    marginBottom: themeSpace[6],
+    display: 'flex',
+    width: '100%',
+    maxWidth: '48rem',
+    alignItems: 'center',
+    gap: themeSpace[2],
+    borderRadius: themeRadius.xl,
+    backgroundColor: 'hsl(var(--input) / 0.9)',
+    paddingInline: themeSpace[4],
+    paddingBlock: themeSpace[3],
+  },
+});
 import {
   buildAcpSelectorOptions,
   type AcpConfigOptionSelector,
@@ -870,8 +894,8 @@ function RegistryYoloStoryShell({
   return (
     <PlatformContext.Provider value={storyPlatform}>
       <Provider store={store}>
-        <div className="flex min-h-dvh items-end bg-background p-8">
-          <div className="mb-6 flex w-full max-w-3xl items-center gap-2 rounded-xl bg-input/90 px-4 py-3">
+        <div {...stylex.props(storyShell.backdrop)}>
+          <div {...stylex.props(storyShell.bar)}>
             <DesktopRunConfigMenu
               agentSelection={{ agentId: antigravity.id, machineId }}
               availableAgentConfigs={[antigravity]}

@@ -7,7 +7,7 @@ import {
 export { setSessionChatInputTextDraft };
 
 import { McpDefaultsRecovery } from '../chat/mcp-defaults-recovery';
-import { getSessionChatInputAreaShellClassName } from '@/components/chat/composer-surface';
+import { getSessionChatInputAreaShellStyles } from '@/components/chat/composer-surface';
 export { getSessionChatInputAreaShellClassName } from '@/components/chat/composer-surface';
 import { useScheduledMessage } from '../schedules/use-scheduled-message';
 import { useLatestRef } from '@/hooks/use-latest-ref';
@@ -195,10 +195,9 @@ import {
 } from '@/lib/recent-run-configs';
 import { SessionUsagePopover } from './session-usage-popover';
 import type { MachineRateLimits } from '@/lib/session-usage';
-import { cn } from '@/lib/utils';
 import { btwDraftAtomFamily, type BtwSelectionAttachment } from './btw/btw-atoms';
 import { BtwComposerFooter, BtwPendingSelectionChip } from './btw/btw-composer-chrome';
-import { BTW_SURFACE_BG_OVERRIDE_CLASS } from './btw/btw-info-bar-toggle';
+import { btwSharedStyles } from './btw/btw-info-bar-toggle';
 import { parseBtwSlashCommand } from './btw/btw-slash-command';
 import {
   type ComposerInputElement,
@@ -3089,14 +3088,13 @@ export const SessionChatInputArea = memo(
       </div>
     ) : null;
     /* Keep desktop actions compact while preserving the mobile touch target. */
-    const primaryActionSizeClassName = isMobile ? 'h-8 w-8' : 'h-7 w-7';
     const voiceControlsNode = (
       <SessionVoiceControls
         disabled={isArchived || isMachineRemoved}
         isAgentBusy={isAgentBusy}
         turns={voiceTurns}
-        buttonClassName={primaryActionSizeClassName}
-        iconClassName={isMobile ? 'h-5 w-5' : 'h-4 w-4'}
+        buttonSize={isMobile ? 'regular' : 'compact'}
+        iconSize={isMobile ? 'md' : 'sm'}
         onDictationStart={() => {
           dictationBaseRef.current = textareaRef.current
             ? getComposerText(textareaRef.current)
@@ -3125,7 +3123,7 @@ export const SessionChatInputArea = memo(
           shape="pill"
           icon
           aria-label="停止 /btw"
-          className="shadow-xs transition-all bg-primary text-primary-foreground hover:bg-primary/90 hover:text-primary-foreground active:translate-y-[1px]"
+          xstyle={btwSharedStyles.primaryActionButton}
         >
           <span
             {...stylex.props(
@@ -3147,7 +3145,7 @@ export const SessionChatInputArea = memo(
           }}
           disabled={btwInput.trim().length === 0 || !isVisible || isMachineRemoved || isArchived}
           aria-label={t('sessions.send')}
-          className="shadow-xs transition-all bg-primary text-primary-foreground hover:bg-primary/90 hover:text-primary-foreground active:translate-y-[1px]"
+          xstyle={btwSharedStyles.primaryActionButton}
         >
           <ArrowUp {...stylex.props(isMobile ? styles.sendIconMobile : styles.sendIconDesktop)} />
         </Button>
@@ -3314,7 +3312,7 @@ export const SessionChatInputArea = memo(
         }
         promptRows={2}
         promptEnterKeyHint={promptEnterKeyHint}
-        boxClassName={isBtwOpen ? 'border-primary/40 dark:border-primary/40' : undefined}
+        boxXstyle={isBtwOpen ? btwSharedStyles.composerBoxBorder : undefined}
         boxHeader={
           isBtwOpen && btwMode?.pendingSelection ? (
             <BtwPendingSelectionChip
@@ -3429,12 +3427,12 @@ export const SessionChatInputArea = memo(
     return (
       <div
         data-btw-composer-active={isBtwOpen ? 'true' : undefined}
-        className={cn(
-          getSessionChatInputAreaShellClassName({
+        {...stylex.props(
+          getSessionChatInputAreaShellStyles({
             protectFromEdgeBackZone: isMobile,
             liftAboveKeyboard: isMobile,
           }),
-          isBtwOpen && BTW_SURFACE_BG_OVERRIDE_CLASS
+          isBtwOpen && btwSharedStyles.surfaceBg
         )}
         onMouseDown={(event) => {
           // Keep the restored shell-owned bottom spacing focusable without

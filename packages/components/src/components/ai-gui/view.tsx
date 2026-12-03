@@ -563,6 +563,22 @@ const viewStyles = stylex.create({
     },
   },
   noticeAlert: { marginBlockEnd: { default: 'calc(var(--spacing) * 2)', ':last-child': 0 } },
+  continueMarker: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: themeSpace[3],
+    paddingBlock: themeSpace[2],
+  },
+  continueMarkerRule: {
+    height: '1px',
+    flexGrow: 1,
+    flexShrink: 1,
+    flexBasis: '0%',
+    backgroundColor: 'hsl(var(--border) / 0.6)',
+  },
+  mutedFootnote: {
+    color: themeColors.mutedForeground,
+  },
 
   // This private action contains plain text; no descendant reads the semantic label.
   userTextToggleInk: {
@@ -2683,9 +2699,7 @@ export const buildChatVirtualRows = ({
       continue;
     if (item.message.role !== 'assistant') {
       const groupedItems = [item];
-      const progressGroup = groupCreatedSessions
-        ? getOperationProgressGroup(item.message)
-        : null;
+      const progressGroup = groupCreatedSessions ? getOperationProgressGroup(item.message) : null;
       if (progressGroup) {
         while (position + 1 < items.length) {
           const next = items[position + 1];
@@ -2901,7 +2915,11 @@ export const buildChatVirtualRows = ({
 
       const hasVisibleFinalContent =
         segmentHasVisibleFinalContent(blocks, segment) &&
-        !(isTurnFinished && turnInterrupted && !segmentHasNonCommentaryFinalContent(blocks, segment));
+        !(
+          isTurnFinished &&
+          turnInterrupted &&
+          !segmentHasNonCommentaryFinalContent(blocks, segment)
+        );
       const shouldUseWorkedGroup =
         (segment.workBlockKeys.size > 0 || (isTurnFinished && segmentSubagentTasks.length > 0)) &&
         (!isTurnFinished || hasVisibleFinalContent);
@@ -4303,8 +4321,7 @@ export const SessionChatStreamView = forwardRef<
         if (item?.type !== 'message') return undefined;
         const layout = {
           finished: item.message.finished === true,
-          backgroundTaskMode:
-            id === lastAssistantMessageId ? backgroundTaskStatusMode : null,
+          backgroundTaskMode: id === lastAssistantMessageId ? backgroundTaskStatusMode : null,
           expandState: getExpandState(item.sessionId, id),
           activeSearchBlockId,
         };
@@ -4960,7 +4977,7 @@ export const SessionChatStreamView = forwardRef<
         );
       }),
       shouldShowBackgroundTaskRow && backgroundTaskStatus ? (
-        <div key={BACKGROUND_TASK_ROW_KEY} className="shrink-0 pt-1">
+        <div key={BACKGROUND_TASK_ROW_KEY} {...stylex.props(viewStyles.shrink0Pt1)}>
           <BackgroundTaskStatusRow
             status={backgroundTaskStatus}
             conversationFontSize={conversationFontSize}
@@ -5273,14 +5290,12 @@ const ContinueTurnRowView = (props: ComponentProps<typeof UserMessageRowView>) =
 const ContinueMarkerRow = () => {
   const { t } = useTranslation();
   return (
-    <div className="flex items-center gap-3 py-2" role="separator">
-      <div className="h-px flex-1 bg-border/60" />
-      <span
-        className={cn(stylex.props(activityTypography.footnote).className, 'text-muted-foreground')}
-      >
+    <div {...stylex.props(viewStyles.continueMarker)} role="separator">
+      <div {...stylex.props(viewStyles.continueMarkerRule)} />
+      <span {...stylex.props(activityTypography.footnote, viewStyles.mutedFootnote)}>
         {t('sessions.continuedMarker', 'Continued')}
       </span>
-      <div className="h-px flex-1 bg-border/60" />
+      <div {...stylex.props(viewStyles.continueMarkerRule)} />
     </div>
   );
 };
@@ -5417,7 +5432,7 @@ const OperationCompletionBatchView = ({
       <div
         data-board-updates-attached=""
         // A quiet system line, as "Continued" is: the cards above carry the state.
-        className={cn(stylex.props(activityTypography.footnote).className, 'text-muted-foreground')}
+        {...stylex.props(activityTypography.footnote, viewStyles.mutedFootnote)}
       >
         {t(
           batch.deliveryStatus === 'unknown'
@@ -11840,7 +11855,7 @@ const CompactToolDetailBody = memo(function CompactToolDetailBody({
 
   if (nodes.length === 0 && !hasPermission) return null;
   return (
-    <div className="space-y-1.5">
+    <div {...stylex.props(viewStyles.stackOneHalf)}>
       {nodes}
       {hasPermission ? <PermissionRequestBlock toolCall={toolCall} /> : null}
     </div>

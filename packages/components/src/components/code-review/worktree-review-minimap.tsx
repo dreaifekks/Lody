@@ -1,6 +1,124 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import * as stylex from '@stylexjs/stylex';
 import type { FileDiffMetadata } from '@pierre/diffs';
 import { cn } from '@/lib/utils';
+import { themeColors } from '../../style/theme-colors.stylex';
+import { themeDuration, themeEasing, themeSpace } from '../../style/theme-scale.stylex';
+
+const DARK =
+  ':where(.dark, .dark *, .dark-scope, .dark-scope *):not(:where(.light-scope, .light-scope *))';
+
+const styles = stylex.create({
+  track: {
+    position: 'relative',
+    height: '100%',
+    width: '20px',
+    flexShrink: 0,
+    userSelect: 'none',
+    touchAction: 'none',
+    borderLeftWidth: '1px',
+    borderLeftStyle: 'solid',
+    borderLeftColor: 'color-mix(in oklab, hsl(var(--foreground) / 1) 7%, transparent)',
+    backgroundColor: 'color-mix(in oklab, hsl(var(--foreground)) 2%, hsl(var(--background)))',
+  },
+  cursorPointer: { cursor: 'pointer' },
+  cursorGrabbing: { cursor: 'grabbing' },
+  cursorDefault: { cursor: 'default' },
+  divider: {
+    pointerEvents: 'none',
+    position: 'absolute',
+    left: '3px',
+    right: '3px',
+    height: '1px',
+    backgroundColor: 'color-mix(in oklab, hsl(var(--foreground) / 1) 14%, transparent)',
+  },
+  mixedMark: {
+    pointerEvents: 'none',
+    position: 'absolute',
+    left: '3px',
+    right: '3px',
+    display: 'flex',
+    minHeight: '2px',
+    gap: '1px',
+  },
+  mixedHalfDel: {
+    height: '100%',
+    flex: '1 1 0%',
+    borderRadius: '1px',
+    backgroundColor: 'color-mix(in oklab, hsl(var(--github-deletion)) 80%, transparent)',
+  },
+  mixedHalfAdd: {
+    height: '100%',
+    flex: '1 1 0%',
+    borderRadius: '1px',
+    backgroundColor: 'color-mix(in oklab, hsl(var(--github-addition)) 80%, transparent)',
+  },
+  markBase: {
+    pointerEvents: 'none',
+    position: 'absolute',
+    left: '3px',
+    right: '3px',
+    borderRadius: '1.5px',
+  },
+  markSelected: {
+    minHeight: '4px',
+    backgroundColor: themeColors.primary,
+  },
+  markAddition: {
+    minHeight: '2px',
+    backgroundColor: 'color-mix(in oklab, hsl(var(--github-addition)) 80%, transparent)',
+  },
+  markDeletion: {
+    minHeight: '2px',
+    backgroundColor: 'color-mix(in oklab, hsl(var(--github-deletion)) 80%, transparent)',
+  },
+  thumb: {
+    pointerEvents: 'none',
+    position: 'absolute',
+    left: '2px',
+    right: '2px',
+    top: 0,
+    borderRadius: '3px',
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    transitionProperty: 'background-color, border-color',
+    transitionDuration: themeDuration[150],
+    transitionTimingFunction: themeEasing['in-out'],
+  },
+  thumbIdle: {
+    borderColor: 'color-mix(in oklab, hsl(var(--foreground) / 1) 11%, transparent)',
+    backgroundColor: 'color-mix(in oklab, hsl(var(--foreground) / 1) 13%, transparent)',
+  },
+  thumbDragging: {
+    borderColor: 'color-mix(in oklab, hsl(var(--foreground) / 1) 20%, transparent)',
+    backgroundColor: 'color-mix(in oklab, hsl(var(--foreground) / 1) 24%, transparent)',
+  },
+  hoverLabel: {
+    pointerEvents: 'none',
+    position: 'absolute',
+    right: 'calc(100% + 6px)',
+    zIndex: 30,
+    maxWidth: '260px',
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    borderRadius: '6px',
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: themeColors.border,
+    backgroundColor: themeColors.popover,
+    paddingInline: themeSpace[1.5],
+    paddingBlock: themeSpace[0.5],
+    fontFamily: 'var(--font-mono)',
+    fontSize: '11px',
+    lineHeight: 1.25,
+    color: themeColors.popoverForeground,
+    boxShadow: {
+      default: '0 6px 16px -4px rgba(0, 0, 0, 0.18)',
+      [DARK]: '0 8px 18px -4px rgba(0, 0, 0, 0.55)',
+    },
+  },
+});
 
 const DEFAULT_MIN_THUMB_HEIGHT = 20;
 
@@ -925,6 +1043,15 @@ export function WorktreeReviewMinimap(props: WorktreeReviewMinimapProps) {
   const maxScroll = Math.max(0, metrics.scrollHeight - metrics.clientHeight);
   const valueNow = maxScroll > 0 ? Math.round((metrics.scrollTop / maxScroll) * 100) : 0;
 
+  const trackProps = stylex.props(
+    styles.track,
+    thumb.scrollable
+      ? dragging
+        ? styles.cursorGrabbing
+        : styles.cursorPointer
+      : styles.cursorDefault
+  );
+
   return (
     <div
       ref={setTrackNode}
@@ -935,17 +1062,15 @@ export function WorktreeReviewMinimap(props: WorktreeReviewMinimapProps) {
       aria-valuemax={100}
       aria-valuenow={valueNow}
       data-worktree-review-minimap={mode}
+      data-dragging={dragging ? 'true' : undefined}
       onPointerDown={handlePointerDown}
       onPointerMove={handlePointerMove}
       onPointerUp={finishDrag}
       onPointerCancel={finishDrag}
       onLostPointerCapture={finishDrag}
       onPointerLeave={handlePointerLeave}
-      className={cn(
-        'relative h-full w-[20px] shrink-0 select-none touch-none border-l border-foreground/[0.07] bg-[color-mix(in_oklab,hsl(var(--foreground))_2%,hsl(var(--background)))]',
-        thumb.scrollable ? (dragging ? 'cursor-grabbing' : 'cursor-pointer') : 'cursor-default',
-        className
-      )}
+      {...trackProps}
+      className={cn(trackProps.className, className)}
     >
       {/* File boundary dividers (diff mode) */}
       {mode === 'diff'
@@ -955,8 +1080,8 @@ export function WorktreeReviewMinimap(props: WorktreeReviewMinimapProps) {
                 key={`div:${sec.filePath}`}
                 aria-hidden="true"
                 data-minimap-divider={sec.filePath}
+                {...stylex.props(styles.divider)}
                 style={{ top: `${sec.topFraction * 100}%` }}
-                className="pointer-events-none absolute inset-x-[3px] h-px bg-foreground/[0.14]"
               />
             ) : null
           )
@@ -975,11 +1100,11 @@ export function WorktreeReviewMinimap(props: WorktreeReviewMinimapProps) {
               key={mark.key}
               aria-hidden="true"
               data-minimap-mark="mixed"
+              {...stylex.props(styles.mixedMark)}
               style={markStyle}
-              className="pointer-events-none absolute inset-x-[3px] flex min-h-[2px] gap-[1px]"
             >
-              <span className="h-full flex-1 rounded-[1px] bg-[hsl(var(--github-deletion))]/80" />
-              <span className="h-full flex-1 rounded-[1px] bg-[hsl(var(--github-addition))]/80" />
+              <span {...stylex.props(styles.mixedHalfDel)} />
+              <span {...stylex.props(styles.mixedHalfAdd)} />
             </div>
           );
         }
@@ -989,15 +1114,15 @@ export function WorktreeReviewMinimap(props: WorktreeReviewMinimapProps) {
             key={mark.key}
             aria-hidden="true"
             data-minimap-mark={mark.kind}
-            style={markStyle}
-            className={cn(
-              'pointer-events-none absolute inset-x-[3px] rounded-[1.5px]',
+            {...stylex.props(
+              styles.markBase,
               mark.kind === 'selected'
-                ? 'min-h-[4px] bg-[hsl(var(--primary))]'
+                ? styles.markSelected
                 : mark.kind === 'addition'
-                  ? 'min-h-[2px] bg-[hsl(var(--github-addition))]/80'
-                  : 'min-h-[2px] bg-[hsl(var(--github-deletion))]/80'
+                  ? styles.markAddition
+                  : styles.markDeletion
             )}
+            style={markStyle}
           />
         );
       })}
@@ -1007,16 +1132,11 @@ export function WorktreeReviewMinimap(props: WorktreeReviewMinimapProps) {
         <div
           aria-hidden="true"
           data-minimap-thumb=""
+          {...stylex.props(styles.thumb, dragging ? styles.thumbDragging : styles.thumbIdle)}
           style={{
             transform: `translateY(${thumb.top}px)`,
             height: `${thumb.height}px`,
           }}
-          className={cn(
-            'pointer-events-none absolute inset-x-[2px] top-0 rounded-[3px] border transition-colors',
-            dragging
-              ? 'border-foreground/[0.20] bg-foreground/[0.24]'
-              : 'border-foreground/[0.11] bg-foreground/[0.13]'
-          )}
         />
       ) : null}
 
@@ -1025,10 +1145,10 @@ export function WorktreeReviewMinimap(props: WorktreeReviewMinimapProps) {
         <div
           aria-hidden="true"
           data-minimap-hover-label=""
+          {...stylex.props(styles.hoverLabel)}
           style={{
             top: `${Math.max(4, Math.min(Math.max(4, metrics.trackHeight - 24), hoverState.y - 11))}px`,
           }}
-          className="pointer-events-none absolute right-[calc(100%+6px)] z-30 max-w-[260px] truncate rounded-[6px] border border-border bg-[hsl(var(--popover))] px-1.5 py-0.5 font-mono text-[11px] leading-tight text-popover-foreground shadow-[0_6px_16px_-4px_rgba(0,0,0,0.18)] dark:shadow-[0_8px_18px_-4px_rgba(0,0,0,0.55)]"
         >
           {hoverState.label}
         </div>

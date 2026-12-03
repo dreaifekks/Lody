@@ -14,6 +14,7 @@
  * the view has not hydrated are placeholders exactly as in the app.
  */
 import { useEffect, useState, type ReactNode } from 'react';
+import * as stylex from '@stylexjs/stylex';
 import { LoroDoc } from 'loro-crdt';
 import { Mirror } from 'loro-mirror';
 import type { Meta, StoryObj } from '@storybook/react';
@@ -27,11 +28,63 @@ import { ConversationColumn } from '@/components/shared/conversation-column';
 import { toastManager } from '@/lib/toast';
 import { createConversationSession, type ConversationView } from '@/lib/conversation-view';
 import { useConversationStreamItems } from '@/hooks/use-conversation-stream-items';
+import { themeColors } from '../style/theme-colors.stylex';
+import { themeRadius, themeSpace } from '../style/theme-scale.stylex';
 import {
   MessageRowView,
   SessionChatStreamView,
   type SessionChatStreamViewProps,
 } from '@/components/ai-gui/view';
+
+const DARK =
+  ':where(.dark, .dark *, .dark-scope, .dark-scope *):not(:where(.light-scope, .light-scope *))';
+
+const styles = stylex.create({
+  frame: {
+    position: 'relative',
+    height: '760px',
+    width: '100%',
+    backgroundColor: themeColors.background,
+  },
+  fullHeight: {
+    height: '100%',
+  },
+  floatingBar: {
+    pointerEvents: 'none',
+    position: 'absolute',
+    insetInline: 0,
+    bottom: themeSpace[4],
+  },
+  floatingRow: {
+    display: 'flex',
+    justifyContent: 'flex-end',
+    gap: themeSpace[2],
+  },
+  backButton: {
+    pointerEvents: 'auto',
+    borderRadius: themeRadius.full,
+    borderWidth: '0.5px',
+    borderStyle: 'solid',
+    borderColor: themeColors.border,
+    backgroundColor: {
+      default: '#ffffff',
+      ':hover': '#ffffff',
+      [DARK]: themeColors.secondary,
+    },
+    color: {
+      default: themeColors.foreground,
+      [DARK]: themeColors.secondaryForeground,
+    },
+    boxShadow: {
+      default: '0 0.5px 1px 1px rgba(0,0,0,0.04)',
+      [DARK]: 'none',
+    },
+  },
+  icon16: {
+    width: themeSpace[4],
+    height: themeSpace[4],
+  },
+});
 
 const meta = {
   title: 'Sessions/Coordinator navigation',
@@ -218,13 +271,13 @@ function CoordinatorFrame({
   }, [summary]);
   const stream = useConversationStreamItems(view, coordinatorSessionId);
   return (
-    <div className="relative h-[760px] w-full bg-background">
+    <div {...stylex.props(styles.frame)}>
       <Toast.Provider manager={toastManager} />
       <SessionChatStreamView
         initialWindowReady={stream.initialWindowReady}
         items={stream.items}
         sessionId={coordinatorSessionId}
-        className="h-full"
+        xstyle={styles.fullHeight}
         renderMessageRow={renderMessageRow}
         showScrollToLatest={showScrollToLatest}
         lastAssistantMessageId={stream.lastAssistantMessageId}
@@ -271,23 +324,16 @@ const HIGHLIGHT_ALTERNATIVES = {
 
 function BackButtonAlternative({ look }: { look: 'pill' | 'pair' }) {
   return (
-    <div className="pointer-events-none absolute inset-x-0 bottom-4">
+    <div {...stylex.props(styles.floatingBar)}>
       <style>{'[data-scroll-to-latest] { display: none !important; }'}</style>
-      <ConversationColumn className="flex justify-end gap-2">
-        <Button
-          variant="secondary"
-          className="pointer-events-auto rounded-full border-[0.5px] border-border bg-white text-foreground shadow-[0_0.5px_1px_1px_rgba(0,0,0,0.04)] hover:bg-white dark:bg-secondary dark:text-secondary-foreground dark:shadow-none"
-        >
-          <Undo2 className="size-4" aria-hidden="true" />
+      <ConversationColumn className={stylex.props(styles.floatingRow).className}>
+        <Button variant="secondary" xstyle={styles.backButton}>
+          <Undo2 {...stylex.props(styles.icon16)} aria-hidden="true" />
           {look === 'pill' ? '返回' : '回到刚才的位置'}
         </Button>
         {look === 'pair' ? (
-          <Button
-            variant="secondary"
-            icon
-            className="pointer-events-auto rounded-full border-[0.5px] border-border bg-white text-foreground shadow-[0_0.5px_1px_1px_rgba(0,0,0,0.04)] hover:bg-white dark:bg-secondary dark:text-secondary-foreground dark:shadow-none"
-          >
-            <ArrowDown className="size-4" aria-hidden="true" />
+          <Button variant="secondary" icon xstyle={styles.backButton}>
+            <ArrowDown {...stylex.props(styles.icon16)} aria-hidden="true" />
           </Button>
         ) : null}
       </ConversationColumn>

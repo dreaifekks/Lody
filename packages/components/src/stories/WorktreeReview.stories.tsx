@@ -1,7 +1,15 @@
 import { useEffect, useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
 import type { Meta, StoryObj } from '@storybook/react';
+import * as stylex from '@stylexjs/stylex';
 import { fn } from 'storybook/test';
+import { themeColors } from '../style/theme-colors.stylex';
+import {
+  themeFontSize,
+  themeFontWeight,
+  themeRadius,
+  themeSpace,
+} from '../style/theme-scale.stylex';
 import type {
   CodeNavCallersOk,
   CodeNavDefinitionOk,
@@ -926,35 +934,128 @@ const syntheticReadFile: WorktreeReviewReadFileFn = async (filePath) => {
   return { ok: false, message: `Not found: ${filePath}` };
 };
 
+const storyStyles = stylex.create({
+  frame: {
+    height: '100vh',
+    width: '100vw',
+    backgroundColor: 'hsl(var(--sidebar-background))',
+  },
+  threadAside: {
+    display: 'flex',
+    height: '100%',
+    minHeight: 0,
+    flexDirection: 'column',
+    backgroundColor: themeColors.background,
+    color: themeColors.foreground,
+  },
+  threadHeader: {
+    display: 'flex',
+    height: themeSpace[11],
+    flexShrink: 0,
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    borderBottomWidth: '1px',
+    borderBottomStyle: 'solid',
+    borderBottomColor: themeColors.border,
+    paddingInline: themeSpace[3.5],
+    fontSize: '12.5px',
+    fontWeight: themeFontWeight.medium,
+  },
+  truncate: {
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  },
+  sha: {
+    fontFamily: 'var(--font-mono)',
+    fontSize: '11px',
+    color: themeColors.mutedForeground,
+  },
+  threadBody: {
+    display: 'flex',
+    flex: '1 1 0%',
+    flexDirection: 'column',
+    gap: themeSpace[3.5],
+    overflowY: 'auto',
+    padding: themeSpace[3.5],
+    fontSize: '12.5px',
+    lineHeight: 1.625,
+  },
+  userBubble: {
+    alignSelf: 'flex-end',
+    maxWidth: '90%',
+    borderRadius: themeRadius.xl,
+    backgroundColor: 'hsl(var(--foreground) / 0.06)',
+    paddingInline: themeSpace[3],
+    paddingBlock: themeSpace[2],
+  },
+  replyStack: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: themeSpace[1.5],
+  },
+  workedFor: {
+    fontSize: '11.5px',
+    color: themeColors.mutedForeground,
+  },
+  inlineCode: {
+    borderRadius: themeRadius.sm,
+    backgroundColor: 'hsl(var(--foreground) / 0.06)',
+    paddingInline: themeSpace[1],
+    paddingBlock: themeSpace[0.5],
+    fontFamily: 'var(--font-mono)',
+    fontSize: '11.5px',
+  },
+  composerStub: {
+    margin: themeSpace[3],
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    borderRadius: themeRadius.xl,
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: themeColors.border,
+    backgroundColor: themeColors.background,
+    paddingInline: themeSpace[3],
+    paddingBlock: themeSpace[2],
+    fontSize: themeFontSize.xs,
+    color: themeColors.mutedForeground,
+  },
+  kbd: {
+    borderRadius: themeRadius.sm,
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: themeColors.border,
+    paddingInline: themeSpace[1.5],
+    paddingBlock: themeSpace[0.5],
+    fontFamily: 'var(--font-mono)',
+    fontSize: '10.5px',
+  },
+});
+
 function SyntheticThreadChatPane() {
   return (
-    <aside className="flex h-full min-h-0 flex-col bg-background text-foreground">
-      <div className="flex h-11 shrink-0 items-center justify-between border-b border-border px-3.5 text-[12.5px] font-medium">
-        <span className="truncate">fix/agy-replay-leak</span>
-        <span className="font-mono text-[11px] text-muted-foreground">cb716bebb</span>
+    <aside {...stylex.props(storyStyles.threadAside)}>
+      <div {...stylex.props(storyStyles.threadHeader)}>
+        <span {...stylex.props(storyStyles.truncate)}>fix/agy-replay-leak</span>
+        <span {...stylex.props(storyStyles.sha)}>cb716bebb</span>
       </div>
-      <div className="flex flex-1 flex-col gap-3.5 overflow-y-auto p-3.5 text-[12.5px] leading-relaxed">
-        <div className="self-end max-w-[90%] rounded-xl bg-foreground/[0.06] px-3 py-2">
+      <div {...stylex.props(storyStyles.threadBody)}>
+        <div {...stylex.props(storyStyles.userBubble)}>
           排查会话恢复时的回放泄漏问题，修完后在本地 commit 等我 review。
         </div>
-        <div className="flex flex-col gap-1.5">
-          <div className="text-[11.5px] text-muted-foreground">Worked for 1m 42s</div>
+        <div {...stylex.props(storyStyles.replyStack)}>
+          <div {...stylex.props(storyStyles.workedFor)}>Worked for 1m 42s</div>
           <div>
-            已切换恢复路径为{' '}
-            <code className="rounded bg-foreground/[0.06] px-1 py-0.5 font-mono text-[11.5px]">
-              session/resume
-            </code>
-            ，并在{' '}
-            <code className="rounded bg-foreground/[0.06] px-1 py-0.5 font-mono text-[11.5px]">
-              loadSessionMcpCatalog
-            </code>{' '}
+            已切换恢复路径为 <code {...stylex.props(storyStyles.inlineCode)}>session/resume</code>
+            ，并在 <code {...stylex.props(storyStyles.inlineCode)}>loadSessionMcpCatalog</code>{' '}
             保留项目默认 MCP 集合，同时清理过期 broker。
           </div>
         </div>
       </div>
-      <div className="m-3 flex items-center justify-between rounded-xl border border-border bg-background px-3 py-2 text-xs text-muted-foreground">
+      <div {...stylex.props(storyStyles.composerStub)}>
         <span>向该线程追问或提修改意见…</span>
-        <kbd className="rounded border border-border px-1.5 py-0.5 font-mono text-[10.5px]">⌘↵</kbd>
+        <kbd {...stylex.props(storyStyles.kbd)}>⌘↵</kbd>
       </div>
     </aside>
   );
@@ -1099,7 +1200,7 @@ function StoryFrame({
   }, [initialDiffScrollTop, panel]);
 
   return (
-    <div className="h-screen w-screen bg-[hsl(var(--sidebar-background))]">
+    <div {...stylex.props(storyStyles.frame)}>
       {createPortal(<SyntheticThreadChatPane />, threadHost.node)}
       <BoardArticleDialog
         title="Worktree Review"

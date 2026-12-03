@@ -46,8 +46,7 @@ export {
   type MainConversationStatusKind,
 } from './main-conversation-status';
 export {
-  BTW_ACCENT_TEXT_CLASS,
-  BTW_SURFACE_BG_CLASS,
+  btwSharedStyles,
   BtwInfoBarClearButton,
   BtwInfoBarToggle,
   type BtwInfoBarToggleProps,

@@ -1,23 +1,178 @@
+import * as stylex from '@stylexjs/stylex';
 import { CircleAlert, Hand, MessageCircle, MessageCircleDashed, X } from 'lucide-react';
 import { Tooltip } from '@lody/ui/tooltip';
-import { cn } from '@/lib/utils';
 import { commands, formatKeyBinding } from '@/lib/commands';
+import { themeColors } from '../../../style/theme-colors.stylex';
+import {
+  themeDuration,
+  themeEasing,
+  themeRadius,
+  themeShadow,
+  themeSpace,
+} from '../../../style/theme-scale.stylex';
 import type { BtwPresentationMode } from './btw-layout';
 import type { MainConversationStatus } from './main-conversation-status';
 
-export const BTW_SURFACE_BG_CLASS =
-  'bg-[color-mix(in_srgb,hsl(var(--primary))_3.5%,hsl(var(--background)))] dark:bg-[color-mix(in_srgb,hsl(var(--primary))_5%,hsl(var(--background)))]';
+const DARK =
+  ':where(.dark, .dark *, .dark-scope, .dark-scope *):not(:where(.light-scope, .light-scope *))';
 
-export const BTW_SURFACE_BG_OVERRIDE_CLASS =
-  '!bg-[color-mix(in_srgb,hsl(var(--primary))_3.5%,hsl(var(--background)))] dark:!bg-[color-mix(in_srgb,hsl(var(--primary))_5%,hsl(var(--background)))]';
+const pulseKeyframes = stylex.keyframes({
+  '0%, 100%': { opacity: 1 },
+  '50%': { opacity: 0.5 },
+});
 
 /**
- * High-contrast primary accent text for small `/btw` chips and pills on tinted
- * light surfaces (WCAG AA >= 4.5:1 in Lody Light) while keeping native `text-primary`
- * in dark themes.
+ * Shared `/btw` surface, accent text, composer border and primary button styles.
+ *
+ * `accentText` keeps high contrast on tinted light surfaces (WCAG AA >= 4.5:1 in
+ * Lody Light) while using `themeColors.primary` in dark themes.
  */
-export const BTW_ACCENT_TEXT_CLASS =
-  'text-[color-mix(in_srgb,hsl(var(--primary))_60%,hsl(var(--foreground)))] dark:text-primary';
+export const btwSharedStyles = stylex.create({
+  surfaceBg: {
+    backgroundColor: {
+      default: 'color-mix(in srgb, hsl(var(--primary)) 3.5%, hsl(var(--background)))',
+      [DARK]: 'color-mix(in srgb, hsl(var(--primary)) 5%, hsl(var(--background)))',
+    },
+  },
+  accentText: {
+    color: {
+      default: 'color-mix(in srgb, hsl(var(--primary)) 60%, hsl(var(--foreground)))',
+      [DARK]: themeColors.primary,
+    },
+  },
+  composerBoxBorder: {
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: 'color-mix(in oklab, hsl(var(--primary) / 1) 40%, transparent)',
+  },
+  primaryActionButton: {
+    backgroundColor: {
+      default: themeColors.primary,
+      ':hover': 'color-mix(in oklab, hsl(var(--primary) / 1) 90%, transparent)',
+    },
+    color: {
+      default: themeColors.primaryForeground,
+      ':hover': themeColors.primaryForeground,
+    },
+    boxShadow: themeShadow.xs,
+    transform: {
+      default: 'none',
+      ':active': 'translateY(1px)',
+    },
+    transitionProperty: 'background-color, color, box-shadow, transform, opacity',
+    transitionDuration: themeDuration[150],
+    transitionTimingFunction: themeEasing['in-out'],
+  },
+});
+
+const styles = stylex.create({
+  chip: {
+    position: 'relative',
+    display: 'inline-flex',
+    width: themeSpace[6],
+    height: themeSpace[6],
+    flexShrink: 0,
+    userSelect: 'none',
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderWidth: 0,
+    borderStyle: 'none',
+    borderRadius: themeRadius.md,
+    padding: 0,
+    cursor: 'pointer',
+    outline: 'none',
+    boxShadow: {
+      default: 'none',
+      ':focus-visible': `0 0 0 1px ${themeColors.ring}`,
+    },
+    transitionProperty: 'color, background-color, border-color, box-shadow',
+    transitionDuration: themeDuration[150],
+    transitionTimingFunction: themeEasing['in-out'],
+  },
+  tonePrimarySoft: {
+    backgroundColor: {
+      default: 'color-mix(in oklab, hsl(var(--primary) / 1) 12%, transparent)',
+      ':hover': 'color-mix(in oklab, hsl(var(--primary) / 1) 20%, transparent)',
+    },
+    color: themeColors.primary,
+  },
+  toneMuted: {
+    backgroundColor: {
+      default: 'transparent',
+      ':hover': 'color-mix(in oklab, hsl(var(--muted-foreground) / 1) 10%, transparent)',
+    },
+    color: {
+      default: themeColors.mutedForeground,
+      ':hover': themeColors.foreground,
+    },
+  },
+  toneClear: {
+    backgroundColor: {
+      default: 'transparent',
+      ':hover': 'color-mix(in oklab, hsl(var(--muted-foreground) / 1) 10%, transparent)',
+    },
+    color: {
+      default: 'color-mix(in oklab, hsl(var(--muted-foreground) / 1) 75%, transparent)',
+      ':hover': themeColors.foreground,
+    },
+  },
+  toneWarning: {
+    backgroundColor: {
+      default: 'color-mix(in oklab, hsl(var(--status-warning) / 1) 15%, transparent)',
+      ':hover': 'color-mix(in oklab, hsl(var(--status-warning) / 1) 25%, transparent)',
+    },
+    color: themeColors.statusWarning,
+  },
+  toneSuccess: {
+    backgroundColor: {
+      default: 'color-mix(in oklab, hsl(var(--status-success) / 1) 13%, transparent)',
+      ':hover': 'color-mix(in oklab, hsl(var(--status-success) / 1) 20%, transparent)',
+    },
+    color: themeColors.statusSuccess,
+  },
+  toneDanger: {
+    backgroundColor: {
+      default: 'color-mix(in oklab, hsl(var(--destructive) / 1) 13%, transparent)',
+      ':hover': 'color-mix(in oklab, hsl(var(--destructive) / 1) 20%, transparent)',
+    },
+    color: themeColors.destructive,
+  },
+  toneIdle: {
+    backgroundColor: {
+      default: 'color-mix(in oklab, hsl(var(--muted-foreground) / 1) 10%, transparent)',
+      ':hover': 'color-mix(in oklab, hsl(var(--muted-foreground) / 1) 15%, transparent)',
+    },
+    color: themeColors.foreground,
+  },
+  icon: {
+    width: themeSpace[3.5],
+    height: themeSpace[3.5],
+    flexShrink: 0,
+  },
+  pulse: {
+    animationName: pulseKeyframes,
+    animationDuration: '2s',
+    animationTimingFunction: 'cubic-bezier(0.4, 0, 0.6, 1)',
+    animationIterationCount: 'infinite',
+  },
+  cornerDot: {
+    pointerEvents: 'none',
+    position: 'absolute',
+    right: '3px',
+    top: '3px',
+    width: '5.5px',
+    height: '5.5px',
+    borderRadius: themeRadius.full,
+    backgroundColor: themeColors.primary,
+    boxShadow: {
+      default: `0 0 0 1.5px ${themeColors.composer}`,
+      [DARK]: `0 0 0 1.5px ${themeColors.input}`,
+    },
+  },
+  cornerDotMuted: {
+    backgroundColor: 'color-mix(in oklab, hsl(var(--primary) / 1) 55%, transparent)',
+  },
+});
 
 export type BtwInfoBarToggleProps = {
   readonly isOpen: boolean;
@@ -28,9 +183,6 @@ export type BtwInfoBarToggleProps = {
   readonly presentationMode?: BtwPresentationMode;
   readonly onToggle: () => void;
 };
-
-const BASE_CHIP_CLASS =
-  'relative inline-flex h-6 w-6 shrink-0 select-none items-center justify-center rounded-md transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring';
 
 function getBtwShortcutHint(): string {
   const binding = commands.getKeybindingsFor('session.toggleBtw')[0];
@@ -46,7 +198,7 @@ export function BtwInfoBarToggle({
   presentationMode = 'overlay',
   onToggle,
 }: BtwInfoBarToggleProps) {
-  let toneClass: string;
+  let toneStyle: stylex.StyleXStyles;
   let tooltip: string;
   let iconNode: React.ReactNode;
   let cornerDot: React.ReactNode = null;
@@ -55,71 +207,58 @@ export function BtwInfoBarToggle({
   if (!isOpen) {
     if (isBtwStreaming) {
       statusAttr = 'btw-streaming';
-      toneClass = 'bg-primary/12 text-primary hover:bg-primary/20';
+      toneStyle = styles.tonePrimarySoft;
       tooltip = '/btw 回复中…';
-      cornerDot = (
-        <span
-          aria-hidden="true"
-          className="pointer-events-none absolute right-[3px] top-[3px] h-[5.5px] w-[5.5px] animate-pulse rounded-full bg-primary ring-[1.5px] ring-[hsl(var(--composer))] dark:ring-input"
-        />
-      );
+      cornerDot = <span aria-hidden="true" {...stylex.props(styles.cornerDot, styles.pulse)} />;
     } else if (hasBtwUnread) {
       statusAttr = 'btw-unread';
-      toneClass = 'text-muted-foreground hover:bg-muted-foreground/10 hover:text-foreground';
+      toneStyle = styles.toneMuted;
       tooltip = '/btw 有新回复';
-      cornerDot = (
-        <span
-          aria-hidden="true"
-          className="pointer-events-none absolute right-[3px] top-[3px] h-[5.5px] w-[5.5px] rounded-full bg-primary ring-[1.5px] ring-[hsl(var(--composer))] dark:ring-input"
-        />
-      );
+      cornerDot = <span aria-hidden="true" {...stylex.props(styles.cornerDot)} />;
     } else if (btwTurnCount > 0) {
       statusAttr = 'btw-history';
-      toneClass = 'text-muted-foreground hover:bg-muted-foreground/10 hover:text-foreground';
+      toneStyle = styles.toneMuted;
       tooltip = `/btw (${btwTurnCount} 轮)`;
       cornerDot = (
-        <span
-          aria-hidden="true"
-          className="pointer-events-none absolute right-[3px] top-[3px] h-[5.5px] w-[5.5px] rounded-full bg-primary/55 ring-[1.5px] ring-[hsl(var(--composer))] dark:ring-input"
-        />
+        <span aria-hidden="true" {...stylex.props(styles.cornerDot, styles.cornerDotMuted)} />
       );
     } else {
       statusAttr = 'btw-idle';
-      toneClass = 'text-muted-foreground hover:bg-muted-foreground/10 hover:text-foreground';
+      toneStyle = styles.toneMuted;
       tooltip = `/btw 临时旁白 (${getBtwShortcutHint()})`;
     }
-    iconNode = <MessageCircleDashed className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />;
+    iconNode = <MessageCircleDashed {...stylex.props(styles.icon)} aria-hidden="true" />;
   } else if (presentationMode === 'side-panel') {
     statusAttr = 'btw-side-panel';
-    toneClass = 'bg-primary/12 text-primary hover:bg-primary/20';
+    toneStyle = styles.tonePrimarySoft;
     tooltip = `收起 /btw (${getBtwShortcutHint()})`;
-    iconNode = <MessageCircleDashed className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />;
+    iconNode = <MessageCircleDashed {...stylex.props(styles.icon)} aria-hidden="true" />;
   } else {
     statusAttr = `main-${mainStatus.kind}`;
     tooltip = mainStatus.tooltip;
     switch (mainStatus.kind) {
       case 'waiting':
-        toneClass = 'bg-status-warning/15 text-status-warning hover:bg-status-warning/25';
-        iconNode = <Hand className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />;
+        toneStyle = styles.toneWarning;
+        iconNode = <Hand {...stylex.props(styles.icon)} aria-hidden="true" />;
         break;
       case 'working':
-        toneClass = 'bg-primary/12 text-primary hover:bg-primary/20';
+        toneStyle = styles.tonePrimarySoft;
         iconNode = (
-          <MessageCircle className="h-3.5 w-3.5 shrink-0 animate-pulse" aria-hidden="true" />
+          <MessageCircle {...stylex.props(styles.icon, styles.pulse)} aria-hidden="true" />
         );
         break;
       case 'done':
-        toneClass = 'bg-status-success/13 text-status-success hover:bg-status-success/20';
-        iconNode = <MessageCircle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />;
+        toneStyle = styles.toneSuccess;
+        iconNode = <MessageCircle {...stylex.props(styles.icon)} aria-hidden="true" />;
         break;
       case 'error':
-        toneClass = 'bg-destructive/13 text-destructive hover:bg-destructive/20';
-        iconNode = <CircleAlert className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />;
+        toneStyle = styles.toneDanger;
+        iconNode = <CircleAlert {...stylex.props(styles.icon)} aria-hidden="true" />;
         break;
       case 'idle':
       default:
-        toneClass = 'bg-muted-foreground/10 text-foreground hover:bg-muted-foreground/15';
-        iconNode = <MessageCircle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />;
+        toneStyle = styles.toneIdle;
+        iconNode = <MessageCircle {...stylex.props(styles.icon)} aria-hidden="true" />;
         break;
     }
   }
@@ -136,7 +275,7 @@ export function BtwInfoBarToggle({
             aria-label={tooltip}
             aria-pressed={isOpen}
             onClick={onToggle}
-            className={cn(BASE_CHIP_CLASS, toneClass)}
+            {...stylex.props(styles.chip, toneStyle)}
           >
             {iconNode}
             {cornerDot}
@@ -159,12 +298,9 @@ export function BtwInfoBarClearButton({ onClear }: { readonly onClear: () => voi
             data-btw-clear=""
             aria-label={label}
             onClick={onClear}
-            className={cn(
-              BASE_CHIP_CLASS,
-              'text-muted-foreground/75 hover:bg-muted-foreground/10 hover:text-foreground'
-            )}
+            {...stylex.props(styles.chip, styles.toneClear)}
           >
-            <X className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            <X {...stylex.props(styles.icon)} aria-hidden="true" />
           </button>
         }
       />

@@ -645,6 +645,83 @@ describe('builtin agy quota command', () => {
       vi.restoreAllMocks();
     }
   });
+
+  it('skips disabled or amount-only buckets without remaining_fraction while retaining valid windows', async () => {
+    vi.spyOn(loginShell, 'getLoginShellEnvLegacy').mockResolvedValue({});
+    vi.spyOn(setting, 'resolveACPProcessLaunchAsync').mockResolvedValue({
+      command: '/selected/agy',
+      args: ['acp'],
+    });
+    const mixedQuota = {
+      status: 'SUCCESS',
+      num_turns: 0,
+      command: {
+        name: 'usage',
+        data: {
+          groups: [
+            {
+              name: 'Gemini Models',
+              buckets: [
+                {
+                  id: 'gemini-weekly',
+                  window: 'weekly',
+                  remaining_fraction: 0.4,
+                  reset_time: '2030-01-08T12:00:00Z',
+                },
+                {
+                  id: 'gemini-disabled',
+                  window: '5h',
+                  disabled: true,
+                },
+                {
+                  id: 'gemini-status-disabled',
+                  window: 'weekly',
+                  status: 'disabled',
+                  remaining_fraction: 0.9,
+                },
+              ],
+            },
+            {
+              name: 'Credits',
+              buckets: [{ id: 'credits-amount', window: 'monthly', remaining_amount: 250 }],
+            },
+          ],
+        },
+      },
+    };
+    try {
+      const snapshot = await queryLocalAcpRateLimits({
+        cliType: 'builtin',
+        agentType: 'antigravity',
+        workdir: os.tmpdir(),
+        env: {},
+        logger: createSilentLogger(),
+        terminalManager: {} as never,
+        onUpdateMessage: () => {},
+        onRequestPermission: async () => ({ outcome: { outcome: 'cancelled' } }),
+        spawnImpl: ((_cmd, _args, opts) =>
+          spawn(
+            process.execPath,
+            ['-e', `console.log(${JSON.stringify(JSON.stringify(mixedQuota))})`],
+            opts
+          )) as NonNullable<Parameters<typeof queryLocalAcpRateLimits>[0]['spawnImpl']>,
+      });
+      expect(snapshot.rateLimits[0]).toEqual({
+        limitId: 'antigravity',
+        scope: { providerId: 'antigravity' },
+        windows: [
+          {
+            label: 'Gemini Models',
+            usedPercent: 60,
+            windowDurationSeconds: 604800,
+            resetsAtEpochSeconds: Date.parse('2030-01-08T12:00:00Z') / 1000,
+          },
+        ],
+      });
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
 });
 
 describe('agy quota failure isolation', () => {
@@ -675,6 +752,24 @@ describe('agy quota failure isolation', () => {
             {
               name: 'Gemini',
               buckets: [{ id: 'weekly', window: 'weekly', remaining_fraction: 2 }],
+            },
+          ],
+        },
+      },
+    }),
+    JSON.stringify({
+      status: 'SUCCESS',
+      num_turns: 0,
+      command: {
+        name: 'usage',
+        data: {
+          groups: [
+            {
+              name: 'Disabled Only',
+              buckets: [
+                { id: 'disabled-bucket', disabled: true },
+                { id: 'amount-only', window: 'weekly', remaining_amount: 100 },
+              ],
             },
           ],
         },

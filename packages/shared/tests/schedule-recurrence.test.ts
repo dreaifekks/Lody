@@ -199,6 +199,35 @@ describe('applying an edit proposal', () => {
     });
   });
 
+  it('preserves boardId, agentRole, and mcpServerIds when applying an edit proposal', () => {
+    const base = document();
+    const withBoardAndRole = {
+      ...base,
+      definition: {
+        ...base.definition,
+        boardId: 'board-1',
+        agentRole: { roleId: 'role-1', instanceId: 'instance-1' },
+        mcpServerIds: ['mcp-a'],
+      },
+    } as unknown as ScheduleDocument;
+
+    expect(
+      applyScheduleEditProposal(
+        proposal({ title: 'Renamed' }),
+        withBoardAndRole,
+        0,
+        'UTC',
+        'apply-board-role'
+      )
+    ).toMatchObject({
+      title: 'Renamed',
+      prompt: 'Old prompt',
+      boardId: 'board-1',
+      agentRole: { roleId: 'role-1', instanceId: 'instance-1' },
+      mcpServerIds: ['mcp-a'],
+    });
+  });
+
   it('refuses once the schedule was edited, but not after a pause, a run or its own save', () => {
     const paused = document([
       activity('create', 'created'),

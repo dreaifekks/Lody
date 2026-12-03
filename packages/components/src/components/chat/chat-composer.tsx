@@ -781,6 +781,8 @@ export interface ChatComposerProps {
   boxHeader?: ReactNode;
   /** Optional class override for the inner composer box frame (e.g. `/btw` subtle accent border). */
   boxClassName?: string;
+  /** Optional StyleX override for the inner composer box frame (composes after default surface styles). */
+  boxXstyle?: stylex.StyleXStyles;
   /**
    * A strip inside the input card, above everything it holds: the composer's
    * own mode (editing a queued message), never a separate card that would
@@ -898,6 +900,7 @@ export function ChatComposer({
   topSelector,
   boxHeader,
   boxClassName,
+  boxXstyle,
   headerStrip,
   footerSelector,
   bottomBar,
@@ -1449,16 +1452,20 @@ export function ChatComposer({
           styles.mentionSurface,
           composerSurfaceStyles.composerElevation,
           styles.fieldFocus,
-          isImageDropActive && styles.boxDropping
+          isImageDropActive && styles.boxDropping,
+          boxXstyle
         )
       : stylex.props(
           composerSurfaceStyles.sessionSurface,
           styles.mentionSurface,
           composerSurfaceStyles.composerElevation,
           styles.fieldFocus,
-          isImageDropActive && styles.boxDropping
+          isImageDropActive && styles.boxDropping,
+          boxXstyle
         );
-  const modalBoxStyle = isModal ? stylex.props(modalStyles.box, styles.mentionSurface) : undefined;
+  const modalBoxStyle = isModal
+    ? stylex.props(modalStyles.box, styles.mentionSurface, boxXstyle)
+    : undefined;
   const resolvedBoxStyle = modalBoxStyle ?? boxStyle;
   const resolvedBoxClassName = [
     // `group` is the focus hint's anchor: it fades when the box takes focus.

@@ -90,6 +90,13 @@ const EMPTY_FILE_TREE: FileTreeItem[] = [];
 
 const styles = stylex.create({
   modified: { color: 'hsl(var(--modified-file))' },
+  ignored: {
+    color: {
+      default: themeColors.mutedForeground,
+      ':hover': themeColors.hoverForeground,
+      ':is([aria-selected="true"])': themeColors.selectionForeground,
+    },
+  },
   skeletonSurface: { height: '100%', overflow: 'hidden' },
   tree: { minWidth: 0 },
   treeVirtual: { position: 'relative', minWidth: 0 },
@@ -225,8 +232,7 @@ const fileTreeToTreeData = (
         ...(lazyDirectoryId === undefined || onLazyDirectoryOpen === undefined
           ? {}
           : { onClick: () => onLazyDirectoryOpen(lazyDirectoryId) }),
-        className: fileTreeItemClassName(item),
-        xstyle: item.modified ? styles.modified : undefined,
+        xstyle: fileTreeItemXstyle(item),
       };
     }
 
@@ -236,8 +242,7 @@ const fileTreeToTreeData = (
       name,
       icon: FileIcon,
       onClick: () => onFileOpen(item.path),
-      className: fileTreeItemClassName(item),
-      xstyle: item.modified ? styles.modified : undefined,
+      xstyle: fileTreeItemXstyle(item),
     };
   };
 
@@ -245,8 +250,8 @@ const fileTreeToTreeData = (
 };
 
 // An ignored row is only dimmed; it opens, expands and takes its menu as usual.
-const fileTreeItemClassName = (item: FileTreeItem): string | undefined =>
-  !item.modified && item.ignored ? 'text-muted-foreground' : undefined;
+const fileTreeItemXstyle = (item: FileTreeItem): stylex.StyleXStyles | undefined =>
+  item.modified ? styles.modified : item.ignored ? styles.ignored : undefined;
 
 // Memoize the changed-paths lookup so a stable `changedFilePaths` array does not
 // rebuild the marked tree every render. Returns `undefined` when no list is

@@ -8076,8 +8076,8 @@ function WorkspaceChatLanding({
               <SessionVoiceControls
                 modes={['dictation']}
                 disabled={submitting}
-                buttonClassName="h-8 w-8"
-                iconClassName="h-4 w-4"
+                buttonSize="regular"
+                iconSize="sm"
                 onDictationStart={() => {
                   landingDictationBaseRef.current = promptTextareaRef.current
                     ? getComposerText(promptTextareaRef.current)

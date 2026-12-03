@@ -1,9 +1,146 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import * as stylex from '@stylexjs/stylex';
 import type { CodeNavConfidence, CodeNavLocation } from '@lody/shared';
 import { usePopupContainer } from '@lody/ui/popup-container';
-import { cn } from '@/lib/utils';
+import { themeColors } from '../../style/theme-colors.stylex';
+import {
+  themeDuration,
+  themeEasing,
+  themeFontWeight,
+  themeRadius,
+  themeSpace,
+} from '../../style/theme-scale.stylex';
 import { formatCodeNavSymbolDisplayName } from './worktree-review-tree-model';
+
+const DARK =
+  ':where(.dark, .dark *, .dark-scope, .dark-scope *):not(:where(.light-scope, .light-scope *))';
+
+const styles = stylex.create({
+  popover: {
+    zIndex: 70,
+    overflow: 'hidden',
+    borderRadius: '10px',
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: themeColors.border,
+    backgroundColor: themeColors.popover,
+    color: themeColors.popoverForeground,
+    boxShadow: {
+      default: '0 12px 28px -8px rgba(0, 0, 0, 0.22), 0 0 0 1px rgba(0, 0, 0, 0.06)',
+      [DARK]: '0 14px 32px -8px rgba(0, 0, 0, 0.60), 0 0 0 1px rgba(255, 255, 255, 0.08)',
+    },
+  },
+  posAbsolute: { position: 'absolute' },
+  posFixed: { position: 'fixed' },
+  header: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: themeSpace[2],
+    borderBottomWidth: '1px',
+    borderBottomStyle: 'solid',
+    borderBottomColor: 'color-mix(in oklab, hsl(var(--foreground) / 1) 7%, transparent)',
+    paddingInline: themeSpace[2.5],
+    paddingBlock: '7px',
+  },
+  symbolName: {
+    minWidth: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    fontFamily: 'var(--font-mono)',
+    fontSize: '12.2px',
+    fontWeight: themeFontWeight.semibold,
+    color: themeColors.foreground,
+  },
+  candidateBadge: {
+    flexShrink: 0,
+    borderRadius: themeRadius.full,
+    backgroundColor: 'color-mix(in oklab, hsl(var(--status-warning)) 14%, transparent)',
+    paddingInline: themeSpace[1.5],
+    paddingBlock: themeSpace[0.5],
+    fontSize: '10.5px',
+    fontWeight: themeFontWeight.medium,
+    fontVariantNumeric: 'tabular-nums',
+    color: themeColors.statusWarning,
+  },
+  list: {
+    display: 'flex',
+    maxHeight: '260px',
+    flexDirection: 'column',
+    gap: themeSpace[0.5],
+    overflowY: 'auto',
+    padding: themeSpace[1.5],
+  },
+  rowButton: {
+    display: 'flex',
+    width: '100%',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: themeSpace[2],
+    borderWidth: 0,
+    borderStyle: 'none',
+    borderRadius: '7px',
+    paddingInline: themeSpace[2],
+    paddingBlock: themeSpace[1.5],
+    textAlign: 'left',
+    fontSize: '12px',
+    color: themeColors.foreground,
+    cursor: 'pointer',
+    backgroundColor: {
+      default: 'transparent',
+      ':hover': themeColors.hover,
+    },
+    opacity: {
+      default: 1,
+      ':disabled': 0.6,
+    },
+    transitionProperty: 'color, background-color',
+    transitionDuration: themeDuration[150],
+    transitionTimingFunction: themeEasing['in-out'],
+  },
+  detailPreview: {
+    maxWidth: '175px',
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    fontFamily: 'var(--font-mono)',
+    fontSize: '11px',
+    color: themeColors.mutedForeground,
+  },
+  detailMonoTabular: {
+    fontFamily: 'var(--font-mono)',
+    fontSize: '11px',
+    color: themeColors.mutedForeground,
+    fontVariantNumeric: 'tabular-nums',
+  },
+  detailMonoTabularShrink: {
+    flexShrink: 0,
+    fontFamily: 'var(--font-mono)',
+    fontSize: '11px',
+    color: themeColors.mutedForeground,
+    fontVariantNumeric: 'tabular-nums',
+  },
+  candidatePrimary: {
+    minWidth: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    fontFamily: 'var(--font-mono)',
+  },
+  emptyNotice: {
+    paddingInline: themeSpace[2],
+    paddingBlock: themeSpace[1.5],
+    fontSize: '12px',
+    color: themeColors.mutedForeground,
+  },
+  divider: {
+    marginBlock: themeSpace[1],
+    height: '1px',
+    backgroundColor: 'color-mix(in oklab, hsl(var(--foreground) / 1) 7%, transparent)',
+  },
+});
 
 export interface WorktreeReviewTokenPopoverAnchor {
   readonly left: number;
@@ -243,34 +380,35 @@ export function WorktreeReviewTokenPopover({
 
   const showActionsCodeNav = state.mode === 'actions' && !state.codeNavDisabled;
 
+  const popoverProps = stylex.props(
+    styles.popover,
+    isContained ? styles.posAbsolute : styles.posFixed
+  );
+
   const content = (
     <div
       ref={popoverRef}
       role="dialog"
       aria-label={state.symbol}
       data-worktree-review-popover={state.mode}
-      style={{ ...positionStyle, width: `${POPOVER_WIDTH}px`, maxWidth: 'calc(100% - 24px)' }}
-      className={cn(
-        isContained ? 'absolute' : 'fixed',
-        'z-[70] overflow-hidden rounded-[10px] border border-border bg-[hsl(var(--popover))] text-popover-foreground',
-        'shadow-[0_12px_28px_-8px_rgba(0,0,0,0.22),0_0_0_1px_rgba(0,0,0,0.06)] dark:shadow-[0_14px_32px_-8px_rgba(0,0,0,0.60),0_0_0_1px_rgba(255,255,255,0.08)]'
-      )}
+      {...popoverProps}
+      style={{
+        ...popoverProps.style,
+        ...positionStyle,
+        width: `${POPOVER_WIDTH}px`,
+        maxWidth: 'calc(100% - 24px)',
+      }}
     >
-      <div className="flex items-center justify-between gap-2 border-b border-foreground/[0.07] px-2.5 py-[7px]">
-        <span className="min-w-0 truncate font-mono text-[12.2px] font-semibold text-foreground">
-          {state.symbol}
-        </span>
+      <div {...stylex.props(styles.header)}>
+        <span {...stylex.props(styles.symbolName)}>{state.symbol}</span>
         {state.mode === 'candidates' ? (
-          <span
-            data-worktree-review-candidate-badge=""
-            className="shrink-0 rounded-full bg-[color-mix(in_oklab,hsl(var(--status-warning))_14%,transparent)] px-1.5 py-0.5 text-[10.5px] font-medium tabular-nums text-[hsl(var(--status-warning))]"
-          >
+          <span data-worktree-review-candidate-badge="" {...stylex.props(styles.candidateBadge)}>
             候选 · {state.totalCandidates}
           </span>
         ) : null}
       </div>
 
-      <div className="flex max-h-[260px] flex-col gap-0.5 overflow-y-auto p-1.5">
+      <div {...stylex.props(styles.list)}>
         {state.mode === 'actions' ? (
           showActionsCodeNav ? (
             <>
@@ -279,10 +417,10 @@ export function WorktreeReviewTokenPopover({
                 data-popover-action="definition"
                 disabled={state.loadingAction === 'definition'}
                 onClick={onGoToDefinition}
-                className="flex w-full items-center justify-between gap-2 rounded-[7px] px-2 py-1.5 text-left text-[12px] text-foreground transition-colors hover:bg-[hsl(var(--hover))] disabled:opacity-60 cursor-pointer"
+                {...stylex.props(styles.rowButton)}
               >
                 <span>跳定义</span>
-                <span className="max-w-[175px] truncate font-mono text-[11px] text-muted-foreground">
+                <span {...stylex.props(styles.detailPreview)}>
                   {state.loadingAction === 'definition'
                     ? '…'
                     : state.emptyNotice === 'definition'
@@ -299,10 +437,10 @@ export function WorktreeReviewTokenPopover({
                 data-popover-action="callers"
                 disabled={state.loadingAction === 'callers'}
                 onClick={onFindCallers}
-                className="flex w-full items-center justify-between gap-2 rounded-[7px] px-2 py-1.5 text-left text-[12px] text-foreground transition-colors hover:bg-[hsl(var(--hover))] disabled:opacity-60 cursor-pointer"
+                {...stylex.props(styles.rowButton)}
               >
                 <span>调用方</span>
-                <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
+                <span {...stylex.props(styles.detailMonoTabular)}>
                   {state.loadingAction === 'callers'
                     ? '…'
                     : state.emptyNotice === 'callers'
@@ -315,7 +453,7 @@ export function WorktreeReviewTokenPopover({
             </>
           ) : null
         ) : state.items.length === 0 ? (
-          <div className="px-2 py-1.5 text-[12px] text-muted-foreground">未找到定义</div>
+          <div {...stylex.props(styles.emptyNotice)}>未找到定义</div>
         ) : (
           state.items.slice(0, 12).map((item, idx) => {
             const symLabel = formatCodeNavSymbolDisplayName(item);
@@ -328,12 +466,10 @@ export function WorktreeReviewTokenPopover({
                 data-popover-candidate={`${item.path}:${item.line}`}
                 title={`${item.path}:${item.line}`}
                 onClick={() => onSelectCandidate(item)}
-                className="flex w-full items-center justify-between gap-2 rounded-[7px] px-2 py-1.5 text-left text-[12px] text-foreground transition-colors hover:bg-[hsl(var(--hover))] cursor-pointer"
+                {...stylex.props(styles.rowButton)}
               >
-                <span className="min-w-0 truncate font-mono">{primaryLabel}</span>
-                <span className="shrink-0 font-mono text-[11px] text-muted-foreground tabular-nums">
-                  :{item.line}
-                </span>
+                <span {...stylex.props(styles.candidatePrimary)}>{primaryLabel}</span>
+                <span {...stylex.props(styles.detailMonoTabularShrink)}>:{item.line}</span>
               </button>
             );
           })
@@ -342,7 +478,7 @@ export function WorktreeReviewTokenPopover({
         {canOpenInIde ? (
           <>
             {showActionsCodeNav || state.mode === 'candidates' ? (
-              <div className="my-1 h-px bg-foreground/[0.07]" />
+              <div {...stylex.props(styles.divider)} />
             ) : null}
             <button
               type="button"
@@ -351,12 +487,10 @@ export function WorktreeReviewTokenPopover({
                 onClose();
                 onOpenInIde(state.filePath, state.line, state.character + 1);
               }}
-              className="flex w-full items-center justify-between gap-2 rounded-[7px] px-2 py-1.5 text-left text-[12px] text-foreground transition-colors hover:bg-[hsl(var(--hover))] cursor-pointer"
+              {...stylex.props(styles.rowButton)}
             >
               <span>↗ IDE 打开此行</span>
-              <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
-                :{state.line}
-              </span>
+              <span {...stylex.props(styles.detailMonoTabular)}>:{state.line}</span>
             </button>
           </>
         ) : null}

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef } from 'react';
 import { useAtomValue } from 'jotai';
 import { useTranslation } from 'react-i18next';
 import { AudioLines, Mic } from 'lucide-react';
+import * as stylex from '@stylexjs/stylex';
 import type { SessionHistory } from '@lody/shared';
 import { Button } from '@lody/ui/button';
 import { Spinner } from '@lody/ui/spinner';
@@ -10,6 +11,8 @@ import { voiceFeatureEnabledAtom } from '@/atoms/settings';
 import { useVoiceCall } from '@/hooks/use-voice-call';
 import { toast } from '@/lib/toast';
 import { cn } from '@/lib/utils';
+import { themeColors } from '../../style/theme-colors.stylex';
+import { themeSpace } from '../../style/theme-scale.stylex';
 import {
   appendVoiceTranscript,
   buildVoiceRelay,
@@ -21,6 +24,48 @@ import {
   voiceMergeWindowMs,
   type VoiceTranscriptLine,
 } from '@/lib/voice-conversation';
+
+const voicePulse = stylex.keyframes({
+  '50%': { opacity: 0.5 },
+});
+
+const styles = stylex.create({
+  buttonRegular: {
+    width: themeSpace[8],
+    height: themeSpace[8],
+  },
+  buttonCompact: {
+    width: themeSpace[7],
+    height: themeSpace[7],
+  },
+  buttonActive: {
+    backgroundColor: {
+      default: themeColors.foreground,
+      ':hover': 'hsl(var(--foreground) / 0.9)',
+    },
+    color: {
+      default: themeColors.background,
+      ':hover': themeColors.background,
+    },
+  },
+  iconSm: {
+    width: themeSpace[4],
+    height: themeSpace[4],
+  },
+  iconMd: {
+    width: themeSpace[5],
+    height: themeSpace[5],
+  },
+  iconActive: {
+    animationName: {
+      default: voicePulse,
+      '@media (prefers-reduced-motion: reduce)': 'none',
+    },
+    animationDuration: '2s',
+    animationTimingFunction: 'cubic-bezier(0.4, 0, 0.6, 1)',
+    animationIterationCount: 'infinite',
+  },
+});
 
 /**
  * The user's own words are transcribed separately and may land just after the
@@ -35,8 +80,10 @@ type SessionVoiceControlsProps = {
   isAgentBusy?: boolean;
   /** The session's hydrated tail: the voice starts from it and relays its new replies. */
   turns?: readonly SessionHistory[];
-  buttonClassName: string;
-  iconClassName: string;
+  buttonSize?: 'compact' | 'regular';
+  iconSize?: 'sm' | 'md';
+  buttonClassName?: string;
+  iconClassName?: string;
   /** Dictation started; the composer remembers its current draft. */
   onDictationStart: () => void;
   /** Everything said since dictation started. */
@@ -62,6 +109,8 @@ function SessionVoiceControlsInner({
   modes = ['dictation', 'conversation'],
   isAgentBusy = false,
   turns = NO_TURNS,
+  buttonSize = 'regular',
+  iconSize = 'sm',
   buttonClassName,
   iconClassName,
   onDictationStart,
@@ -262,6 +311,10 @@ function SessionVoiceControlsInner({
         ? t('sessions.voice.dictate', 'Dictate')
         : t('sessions.voice.converse', 'Talk with this session');
     const Icon = mode === 'dictation' ? Mic : AudioLines;
+    const iconProps = stylex.props(
+      iconSize === 'md' ? styles.iconMd : styles.iconSm,
+      active && styles.iconActive
+    );
     return (
       <Tooltip.Root>
         <Tooltip.Trigger
@@ -269,22 +322,26 @@ function SessionVoiceControlsInner({
             <Button
               type="button"
               icon
+              shape="pill"
               variant="ghost"
               aria-label={label}
               aria-pressed={active}
               disabled={(disabled && !active) || (voice.mode !== null && !active)}
               onClick={() => toggle(mode)}
-              className={cn(
-                buttonClassName,
-                'rounded-full',
-                active &&
-                  'bg-foreground text-background hover:bg-foreground/90 hover:text-background'
-              )}
+              xstyle={[
+                buttonSize === 'compact' ? styles.buttonCompact : styles.buttonRegular,
+                active && styles.buttonActive,
+              ]}
+              className={buttonClassName}
             >
               {busy ? (
-                <Spinner className={iconClassName} />
+                <Spinner diameter={iconSize === 'md' ? 20 : 16} className={iconClassName} />
               ) : (
-                <Icon className={cn(iconClassName, active && 'animate-pulse')} aria-hidden="true" />
+                <Icon
+                  {...iconProps}
+                  className={cn(iconProps.className, iconClassName)}
+                  aria-hidden="true"
+                />
               )}
             </Button>
           }

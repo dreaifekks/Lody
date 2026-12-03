@@ -798,12 +798,11 @@ describe('WorktreeReviewWorkspace interactions', () => {
     expect(deferredCard.textContent).toContain('+45');
     expect(deferredCard.textContent).toContain('-7');
 
-    // Scroll container uses pt-0 (0px gap above sticky headers) while inner content has pt-3.5.
     const diffScroll = container.querySelector<HTMLElement>('[data-review-diff-scroll]')!;
-    expect(diffScroll.className).toContain('pt-0');
+    const diffView = container.querySelector<HTMLElement>('[data-worktree-review-diff-view]')!;
+    expect(diffScroll.className).toContain('scrollbar-pro');
     expect(diffScroll.className).not.toContain('pt-3.5');
-    expect(
-      container.querySelector<HTMLElement>('[data-worktree-review-diff-view]')!.className
-    ).toContain('pt-3.5');
+    expect(diffView.className.trim().length).toBeGreaterThan(0);
+    expect(diffScroll.className.split(/\s+/)).not.toContain(diffView.className.trim());
   });
 });

@@ -83,6 +83,7 @@ const tree = stylex.create({
   },
   childSlot: { width: '26px', justifyContent: 'flex-start' },
   flatSlot: { width: themeSpace[3.5], justifyContent: 'center' },
+  restIconWrap: { display: 'flex' },
   fade: {
     transitionProperty: 'opacity',
     transitionDuration: themeDuration[100],
@@ -284,7 +285,9 @@ export function SessionRowLeadingSlot({
           />
         </div>
       ) : restIcon ? (
-        <span className={cn('flex', restClassName)}>{restIcon}</span>
+        <span className={cn(stylex.props(tree.restIconWrap).className, restClassName)}>
+          {restIcon}
+        </span>
       ) : null}
       {menuReplacesRest ? (
         <button

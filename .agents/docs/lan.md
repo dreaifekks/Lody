@@ -147,6 +147,8 @@ platform. Hosted preview retains session-root containment without implicit tempo
 chat roots. LAN GitHub credentials continue through the tagged LAN token port and its
 session-owned credential lease.
 
-The fork's `registry/antigravity-acp` launches agy. Quota comes only from the direct
-Cloud Code client in `apps/cli/src/lib/antigravity-quota.ts`; the upstream ACP `/usage`
-reader cannot run against this entry. Provider quota presentation remains shared.
+Both builtin `antigravity` and persisted `registry/antigravity-acp` launch agy. Quota
+comes from the print-mode `--print /usage --output-format json` reader in
+`apps/cli/src/agent/antigravity-quota.ts` (invoked by `queryLocalAcpRateLimits`), without
+creating a model turn or calling Cloud Code directly. Provider quota presentation remains
+shared.

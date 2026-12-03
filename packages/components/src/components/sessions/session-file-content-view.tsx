@@ -3,7 +3,16 @@ import { tooltip } from '@lody/ui/tooltip/tooltip.tokens.stylex';
 import { ReadOnlyHtmlPreview } from './read-only-html-preview';
 import { PagedFileViewer } from './paged-file-viewer';
 import * as stylex from '@stylexjs/stylex';
-import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react';
 import {
   ArrowLeft,
   Copy,
@@ -2447,7 +2456,7 @@ function SessionFileContentViewImpl({
           >
             <MoreHorizontal {...stylex.props(styles.icon)} aria-hidden="true" />
           </Menu.Trigger>
-          <Menu.Content align="end" className="min-w-[190px]">
+          <Menu.Content align="end" minWidth={190}>
             <Menu.Item icon={PanelRight} onClick={article.onOpenInTab}>
               {t('sessions.article.openInTab', 'Open in side tab')}
             </Menu.Item>

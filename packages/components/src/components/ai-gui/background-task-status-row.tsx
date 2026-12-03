@@ -11,6 +11,8 @@ import {
 } from '@/atoms/settings';
 import { cn } from '@/lib/utils';
 import { ConversationColumn } from '@/components/shared/conversation-column';
+import { themeColors } from '../../style/theme-colors.stylex';
+import { themeRadius, themeSpace } from '../../style/theme-scale.stylex';
 import { conversationTextFontSizeStyle } from './conversation-font-size-classes';
 import { conversation } from './conversation.tokens.stylex';
 
@@ -68,6 +70,31 @@ export const resolveBackgroundTaskStatus = ({
 };
 
 const styles = stylex.create({
+  column: {
+    paddingBottom: {
+      default: themeSpace[2],
+      '@media (min-width: 640px)': themeSpace[3],
+    },
+  },
+  inner: {
+    maxWidth: '800px',
+  },
+  dot: {
+    width: '7px',
+    height: '7px',
+    flexShrink: 0,
+    borderRadius: themeRadius.full,
+    borderWidth: '1.5px',
+    borderStyle: 'solid',
+  },
+  dotWakeup: {
+    borderColor: themeColors.primary,
+    backgroundColor: themeColors.primary,
+  },
+  dotWaiting: {
+    borderColor: themeColors.statusWarning,
+    backgroundColor: 'transparent',
+  },
   row: {
     display: 'flex',
     width: '100%',
@@ -128,21 +155,25 @@ export function BackgroundTaskStatusRow({
         })
       : t('sessions.backgroundTasks.running', 'Background task running');
 
+  const dotStyleProps = stylex.props(styles.dot, isWakeup ? styles.dotWakeup : styles.dotWaiting);
   const dot = (
     <span
       aria-hidden="true"
       data-background-task-dot={isWakeup ? 'wakeup' : 'waiting'}
+      {...dotStyleProps}
       className={cn(
-        'h-[7px] w-[7px] shrink-0 rounded-full border-[1.5px]',
-        isWakeup ? 'border-primary bg-primary' : 'border-status-warning bg-transparent',
+        dotStyleProps.className,
         !lowStimulusMode && (isWakeup ? 'animate-bg-wake-pulse' : 'animate-bg-calm-breath')
       )}
     />
   );
 
   return (
-    <ConversationColumn className="pb-2 sm:pb-3" data-background-task-status-row={status.mode}>
-      <div className="max-w-[800px]" style={conversationTextFontSizeStyle(conversationFontSize)}>
+    <ConversationColumn xstyle={styles.column} data-background-task-status-row={status.mode}>
+      <div
+        {...stylex.props(styles.inner)}
+        style={conversationTextFontSizeStyle(conversationFontSize)}
+      >
         <div
           role="status"
           aria-live="polite"

@@ -8,6 +8,7 @@ import {
   type PointerEvent as ReactPointerEvent,
   type Ref,
 } from 'react';
+import * as stylex from '@stylexjs/stylex';
 import { useTranslation } from 'react-i18next';
 import type { SessionId } from '@lody/shared';
 import { atom, useAtom, useAtomValue } from 'jotai';
@@ -18,6 +19,16 @@ import type { ConversationFontSize } from '@/atoms/settings';
 import { ChatComposer } from '@/components/chat/chat-composer';
 import { isImeComposingKeyboardEvent } from '@/lib/ime';
 import { cn } from '@/lib/utils';
+import { themeColors } from '../../../style/theme-colors.stylex';
+import {
+  themeDuration,
+  themeEasing,
+  themeFontSize,
+  themeFontWeight,
+  themeLineHeight,
+  themeRadius,
+  themeSpace,
+} from '../../../style/theme-scale.stylex';
 import { getComposerText, type ComposerInputElement } from '@/ui/mention/composer-input';
 import {
   btwDraftAtomFamily,
@@ -26,7 +37,7 @@ import {
   type BtwTurn,
 } from './btw-atoms';
 import { BtwComposerFooter, BtwPendingSelectionChip } from './btw-composer-chrome';
-import { BTW_ACCENT_TEXT_CLASS, BTW_SURFACE_BG_CLASS } from './btw-info-bar-toggle';
+import { btwSharedStyles } from './btw-info-bar-toggle';
 import {
   BTW_SIDE_PANEL_DEFAULT_WIDTH_PX,
   clampBtwSidePanelWidth,
@@ -37,8 +48,145 @@ import { BtwStreamView } from './btw-stream-view';
 
 const RESIZE_KEYBOARD_STEP_PX = 24;
 
-const HEADER_ICON_BUTTON_CLASS =
-  'inline-flex h-6 w-6 shrink-0 select-none items-center justify-center rounded-md text-muted-foreground/80 transition-colors hover:bg-muted-foreground/10 hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring';
+const styles = stylex.create({
+  panel: {
+    position: 'relative',
+    display: 'flex',
+    minHeight: 0,
+    flexShrink: 0,
+    flexDirection: 'column',
+    borderLeftWidth: '1px',
+    borderLeftStyle: 'solid',
+    borderLeftColor: themeColors.border,
+  },
+  resizeHandle: {
+    position: 'absolute',
+    top: 0,
+    bottom: 0,
+    left: '-6px',
+    zIndex: 10,
+    display: 'flex',
+    width: themeSpace[3],
+    cursor: 'col-resize',
+    touchAction: 'none',
+    userSelect: 'none',
+    alignItems: 'center',
+    justifyContent: 'center',
+    outline: 'none',
+  },
+  resizePill: {
+    pointerEvents: 'none',
+    height: themeSpace[7],
+    width: '3px',
+    flexShrink: 0,
+    borderRadius: themeRadius.full,
+    backgroundColor: themeColors.foreground,
+    opacity: 0,
+    transitionProperty: 'background-color, opacity, transform',
+    transitionDuration: themeDuration[150],
+    transitionTimingFunction: themeEasing['in-out'],
+  },
+  resizePillHover: {
+    backgroundColor: 'color-mix(in oklab, hsl(var(--foreground) / 1) 30%, transparent)',
+    opacity: 1,
+  },
+  resizePillFocus: {
+    transform: 'scaleY(1.25)',
+    backgroundColor: 'color-mix(in oklab, hsl(var(--foreground) / 1) 50%, transparent)',
+    opacity: 1,
+  },
+  resizePillDrag: {
+    transform: 'scaleY(1.25)',
+    backgroundColor: 'color-mix(in oklab, hsl(var(--foreground) / 1) 70%, transparent)',
+    opacity: 1,
+  },
+  header: {
+    display: 'flex',
+    height: themeSpace[9],
+    flexShrink: 0,
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: themeSpace[2],
+    borderBottomWidth: '1px',
+    borderBottomStyle: 'solid',
+    borderBottomColor: 'color-mix(in oklab, hsl(var(--border) / 1) 60%, transparent)',
+    paddingInline: themeSpace[3],
+  },
+  headerTitleGroup: {
+    display: 'flex',
+    minWidth: 0,
+    alignItems: 'center',
+    gap: themeSpace[1.5],
+  },
+  headerTitle: {
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    fontFamily: 'var(--font-mono)',
+    fontSize: themeFontSize.xs,
+    lineHeight: themeLineHeight.xs,
+    fontWeight: themeFontWeight.medium,
+    letterSpacing: '-0.025em',
+    color: 'color-mix(in oklab, hsl(var(--foreground) / 1) 85%, transparent)',
+  },
+  headerActions: {
+    display: 'flex',
+    flexShrink: 0,
+    alignItems: 'center',
+    gap: themeSpace[0.5],
+  },
+  headerIconButton: {
+    display: 'inline-flex',
+    width: themeSpace[6],
+    height: themeSpace[6],
+    flexShrink: 0,
+    userSelect: 'none',
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderWidth: 0,
+    borderStyle: 'none',
+    borderRadius: themeRadius.md,
+    padding: 0,
+    cursor: 'pointer',
+    outline: 'none',
+    backgroundColor: {
+      default: 'transparent',
+      ':hover': 'color-mix(in oklab, hsl(var(--muted-foreground) / 1) 10%, transparent)',
+    },
+    color: {
+      default: 'color-mix(in oklab, hsl(var(--muted-foreground) / 1) 80%, transparent)',
+      ':hover': themeColors.foreground,
+    },
+    boxShadow: {
+      default: 'none',
+      ':focus-visible': `0 0 0 1px ${themeColors.ring}`,
+    },
+    transitionProperty: 'color, background-color, box-shadow',
+    transitionDuration: themeDuration[150],
+    transitionTimingFunction: themeEasing['in-out'],
+  },
+  iconSm: {
+    width: themeSpace[3.5],
+    height: themeSpace[3.5],
+    flexShrink: 0,
+  },
+  sendIcon: {
+    width: themeSpace[4],
+    height: themeSpace[4],
+  },
+  stopSquare: {
+    width: themeSpace[2.5],
+    height: themeSpace[2.5],
+    borderRadius: '2px',
+    backgroundColor: 'currentColor',
+  },
+  composerWrap: {
+    flexShrink: 0,
+    paddingInline: themeSpace[3],
+    paddingTop: themeSpace[1.5],
+    paddingBottom: themeSpace[2],
+  },
+});
 
 /**
  * Isolated clear button leaf: also reveals when an unsent `/btw` draft exists
@@ -69,9 +217,9 @@ const BtwSidePanelClearButton = memo(function BtwSidePanelClearButton({
             data-btw-clear=""
             aria-label="清空 /btw"
             onClick={onClear}
-            className={HEADER_ICON_BUTTON_CLASS}
+            {...stylex.props(styles.headerIconButton)}
           >
-            <Trash2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            <Trash2 {...stylex.props(styles.iconSm)} aria-hidden="true" />
           </button>
         }
       />
@@ -167,9 +315,9 @@ const BtwSidePanelComposer = memo(function BtwSidePanelComposer({
       shape="pill"
       icon
       aria-label="停止 /btw"
-      className="bg-primary text-primary-foreground shadow-xs transition-all hover:bg-primary/90 hover:text-primary-foreground active:translate-y-[1px]"
+      xstyle={btwSharedStyles.primaryActionButton}
     >
-      <span className="h-2.5 w-2.5 rounded-[2px] bg-current" aria-hidden="true" />
+      <span {...stylex.props(styles.stopSquare)} aria-hidden="true" />
     </Button>
   ) : (
     <Button
@@ -182,16 +330,16 @@ const BtwSidePanelComposer = memo(function BtwSidePanelComposer({
       onClick={handleSend}
       disabled={draft.trim().length === 0 || !isVisible || isMachineRemoved || isArchived}
       aria-label={t('sessions.send', 'Send')}
-      className="bg-primary text-primary-foreground shadow-xs transition-all hover:bg-primary/90 hover:text-primary-foreground active:translate-y-[1px]"
+      xstyle={btwSharedStyles.primaryActionButton}
     >
-      <ArrowUp className="h-4 w-4" aria-hidden="true" />
+      <ArrowUp {...stylex.props(styles.sendIcon)} aria-hidden="true" />
     </Button>
   );
 
   return (
     <div
       data-btw-side-panel-composer=""
-      className="shrink-0 px-3 pb-2 pt-1.5"
+      {...stylex.props(styles.composerWrap)}
       onFocusCapture={() => onComposerFocusChange?.(true)}
       onBlurCapture={(event) => {
         if (
@@ -218,7 +366,7 @@ const BtwSidePanelComposer = memo(function BtwSidePanelComposer({
         promptRows={2}
         imageDropDisabled
         hideFocusHint
-        boxClassName="border-primary/40 dark:border-primary/40"
+        boxXstyle={btwSharedStyles.composerBoxBorder}
         boxHeader={
           pendingSelection ? (
             <BtwPendingSelectionChip
@@ -296,6 +444,8 @@ export function BtwSidePanel({
 }: BtwSidePanelProps) {
   const [preferredWidthPx, setPreferredWidthPx] = useAtom(btwSidePanelWidthPxAtom);
   const [isResizing, setIsResizing] = useState(false);
+  const [isHandleHovered, setIsHandleHovered] = useState(false);
+  const [isHandleFocused, setIsHandleFocused] = useState(false);
   const dragStateRef = useRef<{ readonly startX: number; readonly startWidth: number } | null>(
     null
   );
@@ -368,16 +518,15 @@ export function BtwSidePanel({
     setPreferredWidthPx(clampBtwSidePanelWidth(BTW_SIDE_PANEL_DEFAULT_WIDTH_PX, containerWidth));
   }, [containerWidth, setPreferredWidthPx]);
 
+  const panelProps = stylex.props(styles.panel, btwSharedStyles.surfaceBg);
+
   return (
     <aside
       data-btw-side-panel=""
       aria-label="/btw"
-      style={{ width: `${resolvedWidth}px` }}
-      className={cn(
-        'relative flex min-h-0 shrink-0 flex-col border-l border-border',
-        BTW_SURFACE_BG_CLASS,
-        className
-      )}
+      {...panelProps}
+      style={{ ...panelProps.style, width: `${resolvedWidth}px` }}
+      className={cn(panelProps.className, className)}
     >
       <div
         role="separator"
@@ -393,36 +542,34 @@ export function BtwSidePanel({
         onPointerMove={handleResizePointerMove}
         onPointerUp={finishResize}
         onPointerCancel={finishResize}
+        onPointerEnter={() => setIsHandleHovered(true)}
+        onPointerLeave={() => setIsHandleHovered(false)}
+        onFocus={() => setIsHandleFocused(true)}
+        onBlur={() => setIsHandleFocused(false)}
         onDoubleClick={handleResizeDoubleClick}
         onKeyDown={handleResizeKeyDown}
-        className="group/handle absolute inset-y-0 -left-1.5 z-10 flex w-3 cursor-col-resize touch-none select-none items-center justify-center focus-visible:outline-none"
+        {...stylex.props(styles.resizeHandle)}
       >
         <span
           aria-hidden="true"
-          className={cn(
-            'pointer-events-none h-7 w-[3px] shrink-0 rounded-full bg-foreground opacity-0',
-            'transition-[background-color,opacity,scale] duration-150',
-            'group-hover/handle:bg-foreground/30 group-hover/handle:opacity-100',
-            'group-focus-visible/handle:scale-y-125 group-focus-visible/handle:bg-foreground/50 group-focus-visible/handle:opacity-100',
-            isResizing && 'scale-y-125 bg-foreground/70 opacity-100'
+          {...stylex.props(
+            styles.resizePill,
+            isHandleHovered && styles.resizePillHover,
+            isHandleFocused && styles.resizePillFocus,
+            isResizing && styles.resizePillDrag
           )}
         />
       </div>
 
-      <div
-        data-btw-side-panel-header=""
-        className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-border/60 px-3"
-      >
-        <div className="flex min-w-0 items-center gap-1.5">
+      <div data-btw-side-panel-header="" {...stylex.props(styles.header)}>
+        <div {...stylex.props(styles.headerTitleGroup)}>
           <MessageCircleDashed
-            className={cn('h-3.5 w-3.5 shrink-0', BTW_ACCENT_TEXT_CLASS)}
+            {...stylex.props(styles.iconSm, btwSharedStyles.accentText)}
             aria-hidden="true"
           />
-          <span className="truncate font-mono text-xs font-medium tracking-tight text-foreground/85">
-            /btw
-          </span>
+          <span {...stylex.props(styles.headerTitle)}>/btw</span>
         </div>
-        <div className="flex shrink-0 items-center gap-0.5">
+        <div {...stylex.props(styles.headerActions)}>
           <BtwSidePanelClearButton sessionId={sessionId} canClear={canClear} onClear={onClear} />
           <Tooltip.Root>
             <Tooltip.Trigger
@@ -432,9 +579,9 @@ export function BtwSidePanel({
                   data-btw-close=""
                   aria-label="收起 /btw"
                   onClick={onClose}
-                  className={HEADER_ICON_BUTTON_CLASS}
+                  {...stylex.props(styles.headerIconButton)}
                 >
-                  <X className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <X {...stylex.props(styles.iconSm)} aria-hidden="true" />
                 </button>
               }
             />

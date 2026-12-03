@@ -334,7 +334,7 @@ export const AntigravityProNarrow: Story = {
 export const AntigravityProCompact: Story = {
   args: AntigravityPro.args,
   render: ({ machine }) => (
-    <div className="w-[340px]">
+    <div {...stylex.props(providerStory.narrow)}>
       <MachineQuotaCompact raceLimits={machine.raceLimits} />
     </div>
   ),

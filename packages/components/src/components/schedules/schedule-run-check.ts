@@ -1,6 +1,5 @@
 import {
   hasPendingUserTurnActivation,
-  scheduleOwnSessionId,
   type MachineId,
   type ScheduleRegistryRow,
   type SessionId,
@@ -10,6 +9,7 @@ import {
 } from '@lody/shared';
 import type { RoomSyncState } from '@/lib/room-sync-state';
 import { UNSTARTED_TRAILING_USER_TURN_TIMEOUT_MS } from '@/lib/session-dispatch-state';
+import { resolveScheduleOwnSessionSlot } from './schedule-scope';
 
 /** Bounded wait for live-status RPC so clicking Run now never hangs on an unreachable host. */
 export const SCHEDULE_RUN_LIVE_STATUS_TIMEOUT_MS = 3_000;
@@ -48,12 +48,18 @@ export type BoundSessionRunCheckResult =
 /**
  * Resolve the single chat a schedule runs into when it must be checked before a
  * manual Run now, or `undefined` when Run now creates a fresh chat (or an
- * uncreated `own_session` chat with no live activity).
+ * uncreated `own_session` slot with no live activity).
+ *
+ * Uses the same active unarchived slot resolution as the list (`scheduleBoundSession`)
+ * and daemon (`resolveScheduleDestinationSession`), skipping archived, deleted,
+ * or Board-detached owned chats so pre-run checks inspect the slot the daemon
+ * will actually dispatch into.
  */
 export function resolveScheduleBoundSessionTarget(
-  row: Pick<ScheduleRegistryRow, 'scheduleId' | 'destination'>,
+  row: Pick<ScheduleRegistryRow, 'scheduleId' | 'destination' | 'boardId'>,
   lookup: {
-    hasSession: (sessionId: SessionId) => boolean;
+    sessions: readonly SessionMeta[];
+    isDeletedSession?: (sessionId: SessionId) => boolean;
     hasLiveStatus?: (sessionId: SessionId) => boolean;
   }
 ): BoundScheduleSessionTarget | undefined {
@@ -64,9 +70,10 @@ export function resolveScheduleBoundSessionTarget(
     };
   }
   if (row.destination.kind === 'own_session') {
-    const sessionId = scheduleOwnSessionId(row.scheduleId, row.destination.epoch);
-    if (lookup.hasSession(sessionId) || lookup.hasLiveStatus?.(sessionId)) {
-      return { sessionId, kind: 'own_session' };
+    const slot = resolveScheduleOwnSessionSlot(row, lookup.sessions, lookup.isDeletedSession);
+    if (!slot) return undefined;
+    if (slot.session || lookup.hasLiveStatus?.(slot.sessionId)) {
+      return { sessionId: slot.sessionId, kind: 'own_session' };
     }
     return undefined;
   }

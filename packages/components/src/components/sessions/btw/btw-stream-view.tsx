@@ -1,12 +1,187 @@
 import { useEffect, useRef } from 'react';
+import * as stylex from '@stylexjs/stylex';
 import { MessageCircleDashed } from 'lucide-react';
 import { Spinner } from '@lody/ui/spinner';
 import type { ConversationFontSize } from '@/atoms/settings';
 import { MarkdownRenderer } from '@/components/ai-gui/markdown-renderer';
 import { ConversationColumn } from '@/components/shared/conversation-column';
 import { cn } from '@/lib/utils';
+import { themeColors } from '../../../style/theme-colors.stylex';
+import {
+  themeDuration,
+  themeEasing,
+  themeFontSize,
+  themeLineHeight,
+  themeRadius,
+  themeSpace,
+} from '../../../style/theme-scale.stylex';
 import { formatBtwFileName, type BtwSelectionAttachment, type BtwTurn } from './btw-atoms';
-import { BTW_ACCENT_TEXT_CLASS, BTW_SURFACE_BG_CLASS } from './btw-info-bar-toggle';
+import { btwSharedStyles } from './btw-info-bar-toggle';
+
+const DARK =
+  ':where(.dark, .dark *, .dark-scope, .dark-scope *):not(:where(.light-scope, .light-scope *))';
+
+const styles = stylex.create({
+  rootOverlay: {
+    position: 'absolute',
+    inset: 0,
+    zIndex: 20,
+    display: 'flex',
+    minHeight: 0,
+    flexDirection: 'column',
+    overflow: 'hidden',
+  },
+  rootSidePanel: {
+    position: 'relative',
+    display: 'flex',
+    minHeight: 0,
+    flex: '1 1 0%',
+    flexDirection: 'column',
+    overflow: 'hidden',
+  },
+  scroller: {
+    flex: '1 1 0%',
+    minHeight: 0,
+    overflowY: 'auto',
+  },
+  scrollerOverlay: {
+    paddingBlock: themeSpace[4],
+  },
+  scrollerSidePanel: {
+    paddingBlock: themeSpace[3.5],
+  },
+  bodyStack: {
+    display: 'flex',
+    minHeight: '100%',
+    flexDirection: 'column',
+    gap: themeSpace[3.5],
+  },
+  bodyStackSidePanel: {
+    paddingInline: themeSpace[3.5],
+  },
+  emptyState: {
+    display: 'flex',
+    flex: '1 1 0%',
+    flexDirection: 'column',
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingBlock: themeSpace[10],
+    color: 'color-mix(in oklab, hsl(var(--muted-foreground) / 1) 45%, transparent)',
+  },
+  emptyIcon: {
+    width: themeSpace[6],
+    height: themeSpace[6],
+  },
+  userTurn: {
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'flex-end',
+    gap: themeSpace[1.5],
+  },
+  quoteChip: {
+    maxWidth: '90%',
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    borderRadius: themeRadius.md,
+    backgroundColor: 'color-mix(in oklab, hsl(var(--primary) / 1) 12%, transparent)',
+    paddingInline: themeSpace[2],
+    paddingBlock: themeSpace[0.5],
+    fontSize: '11px',
+  },
+  userBubble: {
+    maxWidth: '86%',
+    whiteSpace: 'pre-wrap',
+    overflowWrap: 'break-word',
+    borderTopLeftRadius: themeRadius.xl,
+    borderTopRightRadius: themeRadius.xl,
+    borderBottomLeftRadius: themeRadius.xl,
+    borderBottomRightRadius: themeRadius.sm,
+    backgroundColor: {
+      default: 'color-mix(in oklab, hsl(var(--foreground) / 1) 6%, transparent)',
+      [DARK]: 'rgb(255 255 255 / 0.07)',
+    },
+    paddingInline: themeSpace[3],
+    paddingBlock: themeSpace[2],
+    fontSize: '13px',
+    lineHeight: 1.625,
+    color: themeColors.foreground,
+  },
+  assistantTurn: {
+    minWidth: 0,
+    fontSize: '13px',
+    lineHeight: 1.625,
+    color: themeColors.foreground,
+  },
+  cancelledLabel: {
+    fontSize: themeFontSize.xs,
+    lineHeight: themeLineHeight.xs,
+    color: themeColors.mutedForeground,
+  },
+  streamingWait: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: themeSpace[2],
+    paddingBlock: themeSpace[1],
+    color: themeColors.mutedForeground,
+  },
+  streamingSpinner: {
+    color: themeColors.primary,
+  },
+  errorAlert: {
+    borderRadius: themeRadius.lg,
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: 'color-mix(in oklab, hsl(var(--destructive) / 1) 30%, transparent)',
+    backgroundColor: 'color-mix(in oklab, hsl(var(--destructive) / 1) 10%, transparent)',
+    paddingInline: themeSpace[3],
+    paddingBlock: themeSpace[2],
+    fontSize: themeFontSize.xs,
+    lineHeight: themeLineHeight.xs,
+    color: themeColors.destructive,
+  },
+  controlsRow: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: themeSpace[2],
+    paddingTop: themeSpace[0.5],
+  },
+  readOnlyToggle: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    borderRadius: '7px',
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    paddingInline: themeSpace[2.5],
+    paddingBlock: themeSpace[1],
+    fontSize: '11.5px',
+    cursor: 'pointer',
+    transitionProperty: 'color, background-color, border-color',
+    transitionDuration: themeDuration[150],
+    transitionTimingFunction: themeEasing['in-out'],
+  },
+  readOnlyToggleOn: {
+    borderColor: 'color-mix(in oklab, hsl(var(--primary) / 1) 40%, transparent)',
+    backgroundColor: 'color-mix(in oklab, hsl(var(--primary) / 1) 12%, transparent)',
+  },
+  readOnlyToggleOff: {
+    borderColor: {
+      default: themeColors.border,
+      ':hover': 'color-mix(in oklab, hsl(var(--primary) / 1) 35%, transparent)',
+    },
+    backgroundColor: {
+      default: 'color-mix(in oklab, hsl(var(--background) / 1) 80%, transparent)',
+      ':hover': 'color-mix(in oklab, hsl(var(--primary) / 1) 10%, transparent)',
+    },
+    color: {
+      default: 'color-mix(in oklab, hsl(var(--foreground) / 1) 75%, transparent)',
+      [DARK]: {
+        default: themeColors.mutedForeground,
+        ':hover': themeColors.primary,
+      },
+    },
+  },
+});
 
 export type BtwStreamViewProps = {
   readonly turns: readonly BtwTurn[];
@@ -60,35 +235,30 @@ export function BtwStreamView({
   const bodyContent = (
     <>
       {isEmpty ? (
-        <div className="flex flex-1 flex-col items-center justify-center py-10 text-muted-foreground/45">
-          <MessageCircleDashed className="h-6 w-6" aria-hidden="true" />
+        <div {...stylex.props(styles.emptyState)}>
+          <MessageCircleDashed {...stylex.props(styles.emptyIcon)} aria-hidden="true" />
         </div>
       ) : (
         turns.map((turn) =>
           turn.role === 'user' ? (
-            <div key={turn.id} className="flex flex-col items-end gap-1.5">
+            <div key={turn.id} {...stylex.props(styles.userTurn)}>
               {turn.selection ? (
                 <div
                   data-btw-quote-chip=""
-                  className={cn(
-                    'max-w-[90%] truncate rounded-md bg-primary/12 px-2 py-0.5 text-[11px]',
-                    BTW_ACCENT_TEXT_CLASS
-                  )}
+                  {...stylex.props(styles.quoteChip, btwSharedStyles.accentText)}
                   title={turn.selection.text}
                 >
                   {formatQuoteExcerpt(turn.selection)}
                 </div>
               ) : null}
-              <div className="max-w-[86%] whitespace-pre-wrap break-words rounded-xl rounded-br-sm bg-foreground/[0.06] px-3 py-2 text-[13px] leading-relaxed text-foreground dark:bg-white/[0.07]">
-                {turn.text}
-              </div>
+              <div {...stylex.props(styles.userBubble)}>{turn.text}</div>
             </div>
           ) : (
-            <div key={turn.id} className="min-w-0 text-[13px] leading-relaxed text-foreground">
+            <div key={turn.id} {...stylex.props(styles.assistantTurn)}>
               {turn.text ? (
                 <MarkdownRenderer text={turn.text} size={conversationFontSize} />
               ) : turn.cancelled ? (
-                <span className="text-xs text-muted-foreground">已停止</span>
+                <span {...stylex.props(styles.cancelledLabel)}>已停止</span>
               ) : null}
             </div>
           )
@@ -96,37 +266,38 @@ export function BtwStreamView({
       )}
 
       {isStreaming ? (
-        <div className="min-w-0 text-[13px] leading-relaxed text-foreground">
+        <div {...stylex.props(styles.assistantTurn)}>
           {streamingText ? (
             <MarkdownRenderer text={streamingText} size={conversationFontSize} isStreaming />
           ) : (
-            <div className="flex items-center gap-2 py-1 text-muted-foreground">
-              <Spinner className="h-3.5 w-3.5 text-primary" aria-hidden="true" />
+            <div {...stylex.props(styles.streamingWait)}>
+              <Spinner
+                diameter={14}
+                className={stylex.props(styles.streamingSpinner).className}
+                aria-hidden="true"
+              />
             </div>
           )}
         </div>
       ) : null}
 
       {error ? (
-        <div
-          role="alert"
-          className="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive"
-        >
+        <div role="alert" {...stylex.props(styles.errorAlert)}>
           {error}
         </div>
       ) : null}
 
-      <div className="flex items-center gap-2 pt-0.5">
+      <div {...stylex.props(styles.controlsRow)}>
         <button
           type="button"
           data-btw-readonly-toggle=""
           aria-pressed={readOnlyTools}
           onClick={onToggleReadOnlyTools}
-          className={cn(
-            'inline-flex items-center rounded-[7px] border px-2.5 py-1 text-[11.5px] transition-colors',
+          {...stylex.props(
+            styles.readOnlyToggle,
             readOnlyTools
-              ? cn('border-primary/40 bg-primary/12', BTW_ACCENT_TEXT_CLASS)
-              : 'border-border bg-background/80 text-foreground/75 hover:border-primary/35 hover:bg-primary/10 dark:text-muted-foreground dark:hover:text-primary'
+              ? [styles.readOnlyToggleOn, btwSharedStyles.accentText]
+              : styles.readOnlyToggleOff
           )}
         >
           {readOnlyTools ? '只读工具已开启' : '开启只读查代码'}
@@ -135,34 +306,34 @@ export function BtwStreamView({
     </>
   );
 
+  const rootProps = stylex.props(
+    isSidePanel ? styles.rootSidePanel : styles.rootOverlay,
+    !isSidePanel && btwSharedStyles.surfaceBg
+  );
+  const scrollerProps = stylex.props(
+    styles.scroller,
+    isSidePanel ? styles.scrollerSidePanel : styles.scrollerOverlay
+  );
+
   return (
     <div
       data-btw-stream-view=""
       data-btw-stream-variant={variant}
       role={isSidePanel ? undefined : 'region'}
       aria-label={isSidePanel ? undefined : '/btw'}
-      className={cn(
-        isSidePanel
-          ? 'relative flex min-h-0 flex-1 flex-col overflow-hidden'
-          : 'absolute inset-0 z-20 flex min-h-0 flex-col overflow-hidden',
-        !isSidePanel && BTW_SURFACE_BG_CLASS,
-        className
-      )}
+      {...rootProps}
+      className={cn(rootProps.className, className)}
     >
       <div
         ref={scrollContainerRef}
         onScroll={handleScroll}
-        className={cn(
-          'input-scrollbar flex-1 min-h-0 overflow-y-auto',
-          isSidePanel ? 'py-3.5' : 'py-4'
-        )}
+        {...scrollerProps}
+        className={cn('input-scrollbar', scrollerProps.className)}
       >
         {isSidePanel ? (
-          <div className="flex min-h-full flex-col gap-3.5 px-3.5">{bodyContent}</div>
+          <div {...stylex.props(styles.bodyStack, styles.bodyStackSidePanel)}>{bodyContent}</div>
         ) : (
-          <ConversationColumn className="flex min-h-full flex-col gap-3.5">
-            {bodyContent}
-          </ConversationColumn>
+          <ConversationColumn xstyle={styles.bodyStack}>{bodyContent}</ConversationColumn>
         )}
       </div>
     </div>

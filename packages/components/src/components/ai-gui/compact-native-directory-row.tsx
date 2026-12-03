@@ -232,7 +232,13 @@ const styles = stylex.create({
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
     textAlign: 'start',
-    color: colors.secondaryLabel,
+    color: { default: colors.secondaryLabel, ':hover': colors.label },
+    textDecoration: {
+      default: null,
+      ':hover': 'underline',
+      ':focus-visible': 'underline',
+    },
+    outline: { default: null, ':focus-visible': 'none' },
     cursor: 'pointer',
   },
   toolTargetMono: {
@@ -262,6 +268,7 @@ const styles = stylex.create({
     fontSize: text.captionSize,
     lineHeight: text.captionLeading,
     color: 'hsl(var(--primary))',
+    textDecoration: { default: null, ':hover': 'underline' },
     textAlign: 'start',
     overflowWrap: 'anywhere',
   },
@@ -276,6 +283,69 @@ const styles = stylex.create({
     marginTop: space[1],
     marginBottom: space[1.5],
     paddingInline: conversation.railInset,
+  },
+  chevronWrap: {
+    marginLeft: space[1],
+    display: 'inline-flex',
+    flexShrink: 0,
+    alignItems: 'center',
+    color: colors.secondaryLabel,
+  },
+  chevronMotion: {
+    transitionProperty: 'opacity, transform',
+    transitionDuration: '150ms',
+  },
+  chevronNoMotion: {
+    transitionProperty: 'none',
+  },
+  chevronExpanded: {
+    opacity: 1,
+    transform: 'rotate(90deg)',
+  },
+  chevronVisible: {
+    opacity: 1,
+  },
+  chevronHoverReveal: {
+    opacity: {
+      default: 0,
+      ':is(:where(.group):hover *)': 1,
+      ':is(:where(.group):focus-visible *)': 1,
+    },
+  },
+  chevronIcon: {
+    width: '1em',
+    height: '1em',
+  },
+  thoughtCaret: {
+    display: 'inline-block',
+    width: '12px',
+    flexShrink: 0,
+    fontSize: '11px',
+    color: 'hsl(var(--muted-foreground) / 0.75)',
+  },
+  thoughtCaretMotion: {
+    transitionProperty: 'transform',
+    transitionDuration: '150ms',
+  },
+  thoughtCaretExpanded: {
+    transform: 'rotate(90deg)',
+    color: colors.secondaryLabel,
+  },
+  toolBulletRunning: {
+    color: 'hsl(var(--primary))',
+  },
+  toolStatusFailed: {
+    color: 'hsl(var(--status-danger))',
+  },
+  bgBadge: {
+    flexShrink: 0,
+    borderRadius: radius.mini,
+    paddingInline: space[1.5],
+    fontFamily: 'var(--font-mono)',
+    fontSize: '10.5px',
+    lineHeight: '16px',
+    backgroundColor: 'hsl(var(--muted))',
+    color: colors.secondaryLabel,
   },
 });
 
@@ -515,17 +585,18 @@ export const CompactWorkHeaderRow = memo(function CompactWorkHeaderRow({
           </span>
         </span>
         <span
-          className={cn(
-            'ml-1 inline-flex shrink-0 items-center text-muted-foreground',
-            lowStimulusMode ? 'transition-none' : 'transition-[opacity,transform] duration-150',
+          data-disclosure-motion={lowStimulusMode ? 'none' : 'default'}
+          {...stylex.props(
+            styles.chevronWrap,
+            lowStimulusMode ? styles.chevronNoMotion : styles.chevronMotion,
             expanded
-              ? 'opacity-100 rotate-90'
+              ? styles.chevronExpanded
               : isMobile
-                ? 'opacity-100'
-                : 'opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100'
+                ? styles.chevronVisible
+                : styles.chevronHoverReveal
           )}
         >
-          <ChevronRight className="h-[1em] w-[1em]" aria-hidden="true" />
+          <ChevronRight {...stylex.props(styles.chevronIcon)} aria-hidden="true" />
         </span>
       </div>
       {latestThoughtBody ? (
@@ -631,10 +702,11 @@ export const CompactDirectoryEntryRow = memo(function CompactDirectoryEntryRow({
         >
           <span
             aria-hidden="true"
-            className={cn(
-              'inline-block w-3 shrink-0 text-[11px] text-muted-foreground/75',
-              lowStimulusMode ? 'transition-none' : 'transition-transform duration-150',
-              expanded && 'rotate-90 text-muted-foreground'
+            data-disclosure-motion={lowStimulusMode ? 'none' : 'default'}
+            {...stylex.props(
+              styles.thoughtCaret,
+              lowStimulusMode ? styles.chevronNoMotion : styles.thoughtCaretMotion,
+              expanded && styles.thoughtCaretExpanded
             )}
           >
             ▸
@@ -692,10 +764,7 @@ export const CompactDirectoryEntryRow = memo(function CompactDirectoryEntryRow({
                 <button
                   key={`${file.displayPath}:${index}`}
                   type="button"
-                  className={cn(
-                    stylex.props(styles.clusterFileButton).className,
-                    'hover:underline'
-                  )}
+                  {...stylex.props(styles.clusterFileButton)}
                   onClick={() => onFilePathClick(file.path!)}
                 >
                   {file.displayPath}
@@ -729,10 +798,10 @@ export const CompactDirectoryEntryRow = memo(function CompactDirectoryEntryRow({
   const bulletAndVerb = (
     <>
       <span
-        className={cn(
-          stylex.props(styles.toolBullet).className,
-          isRunning && 'text-primary',
-          isFailed && 'text-status-danger'
+        {...stylex.props(
+          styles.toolBullet,
+          isRunning && styles.toolBulletRunning,
+          isFailed && styles.toolStatusFailed
         )}
         aria-hidden="true"
       >
@@ -740,9 +809,8 @@ export const CompactDirectoryEntryRow = memo(function CompactDirectoryEntryRow({
       </span>
       <span
         className={cn(
-          stylex.props(styles.toolVerb).className,
-          isRunning && !lowStimulusMode && 'agent-shimmer',
-          isFailed && 'text-status-danger'
+          stylex.props(styles.toolVerb, isFailed && styles.toolStatusFailed).className,
+          isRunning && !lowStimulusMode && 'agent-shimmer'
         )}
       >
         {verb}
@@ -753,10 +821,7 @@ export const CompactDirectoryEntryRow = memo(function CompactDirectoryEntryRow({
   // Historical indicator that this command was detached to background; neutral and
   // purely derived from persisted `tool_call.backgroundTaskId` (never live presence).
   const historicalBgBadge = entry.isBackgrounded ? (
-    <span
-      data-compact-bg-badge=""
-      className="shrink-0 rounded px-1.5 font-mono text-[10.5px] leading-4 bg-muted text-muted-foreground"
-    >
+    <span data-compact-bg-badge="" {...stylex.props(styles.bgBadge)}>
       {t('sessions.compactProcess.bgBadge', 'BG')}
     </span>
   ) : null;
@@ -795,10 +860,7 @@ export const CompactDirectoryEntryRow = memo(function CompactDirectoryEntryRow({
           <button
             type="button"
             data-compact-tool-file-link=""
-            className={cn(
-              stylex.props(styles.toolTargetFileLink).className,
-              'hover:text-foreground hover:underline focus-visible:outline-none focus-visible:underline'
-            )}
+            {...stylex.props(styles.toolTargetFileLink)}
             onClick={(event) => {
               event.stopPropagation();
               onFilePathClick!(entry.filePath!);

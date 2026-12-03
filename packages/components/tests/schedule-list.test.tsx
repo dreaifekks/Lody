@@ -34,10 +34,7 @@ import zh from '../../../locales/zh_CN.json';
 import { ScheduleForm, ScheduleListView } from '../src/components/schedules/schedule-view';
 import { ScheduleDetailHeader } from '../src/components/schedules/schedule-detail';
 import { SchedulesWorkspace } from '../src/components/schedules/schedules-workspace';
-import {
-  WINDOW_DRAG_REGION_CLASS,
-  WINDOWS_CAPTION_PAD_CLASS,
-} from '../src/ui/window-drag-region';
+import { WINDOW_DRAG_REGION_CLASS, WINDOWS_CAPTION_PAD_CLASS } from '../src/ui/window-drag-region';
 import {
   inspectBoundSessionBeforeRun,
   resolveScheduleBoundSessionTarget,
@@ -735,42 +732,147 @@ describe('bound-session pre-run check', () => {
   const machineId = 'machine-1' as MachineId;
   const sessionId = 'chat-bound' as SessionId;
 
-  it('targets existing_session always, own_session only when created or active, and skips new_session', () => {
-    const ownId = scheduleOwnSessionId('sched-own', 0);
+  it('targets existing_session always, own_session only on the active unarchived slot, and skips new_session', () => {
+    const ownId0 = scheduleOwnSessionId('sched-own', 0, 0);
+    const ownId1 = scheduleOwnSessionId('sched-own', 0, 1);
+    const ownId2 = scheduleOwnSessionId('sched-own', 0, 2);
+    const meta = (id: SessionId, overrides: Partial<SessionMeta> = {}): SessionMeta =>
+      ({
+        id,
+        machineId,
+        userId: 'owner',
+        createdAt: new Date(NOW).toISOString(),
+        ...overrides,
+      }) as SessionMeta;
+
     expect(
       resolveScheduleBoundSessionTarget(
         { scheduleId: 'sched-new', destination: { kind: 'new_session' } },
-        { hasSession: () => true }
+        { sessions: [meta(ownId0)] }
       )
     ).toBeUndefined();
     expect(
       resolveScheduleBoundSessionTarget(
         { scheduleId: 'sched-ex', destination: { kind: 'existing_session', sessionId } },
-        { hasSession: () => false }
+        { sessions: [] }
       )
     ).toEqual({ sessionId, kind: 'existing_session' });
     expect(
       resolveScheduleBoundSessionTarget(
         { scheduleId: 'sched-own', destination: { kind: 'own_session', epoch: 0 } },
-        { hasSession: () => false, hasLiveStatus: () => false }
+        { sessions: [], hasLiveStatus: () => false }
       )
     ).toBeUndefined();
     expect(
       resolveScheduleBoundSessionTarget(
         { scheduleId: 'sched-own', destination: { kind: 'own_session', epoch: 0 } },
-        { hasSession: (id) => id === ownId }
+        { sessions: [meta(ownId0)] }
       )
-    ).toEqual({ sessionId: ownId, kind: 'own_session' });
+    ).toEqual({ sessionId: ownId0, kind: 'own_session' });
+
+    expect(
+      resolveScheduleBoundSessionTarget(
+        { scheduleId: 'sched-own', destination: { kind: 'own_session', epoch: 0 } },
+        {
+          sessions: [meta(ownId0, { isArchived: true }), meta(ownId1)],
+          hasLiveStatus: (id) => id === ownId0,
+        }
+      )
+    ).toEqual({ sessionId: ownId1, kind: 'own_session' });
+
+    expect(
+      resolveScheduleBoundSessionTarget(
+        { scheduleId: 'sched-own', destination: { kind: 'own_session', epoch: 0 } },
+        {
+          sessions: [meta(ownId0, { isArchived: true })],
+          hasLiveStatus: () => false,
+        }
+      )
+    ).toBeUndefined();
+    expect(
+      resolveScheduleBoundSessionTarget(
+        { scheduleId: 'sched-own', destination: { kind: 'own_session', epoch: 0 } },
+        {
+          sessions: [meta(ownId0, { isArchived: true })],
+          hasLiveStatus: (id) => id === ownId1,
+        }
+      )
+    ).toEqual({ sessionId: ownId1, kind: 'own_session' });
+
+    expect(
+      resolveScheduleBoundSessionTarget(
+        {
+          scheduleId: 'sched-own',
+          destination: { kind: 'own_session', epoch: 0 },
+          boardId: 'board-1',
+        },
+        {
+          sessions: [
+            meta(ownId1, { boardId: 'other-board' }),
+            meta(ownId2, { boardId: 'board-1' }),
+          ],
+          isDeletedSession: (id) => id === ownId0,
+        }
+      )
+    ).toEqual({ sessionId: ownId2, kind: 'own_session' });
+  });
+
+  it('checks sequence 1 busy status when sequence 0 of an own_session schedule is archived', async () => {
+    const ownId0 = scheduleOwnSessionId('sched-own', 0, 0);
+    const ownId1 = scheduleOwnSessionId('sched-own', 0, 1);
+    const sessions = [
+      {
+        id: ownId0,
+        machineId,
+        userId: 'owner',
+        createdAt: new Date(NOW - 60_000).toISOString(),
+        isArchived: true,
+      } as SessionMeta,
+      {
+        id: ownId1,
+        machineId,
+        userId: 'owner',
+        createdAt: new Date(NOW - 10_000).toISOString(),
+      } as SessionMeta,
+    ];
+    const target = resolveScheduleBoundSessionTarget(
+      { scheduleId: 'sched-own', destination: { kind: 'own_session', epoch: 0 } },
+      { sessions }
+    );
+    expect(target).toEqual({ sessionId: ownId1, kind: 'own_session' });
+
+    const rpc = vi.fn(async (_machineId: MachineId, targetSessionId: SessionId) => ({
+      type: 'session/live-status_response' as const,
+      machineId,
+      sessionId: targetSessionId,
+      success: true as const,
+      state: targetSessionId === ownId1 ? ('running' as const) : ('idle' as const),
+    }));
+    const check = await inspectBoundSessionBeforeRun({
+      machineId,
+      sessionId: target!.sessionId,
+      getSnapshot: () => ({
+        liveStatus: null,
+        presenceSyncState: 'synced',
+        machineOnline: true,
+        sessionMeta: sessions.find((entry) => entry.id === target!.sessionId),
+        nowMs: NOW,
+      }),
+      requestLiveStatus: rpc,
+    });
+    expect(rpc).toHaveBeenCalledWith(machineId, ownId1, { timeoutMs: 3_000 });
+    expect(check).toEqual({ state: 'busy', source: 'rpc', detail: 'running' });
   });
 
   it('classifies presence busy, fresh vs stale pointers, RPC busy/idle, check-to-dispatch race, and failures', async () => {
-    const rpc = vi.fn<
-      (
-        machineId: MachineId,
-        sessionId: SessionId,
-        options?: { timeoutMs?: number }
-      ) => Promise<SessionLiveStatusResponse | null>
-    >();
+    const rpc =
+      vi.fn<
+        (
+          machineId: MachineId,
+          sessionId: SessionId,
+          options?: { timeoutMs?: number }
+        ) => Promise<SessionLiveStatusResponse | null>
+      >();
 
     // 1. Live presence immediately reports busy without waiting for RPC.
     expect(
@@ -1153,7 +1255,9 @@ describe('SchedulesWorkspace manual Run now bound-session confirmation', () => {
         el.textContent?.includes(title)
       )!;
     const runBtn = (title: string) =>
-      rowOf(title).querySelector<HTMLButtonElement>(`button[aria-label="${en['schedules.runNow']}"]`)!;
+      rowOf(title).querySelector<HTMLButtonElement>(
+        `button[aria-label="${en['schedules.runNow']}"]`
+      )!;
 
     await act(async () => {
       runBtn('Fresh Chat Task').click();
@@ -1185,7 +1289,9 @@ describe('SchedulesWorkspace manual Run now bound-session confirmation', () => {
       await mountWorkspace();
 
       const runLabel = i18nInstance.t('schedules.runNow');
-      const runBtn = container.querySelector<HTMLButtonElement>(`button[aria-label="${runLabel}"]`)!;
+      const runBtn = container.querySelector<HTMLButtonElement>(
+        `button[aria-label="${runLabel}"]`
+      )!;
       await act(async () => {
         runBtn.click();
       });

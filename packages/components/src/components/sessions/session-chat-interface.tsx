@@ -767,6 +767,21 @@ const styles = stylex.create({
     gap: 'calc(var(--spacing) * 2)',
   },
   hiddenHeaderActions: { display: 'none' },
+  btwLayoutRow: {
+    display: 'flex',
+    minHeight: 0,
+    minWidth: 0,
+    flex: '1 1 0%',
+    overflow: 'hidden',
+  },
+  btwMainColumn: {
+    position: 'relative',
+    display: 'flex',
+    minHeight: 0,
+    minWidth: 0,
+    flex: '1 1 0%',
+    flexDirection: 'column',
+  },
   messageArea: { position: 'relative', minHeight: 0, flex: '1 1 0%' },
   stream: { height: '100%' },
   shareRequestsScroller: { maxHeight: '35vh', flexShrink: 0, overflowY: 'auto' },
@@ -8682,9 +8697,9 @@ export const SessionChatInterface = memo(
                 <div
                   ref={setBtwLayoutRootNode}
                   data-btw-layout-mode={btwPresentationMode}
-                  className="flex min-h-0 min-w-0 flex-1 overflow-hidden"
+                  {...stylex.props(styles.btwLayoutRow)}
                 >
-                  <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+                  <div {...stylex.props(styles.btwMainColumn)}>
                     {/* The outline must centre in the whole conversation column, not only
                     the flex area left after the composer takes its height. */}
                     <div ref={setOutlineOverlayRoot} {...stylex.props(styles.pageOutlineOverlay)} />

@@ -22,6 +22,7 @@ import {
   scheduleProposalRuleToRecurrence,
   scheduleProposalRuleToTrigger,
   getSessionRoomId,
+  resolveScheduleAgentRole,
   type AgentConfigMeta,
   resolveScheduleProposalTarget,
   type MachineId,
@@ -60,6 +61,7 @@ import { diffPromptLines } from './schedule-prompt-diff';
 import { PropertyRow, scheduleCardProps } from './schedule-property-row';
 import { ScheduleRecurrenceEditor } from './schedule-recurrence-editor';
 import { collectScheduleSaveBlockers } from './schedule-save-blockers';
+import { scheduleBoundSession } from './schedule-scope';
 
 const DARK =
   ':where(.dark, .dark *, .dark-scope, .dark-scope *):not(:where(.light-scope, .light-scope *))';
@@ -438,6 +440,7 @@ export function ScheduleProposalNotice({
           project: target.project,
           machineLocalProjectIds,
           destination: target.destination,
+          mcpServerIds: meta.mcpServerIds as McpServerId[] | undefined,
         },
         t
       )
@@ -764,6 +767,10 @@ export function ScheduleEditProposalNotice({
   const { runtime, readOutcome, writeOutcome, openSchedule } =
     useProposalCard<ScheduleEditProposalMeta>(notice);
   const agents = useAtomValue(getAllAgentConfigAtom) as AgentConfigMeta[];
+  const { roles: workspaceRoles, synced: rolesSynced } = useWorkspaceAgentRoles();
+  const { boards } = useWorkspaceCatalog();
+  const activeSessions = useAtomValue(sessionListAtom);
+  const archivedSessions = useAtomValue(archivedSessionListAtom);
   const { machines } = useVisibleMachineMetas({ includeMachineFlock: true });
   const local = useVisibleLocalProjects({ includeMachineFlock: true });
   const { document, ready } = useScheduleDocument(meta.outcome ? undefined : meta.scheduleId);
@@ -771,6 +778,19 @@ export function ScheduleEditProposalNotice({
   const [busy, setBusy] = useState(false);
   const { patch } = meta;
   const activityId = scheduleEditProposalActivityId(notice.sessionId, meta.proposalId);
+  const definition = document?.definition;
+  const roleResolution = useMemo(
+    () =>
+      definition?.agentRole
+        ? resolveScheduleAgentRole({
+            ref: definition.agentRole,
+            machineId: definition.machineId as MachineId,
+            roles: workspaceRoles,
+            agents,
+          })
+        : null,
+    [agents, definition?.agentRole, definition?.machineId, workspaceRoles]
+  );
   const diff = useMemo(
     () =>
       document && patch.prompt !== undefined
@@ -782,9 +802,9 @@ export function ScheduleEditProposalNotice({
     'schedules.editProposal.stale',
     'This scheduled task was edited after the proposal. Ask the Agent for a new one.'
   );
-  const ownerId =
-    document?.definition.ownerId ??
-    registry.rows.find((row) => row.scheduleId === meta.scheduleId)?.ownerId;
+  const registryRow = registry.rows.find((row) => row.scheduleId === meta.scheduleId);
+  const ownerId = definition?.ownerId ?? registryRow?.ownerId;
+  const scheduleBoardId = definition?.boardId ?? registryRow?.boardId;
   const notOwner = !!ownerId && ownerId !== user?.id;
 
   const decide = (outcome: 'applied' | 'dismissed') => {
@@ -851,7 +871,11 @@ export function ScheduleEditProposalNotice({
           {applied ? (patch.title ?? meta.title) : meta.title}
         </span>
         {applied ? (
-          <Button size="small" variant="ghost" onClick={() => openSchedule(meta.scheduleId)}>
+          <Button
+            size="small"
+            variant="ghost"
+            onClick={() => openSchedule(meta.scheduleId, scheduleBoardId)}
+          >
             {t('schedules.proposal.open', 'Open')}
           </Button>
         ) : null}
@@ -859,11 +883,31 @@ export function ScheduleEditProposalNotice({
     );
   }
 
-  const definition = document?.definition;
   const machine = definition ? machines.get(definition.machineId as MachineId) : undefined;
   const machineTimeZone = machine?.timeZone ?? getDeviceTimeZone();
   // A deleted schedule keeps its document; only the registry row goes.
   const listed = !registry.ready || registry.rows.some((row) => row.scheduleId === meta.scheduleId);
+  const board = definition?.boardId
+    ? boards.find((entry) => entry.id === definition.boardId)
+    : undefined;
+  const isDeletedSession = (id: SessionId) =>
+    runtime?.repo.getMeta().get(['e', getSessionRoomId(id)]) === false;
+  const destinationMeta = definition
+    ? scheduleBoundSession(definition, [...activeSessions, ...archivedSessions], isDeletedSession)
+    : undefined;
+  const effectiveAgent: AgentRunRef | null = roleResolution?.ok
+    ? roleResolution.agent
+    : ((definition?.agent as AgentRunRef | undefined) ?? null);
+  const effectiveAgentConfig = roleResolution?.ok
+    ? roleResolution.agentConfig
+    : agents.find((config) => config.id === definition?.agent.agentConfigId);
+  const agentRoleProblem =
+    roleResolution &&
+    !roleResolution.ok &&
+    rolesSynced &&
+    agents.some((config) => config.machineId === definition?.machineId)
+      ? roleResolution.problem
+      : null;
   const reasons = !ready
     ? []
     : !document || !definition || !listed
@@ -874,13 +918,20 @@ export function ScheduleEditProposalNotice({
         : collectScheduleSaveBlockers(
             {
               disabledReason:
-                definition.ownerId === user?.id
-                  ? undefined
-                  : t('schedules.ownerOnly', 'Only the schedule owner can save changes.'),
+                definition.ownerId !== user?.id
+                  ? t('schedules.ownerOnly', 'Only the schedule owner can save changes.')
+                  : definition.boardId && !board
+                    ? t(
+                        'schedules.errors.BOARD_UNAVAILABLE',
+                        'This Board is archived or unavailable. Restore it to run its schedules.'
+                      )
+                    : undefined,
               workspaceReady: !!runtime,
               userId: user?.id,
-              agent: definition.agent as AgentRunRef,
-              agentConfig: agents.find((config) => config.id === definition.agent.agentConfigId),
+              agent: effectiveAgent,
+              usesAgentRole: !!definition.agentRole,
+              agentRoleProblem,
+              agentConfig: effectiveAgentConfig,
               machine,
               project: definition.project ?? null,
               machineLocalProjectIds: new Set(
@@ -889,6 +940,17 @@ export function ScheduleEditProposalNotice({
                   .map((entry) => entry.project.id as string)
               ),
               destination: definition.destination,
+              board,
+              mcpServerIds: definition.mcpServerIds,
+              destinationSession: destinationMeta
+                ? {
+                    agentConfigId: destinationMeta.agentConfigId ?? '',
+                    machineId: destinationMeta.machineId,
+                    id: destinationMeta.id,
+                    boardId: destinationMeta.boardId,
+                    isArchived: destinationMeta.isArchived,
+                  }
+                : null,
             },
             t
           );
@@ -975,7 +1037,11 @@ export function ScheduleEditProposalNotice({
         >
           {t('schedules.proposal.dismiss', 'Ignore')}
         </Button>
-        <Button size="small" variant="secondary" onClick={() => openSchedule(meta.scheduleId)}>
+        <Button
+          size="small"
+          variant="secondary"
+          onClick={() => openSchedule(meta.scheduleId, scheduleBoardId)}
+        >
           {t('schedules.proposal.open', 'Open')}
         </Button>
         <Button

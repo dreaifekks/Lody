@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
+import * as stylex from '@stylexjs/stylex';
 import type { CodeNavCallerItem, CodeNavCallersOk } from '@lody/shared';
 import {
   canUseWASM,
@@ -13,6 +14,17 @@ import {
 } from '@pierre/diffs/react';
 import { DiffRenderWorkerProvider } from '@/ui/diff-viewer/diff-viewer';
 import { DEFAULT_VSCODE_DIFF_THEME_FALLBACK } from '@/lib/vscode-theme';
+import { cn } from '@/lib/utils';
+import { themeColors } from '../../style/theme-colors.stylex';
+import {
+  themeDuration,
+  themeEasing,
+  themeFontSize,
+  themeFontWeight,
+  themeLineHeight,
+  themeRadius,
+  themeSpace,
+} from '../../style/theme-scale.stylex';
 import { useActiveVSCodeDiffThemeName, useResolvedTheme } from '@/theme-provider';
 import { Skeleton } from '@lody/ui/skeleton';
 import type { SessionFileProvider } from '@/lib/session-file-provider';
@@ -21,6 +33,238 @@ import {
   REVIEW_INTERACTIVE_TOKEN_UNSAFE_CSS,
 } from './worktree-review-diff-view';
 import { formatCodeNavSymbolDisplayName } from './worktree-review-tree-model';
+
+const DARK =
+  ':where(.dark, .dark *, .dark-scope, .dark-scope *):not(:where(.light-scope, .light-scope *))';
+
+const styles = stylex.create({
+  root: { paddingTop: themeSpace[3.5] },
+  card: {
+    borderRadius: '10px',
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: {
+      default: 'color-mix(in oklab, hsl(var(--foreground) / 1) 12%, transparent)',
+      [DARK]: themeColors.border,
+    },
+    backgroundColor: themeColors.background,
+  },
+  stickyHeader: {
+    position: 'sticky',
+    top: 0,
+    zIndex: 20,
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: themeSpace[2],
+    borderTopLeftRadius: '9px',
+    borderTopRightRadius: '9px',
+    borderBottomWidth: '1px',
+    borderBottomStyle: 'solid',
+    borderBottomColor: themeColors.border,
+    backgroundColor: 'color-mix(in oklab, hsl(var(--foreground)) 4%, hsl(var(--background)))',
+    paddingInline: themeSpace[3],
+    paddingBlock: themeSpace[2],
+    boxShadow: {
+      default: '0 2px 8px -4px rgba(0, 0, 0, 0.14)',
+      [DARK]: '0 2px 10px -4px rgba(0, 0, 0, 0.5)',
+    },
+  },
+  headerPath: {
+    minWidth: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    fontFamily: 'var(--font-mono)',
+    fontSize: '12px',
+    fontWeight: themeFontWeight.medium,
+    color: themeColors.foreground,
+  },
+  mutedNormal: {
+    fontWeight: themeFontWeight.normal,
+    color: themeColors.mutedForeground,
+  },
+  lineNumber: {
+    marginLeft: themeSpace[1],
+    fontWeight: themeFontWeight.normal,
+    color: themeColors.mutedForeground,
+    fontVariantNumeric: 'tabular-nums',
+  },
+  actions: {
+    display: 'flex',
+    flexShrink: 0,
+    alignItems: 'center',
+    gap: themeSpace[1.5],
+  },
+  smallActionButton: {
+    borderRadius: '5px',
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: themeColors.border,
+    backgroundColor: {
+      default: themeColors.background,
+      ':hover': themeColors.hover,
+    },
+    paddingInline: themeSpace[2],
+    paddingBlock: themeSpace[0.5],
+    fontSize: '11px',
+    color: {
+      default: 'color-mix(in oklab, hsl(var(--foreground) / 1) 80%, transparent)',
+      ':hover': themeColors.foreground,
+    },
+    cursor: 'pointer',
+    transitionProperty: 'color, background-color, border-color',
+    transitionDuration: themeDuration[150],
+    transitionTimingFunction: themeEasing['in-out'],
+  },
+  monoText: { fontFamily: 'var(--font-mono)' },
+  gutterIdeButton: {
+    display: 'flex',
+    width: themeSpace[5],
+    height: themeSpace[5],
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderWidth: 0,
+    borderStyle: 'none',
+    borderRadius: themeRadius.sm,
+    padding: 0,
+    fontSize: '11px',
+    cursor: 'pointer',
+    backgroundColor: {
+      default: 'transparent',
+      ':hover': themeColors.hover,
+    },
+    color: {
+      default: themeColors.mutedForeground,
+      ':hover': themeColors.primary,
+    },
+    transitionProperty: 'color, background-color',
+    transitionDuration: themeDuration[150],
+    transitionTimingFunction: themeEasing['in-out'],
+  },
+  codeHost: {
+    width: '100%',
+    overflowX: 'auto',
+    borderBottomLeftRadius: '9px',
+    borderBottomRightRadius: '9px',
+    backgroundColor: themeColors.background,
+    fontSize: '0.8rem',
+  },
+  fullWidth: { width: '100%' },
+  skeletonStack: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: themeSpace[2],
+    paddingInline: themeSpace[4],
+    paddingBlock: themeSpace[4],
+  },
+  errorText: {
+    paddingInline: themeSpace[4],
+    paddingBlock: themeSpace[4],
+    fontSize: themeFontSize.xs,
+    lineHeight: themeLineHeight.xs,
+    color: themeColors.mutedForeground,
+  },
+  callersSection: {
+    marginTop: themeSpace[3],
+    overflow: 'hidden',
+    borderRadius: '10px',
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: {
+      default: 'color-mix(in oklab, hsl(var(--foreground) / 1) 12%, transparent)',
+      [DARK]: themeColors.border,
+    },
+    backgroundColor: themeColors.background,
+  },
+  callersHeader: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    borderBottomWidth: '1px',
+    borderBottomStyle: 'solid',
+    borderBottomColor: 'color-mix(in oklab, hsl(var(--foreground) / 1) 7%, transparent)',
+    backgroundColor: 'color-mix(in oklab, hsl(var(--foreground)) 4%, hsl(var(--background)))',
+    paddingInline: themeSpace[3],
+    paddingBlock: '7px',
+    fontSize: '12px',
+    fontWeight: themeFontWeight.medium,
+    color: themeColors.foreground,
+  },
+  callersSkeletonStack: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: themeSpace[2],
+    paddingInline: themeSpace[3],
+    paddingBlock: themeSpace[3],
+  },
+  callersEmpty: {
+    paddingInline: themeSpace[3],
+    paddingBlock: themeSpace[3],
+    fontSize: themeFontSize.xs,
+    lineHeight: themeLineHeight.xs,
+    color: themeColors.mutedForeground,
+  },
+  callerRow: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: themeSpace[2.5],
+    borderBottomWidth: {
+      default: '1px',
+      ':last-child': 0,
+    },
+    borderBottomStyle: 'solid',
+    borderBottomColor: 'color-mix(in oklab, hsl(var(--foreground) / 1) 7%, transparent)',
+    paddingInline: themeSpace[3],
+    paddingBlock: themeSpace[2],
+    cursor: 'pointer',
+    backgroundColor: {
+      default: 'transparent',
+      ':hover': themeColors.hover,
+    },
+    transitionProperty: 'background-color',
+    transitionDuration: themeDuration[150],
+    transitionTimingFunction: themeEasing['in-out'],
+  },
+  callerInfo: {
+    minWidth: 0,
+    flex: '1 1 0%',
+  },
+  callerHeadline: {
+    display: 'flex',
+    alignItems: 'baseline',
+    gap: themeSpace[2],
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  },
+  callerName: {
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    fontFamily: 'var(--font-mono)',
+    fontSize: '12.2px',
+    fontWeight: themeFontWeight.medium,
+    color: themeColors.foreground,
+  },
+  callerLocation: {
+    flexShrink: 0,
+    fontFamily: 'var(--font-mono)',
+    fontSize: '11.2px',
+    color: themeColors.mutedForeground,
+    fontVariantNumeric: 'tabular-nums',
+  },
+  callerPreview: {
+    marginTop: themeSpace[0.5],
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    fontFamily: 'var(--font-mono)',
+    fontSize: '11.5px',
+    color: themeColors.mutedForeground,
+  },
+});
 
 /** Matches the AST single-file ceiling (`1 MiB`) so every navigable definition line loads completely. */
 const AST_PAGED_READ_BYTES = 1024 * 1024;
@@ -262,7 +506,7 @@ export function WorktreeReviewFileView({
             const hovered = getHoveredLine();
             if (hovered) onOpenInIde(filePath, hovered.lineNumber);
           }}
-          className="flex h-5 w-5 items-center justify-center rounded text-[11px] text-muted-foreground transition-colors hover:bg-[hsl(var(--hover))] hover:text-[hsl(var(--primary))] cursor-pointer"
+          {...stylex.props(styles.gutterIdeButton)}
         >
           ↗
         </button>
@@ -353,29 +597,25 @@ export function WorktreeReviewFileView({
     onLineCountChange?.(fileState.status === 'ready' ? fileState.lineCount : 0);
   }, [fileState, onLineCountChange]);
 
+  const codeHostProps = stylex.props(styles.codeHost);
+
   return (
-    <div data-worktree-review-file-view={filePath} className="pt-3.5">
-      <section className="rounded-[10px] border border-foreground/[0.12] bg-background dark:border-border">
-        <div
-          data-file-view-sticky-header=""
-          className="sticky top-0 z-20 flex items-center justify-between gap-2 rounded-t-[9px] border-b border-border bg-[color-mix(in_oklab,hsl(var(--foreground))_4%,hsl(var(--background)))] px-3 py-2 shadow-[0_2px_8px_-4px_rgba(0,0,0,0.14)] dark:shadow-[0_2px_10px_-4px_rgba(0,0,0,0.5)]"
-        >
-          <div
-            className="min-w-0 truncate font-mono text-[12px] font-medium text-foreground"
-            title={`${filePath}:${line}`}
-          >
-            {dir ? <span className="font-normal text-muted-foreground">{dir}</span> : null}
+    <div data-worktree-review-file-view={filePath} {...stylex.props(styles.root)}>
+      <section {...stylex.props(styles.card)}>
+        <div data-file-view-sticky-header="" {...stylex.props(styles.stickyHeader)}>
+          <div {...stylex.props(styles.headerPath)} title={`${filePath}:${line}`}>
+            {dir ? <span {...stylex.props(styles.mutedNormal)}>{dir}</span> : null}
             {name}
-            <span className="ml-1 font-normal text-muted-foreground tabular-nums">:{line}</span>
+            <span {...stylex.props(styles.lineNumber)}>:{line}</span>
           </div>
 
-          <div className="flex shrink-0 items-center gap-1.5">
+          <div {...stylex.props(styles.actions)}>
             {canOpenInIde ? (
               <button
                 type="button"
                 data-file-view-open-ide=""
                 onClick={() => onOpenInIde(filePath, line)}
-                className="rounded-[5px] border border-border bg-background px-2 py-0.5 font-mono text-[11px] text-foreground/80 transition-colors hover:bg-[hsl(var(--hover))] hover:text-foreground cursor-pointer"
+                {...stylex.props(styles.smallActionButton, styles.monoText)}
               >
                 ↗ IDE :{line}
               </button>
@@ -384,7 +624,7 @@ export function WorktreeReviewFileView({
               type="button"
               data-file-view-back-diff=""
               onClick={onBackToDiff}
-              className="rounded-[5px] border border-border bg-background px-2 py-0.5 text-[11px] text-foreground/80 transition-colors hover:bg-[hsl(var(--hover))] hover:text-foreground cursor-pointer"
+              {...stylex.props(styles.smallActionButton)}
             >
               ← Diff
             </button>
@@ -393,18 +633,19 @@ export function WorktreeReviewFileView({
 
         <div
           ref={onCodeElementRef}
-          className="lody-pierre-diff w-full overflow-x-auto rounded-b-[9px] bg-background text-[0.8rem]"
-          style={pierreHostStyle}
+          {...codeHostProps}
+          className={cn('lody-pierre-diff', codeHostProps.className)}
+          style={{ ...codeHostProps.style, ...pierreHostStyle }}
         >
           {fileState.status === 'loading' ? (
-            <div className="flex flex-col gap-2 px-4 py-4">
+            <div {...stylex.props(styles.skeletonStack)}>
               <Skeleton width="88%" height={12} />
               <Skeleton width="72%" height={12} />
               <Skeleton width="94%" height={12} />
               <Skeleton width="66%" height={12} />
             </div>
           ) : fileState.status === 'error' ? (
-            <div className="px-4 py-4 text-xs text-muted-foreground">{fileState.message}</div>
+            <div {...stylex.props(styles.errorText)}>{fileState.message}</div>
           ) : fileContents ? (
             <DiffRenderWorkerProvider renderOptions={workerOptions}>
               <PierreFile
@@ -412,7 +653,7 @@ export function WorktreeReviewFileView({
                 options={fileOptions}
                 selectedLines={selectedLines}
                 renderGutterUtility={canOpenInIde ? renderGutterUtility : undefined}
-                className="w-full"
+                className={stylex.props(styles.fullWidth).className}
               />
             </DiffRenderWorkerProvider>
           ) : null}
@@ -420,11 +661,8 @@ export function WorktreeReviewFileView({
       </section>
 
       {callersLoading || callers ? (
-        <section
-          data-worktree-review-callers=""
-          className="mt-3 overflow-hidden rounded-[10px] border border-foreground/[0.12] bg-background dark:border-border"
-        >
-          <div className="flex items-center justify-between border-b border-foreground/[0.07] bg-[color-mix(in_oklab,hsl(var(--foreground))_4%,hsl(var(--background)))] px-3 py-[7px] text-[12px] font-medium text-foreground">
+        <section data-worktree-review-callers="" {...stylex.props(styles.callersSection)}>
+          <div {...stylex.props(styles.callersHeader)}>
             <span>
               调用方{' '}
               {callersLoading
@@ -438,12 +676,12 @@ export function WorktreeReviewFileView({
           </div>
 
           {callersLoading ? (
-            <div className="flex flex-col gap-2 px-3 py-3">
+            <div {...stylex.props(styles.callersSkeletonStack)}>
               <Skeleton width="60%" height={12} />
               <Skeleton width="85%" height={12} />
             </div>
           ) : !callers || callers.items.length === 0 ? (
-            <div className="px-3 py-3 text-xs text-muted-foreground">0</div>
+            <div {...stylex.props(styles.callersEmpty)}>0</div>
           ) : (
             <div>
               {callers.items.map((item, idx) => {
@@ -464,28 +702,24 @@ export function WorktreeReviewFileView({
                         onSelectCaller(item);
                       }
                     }}
-                    className="flex items-center justify-between gap-2.5 border-b border-foreground/[0.07] px-3 py-2 transition-colors last:border-b-0 hover:bg-[hsl(var(--hover))] cursor-pointer"
+                    {...stylex.props(styles.callerRow)}
                   >
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-baseline gap-2 truncate">
-                        <span className="truncate font-mono text-[12.2px] font-medium text-foreground">
-                          {callerDisplayName}
-                        </span>
+                    <div {...stylex.props(styles.callerInfo)}>
+                      <div {...stylex.props(styles.callerHeadline)}>
+                        <span {...stylex.props(styles.callerName)}>{callerDisplayName}</span>
                         <span
-                          className="shrink-0 font-mono text-[11.2px] text-muted-foreground tabular-nums"
+                          {...stylex.props(styles.callerLocation)}
                           title={`${item.path}:${item.line}`}
                         >
                           {fileName} :{item.line}
                         </span>
                       </div>
                       {item.previewLine ? (
-                        <div className="mt-0.5 truncate font-mono text-[11.5px] text-muted-foreground">
-                          {item.previewLine.trim()}
-                        </div>
+                        <div {...stylex.props(styles.callerPreview)}>{item.previewLine.trim()}</div>
                       ) : null}
                     </div>
 
-                    <div className="flex shrink-0 items-center gap-1.5">
+                    <div {...stylex.props(styles.actions)}>
                       {item.caller && codeNavSupported ? (
                         <button
                           type="button"
@@ -494,7 +728,7 @@ export function WorktreeReviewFileView({
                             event.stopPropagation();
                             onTraceCallerFurther(item);
                           }}
-                          className="rounded-[5px] border border-border bg-background px-2 py-0.5 text-[11px] text-foreground/80 transition-colors hover:bg-[hsl(var(--hover))] hover:text-foreground cursor-pointer"
+                          {...stylex.props(styles.smallActionButton)}
                         >
                           ↑ 继续追查
                         </button>
@@ -507,7 +741,7 @@ export function WorktreeReviewFileView({
                             event.stopPropagation();
                             onOpenInIde(item.path, item.line, item.character + 1);
                           }}
-                          className="rounded-[5px] border border-border bg-background px-2 py-0.5 text-[11px] text-foreground/80 transition-colors hover:bg-[hsl(var(--hover))] hover:text-foreground cursor-pointer"
+                          {...stylex.props(styles.smallActionButton)}
                         >
                           ↗ IDE
                         </button>

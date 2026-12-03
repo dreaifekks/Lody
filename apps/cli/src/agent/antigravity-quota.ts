@@ -8,10 +8,12 @@ export function isAntigravityRegistryAgent(agent: { cliType: string; agentType: 
 /** agy print mode handles this command without starting a model turn. */
 export function parseAntigravityCliQuota(value: unknown): RateLimitsSnapshot {
   const bucket = z.object({
-    id: z.string().min(1).max(160),
-    window: z.enum(['weekly', '5h']),
-    remaining_fraction: z.number().min(0).max(1),
-    reset_time: z.iso.datetime({ offset: true }).optional(),
+    id: z.string().max(160).optional(),
+    window: z.string().max(64).optional(),
+    disabled: z.boolean().optional(),
+    status: z.string().max(64).optional(),
+    remaining_fraction: z.number().min(0).max(1).nullable().optional(),
+    reset_time: z.iso.datetime({ offset: true }).nullable().optional(),
   });
   const result = z
     .object({
@@ -24,7 +26,7 @@ export function parseAntigravityCliQuota(value: unknown): RateLimitsSnapshot {
             .array(
               z.object({
                 name: z.string().min(1).max(160),
-                buckets: z.array(bucket).min(1).max(16),
+                buckets: z.array(bucket).max(16),
               })
             )
             .min(1)
@@ -34,13 +36,28 @@ export function parseAntigravityCliQuota(value: unknown): RateLimitsSnapshot {
     })
     .parse(value);
   const windows = result.command.data.groups.flatMap((group) =>
-    group.buckets.map((b) => ({
-      label: group.name,
-      usedPercent: (1 - b.remaining_fraction) * 100,
-      windowDurationSeconds: b.window === 'weekly' ? 604_800 : 18_000,
-      resetsAtEpochSeconds: b.reset_time ? Date.parse(b.reset_time) / 1000 : null,
-    }))
+    group.buckets.flatMap((b) => {
+      if (
+        b.disabled === true ||
+        b.status?.toLowerCase() === 'disabled' ||
+        (b.window !== 'weekly' && b.window !== '5h') ||
+        b.remaining_fraction == null
+      ) {
+        return [];
+      }
+      return [
+        {
+          label: group.name,
+          usedPercent: (1 - b.remaining_fraction) * 100,
+          windowDurationSeconds: b.window === 'weekly' ? 604_800 : 18_000,
+          resetsAtEpochSeconds: b.reset_time ? Date.parse(b.reset_time) / 1000 : null,
+        },
+      ];
+    })
   );
+  if (windows.length === 0) {
+    throw new Error('Antigravity quota response contained no displayable percentage windows');
+  }
   return {
     rateLimits: [{ limitId: 'antigravity', scope: { providerId: 'antigravity' }, windows }],
   };

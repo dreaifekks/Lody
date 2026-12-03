@@ -1,8 +1,11 @@
 import { useState } from 'react';
 import type { Meta, StoryObj } from '@storybook/react';
+import * as stylex from '@stylexjs/stylex';
 import { createStore, Provider } from 'jotai';
 import { expect, waitFor } from 'storybook/test';
 import type { MessageContent, SessionHistory, SessionId } from '@lody/shared';
+import { themeColors } from '../style/theme-colors.stylex';
+import { themeFontSize, themeLineHeight, themeSpace } from '../style/theme-scale.stylex';
 import {
   experimentalFeaturesEnabledAtom,
   lowStimulusExperimentEnabledAtom,
@@ -19,6 +22,38 @@ import { SessionRowStatusIndicator } from '@/components/sidebar-row-shared';
 import { ForceMobileLayoutProvider } from '@/hooks/use-mobile';
 import { createConversationViewFromHistory } from '@/lib/conversation-view';
 import { BackgroundStatusMark } from '@/ui/working-status-mark';
+
+const styles = stylex.create({
+  shell: {
+    display: 'flex',
+    height: '560px',
+    flexDirection: 'column',
+    backgroundColor: themeColors.background,
+    color: themeColors.foreground,
+  },
+  marksStrip: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: themeSpace[6],
+    borderBottomWidth: '1px',
+    borderBottomStyle: 'solid',
+    borderBottomColor: 'hsl(var(--border) / 0.6)',
+    paddingInline: themeSpace[6],
+    paddingBlock: themeSpace[2.5],
+    fontSize: themeFontSize.xs,
+    lineHeight: themeLineHeight.xs,
+    color: themeColors.mutedForeground,
+  },
+  markItem: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: themeSpace[2],
+  },
+  streamWrap: {
+    minHeight: 0,
+    flex: '1 1 0%',
+  },
+});
 
 const sessionId = 'session-streaming-thought-preview-story' as SessionId;
 
@@ -111,7 +146,7 @@ function PreviewHarness({
 
   const content = (
     <div
-      className="flex h-[560px] flex-col bg-background text-foreground"
+      {...stylex.props(styles.shell)}
       style={
         containerWidth
           ? {
@@ -124,12 +159,12 @@ function PreviewHarness({
       }
     >
       {showStatusMarksStrip ? (
-        <div className="flex items-center gap-6 border-b border-border/60 px-6 py-2.5 text-xs text-muted-foreground">
-          <span className="inline-flex items-center gap-2">
+        <div {...stylex.props(styles.marksStrip)}>
+          <span {...stylex.props(styles.markItem)}>
             <SessionRowStatusIndicator isWorking workingStill={lowStimulusEnabled} />
             <span>Sidebar active</span>
           </span>
-          <span className="inline-flex items-center gap-2">
+          <span {...stylex.props(styles.markItem)}>
             <SessionRowStatusIndicator
               isWorking
               isBackgroundWorking
@@ -137,13 +172,13 @@ function PreviewHarness({
             />
             <span>Sidebar background</span>
           </span>
-          <span className="inline-flex items-center gap-2">
+          <span {...stylex.props(styles.markItem)}>
             <BackgroundStatusMark still={lowStimulusEnabled} />
             <span>Tab background</span>
           </span>
         </div>
       ) : null}
-      <div className="min-h-0 flex-1">
+      <div {...stylex.props(styles.streamWrap)}>
         <SessionChatStreamView
           sessionId={sessionId}
           items={stream.streamItems}

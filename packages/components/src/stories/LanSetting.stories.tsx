@@ -1,4 +1,6 @@
 import type { Meta, StoryObj } from '@storybook/react';
+import * as stylex from '@stylexjs/stylex';
+import { themeSpace } from '../style/theme-scale.stylex';
 import type {
   ElectronLanState,
   ElectronLanSummary,
@@ -192,12 +194,20 @@ const meta = {
   },
   decorators: [
     (Story) => (
-      <div className="mx-auto w-[640px] p-4">
+      <div {...stylex.props(storyStyles.frame)}>
         <Story />
       </div>
     ),
   ],
 } satisfies Meta<typeof LanSettingView>;
+
+const storyStyles = stylex.create({
+  frame: {
+    marginInline: 'auto',
+    width: '640px',
+    padding: themeSpace[4],
+  },
+});
 
 export default meta;
 type Story = StoryObj<typeof meta>;

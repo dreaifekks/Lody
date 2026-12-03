@@ -1120,8 +1120,8 @@ describe('SessionChatStreamView streaming thought preview integration', () => {
     const headerButton = container.querySelector<HTMLButtonElement>(
       '[data-compact-work-header="live"]'
     );
-    expect(headerButton?.innerHTML).toContain('transition-none');
-    expect(headerButton?.innerHTML).not.toContain('duration-150');
+    expect(headerButton?.querySelector('[data-disclosure-motion="none"]')).not.toBeNull();
+    expect(headerButton?.querySelector('[data-disclosure-motion="default"]')).toBeNull();
     expect(container.querySelector('[data-streaming-thought-preview]')?.textContent).toBe(
       'First streamed thought.'
     );
@@ -1147,8 +1147,8 @@ describe('SessionChatStreamView streaming thought preview integration', () => {
     const thoughtToggle = container.querySelector<HTMLButtonElement>(
       '[data-compact-thought-toggle]'
     );
-    expect(thoughtToggle?.innerHTML).toContain('transition-none');
-    expect(thoughtToggle?.innerHTML).not.toContain('duration-150');
+    expect(thoughtToggle?.querySelector('[data-disclosure-motion="none"]')).not.toBeNull();
+    expect(thoughtToggle?.querySelector('[data-disclosure-motion="default"]')).toBeNull();
   });
 
   it('keeps the shimmer wrapper separate from the primary flex truncation container with anti-squeeze slots', async () => {
@@ -1640,7 +1640,9 @@ describe('SessionChatStreamView streaming thought preview integration', () => {
     });
 
     // Two headers in chronological order: preceding work A ("Finished working") -> visible mid-turn prose -> live panel B.
-    const headers = [...container.querySelectorAll<HTMLButtonElement>('[data-compact-work-header]')];
+    const headers = [
+      ...container.querySelectorAll<HTMLButtonElement>('[data-compact-work-header]'),
+    ];
     expect(headers).toHaveLength(2);
     expect(headers[0]?.getAttribute('data-compact-work-header')).toBe('finished');
     expect(headers[0]?.textContent).toContain('Finished working');
@@ -1791,7 +1793,9 @@ describe('SessionChatStreamView streaming thought preview integration', () => {
     expect(container.querySelector('[data-compact-tool-row]')).toBeNull();
 
     // Header A collapsed above progress prose; trailing wakeup work B is a live 2-tier Option C panel.
-    const headers = [...container.querySelectorAll<HTMLButtonElement>('[data-compact-work-header]')];
+    const headers = [
+      ...container.querySelectorAll<HTMLButtonElement>('[data-compact-work-header]'),
+    ];
     expect(headers).toHaveLength(2);
     expect(headers[0]?.getAttribute('data-compact-work-header')).toBe('finished');
     expect(headers[0]?.textContent).toContain('Finished working');
@@ -1827,9 +1831,9 @@ describe('SessionChatStreamView streaming thought preview integration', () => {
     expect(waitingHeaders).toHaveLength(2);
     expect(waitingHeaders[1]?.getAttribute('data-compact-work-header')).toBe('finished');
     expect(waitingHeaders[1]?.textContent).toContain('Working');
-    expect(container.querySelector('[data-background-task-status-row="waiting"]')?.textContent).toBe(
-      '2 background tasks running'
-    );
+    expect(
+      container.querySelector('[data-background-task-status-row="waiting"]')?.textContent
+    ).toBe('2 background tasks running');
 
     // Stage 4: final answer arrives and background settles -> collapses cleanly into ONE Worked-for header.
     await rerenderHistory(
@@ -2009,7 +2013,9 @@ describe('SessionChatStreamView streaming thought preview integration', () => {
     );
     expect(container.querySelector('[data-compact-work-header]')).toBeNull();
     expect(container.querySelector('[data-compact-thought-row="0"]')).not.toBeNull();
-    expect(container.querySelector('[data-compact-tool-row="before-disconnect-read"]')).not.toBeNull();
+    expect(
+      container.querySelector('[data-compact-tool-row="before-disconnect-read"]')
+    ).not.toBeNull();
   });
 
   it('spans system notices without splitting live compact work runs, stripping shimmer, or reordering expanded rows', async () => {
@@ -2037,7 +2043,9 @@ describe('SessionChatStreamView streaming thought preview integration', () => {
     );
 
     // Must remain a SINGLE live panel (no bogus Finished working) with the earlier thought retained.
-    const headers = [...container.querySelectorAll<HTMLButtonElement>('[data-compact-work-header]')];
+    const headers = [
+      ...container.querySelectorAll<HTMLButtonElement>('[data-compact-work-header]'),
+    ];
     expect(headers).toHaveLength(1);
     expect(headers[0]?.getAttribute('data-compact-work-header')).toBe('live');
     expect(headers[0]?.querySelector('[data-compact-secondary-line]')?.textContent).toBe(
@@ -2130,7 +2138,9 @@ describe('SessionChatStreamView streaming thought preview integration', () => {
       agentActivityShimmer: true,
     });
 
-    const headers = [...container.querySelectorAll<HTMLButtonElement>('[data-compact-work-header]')];
+    const headers = [
+      ...container.querySelectorAll<HTMLButtonElement>('[data-compact-work-header]'),
+    ];
     expect(headers).toHaveLength(2);
     expect(headers[0]?.getAttribute('data-compact-work-header')).toBe('finished');
     expect(headers[0]?.textContent).toContain('Finished working');
@@ -2224,7 +2234,9 @@ describe('SessionChatStreamView streaming thought preview integration', () => {
       { activeSearchBlockId: getThoughtSearchBlockId(turnId, 0) }
     );
 
-    const headers = [...container.querySelectorAll<HTMLButtonElement>('[data-compact-work-header]')];
+    const headers = [
+      ...container.querySelectorAll<HTMLButtonElement>('[data-compact-work-header]'),
+    ];
     expect(headers).toHaveLength(2);
     expect(headers[0]?.getAttribute('aria-expanded')).toBe('true');
     expect(headers[1]?.getAttribute('aria-expanded')).toBe('false');

@@ -107,21 +107,127 @@ import {
  * The parts of the app sidebar that were Tailwind. The rows' own box, ink and
  * fills come from sidebarSurface; these are the pieces around it.
  */
-const GROUP_HOVER = ':is(:where(.group):hover *)';
 const appStyles = stylex.create({
   swipeRoot: { borderRadius: 'var(--radius-md)' },
   swipeContent: { backgroundColor: 'hsl(var(--sidebar) / 1)' },
   folderDesktop: {
-    opacity: { default: 1, '@media (hover: hover)': { [GROUP_HOVER]: 0 } },
+    opacity: {
+      default: 1,
+      '@media (hover: hover)': {
+        [stylex.when.ancestor(':is([data-sidebar-project-key]):hover')]: 0,
+      },
+    },
   },
   folderHoverInk: {
     color: {
       default: themeColors.sidebarForegroundMuted,
-      '@media (hover: hover)': { [GROUP_HOVER]: 'currentColor' },
+      '@media (hover: hover)': {
+        [stylex.when.ancestor(':is([data-sidebar-project-key]):hover')]: 'currentColor',
+      },
     },
   },
   chevronDesktop: {
-    opacity: { default: 0, '@media (hover: hover)': { [GROUP_HOVER]: 1 } },
+    opacity: {
+      default: 0,
+      '@media (hover: hover)': {
+        [stylex.when.ancestor(':is([data-sidebar-project-key]):hover')]: 1,
+      },
+    },
+  },
+  rowFade: {
+    opacity: {
+      default: null,
+      '@media (hover: hover)': {
+        [stylex.when.ancestor(':is([data-sidebar-session-id]):hover')]: 0,
+      },
+      [stylex.when.ancestor(':is([data-sidebar-session-id][data-menu-open])')]: 0,
+    },
+  },
+  rowReveal: {
+    opacity: {
+      default: null,
+      '@media (hover: hover)': {
+        [stylex.when.ancestor(':is([data-sidebar-session-id]):hover')]: 1,
+      },
+      [stylex.when.ancestor(':is([data-sidebar-session-id][data-menu-open])')]: 1,
+    },
+    pointerEvents: {
+      default: null,
+      '@media (hover: hover)': {
+        [stylex.when.ancestor(':is([data-sidebar-session-id]):hover')]: 'auto',
+      },
+      [stylex.when.ancestor(':is([data-sidebar-session-id][data-menu-open])')]: 'auto',
+    },
+  },
+  projectHoverAction: {
+    display: 'inline-flex',
+    height: themeSpace[5],
+    width: themeSpace[5],
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderRadius: themeRadius.sm,
+    color: {
+      default: 'hsl(var(--muted-foreground) / 0.7)',
+      ':hover': themeColors.foreground,
+    },
+    backgroundColor: {
+      default: null,
+      ':hover': 'hsl(var(--muted) / 0.3)',
+    },
+    transitionProperty: 'opacity, background-color, color',
+    transitionDuration: themeDuration[100],
+    transitionTimingFunction: themeEasing['in-out'],
+    opacity: {
+      default: 0,
+      '@media (hover: hover)': {
+        [stylex.when.ancestor(':is([data-sidebar-project-key]):hover')]: 1,
+      },
+      [stylex.when.ancestor(':is([data-sidebar-project-key][data-menu-open])')]: 1,
+    },
+    pointerEvents: {
+      default: 'none',
+      '@media (hover: hover)': {
+        [stylex.when.ancestor(':is([data-sidebar-project-key]):hover')]: 'auto',
+      },
+      [stylex.when.ancestor(':is([data-sidebar-project-key][data-menu-open])')]: 'auto',
+    },
+    outlineStyle: { default: null, ':focus-visible': 'none' },
+    boxShadow: { default: null, ':focus-visible': '0 0 0 2px hsl(var(--ring) / 0.6)' },
+  },
+  projectMenuTriggerOpen: {
+    backgroundColor: {
+      default: null,
+      ':hover': 'hsl(var(--muted) / 0.3)',
+      [stylex.when.ancestor(':is([data-sidebar-project-key][data-menu-open])')]:
+        'hsl(var(--muted) / 0.3)',
+    },
+    color: {
+      default: 'hsl(var(--muted-foreground) / 0.7)',
+      ':hover': themeColors.foreground,
+      [stylex.when.ancestor(':is([data-sidebar-project-key][data-menu-open])')]:
+        themeColors.foreground,
+    },
+  },
+  projectTitleGroup: {
+    display: 'flex',
+    minWidth: 0,
+    flex: '1 1 0%',
+    alignItems: 'baseline',
+    gap: themeSpace[1.5],
+    textAlign: 'left',
+  },
+  projectMachineName: {
+    maxWidth: '100%',
+    flexShrink: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    color: themeColors.sidebarForegroundMuted,
+  },
+  pinnedProjectsStack: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: themeSpace[0.5],
   },
   projectTooltip: { [tooltip.maxWidth]: '420px', wordBreak: 'break-all' },
   rowBox: {
@@ -204,7 +310,6 @@ const appStyles = stylex.create({
   },
   projectTitle: {
     minWidth: 0,
-    flex: '1 1 0%',
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
@@ -919,6 +1024,7 @@ const LocalProjectSessionItem = memo(function LocalProjectSessionItem({
       className={cn(
         'group',
         stylex.props(
+          stylex.defaultMarker(),
           appStyles.rowBox,
           showMetaLine ? appStyles.rowMetaPadding : appStyles.rowNormalPadding,
           appStyles.rowInk,
@@ -992,7 +1098,7 @@ const LocalProjectSessionItem = memo(function LocalProjectSessionItem({
             isBackgroundWorking={isBackgroundWorking}
             hasUnreadMessages={hasUnreadMessages}
             familyActivity={familyActivity}
-            fadeClassName="group-hover/row:opacity-0 group-data-[menu-open]/row:opacity-0"
+            fadeClassName={stylex.props(appStyles.rowFade).className}
             restIcon={
               showPr || showWorktreeIcon ? (
                 <span {...stylex.props(appStyles.restMarks)}>
@@ -1004,7 +1110,12 @@ const LocalProjectSessionItem = memo(function LocalProjectSessionItem({
               ) : undefined
             }
             menu={
-              hasContextMenuActions ? <SessionRowMenuButton label={moreActionsLabel} /> : undefined
+              hasContextMenuActions ? (
+                <SessionRowMenuButton
+                  label={moreActionsLabel}
+                  revealClassName={stylex.props(appStyles.rowReveal).className}
+                />
+              ) : undefined
             }
             archive={
               showInlineArchive ? (
@@ -1012,7 +1123,7 @@ const LocalProjectSessionItem = memo(function LocalProjectSessionItem({
                   label={archiveTooltipLabel}
                   confirmLabel={archiveConfirmLabel}
                   onConfirm={() => onArchive(session.id)}
-                  revealClassName="group-hover/row:opacity-100 group-hover/row:pointer-events-auto group-data-[menu-open]/row:opacity-100 group-data-[menu-open]/row:pointer-events-auto"
+                  revealClassName={stylex.props(appStyles.rowReveal).className}
                 />
               ) : undefined
             }
@@ -1286,23 +1397,6 @@ export type LocalProjectItemProps = {
   onRequestRemoval: (info: LocalProjectRemovalRequest) => void;
   dragHandle?: ReactNode;
 };
-
-// Named group ('project') so the hover reveal scopes to the hovered project row
-// only: the Pinned bucket that lists pinned projects wraps them in an unnamed
-// `group`, which an unnamed group-hover would answer for every row at once.
-const hoverActionClassName = cn(
-  'inline-flex h-5 w-5 items-center justify-center rounded-sm',
-  'text-muted-foreground/70 transition-[opacity,background-color,color] duration-100',
-  'opacity-0 pointer-events-none',
-  'group-hover/project:opacity-100 group-hover/project:pointer-events-auto',
-  'group-data-[menu-open]/project:opacity-100 group-data-[menu-open]/project:pointer-events-auto',
-  'hover:text-foreground hover:bg-muted/30 focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring/60'
-);
-
-// The trigger itself stays pressed-looking while its menu is open, not just the
-// row around it. Only the ⋯ opens a menu — the compose button beside it does not.
-const menuTriggerOpenClassName =
-  'group-data-[menu-open]/project:bg-muted/30 group-data-[menu-open]/project:text-foreground';
 
 /**
  * Folded-group status for local-project Sessions: each one counted by the mark
@@ -1590,6 +1684,7 @@ export const LocalProjectItem = memo(function LocalProjectItem({
       className={cn(
         'group',
         stylex.props(
+          stylex.defaultMarker(),
           appStyles.rowBox,
           appStyles.rowNormalPadding,
           appStyles.projectRow,
@@ -1649,14 +1744,14 @@ export const LocalProjectItem = memo(function LocalProjectItem({
           sitting at the row's end, where the status mark would move it. A long
           project name gives way first; a machine name wider than the row is
           itself cut, so neither ever overflows. */}
-      <span className="flex min-w-0 flex-1 items-baseline gap-1.5 text-left">
+      <span {...stylex.props(appStyles.projectTitleGroup)}>
         <span {...stylex.props(appStyles.projectTitle)}>{project.name}</span>
         {showMachineName && trimmedMachineName ? (
           <span
             data-sidebar-project-machine=""
             className={cn(
               SIDEBAR_CAPTION_TEXT_CLASS,
-              'max-w-full shrink-0 truncate text-sidebar-foreground-muted'
+              stylex.props(appStyles.projectMachineName).className
             )}
             style={lanMachineNameStyle(machineNameColor)}
           >
@@ -1695,7 +1790,7 @@ export const LocalProjectItem = memo(function LocalProjectItem({
           {showProjectMenu ? (
             <button
               type="button"
-              className={cn(hoverActionClassName, menuTriggerOpenClassName)}
+              {...stylex.props(appStyles.projectHoverAction, appStyles.projectMenuTriggerOpen)}
               aria-label={projectMenuLabel}
               onClick={(event) => {
                 // Open the row's own right-click menu from a left click.
@@ -1718,7 +1813,7 @@ export const LocalProjectItem = memo(function LocalProjectItem({
           {showNewChatButton ? (
             <button
               type="button"
-              className={hoverActionClassName}
+              {...stylex.props(appStyles.projectHoverAction)}
               aria-label={newChatLabel}
               onClick={(e) => {
                 e.preventDefault();
@@ -1994,7 +2089,7 @@ const SortableLocalProjectItem = memo(
       <button
         type="button"
         ref={setActivatorNodeRef}
-        className={cn(hoverActionClassName, stylex.props(appStyles.dragHandle).className)}
+        {...stylex.props(appStyles.projectHoverAction, appStyles.dragHandle)}
         aria-label={t('sidebar.localProjects.reorder', 'Reorder project')}
         {...attributes}
         {...listeners}
@@ -4685,7 +4780,7 @@ export function LoroAppSidebar({
   // pin order. A project from another machine names it; this machine's do not.
   const pinnedProjectsContent =
     pinnedProjectRows.length === 0 ? null : (
-      <div className="space-y-0.5" data-sidebar-pinned-projects="">
+      <div {...stylex.props(appStyles.pinnedProjectsStack)} data-sidebar-pinned-projects="">
         {pinnedProjectRows.map(({ section, project }) => {
           const machineId = section.machineId;
           if (!machineId) return null;

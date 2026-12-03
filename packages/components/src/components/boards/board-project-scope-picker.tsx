@@ -91,7 +91,7 @@ export function BoardProjectScopePickerView({
         <FolderGit2 {...stylex.props(surface.glyph14)} aria-hidden="true" />
         <span {...stylex.props(surface.truncate, styles.label)}>{label}</span>
       </Menu.Trigger>
-      <Menu.Content align="start" className="min-w-56 max-w-80">
+      <Menu.Content align="start" minWidth={224} maxWidth={320}>
         <Menu.CheckboxItem checked={value.length === 0} onCheckedChange={() => onChange([])}>
           {t('boards.scope.allProjects', 'All projects')}
         </Menu.CheckboxItem>

@@ -1,10 +1,20 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import * as stylex from '@stylexjs/stylex';
 import type { CodeNavDiffOutlineFile, CodeNavSymbol } from '@lody/shared';
 import type { DiffLineAnnotation, DiffTokenEventBaseProps, FileDiffMetadata } from '@pierre/diffs';
 import { ChevronDown, ChevronRight } from 'lucide-react';
 import { DiffViewer, type DiffViewerFileDiffInstance } from '@/ui/diff-viewer/diff-viewer';
 import { Skeleton } from '@lody/ui/skeleton';
-import { cn } from '@/lib/utils';
+import { themeColors } from '../../style/theme-colors.stylex';
+import {
+  themeDuration,
+  themeEasing,
+  themeFontSize,
+  themeFontWeight,
+  themeLineHeight,
+  themeRadius,
+  themeSpace,
+} from '../../style/theme-scale.stylex';
 import type { FileDiffData } from '../sessions/session-conversation-diff-types';
 import {
   buildFoldedLinesUnsafeCSS,
@@ -21,6 +31,357 @@ import {
   type EnclosingExpandPlan,
 } from './worktree-review-nav-model';
 import { formatCodeNavSymbolDisplayName } from './worktree-review-tree-model';
+
+const DARK =
+  ':where(.dark, .dark *, .dark-scope, .dark-scope *):not(:where(.light-scope, .light-scope *))';
+
+const styles = stylex.create({
+  hunkAnnotationBar: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: themeSpace[2],
+    borderTopWidth: '1px',
+    borderBottomWidth: '1px',
+    borderTopStyle: 'solid',
+    borderBottomStyle: 'solid',
+    borderTopColor: 'color-mix(in oklab, hsl(var(--foreground) / 1) 7%, transparent)',
+    borderBottomColor: 'color-mix(in oklab, hsl(var(--foreground) / 1) 7%, transparent)',
+    backgroundColor: 'color-mix(in oklab, hsl(var(--foreground)) 4%, hsl(var(--background)))',
+    paddingInline: themeSpace[3],
+    paddingBlock: themeSpace[1],
+    fontSize: '11.5px',
+  },
+  symbolTitle: {
+    display: 'inline-flex',
+    minWidth: 0,
+    alignItems: 'center',
+    gap: themeSpace[1.5],
+    fontFamily: 'var(--font-mono)',
+    fontWeight: themeFontWeight.medium,
+    color: themeColors.primary,
+  },
+  truncate: {
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  },
+  actionsRow: {
+    display: 'flex',
+    flexShrink: 0,
+    alignItems: 'center',
+    gap: themeSpace[1.5],
+  },
+  chipButton: {
+    flexShrink: 0,
+    borderRadius: '5px',
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    paddingInline: themeSpace[2],
+    paddingBlock: themeSpace[0.5],
+    fontSize: '11px',
+    cursor: 'pointer',
+    transitionProperty: 'color, background-color, border-color',
+    transitionDuration: themeDuration[150],
+    transitionTimingFunction: themeEasing['in-out'],
+  },
+  chipButtonDefault: {
+    borderColor: themeColors.border,
+    backgroundColor: {
+      default: themeColors.background,
+      ':hover': themeColors.hover,
+    },
+    color: {
+      default: 'color-mix(in oklab, hsl(var(--foreground) / 1) 80%, transparent)',
+      ':hover': themeColors.foreground,
+    },
+  },
+  chipButtonExpanded: {
+    borderColor: themeColors.primary,
+    backgroundColor: 'color-mix(in oklab, hsl(var(--primary)) 13%, transparent)',
+    color: themeColors.primary,
+  },
+  chipButtonCompact: {
+    paddingInline: themeSpace[1.5],
+  },
+  chipButtonInlineFlex: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: themeSpace[1],
+  },
+  foldCollapsedRow: {
+    display: 'flex',
+    alignItems: 'center',
+    borderTopWidth: '1px',
+    borderBottomWidth: '1px',
+    borderTopStyle: 'solid',
+    borderBottomStyle: 'solid',
+    borderTopColor: 'color-mix(in oklab, hsl(var(--foreground) / 1) 6%, transparent)',
+    borderBottomColor: 'color-mix(in oklab, hsl(var(--foreground) / 1) 6%, transparent)',
+    backgroundColor: 'color-mix(in oklab, hsl(var(--foreground)) 2.5%, hsl(var(--background)))',
+    paddingBlock: '2px',
+    paddingRight: themeSpace[3],
+  },
+  foldCollapsedButton: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: themeSpace[1],
+    borderRadius: '5px',
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: {
+      default: 'color-mix(in oklab, hsl(var(--foreground) / 1) 11%, transparent)',
+      ':hover': 'color-mix(in oklab, hsl(var(--primary)) 45%, transparent)',
+    },
+    backgroundColor: {
+      default: themeColors.background,
+      ':hover': themeColors.hover,
+    },
+    paddingInline: themeSpace[2],
+    paddingBlock: '1px',
+    fontFamily: 'var(--font-mono)',
+    fontSize: '11px',
+    lineHeight: 1.35,
+    color: {
+      default: themeColors.mutedForeground,
+      ':hover': themeColors.foreground,
+    },
+    cursor: 'pointer',
+    transitionProperty: 'color, background-color, border-color',
+    transitionDuration: themeDuration[150],
+    transitionTimingFunction: themeEasing['in-out'],
+  },
+  foldExpandedRow: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'flex-end',
+    paddingRight: themeSpace[3],
+    paddingBlock: '1px',
+  },
+  foldExpandedButton: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: themeSpace[1],
+    borderWidth: 0,
+    borderStyle: 'none',
+    borderRadius: '4px',
+    paddingInline: themeSpace[1.5],
+    paddingBlock: '0.5px',
+    fontFamily: 'var(--font-mono)',
+    fontSize: '10.5px',
+    lineHeight: 1.3,
+    backgroundColor: {
+      default: 'transparent',
+      ':hover': themeColors.hover,
+    },
+    color: {
+      default: 'color-mix(in oklab, hsl(var(--muted-foreground) / 1) 75%, transparent)',
+      ':hover': themeColors.foreground,
+    },
+    cursor: 'pointer',
+    transitionProperty: 'color, background-color',
+    transitionDuration: themeDuration[150],
+    transitionTimingFunction: themeEasing['in-out'],
+  },
+  foldIconSm: {
+    width: themeSpace[3],
+    height: themeSpace[3],
+    flexShrink: 0,
+    opacity: 0.75,
+  },
+  foldIconXs: {
+    width: themeSpace[2.5],
+    height: themeSpace[2.5],
+    flexShrink: 0,
+    opacity: 0.75,
+  },
+  gutterIdeButton: {
+    display: 'flex',
+    width: themeSpace[5],
+    height: themeSpace[5],
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderWidth: 0,
+    borderStyle: 'none',
+    borderRadius: themeRadius.sm,
+    padding: 0,
+    fontSize: '11px',
+    cursor: 'pointer',
+    backgroundColor: {
+      default: 'transparent',
+      ':hover': themeColors.hover,
+    },
+    color: {
+      default: themeColors.mutedForeground,
+      ':hover': themeColors.primary,
+    },
+    transitionProperty: 'color, background-color',
+    transitionDuration: themeDuration[150],
+    transitionTimingFunction: themeEasing['in-out'],
+  },
+  card: {
+    marginBottom: themeSpace[3.5],
+    borderRadius: '10px',
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: {
+      default: 'color-mix(in oklab, hsl(var(--foreground) / 1) 12%, transparent)',
+      [DARK]: themeColors.border,
+    },
+    backgroundColor: themeColors.background,
+  },
+  stickyWrapper: {
+    position: 'sticky',
+    top: 0,
+    zIndex: 20,
+    backgroundColor: themeColors.background,
+  },
+  stickyWrapperOpen: {
+    borderTopLeftRadius: '9px',
+    borderTopRightRadius: '9px',
+    boxShadow: {
+      default: '0 2px 8px -4px rgba(0, 0, 0, 0.14)',
+      [DARK]: '0 2px 10px -4px rgba(0, 0, 0, 0.5)',
+    },
+  },
+  stickyWrapperClosed: {
+    borderRadius: '9px',
+  },
+  cardHeaderRow: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: themeSpace[2],
+    backgroundColor: 'color-mix(in oklab, hsl(var(--foreground)) 4%, hsl(var(--background)))',
+    paddingInline: themeSpace[3],
+    paddingBlock: themeSpace[2],
+  },
+  cardHeaderRowOpen: {
+    borderTopLeftRadius: '9px',
+    borderTopRightRadius: '9px',
+    borderBottomWidth: '1px',
+    borderBottomStyle: 'solid',
+    borderBottomColor: themeColors.border,
+  },
+  cardHeaderRowClosed: {
+    borderRadius: '9px',
+  },
+  cardToggleButton: {
+    display: 'flex',
+    minWidth: 0,
+    flex: '1 1 0%',
+    alignItems: 'center',
+    gap: themeSpace[1.5],
+    borderWidth: 0,
+    borderStyle: 'none',
+    backgroundColor: 'transparent',
+    padding: 0,
+    textAlign: 'left',
+    cursor: 'pointer',
+  },
+  chevronIcon: {
+    width: themeSpace[3.5],
+    height: themeSpace[3.5],
+    flexShrink: 0,
+    color: themeColors.mutedForeground,
+  },
+  fileTitle: {
+    minWidth: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    fontFamily: 'var(--font-mono)',
+    fontSize: '12px',
+    fontWeight: themeFontWeight.medium,
+    color: themeColors.foreground,
+  },
+  fileDir: {
+    fontWeight: themeFontWeight.normal,
+    color: themeColors.mutedForeground,
+  },
+  cardHeaderRight: {
+    display: 'flex',
+    flexShrink: 0,
+    alignItems: 'center',
+    gap: themeSpace[2],
+    fontSize: '11.5px',
+  },
+  diffCounts: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: themeSpace[1],
+    fontFamily: 'var(--font-mono)',
+    fontVariantNumeric: 'tabular-nums',
+  },
+  addText: { color: themeColors.githubAddition },
+  delText: { color: themeColors.githubDeletion },
+  primaryHunkBar: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: themeSpace[2],
+    borderBottomWidth: '1px',
+    borderBottomStyle: 'solid',
+    borderBottomColor: 'color-mix(in oklab, hsl(var(--foreground) / 1) 7%, transparent)',
+    backgroundColor: 'color-mix(in oklab, hsl(var(--foreground)) 3%, hsl(var(--background)))',
+    paddingInline: themeSpace[3],
+    paddingBlock: '5px',
+    fontSize: '11.5px',
+  },
+  cardBody: {
+    overflowX: 'auto',
+    borderBottomLeftRadius: '9px',
+    borderBottomRightRadius: '9px',
+  },
+  cardSkeletonStack: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: themeSpace[1.5],
+    paddingInline: themeSpace[4],
+    paddingBlock: themeSpace[3],
+  },
+  cardNotice: {
+    paddingInline: themeSpace[3],
+    paddingBlock: themeSpace[2.5],
+    fontSize: themeFontSize.xs,
+    lineHeight: themeLineHeight.xs,
+    color: themeColors.mutedForeground,
+  },
+  emptyState: {
+    display: 'flex',
+    height: '100%',
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingInline: themeSpace[6],
+    paddingBlock: themeSpace[10],
+    fontSize: themeFontSize.sm,
+    lineHeight: themeLineHeight.sm,
+    color: themeColors.mutedForeground,
+  },
+  loadingWrap: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: themeSpace[3],
+    paddingTop: themeSpace[3.5],
+  },
+  loadingCard: {
+    borderRadius: '10px',
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: themeColors.border,
+    backgroundColor: themeColors.background,
+    padding: themeSpace[4],
+  },
+  loadingLines: {
+    marginTop: themeSpace[3],
+    display: 'flex',
+    flexDirection: 'column',
+    gap: themeSpace[2],
+  },
+  diffViewRoot: {
+    paddingTop: themeSpace[3.5],
+  },
+});
 
 const EMPTY_ANNOTATIONS: DiffLineAnnotation<unknown>[] = [];
 
@@ -535,22 +896,19 @@ const ReviewDiffFileCard = memo(function ReviewDiffFileCard({
               return (
                 <div
                   key={`hunk:${hunkMeta.hunkIndex}:${fnKey}`}
-                  className="flex items-center justify-between gap-2 border-y border-foreground/[0.07] bg-[color-mix(in_oklab,hsl(var(--foreground))_4%,hsl(var(--background)))] px-3 py-1 text-[11.5px]"
+                  {...stylex.props(styles.hunkAnnotationBar)}
                 >
-                  <span
-                    className="inline-flex min-w-0 items-center gap-1.5 font-mono font-medium text-[hsl(var(--primary))]"
-                    title={displayName}
-                  >
+                  <span {...stylex.props(styles.symbolTitle)} title={displayName}>
                     <span>ƒ</span>
-                    <span className="truncate">{displayName}</span>
+                    <span {...stylex.props(styles.truncate)}>{displayName}</span>
                   </span>
-                  <div className="flex shrink-0 items-center gap-1.5">
+                  <div {...stylex.props(styles.actionsRow)}>
                     {isExpanded && foldableCount > 0 ? (
                       <button
                         type="button"
                         data-review-toggle-folds={`${filePath}:${fnKey}`}
                         onClick={() => handleToggleAllFoldsForFunction(fnKey)}
-                        className="rounded-[5px] border border-border bg-background px-2 py-0.5 text-[11px] text-foreground/80 transition-colors hover:bg-[hsl(var(--hover))] hover:text-foreground cursor-pointer"
+                        {...stylex.props(styles.chipButton, styles.chipButtonDefault)}
                       >
                         {collapsedCount > 0 ? `展开块 (${collapsedCount})` : '折叠块'}
                       </button>
@@ -561,11 +919,9 @@ const ReviewDiffFileCard = memo(function ReviewDiffFileCard({
                         onClick={() =>
                           void handleToggleExpandFunction(hunkMeta.hunkIndex, hunkMeta.enclosing)
                         }
-                        className={cn(
-                          'rounded-[5px] border px-2 py-0.5 text-[11px] transition-colors cursor-pointer',
-                          isExpanded
-                            ? 'border-[hsl(var(--primary))] bg-[color-mix(in_oklab,hsl(var(--primary))_13%,transparent)] text-[hsl(var(--primary))]'
-                            : 'border-border bg-background text-foreground/80 hover:bg-[hsl(var(--hover))] hover:text-foreground'
+                        {...stylex.props(
+                          styles.chipButton,
+                          isExpanded ? styles.chipButtonExpanded : styles.chipButtonDefault
                         )}
                       >
                         {isExpanded ? '收起函数' : '展开整函数'}
@@ -575,7 +931,11 @@ const ReviewDiffFileCard = memo(function ReviewDiffFileCard({
                       <button
                         type="button"
                         onClick={() => onOpenInIde(filePath, hunkMeta.lineNumber)}
-                        className="rounded-[5px] border border-border bg-background px-1.5 py-0.5 text-[11px] text-foreground/80 transition-colors hover:bg-[hsl(var(--hover))] hover:text-foreground cursor-pointer"
+                        {...stylex.props(
+                          styles.chipButton,
+                          styles.chipButtonDefault,
+                          styles.chipButtonCompact
+                        )}
                       >
                         ↗ IDE
                       </button>
@@ -589,19 +949,16 @@ const ReviewDiffFileCard = memo(function ReviewDiffFileCard({
             if (collapsed) {
               const indentRem = Math.min(18, Math.max(0, block.indentColumns)) * 0.45 + 0.65;
               return (
-                <div
-                  key={`fold:${block.id}`}
-                  className="flex items-center border-y border-foreground/[0.06] bg-[color-mix(in_oklab,hsl(var(--foreground))_2.5%,hsl(var(--background)))] py-[2px] pr-3"
-                >
+                <div key={`fold:${block.id}`} {...stylex.props(styles.foldCollapsedRow)}>
                   <button
                     type="button"
                     data-review-fold-bar={block.id}
                     data-fold-state="collapsed"
                     onClick={() => handleToggleFoldBlock(block.id)}
+                    {...stylex.props(styles.foldCollapsedButton)}
                     style={{ marginLeft: `${indentRem}rem` }}
-                    className="inline-flex items-center gap-1 rounded-[5px] border border-foreground/[0.11] bg-background px-2 py-[1px] font-mono text-[11px] leading-[1.35] text-muted-foreground transition-colors hover:border-[hsl(var(--primary))]/45 hover:bg-[hsl(var(--hover))] hover:text-foreground cursor-pointer"
                   >
-                    <ChevronRight className="h-3 w-3 shrink-0 opacity-75" aria-hidden="true" />
+                    <ChevronRight {...stylex.props(styles.foldIconSm)} aria-hidden="true" />
                     <span>{formatFoldBlockLabel(block)}</span>
                   </button>
                 </div>
@@ -609,15 +966,15 @@ const ReviewDiffFileCard = memo(function ReviewDiffFileCard({
             }
 
             return (
-              <div key={`fold:${block.id}`} className="flex items-center justify-end pr-3 py-[1px]">
+              <div key={`fold:${block.id}`} {...stylex.props(styles.foldExpandedRow)}>
                 <button
                   type="button"
                   data-review-fold-bar={block.id}
                   data-fold-state="expanded"
                   onClick={() => handleToggleFoldBlock(block.id)}
-                  className="inline-flex items-center gap-1 rounded-[4px] px-1.5 py-[0.5px] font-mono text-[10.5px] leading-[1.3] text-muted-foreground/75 transition-colors hover:bg-[hsl(var(--hover))] hover:text-foreground cursor-pointer"
+                  {...stylex.props(styles.foldExpandedButton)}
                 >
-                  <ChevronDown className="h-2.5 w-2.5 shrink-0 opacity-75" aria-hidden="true" />
+                  <ChevronDown {...stylex.props(styles.foldIconXs)} aria-hidden="true" />
                   <span>
                     收起{' '}
                     {block.kind === 'bracket'
@@ -660,7 +1017,7 @@ const ReviewDiffFileCard = memo(function ReviewDiffFileCard({
             if (!hovered || hovered.side === 'deletions') return;
             onOpenInIde(filePath, hovered.lineNumber);
           }}
-          className="flex h-5 w-5 items-center justify-center rounded text-[11px] text-muted-foreground transition-colors hover:bg-[hsl(var(--hover))] hover:text-[hsl(var(--primary))] cursor-pointer"
+          {...stylex.props(styles.gutterIdeButton)}
         >
           ↗
         </button>
@@ -740,57 +1097,42 @@ const ReviewDiffFileCard = memo(function ReviewDiffFileCard({
       ref={(node) => onCardRef(filePath, node)}
       data-diff-path={filePath}
       data-review-file-card={filePath}
-      className="mb-3.5 rounded-[10px] border border-foreground/[0.12] bg-background dark:border-border"
+      {...stylex.props(styles.card)}
     >
       <div
         data-review-sticky-header={filePath}
-        className={cn(
-          'sticky top-0 z-20 bg-background',
-          open
-            ? 'rounded-t-[9px] shadow-[0_2px_8px_-4px_rgba(0,0,0,0.14)] dark:shadow-[0_2px_10px_-4px_rgba(0,0,0,0.5)]'
-            : 'rounded-[9px]'
+        {...stylex.props(
+          styles.stickyWrapper,
+          open ? styles.stickyWrapperOpen : styles.stickyWrapperClosed
         )}
       >
         <div
-          className={cn(
-            'flex items-center justify-between gap-2 bg-[color-mix(in_oklab,hsl(var(--foreground))_4%,hsl(var(--background)))] px-3 py-2',
-            open ? 'rounded-t-[9px] border-b border-border' : 'rounded-[9px]'
+          {...stylex.props(
+            styles.cardHeaderRow,
+            open ? styles.cardHeaderRowOpen : styles.cardHeaderRowClosed
           )}
         >
           <button
             type="button"
             onClick={() => onOpenChange(filePath, !open)}
-            className="flex min-w-0 flex-1 items-center gap-1.5 text-left cursor-pointer"
+            {...stylex.props(styles.cardToggleButton)}
           >
             {open ? (
-              <ChevronDown
-                className="h-3.5 w-3.5 shrink-0 text-muted-foreground"
-                aria-hidden="true"
-              />
+              <ChevronDown {...stylex.props(styles.chevronIcon)} aria-hidden="true" />
             ) : (
-              <ChevronRight
-                className="h-3.5 w-3.5 shrink-0 text-muted-foreground"
-                aria-hidden="true"
-              />
+              <ChevronRight {...stylex.props(styles.chevronIcon)} aria-hidden="true" />
             )}
-            <span
-              className="min-w-0 truncate font-mono text-[12px] font-medium text-foreground"
-              title={filePath}
-            >
-              {dir ? <span className="font-normal text-muted-foreground">{dir}</span> : null}
+            <span {...stylex.props(styles.fileTitle)} title={filePath}>
+              {dir ? <span {...stylex.props(styles.fileDir)}>{dir}</span> : null}
               {name}
             </span>
           </button>
 
-          <div className="flex shrink-0 items-center gap-2 text-[11.5px]">
+          <div {...stylex.props(styles.cardHeaderRight)}>
             {(additions > 0 || deletions > 0) && (
-              <span className="inline-flex items-center gap-1 font-mono tabular-nums">
-                {additions > 0 && (
-                  <span className="text-[hsl(var(--github-addition))]">+{additions}</span>
-                )}
-                {deletions > 0 && (
-                  <span className="text-[hsl(var(--github-deletion))]">-{deletions}</span>
-                )}
+              <span {...stylex.props(styles.diffCounts)}>
+                {additions > 0 && <span {...stylex.props(styles.addText)}>+{additions}</span>}
+                {deletions > 0 && <span {...stylex.props(styles.delText)}>-{deletions}</span>}
               </span>
             )}
             {canOpenInIde ? (
@@ -798,7 +1140,11 @@ const ReviewDiffFileCard = memo(function ReviewDiffFileCard({
                 type="button"
                 data-card-open-ide={filePath}
                 onClick={() => onOpenInIde(filePath, primaryLine)}
-                className="inline-flex items-center gap-1 rounded-[5px] border border-border bg-background px-2 py-0.5 text-[11px] text-foreground/80 transition-colors hover:bg-[hsl(var(--hover))] hover:text-foreground cursor-pointer"
+                {...stylex.props(
+                  styles.chipButton,
+                  styles.chipButtonDefault,
+                  styles.chipButtonInlineFlex
+                )}
               >
                 ↗ IDE
               </button>
@@ -807,24 +1153,18 @@ const ReviewDiffFileCard = memo(function ReviewDiffFileCard({
         </div>
 
         {open && primaryEnclosing && primaryDisplayName ? (
-          <div
-            data-review-hunk-bar={filePath}
-            className="flex items-center justify-between gap-2 border-b border-foreground/[0.07] bg-[color-mix(in_oklab,hsl(var(--foreground))_3%,hsl(var(--background)))] px-3 py-[5px] text-[11.5px]"
-          >
-            <span
-              className="inline-flex min-w-0 items-center gap-1.5 font-mono font-medium text-[hsl(var(--primary))]"
-              title={primaryDisplayName}
-            >
+          <div data-review-hunk-bar={filePath} {...stylex.props(styles.primaryHunkBar)}>
+            <span {...stylex.props(styles.symbolTitle)} title={primaryDisplayName}>
               <span>ƒ</span>
-              <span className="truncate">{primaryDisplayName}</span>
+              <span {...stylex.props(styles.truncate)}>{primaryDisplayName}</span>
             </span>
-            <div className="flex shrink-0 items-center gap-1.5">
+            <div {...stylex.props(styles.actionsRow)}>
               {primaryExpanded && primaryFoldableCount > 0 && primaryFnKey ? (
                 <button
                   type="button"
                   data-review-toggle-folds={filePath}
                   onClick={() => handleToggleAllFoldsForFunction(primaryFnKey)}
-                  className="shrink-0 rounded-[5px] border border-border bg-background px-2 py-0.5 text-[11px] text-foreground/80 transition-colors hover:bg-[hsl(var(--hover))] hover:text-foreground cursor-pointer"
+                  {...stylex.props(styles.chipButton, styles.chipButtonDefault)}
                 >
                   {primaryCollapsedCount > 0 ? `展开块 (${primaryCollapsedCount})` : '折叠块'}
                 </button>
@@ -834,11 +1174,9 @@ const ReviewDiffFileCard = memo(function ReviewDiffFileCard({
                   type="button"
                   data-expand-function={filePath}
                   onClick={() => void handleToggleExpandFunction(0, primaryEnclosing)}
-                  className={cn(
-                    'shrink-0 rounded-[5px] border px-2 py-0.5 text-[11px] transition-colors cursor-pointer',
-                    primaryExpanded
-                      ? 'border-[hsl(var(--primary))] bg-[color-mix(in_oklab,hsl(var(--primary))_13%,transparent)] text-[hsl(var(--primary))]'
-                      : 'border-border bg-background text-foreground/80 hover:bg-[hsl(var(--hover))] hover:text-foreground'
+                  {...stylex.props(
+                    styles.chipButton,
+                    primaryExpanded ? styles.chipButtonExpanded : styles.chipButtonDefault
                   )}
                 >
                   {primaryExpanded ? '收起函数' : '展开整函数'}
@@ -850,15 +1188,15 @@ const ReviewDiffFileCard = memo(function ReviewDiffFileCard({
       </div>
 
       {open ? (
-        <div className="overflow-x-auto rounded-b-[9px]">
+        <div {...stylex.props(styles.cardBody)}>
           {!data ? (
-            <div className="flex flex-col gap-1.5 px-4 py-3">
+            <div {...stylex.props(styles.cardSkeletonStack)}>
               <Skeleton width="90%" height={12} />
               <Skeleton width="76%" height={12} />
               <Skeleton width="84%" height={12} />
             </div>
           ) : data.status === 'error' ? (
-            <div className="px-3 py-2.5 text-xs text-muted-foreground">{data.message}</div>
+            <div {...stylex.props(styles.cardNotice)}>{data.message}</div>
           ) : data.status === 'ready' &&
             (data.oldSnapshot.kind === 'binary' ||
               data.newSnapshot.kind === 'binary' ||
@@ -866,7 +1204,7 @@ const ReviewDiffFileCard = memo(function ReviewDiffFileCard({
               data.newSnapshot.kind === 'large' ||
               data.oldSnapshot.kind === 'filtered' ||
               data.newSnapshot.kind === 'filtered') ? (
-            <div className="px-3 py-2.5 text-xs text-muted-foreground">
+            <div {...stylex.props(styles.cardNotice)}>
               {data.oldSnapshot.kind === 'binary' || data.newSnapshot.kind === 'binary'
                 ? 'Binary file'
                 : data.oldSnapshot.kind === 'large' || data.newSnapshot.kind === 'large'
@@ -956,19 +1294,15 @@ export function WorktreeReviewDiffView({
   onLayoutChange,
 }: WorktreeReviewDiffViewProps) {
   if (emptyMessage !== null) {
-    return (
-      <div className="flex h-full items-center justify-center px-6 py-10 text-sm text-muted-foreground">
-        {emptyMessage}
-      </div>
-    );
+    return <div {...stylex.props(styles.emptyState)}>{emptyMessage}</div>;
   }
 
   if (loading && filePaths.length === 0) {
     return (
-      <div className="flex flex-col gap-3 pt-3.5">
-        <div className="rounded-[10px] border border-border bg-background p-4">
+      <div {...stylex.props(styles.loadingWrap)}>
+        <div {...stylex.props(styles.loadingCard)}>
           <Skeleton width="42%" height={14} />
-          <div className="mt-3 flex flex-col gap-2">
+          <div {...stylex.props(styles.loadingLines)}>
             <Skeleton width="95%" height={12} />
             <Skeleton width="82%" height={12} />
             <Skeleton width="88%" height={12} />
@@ -979,7 +1313,7 @@ export function WorktreeReviewDiffView({
   }
 
   return (
-    <div data-worktree-review-diff-view="" className="pt-3.5">
+    <div data-worktree-review-diff-view="" {...stylex.props(styles.diffViewRoot)}>
       {filePaths.map((filePath) => {
         const stats = statsByPath.get(filePath);
         return (

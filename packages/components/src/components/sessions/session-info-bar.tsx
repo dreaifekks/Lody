@@ -19,7 +19,7 @@ import { composerSurfaceStyles } from '@/components/chat/composer-surface';
 import { ConversationColumn } from '@/components/shared/conversation-column';
 import { INFO_BAR_TEXT_CLASS } from './info-bar-type';
 import { ActionChip, PopoverActionChip } from './info-chip';
-import { BTW_SURFACE_BG_CLASS } from './btw/btw-info-bar-toggle';
+import { btwSharedStyles } from './btw/btw-info-bar-toggle';
 import {
   ContextChip,
   GoalChip,
@@ -220,6 +220,7 @@ const styles = stylex.create({
   /** The machine button carries its own 8px padding (chips carry 4px): trim
    *  the leading inset so the first glyph sits where a chip's would. */
   surfaceWithMachine: { paddingLeft: themeSpace[1] },
+  surfaceWithBtwClear: { paddingRight: themeSpace[1] },
   /** Keep the queue sheet's top seam free of upward shadow bleed. */
   surfaceWithQueue: { clipPath: 'inset(0 -6px -6px -6px)' },
   privateAccessButton: {
@@ -275,11 +276,22 @@ const styles = stylex.create({
     flexBasis: '0%',
     alignItems: 'center',
   },
+  btwClearWrap: {
+    display: 'inline-flex',
+    flexShrink: 0,
+    alignItems: 'center',
+  },
+  btwClearWrapRight: {
+    marginLeft: 'auto',
+  },
   ambientSync: {
     marginLeft: 'auto',
     display: 'inline-flex',
     flexShrink: 0,
     alignItems: 'center',
+  },
+  ambientSyncFlush: {
+    marginLeft: 0,
   },
   ambientSyncLabel: {
     display: { default: 'none', '@container (min-width: 560px)': 'inline' },
@@ -513,27 +525,25 @@ export function SessionInfoBar({
     styles.surface,
     composerSurfaceStyles.infoBarElevation,
     hasMachine && styles.surfaceWithMachine,
+    Boolean(btwClearAction) && !ambientSync && styles.surfaceWithBtwClear,
     Boolean(queue) && styles.surfaceWithQueue
   );
   const surfaceProps = {
     ...surfaceStyleProps,
-    className: cn(
-      surfaceStyleProps.className,
-      INFO_BAR_TEXT_CLASS,
-      Boolean(btwClearAction) && !ambientSync && 'pr-1'
-    ),
+    className: cn(surfaceStyleProps.className, INFO_BAR_TEXT_CLASS),
   };
 
-  const barProps = stylex.props(styles.bar, protectFromEdgeBackZone && styles.barEdgeGuard);
+  const barProps = stylex.props(
+    styles.bar,
+    protectFromEdgeBackZone && styles.barEdgeGuard,
+    surfaceTone === 'btw' && btwSharedStyles.surfaceBg
+  );
   const privateAccessButtonProps = stylex.props(styles.privateAccessButton);
   const privateAccessLabelProps = stylex.props(styles.privateAccessLabel);
 
   return (
     // Light: same fill and lift as the session composer. Dark: recessed input.
-    <div
-      {...barProps}
-      className={cn(barProps.className, surfaceTone === 'btw' && BTW_SURFACE_BG_CLASS)}
-    >
+    <div {...barProps}>
       {/* Same centered width as the composer content, so the bar and the
           input box share edges. */}
       <ConversationColumn>
@@ -645,7 +655,7 @@ export function SessionInfoBar({
             </div>
           ) : null}
           {btwClearAction ? (
-            <span className={cn(!stagedKey && 'ml-auto', 'inline-flex shrink-0 items-center')}>
+            <span {...stylex.props(styles.btwClearWrap, !stagedKey && styles.btwClearWrapRight)}>
               {btwClearAction}
             </span>
           ) : null}
@@ -657,9 +667,9 @@ export function SessionInfoBar({
               its flex-1 has already eaten the space (no-op). */}
           {ambientSync ? (
             <span
-              className={cn(
-                stylex.props(styles.ambientSync).className,
-                Boolean(btwClearAction) && 'ml-0'
+              {...stylex.props(
+                styles.ambientSync,
+                Boolean(btwClearAction) && styles.ambientSyncFlush
               )}
             >
               <SessionSyncingIndicator

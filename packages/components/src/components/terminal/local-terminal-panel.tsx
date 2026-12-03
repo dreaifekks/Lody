@@ -39,7 +39,6 @@ import {
   findTerminalLineLinks,
   isHttpUrl,
   isLinkOpenModifierPressed,
-  isSidePanelLinkModifier,
   readTerminalUrlLinks,
   resolveTerminalLinkAction,
   type TerminalLinkKind,
@@ -155,12 +154,13 @@ export function LocalTerminalPanel({
     let offExit: (() => void) | undefined;
     const disposers: Array<() => void> = [];
     let modifierDown = false;
-    let hoveredLink: ILink | undefined;
+    let hoveredLink: { link: ILink; kind: TerminalLinkKind } | undefined;
 
     const syncLinkDecorations = () => {
-      if (!hoveredLink?.decorations) return;
-      hoveredLink.decorations.underline = modifierDown;
-      hoveredLink.decorations.pointerCursor = modifierDown;
+      if (!hoveredLink?.link.decorations) return;
+      const active = hoveredLink.kind === 'url' || modifierDown;
+      hoveredLink.link.decorations.underline = active;
+      hoveredLink.link.decorations.pointerCursor = active;
     };
     const syncLinkModifier = (event: KeyboardEvent | globalThis.MouseEvent) => {
       modifierDown = isLinkOpenModifierPressed(event);
@@ -183,20 +183,28 @@ export function LocalTerminalPanel({
         allowProposedApi: true,
         scrollback: 5000,
         // OSC 8 hyperlinks; xterm only hands over http(s) ones.
-        linkHandler: { activate: (event, url) => activateTerminalLink(event, { kind: 'url', text: url }) },
+        linkHandler: {
+          activate: (event, url) => activateTerminalLink(event, { kind: 'url', text: url }),
+        },
       });
       const activateTerminalLink = (
         event: globalThis.MouseEvent,
         link: { kind: TerminalLinkKind; text: string }
       ) => {
-        if (event.button !== 0 || !isLinkOpenModifierPressed(event) || t.hasSelection()) {
+        if (event.button !== 0 || t.hasSelection()) {
           return;
         }
-        if (link.kind === 'url' && !isHttpUrl(link.text)) {
-          return;
+        const modifierPressed = isLinkOpenModifierPressed(event);
+        if (link.kind === 'path') {
+          if (!modifierPressed) return;
+        } else {
+          const plainClick = !event.metaKey && !event.ctrlKey && !event.altKey;
+          if ((!plainClick && !modifierPressed) || !isHttpUrl(link.text)) {
+            return;
+          }
         }
         const action = resolveTerminalLinkAction(link, {
-          sidePanelModifier: isSidePanelLinkModifier(event),
+          sidePanelModifier: modifierPressed,
           sessionIsRemote: sessionIsRemoteRef.current,
           canOpenUrlInSidePanel: Boolean(onOpenUrlInSidePanelRef.current),
         });
@@ -227,24 +235,27 @@ export function LocalTerminalPanel({
         const link: ILink = {
           text,
           range,
-          decorations: {
-            get pointerCursor() {
-              return modifierDown;
-            },
-            set pointerCursor(_value: boolean) {},
-            get underline() {
-              return modifierDown;
-            },
-            set underline(_value: boolean) {},
-          },
+          decorations:
+            kind === 'url'
+              ? { pointerCursor: true, underline: true }
+              : {
+                  get pointerCursor() {
+                    return modifierDown;
+                  },
+                  set pointerCursor(_value: boolean) {},
+                  get underline() {
+                    return modifierDown;
+                  },
+                  set underline(_value: boolean) {},
+                },
           activate: (event, activatedText) =>
             activateTerminalLink(event, { kind, text: activatedText }),
           hover: () => {
-            hoveredLink = link;
+            hoveredLink = { link, kind };
             syncLinkDecorations();
           },
           leave: () => {
-            if (hoveredLink === link) hoveredLink = undefined;
+            if (hoveredLink?.link === link) hoveredLink = undefined;
           },
         };
         return link;

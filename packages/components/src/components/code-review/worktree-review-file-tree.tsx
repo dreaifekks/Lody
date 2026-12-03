@@ -1,12 +1,255 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import * as stylex from '@stylexjs/stylex';
 import { usePopupContainer } from '@lody/ui/popup-container';
 import { cn } from '@/lib/utils';
+import { themeColors } from '../../style/theme-colors.stylex';
+import {
+  themeDuration,
+  themeEasing,
+  themeFontSize,
+  themeFontWeight,
+  themeLineHeight,
+  themeSpace,
+} from '../../style/theme-scale.stylex';
 import {
   flattenWorktreeReviewTree,
   type WorktreeReviewFileTreeModel,
   type WorktreeReviewTreeSymbol,
 } from './worktree-review-tree-model';
+
+const DARK =
+  ':where(.dark, .dark *, .dark-scope, .dark-scope *):not(:where(.light-scope, .light-scope *))';
+
+const styles = stylex.create({
+  tooltip: {
+    pointerEvents: 'none',
+    zIndex: 80,
+    width: 'max-content',
+    maxWidth: 'min(540px, calc(100% - 24px))',
+    whiteSpace: 'pre-wrap',
+    wordBreak: 'break-all',
+    borderRadius: '7px',
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: themeColors.border,
+    backgroundColor: themeColors.popover,
+    paddingInline: themeSpace[2],
+    paddingBlock: themeSpace[1],
+    fontFamily: 'var(--font-mono)',
+    fontSize: '11.5px',
+    lineHeight: 1.375,
+    color: themeColors.popoverForeground,
+    boxShadow: {
+      default: '0 8px 20px -6px rgba(0, 0, 0, 0.20), 0 0 0 1px rgba(0, 0, 0, 0.05)',
+      [DARK]: '0 10px 24px -6px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(255, 255, 255, 0.08)',
+    },
+  },
+  posAbsolute: { position: 'absolute' },
+  posFixed: { position: 'fixed' },
+  aside: {
+    display: 'flex',
+    minHeight: 0,
+    flexDirection: 'column',
+    borderRightWidth: '1px',
+    borderRightStyle: 'solid',
+    borderRightColor: themeColors.border,
+    backgroundColor: themeColors.sidebar,
+    userSelect: 'none',
+  },
+  header: {
+    display: 'flex',
+    height: themeSpace[9],
+    flexShrink: 0,
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    borderBottomWidth: '1px',
+    borderBottomStyle: 'solid',
+    borderBottomColor: 'color-mix(in oklab, hsl(var(--foreground) / 1) 7%, transparent)',
+    paddingInline: themeSpace[2.5],
+    fontSize: '11.5px',
+    color: themeColors.mutedForeground,
+  },
+  headerStats: {
+    display: 'flex',
+    minWidth: 0,
+    alignItems: 'center',
+    gap: themeSpace[1.5],
+    fontVariantNumeric: 'tabular-nums',
+  },
+  diffCountsHeader: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: themeSpace[1],
+    fontFamily: 'var(--font-mono)',
+    fontSize: '11px',
+  },
+  addText: { color: themeColors.githubAddition },
+  delText: { color: themeColors.githubDeletion },
+  symbolToggle: {
+    borderWidth: 0,
+    borderStyle: 'none',
+    borderRadius: '5px',
+    paddingInline: themeSpace[1.5],
+    paddingBlock: themeSpace[0.5],
+    fontSize: '11px',
+    cursor: 'pointer',
+    transitionProperty: 'color, background-color',
+    transitionDuration: themeDuration[150],
+    transitionTimingFunction: themeEasing['in-out'],
+  },
+  symbolToggleOn: {
+    backgroundColor: themeColors.background,
+    fontWeight: themeFontWeight.medium,
+    color: themeColors.foreground,
+    boxShadow: '0 1px 2px rgba(0, 0, 0, 0.06)',
+  },
+  symbolToggleOff: {
+    backgroundColor: {
+      default: 'transparent',
+      ':hover': themeColors.sidebarHover,
+    },
+    color: {
+      default: themeColors.mutedForeground,
+      ':hover': themeColors.foreground,
+    },
+  },
+  list: {
+    minHeight: 0,
+    flex: '1 1 0%',
+    overflowY: 'auto',
+    padding: themeSpace[1.5],
+  },
+  emptyRow: {
+    paddingInline: themeSpace[2],
+    paddingBlock: themeSpace[4],
+    textAlign: 'center',
+    fontSize: themeFontSize.xs,
+    lineHeight: themeLineHeight.xs,
+    color: themeColors.mutedForeground,
+  },
+  dirRow: {
+    display: 'flex',
+    height: '26px',
+    width: '100%',
+    alignItems: 'center',
+    gap: themeSpace[1.5],
+    borderWidth: 0,
+    borderStyle: 'none',
+    borderRadius: '6px',
+    paddingRight: themeSpace[2],
+    textAlign: 'left',
+    fontSize: '11.8px',
+    cursor: 'pointer',
+    backgroundColor: {
+      default: 'transparent',
+      ':hover': themeColors.sidebarHover,
+    },
+    color: {
+      default: themeColors.mutedForeground,
+      ':hover': themeColors.foreground,
+    },
+    transitionProperty: 'color, background-color',
+    transitionDuration: themeDuration[150],
+    transitionTimingFunction: themeEasing['in-out'],
+  },
+  dirCaret: {
+    width: themeSpace[3],
+    flexShrink: 0,
+    textAlign: 'center',
+    fontSize: '10px',
+    opacity: 0.7,
+  },
+  rowLabelMono: {
+    minWidth: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    fontFamily: 'var(--font-mono)',
+  },
+  fileRow: {
+    display: 'flex',
+    height: '26px',
+    width: '100%',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: themeSpace[1.5],
+    borderWidth: 0,
+    borderStyle: 'none',
+    borderRadius: '6px',
+    paddingRight: themeSpace[2],
+    textAlign: 'left',
+    fontSize: '12px',
+    cursor: 'pointer',
+    transitionProperty: 'color, background-color',
+    transitionDuration: themeDuration[150],
+    transitionTimingFunction: themeEasing['in-out'],
+  },
+  fileRowActive: {
+    backgroundColor: themeColors.sidebarSelection,
+    fontWeight: themeFontWeight.medium,
+    color: themeColors.foreground,
+  },
+  fileRowIdle: {
+    backgroundColor: {
+      default: 'transparent',
+      ':hover': themeColors.sidebarHover,
+    },
+    color: {
+      default: 'color-mix(in oklab, hsl(var(--foreground) / 1) 80%, transparent)',
+      ':hover': themeColors.foreground,
+    },
+  },
+  fileRowCounts: {
+    display: 'inline-flex',
+    flexShrink: 0,
+    alignItems: 'center',
+    gap: themeSpace[1],
+    fontFamily: 'var(--font-mono)',
+    fontSize: '10.8px',
+    fontVariantNumeric: 'tabular-nums',
+  },
+  symbolRow: {
+    display: 'flex',
+    height: '23px',
+    width: '100%',
+    alignItems: 'center',
+    gap: themeSpace[1.5],
+    borderWidth: 0,
+    borderStyle: 'none',
+    borderRadius: '6px',
+    paddingRight: themeSpace[2],
+    textAlign: 'left',
+    fontSize: '11.5px',
+    cursor: 'pointer',
+    transitionProperty: 'color, background-color',
+    transitionDuration: themeDuration[150],
+    transitionTimingFunction: themeEasing['in-out'],
+  },
+  symbolRowActive: {
+    backgroundColor: 'color-mix(in oklab, hsl(var(--primary)) 13%, transparent)',
+    fontWeight: themeFontWeight.medium,
+    color: themeColors.primary,
+  },
+  symbolRowIdle: {
+    backgroundColor: {
+      default: 'transparent',
+      ':hover': themeColors.sidebarHover,
+    },
+    color: {
+      default: themeColors.mutedForeground,
+      ':hover': themeColors.foreground,
+    },
+  },
+  symbolGlyph: {
+    width: themeSpace[3],
+    flexShrink: 0,
+    textAlign: 'center',
+    fontSize: '11px',
+    color: themeColors.primary,
+    opacity: 0.85,
+  },
+});
 
 export const TREE_TOOLTIP_DELAY_MS = 150;
 
@@ -374,6 +617,10 @@ export function WorktreeReviewFileTree({
     });
   }, [isContained, portalTarget, tooltip, tooltipCoords]);
 
+  const tooltipStyleProps = stylex.props(
+    styles.tooltip,
+    isContained ? styles.posAbsolute : styles.posFixed
+  );
   const tooltipPortal =
     tooltip && portalTarget && resolvedTooltipCoords
       ? createPortal(
@@ -382,15 +629,12 @@ export function WorktreeReviewFileTree({
             role="tooltip"
             data-worktree-review-tree-tooltip=""
             data-tooltip-placement={resolvedTooltipCoords.placement}
+            {...tooltipStyleProps}
             style={{
+              ...tooltipStyleProps.style,
               left: `${resolvedTooltipCoords.left}px`,
               top: `${resolvedTooltipCoords.top}px`,
             }}
-            className={cn(
-              isContained ? 'absolute' : 'fixed',
-              'pointer-events-none z-[80] w-max max-w-[min(540px,calc(100%-24px))] whitespace-pre-wrap break-all rounded-[7px] border border-border bg-[hsl(var(--popover))] px-2 py-1 font-mono text-[11.5px] leading-snug text-popover-foreground',
-              'shadow-[0_8px_20px_-6px_rgba(0,0,0,0.20),0_0_0_1px_rgba(0,0,0,0.05)] dark:shadow-[0_10px_24px_-6px_rgba(0,0,0,0.55),0_0_0_1px_rgba(255,255,255,0.08)]'
-            )}
           >
             {tooltip.text}
           </div>,
@@ -398,23 +642,24 @@ export function WorktreeReviewFileTree({
         )
       : null;
 
+  const asideProps = stylex.props(styles.aside);
+  const listProps = stylex.props(styles.list);
+
   return (
     <aside
       data-worktree-review-tree=""
-      className={cn(
-        'flex min-h-0 flex-col border-r border-border bg-[hsl(var(--sidebar-background))] select-none',
-        className
-      )}
+      {...asideProps}
+      className={cn(asideProps.className, className)}
     >
-      <div className="flex h-9 shrink-0 items-center justify-between border-b border-foreground/[0.07] px-2.5 text-[11.5px] text-muted-foreground">
-        <div className="flex min-w-0 items-center gap-1.5 tabular-nums">
+      <div {...stylex.props(styles.header)}>
+        <div {...stylex.props(styles.headerStats)}>
           <span>
             {tree.fileCount} {tree.fileCount === 1 ? 'file' : 'files'}
           </span>
           {(tree.totalAdditions > 0 || tree.totalDeletions > 0) && (
-            <span className="inline-flex items-center gap-1 font-mono text-[11px]">
-              <span className="text-[hsl(var(--github-addition))]">+{tree.totalAdditions}</span>
-              <span className="text-[hsl(var(--github-deletion))]">-{tree.totalDeletions}</span>
+            <span {...stylex.props(styles.diffCountsHeader)}>
+              <span {...stylex.props(styles.addText)}>+{tree.totalAdditions}</span>
+              <span {...stylex.props(styles.delText)}>-{tree.totalDeletions}</span>
             </span>
           )}
         </div>
@@ -427,11 +672,9 @@ export function WorktreeReviewFileTree({
               hideTooltip();
               onToggleShowSymbols();
             }}
-            className={cn(
-              'rounded-[5px] px-1.5 py-0.5 text-[11px] transition-colors cursor-pointer',
-              showSymbols
-                ? 'bg-background font-medium text-foreground shadow-[0_1px_2px_rgba(0,0,0,0.06)]'
-                : 'text-muted-foreground hover:bg-[hsl(var(--sidebar-hover))] hover:text-foreground'
+            {...stylex.props(
+              styles.symbolToggle,
+              showSymbols ? styles.symbolToggleOn : styles.symbolToggleOff
             )}
           >
             ƒ 符号
@@ -442,10 +685,11 @@ export function WorktreeReviewFileTree({
       <div
         ref={listRef}
         onScroll={hideTooltip}
-        className="scrollbar-pro min-h-0 flex-1 overflow-y-auto p-1.5"
+        {...listProps}
+        className={cn('scrollbar-pro', listProps.className)}
       >
         {rows.length === 0 ? (
-          <div className="px-2 py-4 text-center text-xs text-muted-foreground">—</div>
+          <div {...stylex.props(styles.emptyRow)}>—</div>
         ) : (
           rows.map((row) => {
             if (row.kind === 'dir') {
@@ -464,16 +708,13 @@ export function WorktreeReviewFileTree({
                   onMouseLeave={hideTooltip}
                   onFocus={(event) => handleRowFocus(row.key, 'dir', row.path, event.currentTarget)}
                   onBlur={hideTooltip}
+                  {...stylex.props(styles.dirRow)}
                   style={{ paddingLeft: `${7 + row.depth * 11}px` }}
-                  className="flex h-[26px] w-full items-center gap-1.5 rounded-[6px] pr-2 text-left text-[11.8px] text-muted-foreground transition-colors hover:bg-[hsl(var(--sidebar-hover))] hover:text-foreground cursor-pointer"
                 >
-                  <span
-                    className="w-3 shrink-0 text-center text-[10px] opacity-70"
-                    aria-hidden="true"
-                  >
+                  <span {...stylex.props(styles.dirCaret)} aria-hidden="true">
                     {row.collapsed ? '▸' : '▾'}
                   </span>
-                  <span data-tree-label="" className="min-w-0 truncate font-mono" title={row.path}>
+                  <span data-tree-label="" {...stylex.props(styles.rowLabelMono)} title={row.path}>
                     {row.name}
                   </span>
                 </button>
@@ -502,32 +743,26 @@ export function WorktreeReviewFileTree({
                     handleRowFocus(row.key, 'file', row.file.path, event.currentTarget)
                   }
                   onBlur={hideTooltip}
-                  style={{ paddingLeft: `${7 + row.depth * 11}px` }}
-                  className={cn(
-                    'flex h-[26px] w-full items-center justify-between gap-1.5 rounded-[6px] pr-2 text-left text-[12px] transition-colors cursor-pointer',
-                    isActive
-                      ? 'bg-[hsl(var(--sidebar-selection))] font-medium text-foreground'
-                      : 'text-foreground/80 hover:bg-[hsl(var(--sidebar-hover))] hover:text-foreground'
+                  {...stylex.props(
+                    styles.fileRow,
+                    isActive ? styles.fileRowActive : styles.fileRowIdle
                   )}
+                  style={{ paddingLeft: `${7 + row.depth * 11}px` }}
                 >
                   <span
                     data-tree-label=""
-                    className="min-w-0 truncate font-mono"
+                    {...stylex.props(styles.rowLabelMono)}
                     title={row.file.path}
                   >
                     {row.file.name}
                   </span>
                   {(row.file.additions > 0 || row.file.deletions > 0) && (
-                    <span className="inline-flex shrink-0 items-center gap-1 font-mono text-[10.8px] tabular-nums">
+                    <span {...stylex.props(styles.fileRowCounts)}>
                       {row.file.additions > 0 && (
-                        <span className="text-[hsl(var(--github-addition))]">
-                          +{row.file.additions}
-                        </span>
+                        <span {...stylex.props(styles.addText)}>+{row.file.additions}</span>
                       )}
                       {row.file.deletions > 0 && (
-                        <span className="text-[hsl(var(--github-deletion))]">
-                          -{row.file.deletions}
-                        </span>
+                        <span {...stylex.props(styles.delText)}>-{row.file.deletions}</span>
                       )}
                     </span>
                   )}
@@ -561,23 +796,18 @@ export function WorktreeReviewFileTree({
                   handleRowFocus(row.key, 'symbol', row.symbol.displayName, event.currentTarget)
                 }
                 onBlur={hideTooltip}
-                style={{ paddingLeft: `${10 + row.depth * 11}px` }}
-                className={cn(
-                  'flex h-[23px] w-full items-center gap-1.5 rounded-[6px] pr-2 text-left text-[11.5px] transition-colors cursor-pointer',
-                  isSymActive
-                    ? 'bg-[color-mix(in_oklab,hsl(var(--primary))_13%,transparent)] font-medium text-[hsl(var(--primary))]'
-                    : 'text-muted-foreground hover:bg-[hsl(var(--sidebar-hover))] hover:text-foreground'
+                {...stylex.props(
+                  styles.symbolRow,
+                  isSymActive ? styles.symbolRowActive : styles.symbolRowIdle
                 )}
+                style={{ paddingLeft: `${10 + row.depth * 11}px` }}
               >
-                <span
-                  className="w-3 shrink-0 text-center text-[11px] text-[hsl(var(--primary))] opacity-85"
-                  aria-hidden="true"
-                >
+                <span {...stylex.props(styles.symbolGlyph)} aria-hidden="true">
                   ƒ
                 </span>
                 <span
                   data-tree-label=""
-                  className="min-w-0 truncate font-mono"
+                  {...stylex.props(styles.rowLabelMono)}
                   title={row.symbol.displayName}
                 >
                   {row.symbol.displayName}

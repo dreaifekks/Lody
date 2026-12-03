@@ -80,7 +80,14 @@ describe('Terminal link interactions', () => {
     __resetPlatformCacheForTests();
   });
 
-  async function mountTerminal(os = 'darwin') {
+  async function mountTerminal(
+    os = 'darwin',
+    extraProps: {
+      sessionIsRemote?: boolean;
+      onOpenUrlInSidePanel?: (url: string) => void;
+      onOpenFileInSidePanel?: (path: string) => void;
+    } = {}
+  ) {
     vi.stubGlobal('__LODY_PLATFORM__', { os });
     __resetPlatformCacheForTests();
     const channel: TerminalChannel = {
@@ -98,7 +105,7 @@ describe('Terminal link interactions', () => {
       onTitle: () => () => {},
     };
     await act(async () =>
-      root?.render(<LocalTerminalPanel channel={channel} terminalId="terminal-1" />)
+      root?.render(<LocalTerminalPanel channel={channel} terminalId="terminal-1" {...extraProps} />)
     );
     const terminal = mocks.terminal!;
     const core = (terminal as unknown as { _core: TerminalCore })._core;
@@ -108,9 +115,10 @@ describe('Terminal link interactions', () => {
   }
 
   it.each(['darwin', 'win32', 'linux'])(
-    'opens only deliberate HTTP(S) clicks on %s',
+    'opens HTTP(S) URLs on plain click in system browser and on modifier click in side panel on %s',
     async (os) => {
-      const { terminal, core, host } = await mountTerminal(os);
+      const onOpenUrlInSidePanel = vi.fn();
+      const { terminal, core, host } = await mountTerminal(os, { onOpenUrlInSidePanel });
       await new Promise<void>((resolve) => terminal.write('https://example.com', resolve));
       host.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, clientX: 2 }));
       const link = core.linkifier.currentLink!.link;
@@ -118,85 +126,101 @@ describe('Terminal link interactions', () => {
       const osc = terminal.options.linkHandler!;
       expect(osc.allowNonHttpProtocols).toBeUndefined();
       const modifier = os === 'darwin' ? { metaKey: true } : { ctrlKey: true };
+      const wrongModifier = os === 'darwin' ? { ctrlKey: true } : { metaKey: true };
       for (const activate of [
         link.activate,
         (event: MouseEvent, url: string) => osc.activate(event, url, link.range),
       ]) {
         mocks.openExternalUrl.mockClear();
+        onOpenUrlInSidePanel.mockClear();
         for (const init of [
-          {},
+          { altKey: true },
           { ...modifier, altKey: true },
+          { ...wrongModifier },
           { metaKey: true, ctrlKey: true },
+          { button: 1 },
+          { button: 2 },
           { ...modifier, button: 1 },
           { ...modifier, button: 2 },
         ]) {
           activate(new MouseEvent('mouseup', init), link.text);
         }
         terminal.select(0, 0, 3);
+        activate(new MouseEvent('mouseup', {}), link.text);
         activate(new MouseEvent('mouseup', modifier), link.text);
         terminal.clearSelection();
-        activate(new MouseEvent('mouseup', modifier), 'lody://session/unsafe');
+        activate(new MouseEvent('mouseup', {}), 'lody://session/unsafe');
         activate(new MouseEvent('mouseup', modifier), 'javascript:alert(1)');
         expect(mocks.openExternalUrl).not.toHaveBeenCalled();
-        activate(new MouseEvent('mouseup', modifier), link.text);
+        expect(onOpenUrlInSidePanel).not.toHaveBeenCalled();
+
+        activate(new MouseEvent('mouseup', {}), link.text);
         expect(mocks.openExternalUrl).toHaveBeenCalledExactlyOnceWith('https://example.com');
+        expect(onOpenUrlInSidePanel).not.toHaveBeenCalled();
+
+        activate(new MouseEvent('mouseup', modifier), link.text);
+        expect(onOpenUrlInSidePanel).toHaveBeenCalledExactlyOnceWith('https://example.com');
         activate(new MouseEvent('mouseup', { ...modifier, shiftKey: true }), link.text);
-        expect(mocks.openExternalUrl).toHaveBeenCalledTimes(2);
+        expect(onOpenUrlInSidePanel).toHaveBeenCalledTimes(2);
       }
     }
   );
 
-  it('uses the real xterm Linkifier for capture, cached hover, render refresh, selection and cleanup', async () => {
-    const { terminal, core, host } = await mountTerminal();
-    await new Promise<void>((resolve) =>
-      terminal.write('https://one.test https://two.test', resolve)
-    );
+  it('uses the real xterm Linkifier: URLs highlight on plain hover while file paths require the modifier', async () => {
+    const onOpenFileInSidePanel = vi.fn();
+    const { terminal, core, host } = await mountTerminal('darwin', { onOpenFileInSidePanel });
+    await new Promise<void>((resolve) => terminal.write('https://one.test src/app.ts:12', resolve));
     const move = (x: number, metaKey = false) =>
       host.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, clientX: x, metaKey }));
     const underlineRanges: number[] = [];
     const subscription = core.linkifier.onShowLinkUnderline((range) =>
       underlineRanges.push(range.x1)
     );
-    move(2, true);
+
+    move(2, false);
+    expect(core.linkifier.currentLink?.link.text).toBe('https://one.test');
     expect(core.linkifier.currentLink?.state.decorations).toEqual({
       underline: true,
       pointerCursor: true,
     });
     expect(host.classList.contains('xterm-cursor-pointer')).toBe(true);
-    window.dispatchEvent(new KeyboardEvent('keyup', { key: 'Meta' }));
-    expect(host.classList.contains('xterm-cursor-pointer')).toBe(false);
+
+    host.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, clientX: 2 }));
+    terminal.select(0, 0, 3);
+    host.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, clientX: 3 }));
+    expect(mocks.openExternalUrl).not.toHaveBeenCalled();
+    terminal.clearSelection();
+    host.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, clientX: 2 }));
+    host.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, clientX: 2 }));
+    expect(mocks.openExternalUrl).toHaveBeenCalledExactlyOnceWith('https://one.test');
+
     move(17);
     move(20);
+    expect(core.linkifier.currentLink?.link.text).toBe('src/app.ts:12');
     expect(core.linkifier.currentLink?.state.decorations).toEqual({
       underline: false,
       pointerCursor: false,
     });
+    host.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, clientX: 20 }));
+    host.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, clientX: 20 }));
+    expect(onOpenFileInSidePanel).not.toHaveBeenCalled();
+
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Meta', metaKey: true }));
     expect(core.linkifier.currentLink?.state.decorations).toEqual({
       underline: true,
       pointerCursor: true,
     });
     expect(underlineRanges.at(-1)).toBe(17);
-    move(17, true);
-    move(2, true);
-    expect(core.linkifier.currentLink?.state.decorations.underline).toBe(true);
-    expect(underlineRanges.at(-1)).toBe(0);
+    host.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, clientX: 20, metaKey: true }));
+    host.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, clientX: 20, metaKey: true }));
+    expect(onOpenFileInSidePanel).toHaveBeenCalledExactlyOnceWith('src/app.ts:12');
+
     window.dispatchEvent(new KeyboardEvent('keyup', { key: 'Meta' }));
     core._renderService._onRenderedViewportChange.fire({ start: 0, end: 1 });
     expect(core.linkifier.currentLink?.state.decorations.underline).toBe(false);
-    const click = () => {
-      host.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, clientX: 2, metaKey: true }));
-      terminal.select(0, 0, 3);
-      host.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, clientX: 3, metaKey: true }));
-    };
-    click();
-    expect(mocks.openExternalUrl).not.toHaveBeenCalled();
-    terminal.clearSelection();
-    host.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, clientX: 2, metaKey: true }));
-    host.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, clientX: 2, metaKey: true }));
-    expect(mocks.openExternalUrl).toHaveBeenCalledExactlyOnceWith('https://one.test');
     window.dispatchEvent(new Event('blur'));
     expect(host.classList.contains('xterm-cursor-pointer')).toBe(false);
+
     terminal.reset();
     await new Promise<void>((resolve) =>
       terminal.write(
@@ -211,17 +235,15 @@ describe('Terminal link interactions', () => {
     mocks.openExternalUrl.mockClear();
     host.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, clientX: 3 }));
     host.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, clientX: 3 }));
-    expect(mocks.openExternalUrl).not.toHaveBeenCalled();
-    host.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, clientX: 3, metaKey: true }));
-    host.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, clientX: 3, metaKey: true }));
     expect(mocks.openExternalUrl).toHaveBeenCalledExactlyOnceWith('https://example.com/osc');
     host.dispatchEvent(
       new MouseEvent('mousemove', { bubbles: true, clientX: 3, clientY: 2, metaKey: true })
     );
     expect(core.linkifier.currentLink).toBeUndefined();
     subscription.dispose();
+
     terminal.reset();
-    await new Promise<void>((resolve) => terminal.write('https://one.test', resolve));
+    await new Promise<void>((resolve) => terminal.write('src/app.ts:12', resolve));
     core._renderService._onRenderedViewportChange.fire({ start: 0, end: 2 });
     move(3);
     const decorations = core.linkifier.currentLink!.link.decorations;

@@ -1,7 +1,103 @@
+import * as stylex from '@stylexjs/stylex';
 import { X } from 'lucide-react';
-import { cn } from '@/lib/utils';
+import { themeColors } from '../../../style/theme-colors.stylex';
+import { themeFontWeight, themeRadius, themeSpace } from '../../../style/theme-scale.stylex';
 import { formatBtwFileName, type BtwSelectionAttachment } from './btw-atoms';
-import { BTW_ACCENT_TEXT_CLASS } from './btw-info-bar-toggle';
+import { btwSharedStyles } from './btw-info-bar-toggle';
+
+const DARK =
+  ':where(.dark, .dark *, .dark-scope, .dark-scope *):not(:where(.light-scope, .light-scope *))';
+
+const styles = stylex.create({
+  footerRow: {
+    display: 'flex',
+    minWidth: 0,
+    alignItems: 'center',
+    gap: themeSpace[1.5],
+    overflow: 'hidden',
+  },
+  modelPill: {
+    display: 'inline-flex',
+    maxWidth: '100%',
+    flexShrink: 0,
+    alignItems: 'center',
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    borderRadius: themeRadius.md,
+    backgroundColor: 'color-mix(in oklab, hsl(var(--primary) / 1) 12%, transparent)',
+    paddingInline: themeSpace[2],
+    paddingBlock: themeSpace[0.5],
+    fontSize: '11px',
+    fontWeight: themeFontWeight.medium,
+  },
+  articlePill: {
+    display: 'inline-flex',
+    minWidth: 0,
+    maxWidth: '11rem',
+    alignItems: 'center',
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    borderRadius: themeRadius.md,
+    backgroundColor: {
+      default: 'color-mix(in oklab, hsl(var(--foreground) / 1) 6%, transparent)',
+      [DARK]: 'rgb(255 255 255 / 0.07)',
+    },
+    paddingInline: themeSpace[2],
+    paddingBlock: themeSpace[0.5],
+    fontSize: '11px',
+    color: {
+      default: 'color-mix(in oklab, hsl(var(--foreground) / 1) 75%, transparent)',
+      [DARK]: themeColors.mutedForeground,
+    },
+  },
+  selectionRow: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: themeSpace[1.5],
+    paddingBottom: themeSpace[1],
+  },
+  selectionChip: {
+    display: 'inline-flex',
+    maxWidth: '100%',
+    alignItems: 'center',
+    gap: themeSpace[1],
+    borderRadius: themeRadius.md,
+    backgroundColor: 'color-mix(in oklab, hsl(var(--primary) / 1) 12%, transparent)',
+    paddingInline: themeSpace[2],
+    paddingBlock: themeSpace[0.5],
+    fontSize: '11px',
+  },
+  truncate: {
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  },
+  removeButton: {
+    display: 'inline-flex',
+    width: themeSpace[3.5],
+    height: themeSpace[3.5],
+    flexShrink: 0,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderWidth: 0,
+    borderStyle: 'none',
+    borderRadius: themeRadius.sm,
+    padding: 0,
+    cursor: 'pointer',
+    color: 'inherit',
+    backgroundColor: {
+      default: 'transparent',
+      ':hover': 'color-mix(in oklab, hsl(var(--primary) / 1) 20%, transparent)',
+    },
+  },
+  removeIcon: {
+    width: themeSpace[2.5],
+    height: themeSpace[2.5],
+  },
+});
 
 export function BtwComposerFooter({
   modelLabel,
@@ -11,20 +107,14 @@ export function BtwComposerFooter({
   readonly articleFileName?: string | null;
 }) {
   return (
-    <div className="flex min-w-0 items-center gap-1.5 overflow-hidden">
-      <span
-        data-btw-model-pill=""
-        className={cn(
-          'inline-flex max-w-full shrink-0 items-center truncate rounded-md bg-primary/12 px-2 py-0.5 text-[11px] font-medium',
-          BTW_ACCENT_TEXT_CLASS
-        )}
-      >
+    <div {...stylex.props(styles.footerRow)}>
+      <span data-btw-model-pill="" {...stylex.props(styles.modelPill, btwSharedStyles.accentText)}>
         {modelLabel}
       </span>
       {articleFileName ? (
         <span
           data-btw-article-pill=""
-          className="inline-flex min-w-0 max-w-[11rem] items-center truncate rounded-md bg-foreground/[0.06] px-2 py-0.5 text-[11px] text-foreground/75 dark:bg-white/[0.07] dark:text-muted-foreground"
+          {...stylex.props(styles.articlePill)}
           title={articleFileName}
         >
           {articleFileName}
@@ -43,24 +133,21 @@ export function BtwPendingSelectionChip({
 }) {
   const fileName = formatBtwFileName(selection.path) ?? selection.path;
   return (
-    <div className="flex flex-wrap items-center gap-1.5 pb-1">
+    <div {...stylex.props(styles.selectionRow)}>
       <span
         data-btw-pending-selection=""
-        className={cn(
-          'inline-flex max-w-full items-center gap-1 rounded-md bg-primary/12 px-2 py-0.5 text-[11px]',
-          BTW_ACCENT_TEXT_CLASS
-        )}
+        {...stylex.props(styles.selectionChip, btwSharedStyles.accentText)}
         title={selection.text}
       >
-        <span className="truncate">{fileName} 选区</span>
+        <span {...stylex.props(styles.truncate)}>{fileName} 选区</span>
         {onRemove ? (
           <button
             type="button"
             aria-label="移除选区引用"
             onClick={onRemove}
-            className="inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-sm hover:bg-primary/20"
+            {...stylex.props(styles.removeButton)}
           >
-            <X className="h-2.5 w-2.5" aria-hidden="true" />
+            <X {...stylex.props(styles.removeIcon)} aria-hidden="true" />
           </button>
         ) : null}
       </span>

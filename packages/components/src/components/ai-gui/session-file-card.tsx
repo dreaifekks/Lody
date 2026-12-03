@@ -110,7 +110,7 @@ const buildActionIcon = ({
     return <Spinner size="small" aria-hidden="true" />;
   }
   if (state === 'kept') {
-    return <HardDrive className="h-4 w-4" aria-hidden="true" />;
+    return <HardDrive {...stylex.props(card.glyph)} aria-hidden="true" />;
   }
   if (state === 'expired') {
     return <Clock {...stylex.props(card.glyph)} aria-hidden="true" />;

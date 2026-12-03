@@ -29,9 +29,16 @@ import { geminiVoicePreviewKey, voicePreviewClip } from '@/lib/voice-preview-cli
 import { writeWorkspaceVoiceSetting } from '@/lib/workspace-catalog-write';
 import { toast } from '@/lib/toast';
 import { CompactRow } from './compact-layout';
+import { themeColors } from '../../style/theme-colors.stylex';
+import { themeFontSize, themeLineHeight } from '../../style/theme-scale.stylex';
 
 const styles = stylex.create({
   select: { width: { default: '100%', '@media (min-width: 640px)': '220px' } },
+  mutedHint: {
+    fontSize: themeFontSize.xs,
+    lineHeight: themeLineHeight.xs,
+    color: themeColors.mutedForeground,
+  },
   voiceControl: {
     display: 'flex',
     alignItems: 'center',
@@ -185,7 +192,7 @@ export function VoiceAgentRows() {
       </CompactRow>
       <CompactRow label={t('settings.experimental.voiceAgent', 'Voice agent')}>
         {agentOptions.length === 0 ? (
-          <span className="text-muted-foreground text-xs">
+          <span {...stylex.props(styles.mutedHint)}>
             {t(
               'settings.experimental.voiceNoHost',
               'Add a Codex agent, or update Lody on a machine for Gemini Live'
@@ -303,7 +310,7 @@ export function VoiceNameRow() {
   if (list?.status === 'error') {
     return (
       <CompactRow label={label}>
-        <span className="text-muted-foreground text-xs" title={list.error}>
+        <span {...stylex.props(styles.mutedHint)} title={list.error}>
           {list.error === MACHINE_VOICE_SELECTION_UNSUPPORTED
             ? t(
                 'settings.experimental.voiceNameUnsupported',

@@ -1,7 +1,18 @@
 import type { Meta, StoryObj } from '@storybook/react';
+import * as stylex from '@stylexjs/stylex';
 import { MarkdownRenderer } from '@/components/ai-gui/markdown-renderer';
 import { MarkdownFileResources } from '@/components/ai-gui/markdown-file-image';
 import { createFakeFileWorkspaceProvider } from '@/lib/file-workspace-provider';
+import { cn } from '@/lib/utils';
+import { themeSpace } from '../style/theme-scale.stylex';
+
+const styles = stylex.create({
+  scroller: {
+    height: '100%',
+    overflowY: 'auto',
+    padding: themeSpace[6],
+  },
+});
 
 const provider = createFakeFileWorkspaceProvider({
   files: [{ path: 'docs/logo.svg', kind: 'text', sourceState: 'live-readonly' }],
@@ -58,8 +69,9 @@ x = \begin{cases} 1 & y > 0 \\ 0 & \text{otherwise} \end{cases}
 $$`;
 
 function DocumentPreview({ width }: { width: number }) {
+  const scrollerProps = stylex.props(styles.scroller);
   return (
-    <div className="scrollbar-pro h-full overflow-y-auto p-6">
+    <div {...scrollerProps} className={cn(scrollerProps.className, 'scrollbar-pro')}>
       <div style={{ maxWidth: width }}>
         <MarkdownFileResources provider={provider} documentPath="docs/README.md" automatic active>
           <MarkdownRenderer text={README} allowHtml />

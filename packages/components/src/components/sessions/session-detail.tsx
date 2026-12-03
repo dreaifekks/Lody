@@ -669,6 +669,17 @@ const detailStyles = stylex.create({
     color: colors.secondaryLabel,
   },
   muted: { color: 'hsl(var(--muted-foreground) / 1)' },
+  sideChatOpening: {
+    position: 'absolute',
+    inset: 0,
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: space[2],
+    fontSize: textScale.subheadlineSize,
+    lineHeight: textScale.subheadlineLeading,
+    color: colors.secondaryLabel,
+  },
   confirmSmall: { maxWidth: '24rem' },
   confirmMedium: { maxWidth: '28rem' },
   mobileHeader: {
@@ -8598,7 +8609,9 @@ const SessionDetail = ({
               <DrawerTitle className={stylex.props(detailStyles.srOnly).className}>
                 {t('sessions.detailTabs.planReview', 'Plan')}
               </DrawerTitle>
-              <VaulDrawerBody topInset={MOBILE_DRAWER_HEADER_INSET}>{planReviewPanel}</VaulDrawerBody>
+              <VaulDrawerBody topInset={MOBILE_DRAWER_HEADER_INSET}>
+                {planReviewPanel}
+              </VaulDrawerBody>
             </DrawerContent>
           </Drawer>
           {/* Android owns its mobile drawer independently of iOS and Browser. */}
@@ -9144,8 +9157,8 @@ const SessionDetail = ({
       );
     });
   const sideChatOpeningSurface = openingActiveSideSessionId ? (
-    <div className="absolute inset-0 flex items-center justify-center gap-2 text-sm text-muted-foreground">
-      <Spinner className="h-4 w-4" />
+    <div {...stylex.props(detailStyles.sideChatOpening)}>
+      <Spinner diameter={16} />
       {t('sessions.sideSession.opening', 'Opening side chat…')}
     </div>
   ) : null;
@@ -9360,111 +9373,112 @@ const SessionDetail = ({
   return (
     <WorktreeReviewOpenContext.Provider value={reviewRoom ? openWorktreeReview : null}>
       <PrLinkProvider onOpenPrTab={hasHostedGitHub ? handleOpenPrTab : undefined}>
-      <div
-        ref={desktopActionRootRef}
-        className={stylex.props(detailStyles.rootFill).className}
-        onPointerDownCapture={(event) =>
-          handleDesktopTabRegionInteraction(event.target, event.currentTarget)
-        }
-        onFocusCapture={(event) =>
-          handleDesktopTabRegionInteraction(event.target, event.currentTarget)
-        }
-      >
-        {boardSettings}
-        {articleDialog && articlePage && (articleBeside === null || articleHost) ? (
-          <BoardArticleDialog
-            title={getBasename(articlePage.target.path)}
-            {...(articleHost ? { threadHost: articleHost } : {})}
-            holdsThread={articleShown}
-            onPanelChange={setArticlePanel}
-            onClose={closeArticleDialog}
-            wide={isCompareManifestPath(articlePage.target.path)}
-            article={
-              <ArticlePageView
-                page={articlePage}
-                // Comments ride with the next message of the conversation beside
-                // the article, a thread the reader may have moved to another
-                // member; on its own, with the page's session.
-                annotationThreadId={articleThreadId ?? articleTabId ?? activeSession.id}
-                onOpenLink={openArticleLink}
-                onOpenInTab={(scope) => {
-                  closeArticleDialog();
-                  openFileTargetInTab(scope, articlePage.target);
-                }}
-                {...(articleDialog.pages.length > 1 ? { onBack: backArticlePage } : {})}
-                className={stylex.props(detailStyles.rootFill).className}
+        <div
+          ref={desktopActionRootRef}
+          className={stylex.props(detailStyles.rootFill).className}
+          onPointerDownCapture={(event) =>
+            handleDesktopTabRegionInteraction(event.target, event.currentTarget)
+          }
+          onFocusCapture={(event) =>
+            handleDesktopTabRegionInteraction(event.target, event.currentTarget)
+          }
+        >
+          {boardSettings}
+          {articleDialog && articlePage && (articleBeside === null || articleHost) ? (
+            <BoardArticleDialog
+              title={getBasename(articlePage.target.path)}
+              {...(articleHost ? { threadHost: articleHost } : {})}
+              holdsThread={articleShown}
+              onPanelChange={setArticlePanel}
+              onClose={closeArticleDialog}
+              wide={isCompareManifestPath(articlePage.target.path)}
+              article={
+                <ArticlePageView
+                  page={articlePage}
+                  // Comments ride with the next message of the conversation beside
+                  // the article, a thread the reader may have moved to another
+                  // member; on its own, with the page's session.
+                  annotationThreadId={articleThreadId ?? articleTabId ?? activeSession.id}
+                  onOpenLink={openArticleLink}
+                  onOpenInTab={(scope) => {
+                    closeArticleDialog();
+                    openFileTargetInTab(scope, articlePage.target);
+                  }}
+                  {...(articleDialog.pages.length > 1 ? { onBack: backArticlePage } : {})}
+                  className={stylex.props(detailStyles.rootFill).className}
+                />
+              }
+            />
+          ) : null}
+          {reviewDialog && (reviewBeside === null || reviewHost) ? (
+            <WorktreeReviewDialog
+              sessionId={reviewDialog.sessionId}
+              focusFilePath={reviewDialog.focusFilePath}
+              {...(reviewHost ? { threadHost: reviewHost } : {})}
+              holdsThread={reviewShown}
+              onPanelChange={setReviewPanel}
+              onClose={closeReviewDialog}
+            />
+          ) : null}
+          <DesktopSessionDetailLayout
+            defaultSizes={defaultSizes}
+            // A Board opens half and half on every entry, refresh included: Boards
+            // remember no split, and another Board or entry resets it.
+            layoutStorageId={activeBoard ? null : 'session-detail-panels'}
+            {...(activeBoard ? { layoutResetKey: `${activeBoard.id}:${boardEntrySeq}` } : {})}
+            topBar={tabBar}
+            chatSurfaces={desktopChatSurfaces}
+            terminalDock={
+              <TerminalDockHost
+                onOpenUrlInSidePanel={handleOpenTerminalUrl}
+                onOpenFileInSidePanel={handleOpenFile}
               />
             }
+            secondaryPanel={desktopSecondaryPanel}
+            sidebarOpen={isSidebarVisible}
+            onSidebarCollapse={handleToggleSidebar}
+            deleteConfirmDialog={deleteConfirmDialog}
+            sidebarMinWidthRequest={sidebarWidthRequest}
+            sidebarRestoreSeq={sidebarRestoreSeq}
           />
-        ) : null}
-        {reviewDialog && (reviewBeside === null || reviewHost) ? (
-          <WorktreeReviewDialog
-            sessionId={reviewDialog.sessionId}
-            focusFilePath={reviewDialog.focusFilePath}
-            {...(reviewHost ? { threadHost: reviewHost } : {})}
-            holdsThread={reviewShown}
-            onPanelChange={setReviewPanel}
-            onClose={closeReviewDialog}
-          />
-        ) : null}
-        <DesktopSessionDetailLayout
-          defaultSizes={defaultSizes}
-          // A Board opens half and half on every entry, refresh included: Boards
-          // remember no split, and another Board or entry resets it.
-          layoutStorageId={activeBoard ? null : 'session-detail-panels'}
-          {...(activeBoard ? { layoutResetKey: `${activeBoard.id}:${boardEntrySeq}` } : {})}
-          topBar={tabBar}
-          chatSurfaces={desktopChatSurfaces}
-          terminalDock={
-            <TerminalDockHost
-              onOpenUrlInSidePanel={handleOpenTerminalUrl}
-              onOpenFileInSidePanel={handleOpenFile}
-            />
-          }
-          secondaryPanel={desktopSecondaryPanel}
-          sidebarOpen={isSidebarVisible}
-          onSidebarCollapse={handleToggleSidebar}
-          deleteConfirmDialog={deleteConfirmDialog}
-          sidebarMinWidthRequest={sidebarWidthRequest}
-          sidebarRestoreSeq={sidebarRestoreSeq}
-        />
-        {/* These dialogs live at the desktop root too (the mobile branch renders its own
+          {/* These dialogs live at the desktop root too (the mobile branch renders its own
           copies) so keyboard shortcuts such as `session.renameCurrent` have a mounted
           target on desktop. They portal out, so tree position
           doesn't matter. */}
-        {dirtyForkDialog}
-        {worktreeForkObservers}
-        <SessionShareDialog
-          open={showSessionSharing && pendingSessionShare != null}
-          sessionTitle={
-            pendingSessionShare?.session.title?.trim() || t('sessions.untitled', 'Untitled session')
-          }
-          state={showSessionSharing ? (pendingSessionShare?.sharing ?? null) : null}
-          isSharing={isSharingSession}
-          onOpenChange={(open) => {
-            if (!open && !isSharingSession) setPendingSessionShare(null);
-          }}
-          onConfirm={() => {
-            void handleConfirmSessionShare();
-          }}
-        />
-        <RenameSessionDialog
-          target={renameDialogTarget}
-          onClose={() => setRenameDialogTarget(null)}
-        />
-        <BoardRenameDialog board={renamingBoard} onClose={() => setRenamingBoard(null)} />
-        <ChatShareImageDialog
-          open={shareImageTarget != null}
-          onOpenChange={(open) => {
-            if (!open) setShareImageTarget(null);
-          }}
-          onCompleted={handleShareImageCompleted}
-          session={shareImageTarget?.session ?? null}
-          sourceRuntime={shareImageTarget?.runtime ?? null}
-          messages={shareImageTarget?.messages ?? []}
-          agentName={shareImageTarget?.agentName}
-        />
-      </div>
+          {dirtyForkDialog}
+          {worktreeForkObservers}
+          <SessionShareDialog
+            open={showSessionSharing && pendingSessionShare != null}
+            sessionTitle={
+              pendingSessionShare?.session.title?.trim() ||
+              t('sessions.untitled', 'Untitled session')
+            }
+            state={showSessionSharing ? (pendingSessionShare?.sharing ?? null) : null}
+            isSharing={isSharingSession}
+            onOpenChange={(open) => {
+              if (!open && !isSharingSession) setPendingSessionShare(null);
+            }}
+            onConfirm={() => {
+              void handleConfirmSessionShare();
+            }}
+          />
+          <RenameSessionDialog
+            target={renameDialogTarget}
+            onClose={() => setRenameDialogTarget(null)}
+          />
+          <BoardRenameDialog board={renamingBoard} onClose={() => setRenamingBoard(null)} />
+          <ChatShareImageDialog
+            open={shareImageTarget != null}
+            onOpenChange={(open) => {
+              if (!open) setShareImageTarget(null);
+            }}
+            onCompleted={handleShareImageCompleted}
+            session={shareImageTarget?.session ?? null}
+            sourceRuntime={shareImageTarget?.runtime ?? null}
+            messages={shareImageTarget?.messages ?? []}
+            agentName={shareImageTarget?.agentName}
+          />
+        </div>
       </PrLinkProvider>
     </WorktreeReviewOpenContext.Provider>
   );

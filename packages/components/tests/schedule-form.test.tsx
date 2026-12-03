@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { act, type ComponentProps } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
+import { createStore, Provider as JotaiProvider } from 'jotai';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import i18next, { type TFunction } from 'i18next';
 import { initReactI18next } from 'react-i18next';
@@ -16,11 +17,69 @@ import {
   ScheduleAgentSchema,
   ScheduleDefinitionSchema,
   type AgentConfigMeta,
+  type AgentRole,
+  type BoardMeta,
+  type MachineId,
   type MachineViewMeta,
+  type ScheduleDocument,
+  type ScheduleEditProposalMeta,
+  type SessionId,
+  type SessionMeta,
 } from '@lody/shared';
 
 import { ScheduleAgentControls } from '../src/components/schedules/schedule-agent-controls';
 import { composerHandle } from './composer-test-utils';
+
+const editProposalMocks = vi.hoisted(() => ({
+  document: null as ScheduleDocument | null,
+  ready: true,
+  registryRows: [] as Array<{ scheduleId: string; ownerId: string; boardId?: string }>,
+  machines: new Map<string, MachineViewMeta>(),
+  localProjects: new Map<string, { machineId: string; project: { id: string; name: string } }>(),
+  roles: [] as AgentRole[],
+  rolesSynced: true,
+  boards: [] as BoardMeta[],
+  savedCalls: [] as Array<Record<string, unknown>>,
+}));
+
+vi.mock('../src/hooks/use-schedules', () => ({
+  useScheduleDocument: () => ({
+    document: editProposalMocks.document,
+    ready: editProposalMocks.ready,
+  }),
+  useSchedules: () => ({ rows: editProposalMocks.registryRows, ready: true }),
+}));
+vi.mock('../src/hooks/use-visible-machine-metas', () => ({
+  useVisibleMachineMetas: () => ({ machines: editProposalMocks.machines }),
+}));
+vi.mock('../src/hooks/use-visible-local-projects', () => ({
+  useVisibleLocalProjects: () => ({ projects: editProposalMocks.localProjects }),
+}));
+vi.mock('../src/hooks/use-workspace-agent-roles', () => ({
+  useWorkspaceAgentRoles: () => ({
+    roles: editProposalMocks.roles,
+    synced: editProposalMocks.rolesSynced,
+  }),
+}));
+vi.mock('../src/hooks/use-workspace-catalog', () => ({
+  useWorkspaceCatalog: () => ({ boards: editProposalMocks.boards, servers: [], loaded: true }),
+}));
+vi.mock('../src/hooks/use-resolved-workspace-scope', () => ({
+  useResolvedWorkspaceScope: () => ({ enabled: true, workspaceId: 'ws-1' }),
+}));
+vi.mock('../src/components/schedules/schedule-navigation', () => ({
+  useOpenSchedule: () => vi.fn(),
+}));
+vi.mock('@lody/shared/schedule-repository', () => ({
+  ScheduleRepository: class {
+    async read() {
+      return editProposalMocks.document;
+    }
+    async save(args: Record<string, unknown>) {
+      editProposalMocks.savedCalls.push(args);
+    }
+  },
+}));
 
 vi.mock('../src/components/mentions/mention-project-file-source', async (original) => ({
   ...(await original<object>()),
@@ -1152,5 +1211,337 @@ describe('Schedule MCP composer menu', () => {
     });
     expect(synced?.missingServerIds).toEqual(['mcp-deleted']);
     expect(synced?.footerHint).toBe(en['schedules.mcp.removedHint']);
+  });
+});
+
+describe('ScheduleEditProposalNotice', () => {
+  let root: Root;
+  let container: HTMLDivElement;
+
+  beforeAll(async () => {
+    if (!i18next.isInitialized) {
+      await i18next.use(initReactI18next).init({
+        lng: 'en',
+        resources: { en: { translation: en } },
+        interpolation: { escapeValue: false },
+      });
+    }
+  });
+
+  beforeEach(() => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    editProposalMocks.document = null;
+    editProposalMocks.ready = true;
+    editProposalMocks.registryRows = [];
+    editProposalMocks.machines = new Map();
+    editProposalMocks.localProjects = new Map();
+    editProposalMocks.roles = [];
+    editProposalMocks.rolesSynced = true;
+    editProposalMocks.boards = [];
+    editProposalMocks.savedCalls = [];
+  });
+
+  afterEach(() => {
+    act(() => root.unmount());
+    container.remove();
+  });
+
+  const makeRuntime = (writtenOutcomes: unknown[]) => {
+    const turn = {
+      id: 'entry-1',
+      items: [{ type: 'notice', meta: { proposalId: 'prop-1' } }],
+    };
+    return {
+      workspaceId: 'ws-1',
+      contentMode: 'plain',
+      repo: { getMeta: () => new Map() },
+      withScheduleStore: async (_id: string, fn: () => Promise<void>) => fn(),
+      withSessionStore: async (
+        _sessionId: string,
+        fn: (store: {
+          sessionData: { history: { readTurn: () => { state: 'ready'; turn: typeof turn } } };
+        }) => unknown
+      ) =>
+        fn({
+          sessionData: {
+            history: { readTurn: () => ({ state: 'ready', turn }) },
+          },
+        }),
+      writer: {
+        updateSessionHistory: async (
+          _sessionId: string,
+          _entryId: string,
+          nextEntry: { items: Array<{ meta: unknown }> }
+        ) => {
+          writtenOutcomes.push(nextEntry.items[0]?.meta);
+        },
+      },
+    };
+  };
+
+  it('validates destinationSession for existing_session schedules and allows Apply when available', async () => {
+    const { getAgentConfigRoomId, getSessionRoomId } = await import('@lody/shared');
+    const { ScheduleEditProposalNotice } =
+      await import('@/components/schedules/schedule-proposal-notice');
+    const { userAtom } = await import('@/atoms');
+    const { agentConfigMetaCacheAtom, sessionMetaCacheAtom } = await import('@/atoms/doc-meta');
+    const { runtimeAtom } = await import('@/atoms/runtime');
+
+    const machineId = 'machine-1' as MachineId;
+    const targetSessionId = 'chat-target' as SessionId;
+    editProposalMocks.machines = new Map([
+      [
+        machineId,
+        {
+          id: machineId,
+          name: 'Workstation',
+          ownerUserId: 'owner',
+          protocolCapabilities: { schedules: 4 },
+        } as unknown as MachineViewMeta,
+      ],
+    ]);
+    editProposalMocks.registryRows = [{ scheduleId: 'sched-1', ownerId: 'owner' }];
+    editProposalMocks.document = {
+      definition: {
+        scheduleId: 'sched-1',
+        title: 'Check build',
+        ownerId: 'owner',
+        machineId,
+        trigger: { kind: 'cron', expression: '0 9 * * *', timeZone: 'UTC' },
+        misfirePolicy: { kind: 'run_once' },
+        overlapPolicy: 'queue_one',
+        agent: { agentConfigId: 'agent-1', modeId: 'safe' },
+        destination: { kind: 'existing_session', sessionId: targetSessionId },
+        retryPolicy: { dispatchMaxAttempts: 5, dispatchMaxAgeMs: 86_400_000 },
+      },
+      prompt: 'Old prompt',
+      timeline: [{ id: 'act-1', kind: 'created', actorId: 'owner', createdAt: 1 }],
+    } as unknown as ScheduleDocument;
+
+    const meta: ScheduleEditProposalMeta = {
+      proposalId: 'prop-1',
+      scheduleId: 'sched-1',
+      title: 'Check build',
+      baseActivityId: 'act-1',
+      patch: { title: 'Check build v2' },
+    };
+
+    const writtenOutcomes: unknown[] = [];
+    const store = createStore();
+    store.set(userAtom, { id: 'owner' } as never);
+    const agent1 = {
+      id: 'agent-1' as never,
+      name: 'Agent 1',
+      machineId,
+      cliType: 'builtin',
+      agentType: 'claude',
+    } as AgentConfigMeta;
+    store.set(agentConfigMetaCacheAtom, { [getAgentConfigRoomId(agent1.id)]: agent1 });
+    store.set(sessionMetaCacheAtom, {
+      [getSessionRoomId(targetSessionId)]: {
+        id: targetSessionId,
+        machineId,
+        agentConfigId: 'agent-1',
+        userId: 'owner',
+        createdAt: new Date(NOW).toISOString(),
+      } as SessionMeta,
+    });
+    store.set(runtimeAtom, makeRuntime(writtenOutcomes) as never);
+
+    await act(async () => {
+      root.render(
+        <JotaiProvider store={store}>
+          <ScheduleEditProposalNotice
+            meta={meta}
+            sessionId={'sess-proposal' as SessionId}
+            entryId="entry-1"
+            itemIndex={0}
+          />
+        </JotaiProvider>
+      );
+    });
+
+    const applyButton = [...container.querySelectorAll('button')].find(
+      (btn) => btn.textContent === en['schedules.editProposal.apply']
+    ) as HTMLButtonElement | undefined;
+    expect(applyButton).toBeDefined();
+    expect(applyButton!.disabled).toBe(false);
+    expect(container.textContent).not.toContain(en['schedules.errors.SESSION_UNAVAILABLE']);
+
+    await act(async () => {
+      applyButton!.click();
+      await Promise.resolve();
+    });
+
+    expect(editProposalMocks.savedCalls).toHaveLength(1);
+    expect(editProposalMocks.savedCalls[0]!.draft).toMatchObject({
+      title: 'Check build v2',
+      destination: { kind: 'existing_session', sessionId: targetSessionId },
+    });
+    expect(writtenOutcomes).toEqual([expect.objectContaining({ outcome: 'applied' })]);
+
+    store.set(sessionMetaCacheAtom, {
+      [getSessionRoomId(targetSessionId)]: {
+        id: targetSessionId,
+        machineId,
+        agentConfigId: 'agent-1',
+        userId: 'owner',
+        isArchived: true,
+        createdAt: new Date(NOW).toISOString(),
+      } as SessionMeta,
+    });
+    await act(async () => {
+      root.render(
+        <JotaiProvider store={store}>
+          <ScheduleEditProposalNotice
+            meta={meta}
+            sessionId={'sess-proposal' as SessionId}
+            entryId="entry-1"
+            itemIndex={0}
+          />
+        </JotaiProvider>
+      );
+    });
+    const blockedApply = [...container.querySelectorAll('button')].find(
+      (btn) => btn.textContent === en['schedules.editProposal.apply']
+    ) as HTMLButtonElement | undefined;
+    expect(blockedApply!.disabled).toBe(true);
+    expect(container.textContent).toContain(en['schedules.errors.SESSION_UNAVAILABLE']);
+  });
+
+  it('validates Role-bound Board schedules and preserves boardId and agentRole on Apply', async () => {
+    const { CURRENT_MACHINE_PROTOCOL_CAPABILITIES, getAgentConfigRoomId } =
+      await import('@lody/shared');
+    const { ScheduleEditProposalNotice } =
+      await import('@/components/schedules/schedule-proposal-notice');
+    const { userAtom } = await import('@/atoms');
+    const { agentConfigMetaCacheAtom, sessionMetaCacheAtom } = await import('@/atoms/doc-meta');
+    const { runtimeAtom } = await import('@/atoms/runtime');
+
+    const machineId = 'machine-1' as MachineId;
+    editProposalMocks.machines = new Map([
+      [
+        machineId,
+        {
+          id: machineId,
+          name: 'Workstation',
+          ownerUserId: 'owner',
+          protocolCapabilities: CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+        } as unknown as MachineViewMeta,
+      ],
+    ]);
+    editProposalMocks.boards = [
+      {
+        id: 'board-1',
+        name: 'Lody Board',
+        coordinatorSessionId: 'coord-1',
+      } as unknown as BoardMeta,
+    ];
+    editProposalMocks.roles = [
+      {
+        id: 'role-1',
+        name: 'Reviewer',
+        ownerId: 'owner',
+        targetId: 'inst-1',
+        machineId,
+        agentConfigId: 'agent-new',
+        runConfig: { modeId: 'safe' },
+      } as unknown as AgentRole,
+    ];
+    editProposalMocks.registryRows = [
+      { scheduleId: 'sched-role', ownerId: 'owner', boardId: 'board-1' },
+    ];
+    editProposalMocks.document = {
+      definition: {
+        scheduleId: 'sched-role',
+        boardId: 'board-1',
+        title: 'Nightly review',
+        ownerId: 'owner',
+        machineId,
+        trigger: { kind: 'cron', expression: '0 9 * * *', timeZone: 'UTC' },
+        misfirePolicy: { kind: 'run_once' },
+        overlapPolicy: 'queue_one',
+        // Stored agentConfigId predates the Role moving to agent-new.
+        agent: { agentConfigId: 'agent-old', modeId: 'safe' },
+        agentRole: { roleId: 'role-1', instanceId: 'inst-1' },
+        destination: { kind: 'own_session', epoch: 0 },
+        retryPolicy: { dispatchMaxAttempts: 5, dispatchMaxAgeMs: 86_400_000 },
+      },
+      prompt: 'Old prompt',
+      timeline: [{ id: 'act-1', kind: 'created', actorId: 'owner', createdAt: 1 }],
+    } as unknown as ScheduleDocument;
+
+    const meta: ScheduleEditProposalMeta = {
+      proposalId: 'prop-role',
+      scheduleId: 'sched-role',
+      title: 'Nightly review',
+      baseActivityId: 'act-1',
+      patch: { title: 'Nightly review v2' },
+    };
+
+    const writtenOutcomes: unknown[] = [];
+    const store = createStore();
+    store.set(userAtom, { id: 'owner' } as never);
+    const agentNew = {
+      id: 'agent-new' as never,
+      name: 'New Agent',
+      machineId,
+      cliType: 'builtin',
+      agentType: 'claude',
+    } as AgentConfigMeta;
+    store.set(agentConfigMetaCacheAtom, { [getAgentConfigRoomId(agentNew.id)]: agentNew });
+    store.set(sessionMetaCacheAtom, {});
+    store.set(runtimeAtom, makeRuntime(writtenOutcomes) as never);
+
+    await act(async () => {
+      root.render(
+        <JotaiProvider store={store}>
+          <ScheduleEditProposalNotice
+            meta={meta}
+            sessionId={'sess-proposal' as SessionId}
+            entryId="entry-1"
+            itemIndex={0}
+          />
+        </JotaiProvider>
+      );
+    });
+
+    const applyButton = [...container.querySelectorAll('button')].find(
+      (btn) => btn.textContent === en['schedules.editProposal.apply']
+    ) as HTMLButtonElement | undefined;
+    expect(applyButton!.disabled).toBe(false);
+
+    await act(async () => {
+      applyButton!.click();
+      await Promise.resolve();
+    });
+
+    expect(editProposalMocks.savedCalls).toHaveLength(1);
+    expect(editProposalMocks.savedCalls[0]!.draft).toMatchObject({
+      title: 'Nightly review v2',
+      boardId: 'board-1',
+      agentRole: { roleId: 'role-1', instanceId: 'inst-1' },
+    });
+
+    editProposalMocks.roles = [];
+    await act(async () => {
+      root.render(
+        <JotaiProvider store={store}>
+          <ScheduleEditProposalNotice
+            meta={meta}
+            sessionId={'sess-proposal' as SessionId}
+            entryId="entry-1"
+            itemIndex={0}
+          />
+        </JotaiProvider>
+      );
+    });
+    const blockedButton = [...container.querySelectorAll('button')].find(
+      (btn) => btn.textContent === en['schedules.editProposal.apply']
+    ) as HTMLButtonElement | undefined;
+    expect(blockedButton!.disabled).toBe(true);
+    expect(container.textContent).toContain(en['schedules.roleNotFound']);
   });
 });

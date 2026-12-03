@@ -117,6 +117,15 @@ const styles = stylex.create({
     justifyContent: 'center',
     color: themeColors.mutedForeground,
   },
+  ownName: {
+    marginInlineStart: themeSpace[1.5],
+    fontSize: themeFontSize.xs,
+    lineHeight: themeLineHeight.xs,
+    color: themeColors.mutedForeground,
+  },
+  latencyOnline: { color: themeColors.foreground },
+  latencyOffline: { color: themeColors.statusDanger },
+  latencyMeasuring: { color: themeColors.mutedForeground },
   rowValue: {
     display: 'flex',
     minWidth: 0,
@@ -289,10 +298,10 @@ export function SidebarMachineCard({ machine }: { machine: SidebarMachineInfo })
     const HubGlyph = hubPart === 'hub' ? ServerCog : DatabaseBackup;
     rows.push({
       key: 'hub',
-      icon: <HubGlyph className="h-3.5 w-3.5" aria-hidden="true" />,
+      icon: <HubGlyph {...stylex.props(styles.glyph)} aria-hidden="true" />,
       label: t('sidebar.machineCard.hub', 'Hub'),
       value: (
-        <span className="min-w-0 truncate text-foreground">
+        <span {...stylex.props(styles.valueText)}>
           {t(`settings.lan.machines.hub.part.${hubPart}`)}
         </span>
       ),
@@ -301,7 +310,7 @@ export function SidebarMachineCard({ machine }: { machine: SidebarMachineInfo })
   if (machine.machineId && status !== 'offline') {
     rows.push({
       key: 'latency',
-      icon: <Activity className="h-3.5 w-3.5" aria-hidden="true" />,
+      icon: <Activity {...stylex.props(styles.glyph)} aria-hidden="true" />,
       label: t('sidebar.machineCard.latency', 'Latency'),
       value: <SidebarMachineLatency machineId={machine.machineId} />,
     });
@@ -317,7 +326,7 @@ export function SidebarMachineCard({ machine }: { machine: SidebarMachineInfo })
         >
           {machine.name}
           {machine.ownName ? (
-            <span className="ms-1.5 text-xs text-muted-foreground">{machine.ownName}</span>
+            <span {...stylex.props(styles.ownName)}>{machine.ownName}</span>
           ) : null}
         </span>
         {status === 'unknown' ? null : (
@@ -366,13 +375,15 @@ function SidebarMachineLatency({ machineId }: { machineId: MachineId }) {
   if (!reach) return null;
   if (reach.state === 'online') {
     return (
-      <span className="text-foreground">
+      <span {...stylex.props(styles.latencyOnline)}>
         {t('sidebar.machineCard.latencyMs', '{{ms}} ms', { ms: reach.ms })}
       </span>
     );
   }
   return (
-    <span className={reach.state === 'offline' ? 'text-status-danger' : 'text-muted-foreground'}>
+    <span
+      {...stylex.props(reach.state === 'offline' ? styles.latencyOffline : styles.latencyMeasuring)}
+    >
       {reach.state === 'offline'
         ? t('sidebar.machineCard.noAnswer', 'No answer')
         : t('sidebar.machineCard.measuring', 'Measuring…')}

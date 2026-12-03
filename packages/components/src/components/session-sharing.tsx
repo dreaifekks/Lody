@@ -108,6 +108,12 @@ const styles = stylex.create({
     backgroundColor: 'hsl(var(--foreground) / 0.07)',
     color: themeColors.foreground,
   },
+  archivedLabelHideNarrow: {
+    display: {
+      default: null,
+      '@container session-page (max-width: 400px)': 'none',
+    },
+  },
 });
 
 export type SessionSharingTranslator = (
@@ -281,7 +287,7 @@ export function SessionArchivedBadge({
             className={cn(SESSION_HEADER_STATUS_PILL_CLASS, className)}
           >
             <Archive {...stylex.props(styles.glyph)} aria-hidden="true" />
-            <span className={iconOnlyWhenNarrow ? '@max-[400px]/session-page:hidden' : undefined}>
+            <span {...stylex.props(iconOnlyWhenNarrow && styles.archivedLabelHideNarrow)}>
               {label}
             </span>
           </span>

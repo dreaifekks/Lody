@@ -1,4 +1,5 @@
 import { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import * as stylex from '@stylexjs/stylex';
 import { PanelLeft, X } from 'lucide-react';
 import type {
   CodeCollabAllChangesScope,
@@ -12,6 +13,15 @@ import type {
 } from '@lody/shared';
 import type { DiffTokenEventBaseProps, TokenEventBase } from '@pierre/diffs';
 import { cn } from '@/lib/utils';
+import { themeColors } from '../../style/theme-colors.stylex';
+import {
+  themeDuration,
+  themeEasing,
+  themeFontWeight,
+  themeRadius,
+  themeShadow,
+  themeSpace,
+} from '../../style/theme-scale.stylex';
 import type { SessionFileProvider } from '@/lib/session-file-provider';
 import type { PathLauncherFileTarget } from '@/lib/session-path-launchers';
 import { ArticleDialogThreadContext } from '../boards/board-article-dialog';
@@ -115,6 +125,255 @@ function formatShortRef(ref: string | null | undefined): string | null {
 const NARROW_WORKSPACE_BREAKPOINT = 680;
 const COMPACT_HEADER_BREAKPOINT = 500;
 const AUTO_FOLD_THREAD_VIEWPORT_WIDTH = 640;
+
+const styles = stylex.create({
+  root: {
+    display: 'flex',
+    height: '100%',
+    minHeight: 0,
+    minWidth: 0,
+    flexDirection: 'column',
+    backgroundColor: themeColors.background,
+    color: themeColors.foreground,
+  },
+  header: {
+    display: 'flex',
+    height: themeSpace[11],
+    flexShrink: 0,
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    borderBottomWidth: '1px',
+    borderBottomStyle: 'solid',
+    borderBottomColor: themeColors.border,
+    overflow: 'hidden',
+  },
+  headerRegular: {
+    gap: themeSpace[2.5],
+    paddingInline: themeSpace[3.5],
+  },
+  headerCompact: {
+    gap: themeSpace[1.5],
+    paddingInline: themeSpace[2.5],
+  },
+  headerLeft: {
+    display: 'flex',
+    minWidth: 0,
+    flex: '1 1 0%',
+    alignItems: 'center',
+    gap: themeSpace[2],
+    overflow: 'hidden',
+  },
+  headerRight: {
+    display: 'flex',
+    flexShrink: 0,
+    alignItems: 'center',
+    gap: themeSpace[1.5],
+  },
+  iconSquareButton: {
+    display: 'inline-flex',
+    width: '27px',
+    height: '27px',
+    flexShrink: 0,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderRadius: '7px',
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: themeColors.border,
+    padding: 0,
+    cursor: 'pointer',
+    transitionProperty: 'color, background-color, border-color',
+    transitionDuration: themeDuration[150],
+    transitionTimingFunction: themeEasing['in-out'],
+  },
+  treeToggleOpen: {
+    backgroundColor: {
+      default: 'color-mix(in oklab, hsl(var(--foreground) / 1) 6%, transparent)',
+      ':hover': themeColors.hover,
+    },
+    color: themeColors.foreground,
+  },
+  treeToggleClosed: {
+    backgroundColor: {
+      default: themeColors.background,
+      ':hover': themeColors.hover,
+    },
+    color: {
+      default: themeColors.mutedForeground,
+      ':hover': themeColors.foreground,
+    },
+  },
+  iconSm: {
+    width: themeSpace[3.5],
+    height: themeSpace[3.5],
+  },
+  branchPill: {
+    display: 'inline-flex',
+    maxWidth: '200px',
+    flexShrink: 0,
+    alignItems: 'center',
+    gap: themeSpace[1.5],
+    borderRadius: '6px',
+    backgroundColor: 'color-mix(in oklab, hsl(var(--foreground) / 1) 6%, transparent)',
+    paddingInline: themeSpace[2],
+    paddingBlock: themeSpace[0.5],
+    fontFamily: 'var(--font-mono)',
+    fontSize: '11.5px',
+    color: 'color-mix(in oklab, hsl(var(--foreground) / 1) 85%, transparent)',
+  },
+  branchDot: {
+    width: themeSpace[1.5],
+    height: themeSpace[1.5],
+    flexShrink: 0,
+    borderRadius: themeRadius.full,
+    backgroundColor: themeColors.statusSuccess,
+  },
+  truncate: {
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  },
+  breadcrumbs: {
+    display: 'flex',
+    minWidth: 0,
+    flex: '1 1 0%',
+    alignItems: 'center',
+    gap: themeSpace[0.5],
+    overflow: 'hidden',
+    fontSize: '12.5px',
+  },
+  crumbGroup: {
+    display: 'flex',
+    minWidth: 0,
+    alignItems: 'center',
+    gap: themeSpace[0.5],
+  },
+  crumbSep: {
+    userSelect: 'none',
+    paddingInline: themeSpace[0.5],
+    color: 'color-mix(in oklab, hsl(var(--muted-foreground) / 1) 60%, transparent)',
+  },
+  crumbButton: {
+    maxWidth: '210px',
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    borderWidth: 0,
+    borderStyle: 'none',
+    borderRadius: '6px',
+    paddingInline: themeSpace[2],
+    paddingBlock: themeSpace[0.5],
+    cursor: 'pointer',
+    transitionProperty: 'color, background-color',
+    transitionDuration: themeDuration[150],
+    transitionTimingFunction: themeEasing['in-out'],
+  },
+  crumbMono: { fontFamily: 'var(--font-mono)' },
+  crumbCurrent: {
+    backgroundColor: 'color-mix(in oklab, hsl(var(--foreground) / 1) 6%, transparent)',
+    fontWeight: themeFontWeight.medium,
+    color: themeColors.foreground,
+  },
+  crumbInactive: {
+    backgroundColor: {
+      default: 'transparent',
+      ':hover': 'color-mix(in oklab, hsl(var(--foreground) / 1) 6%, transparent)',
+    },
+    color: {
+      default: themeColors.mutedForeground,
+      ':hover': themeColors.foreground,
+    },
+  },
+  ideTopButton: {
+    display: 'inline-flex',
+    height: '27px',
+    alignItems: 'center',
+    gap: themeSpace[1],
+    borderWidth: 0,
+    borderStyle: 'none',
+    borderRadius: '7px',
+    backgroundColor: {
+      default: 'color-mix(in oklab, hsl(var(--primary)) 13%, transparent)',
+      ':hover': 'color-mix(in oklab, hsl(var(--primary)) 20%, transparent)',
+    },
+    paddingInline: themeSpace[2.5],
+    fontSize: '12px',
+    fontWeight: themeFontWeight.medium,
+    color: themeColors.primary,
+    cursor: 'pointer',
+    whiteSpace: 'nowrap',
+    transitionProperty: 'color, background-color',
+    transitionDuration: themeDuration[150],
+    transitionTimingFunction: themeEasing['in-out'],
+  },
+  chatToggleButton: {
+    display: 'inline-flex',
+    height: '27px',
+    alignItems: 'center',
+    borderRadius: '7px',
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: themeColors.border,
+    backgroundColor: {
+      default: themeColors.background,
+      ':hover': themeColors.hover,
+    },
+    paddingInline: themeSpace[2.5],
+    fontSize: '12px',
+    color: themeColors.foreground,
+    cursor: 'pointer',
+    whiteSpace: 'nowrap',
+    transitionProperty: 'color, background-color, border-color',
+    transitionDuration: themeDuration[150],
+    transitionTimingFunction: themeEasing['in-out'],
+  },
+  bodyGrid: {
+    position: 'relative',
+    display: 'grid',
+    minHeight: 0,
+    flex: '1 1 0%',
+  },
+  bodyGridWithTree: {
+    gridTemplateColumns: '248px minmax(0, 1fr)',
+  },
+  bodyGridSingle: {
+    gridTemplateColumns: 'minmax(0, 1fr)',
+  },
+  treeBackdrop: {
+    position: 'absolute',
+    inset: 0,
+    zIndex: 30,
+    backgroundColor: 'rgb(0 0 0 / 0.25)',
+  },
+  treeOverlay: {
+    position: 'absolute',
+    top: 0,
+    bottom: 0,
+    left: 0,
+    zIndex: 40,
+    display: 'flex',
+    width: '248px',
+    maxWidth: '85%',
+    boxShadow: themeShadow.xl,
+  },
+  fullWidth: { width: '100%' },
+  canvasRow: {
+    position: 'relative',
+    isolation: 'isolate',
+    display: 'flex',
+    minHeight: 0,
+    minWidth: 0,
+    flex: '1 1 0%',
+  },
+  scrollPane: {
+    minHeight: 0,
+    flex: '1 1 0%',
+    overflowY: 'auto',
+    paddingInline: '18px',
+    paddingTop: 0,
+    paddingBottom: themeSpace[7],
+  },
+});
 
 export function WorktreeReviewWorkspace({
   sessionId,
@@ -914,23 +1173,24 @@ export function WorktreeReviewWorkspace({
     providerUnavailableMessage,
   ]);
 
+  const rootProps = stylex.props(styles.root);
+  const scrollPaneProps = stylex.props(styles.scrollPane);
+
   return (
     <div
       ref={setWorkspaceNode}
       data-worktree-review-workspace=""
-      className={cn(
-        'flex h-full min-h-0 min-w-0 flex-col bg-background text-foreground',
-        className
-      )}
+      {...rootProps}
+      className={cn(rootProps.className, className)}
     >
       {/* Top Bar */}
       <header
-        className={cn(
-          'flex h-11 shrink-0 items-center justify-between border-b border-border overflow-hidden',
-          isCompactHeader ? 'gap-1.5 px-2.5' : 'gap-2.5 px-3.5'
+        {...stylex.props(
+          styles.header,
+          isCompactHeader ? styles.headerCompact : styles.headerRegular
         )}
       >
-        <div className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
+        <div {...stylex.props(styles.headerLeft)}>
           <button
             type="button"
             data-review-toggle-tree=""
@@ -938,47 +1198,39 @@ export function WorktreeReviewWorkspace({
             aria-expanded={treeOpen}
             title={treeOpen ? '收起文件树' : '展开文件树'}
             onClick={() => setTreeOpen((prev) => !prev)}
-            className={cn(
-              'inline-flex h-[27px] w-[27px] shrink-0 items-center justify-center rounded-[7px] border transition-colors cursor-pointer',
-              treeOpen
-                ? 'border-border bg-foreground/[0.06] text-foreground hover:bg-[hsl(var(--hover))]'
-                : 'border-border bg-background text-muted-foreground hover:bg-[hsl(var(--hover))] hover:text-foreground'
+            {...stylex.props(
+              styles.iconSquareButton,
+              treeOpen ? styles.treeToggleOpen : styles.treeToggleClosed
             )}
           >
-            <PanelLeft className="h-3.5 w-3.5" aria-hidden="true" />
+            <PanelLeft {...stylex.props(styles.iconSm)} aria-hidden="true" />
           </button>
 
           {showBranchPill ? (
             <span
               data-review-branch-pill=""
-              className="inline-flex max-w-[200px] shrink-0 items-center gap-1.5 rounded-[6px] bg-foreground/[0.06] px-2 py-0.5 font-mono text-[11.5px] text-foreground/85"
+              {...stylex.props(styles.branchPill)}
               title={branchBadgeLabel}
             >
-              <span
-                className="h-1.5 w-1.5 shrink-0 rounded-full bg-[hsl(var(--status-success))]"
-                aria-hidden="true"
-              />
-              <span className="truncate">{branchBadgeLabel}</span>
+              <span {...stylex.props(styles.branchDot)} aria-hidden="true" />
+              <span {...stylex.props(styles.truncate)}>{branchBadgeLabel}</span>
             </span>
           ) : null}
 
           <nav
             aria-label="Review navigation"
             data-review-breadcrumbs=""
-            className="flex min-w-0 flex-1 items-center gap-0.5 overflow-hidden text-[12.5px]"
+            {...stylex.props(styles.breadcrumbs)}
           >
             {navStack.map((frame, index) => {
               const isCurrent = index === navStack.length - 1;
               return (
                 <div
                   key={`${frame.kind}:${frame.label}:${index}`}
-                  className="flex min-w-0 items-center gap-0.5"
+                  {...stylex.props(styles.crumbGroup)}
                 >
                   {index > 0 ? (
-                    <span
-                      className="select-none px-0.5 text-muted-foreground/60"
-                      aria-hidden="true"
-                    >
+                    <span {...stylex.props(styles.crumbSep)} aria-hidden="true">
                       ›
                     </span>
                   ) : null}
@@ -990,12 +1242,10 @@ export function WorktreeReviewWorkspace({
                       handleClosePopover();
                       setNavStack((prev) => popReviewStackTo(prev, index));
                     }}
-                    className={cn(
-                      'max-w-[210px] truncate rounded-[6px] px-2 py-0.5 transition-colors cursor-pointer',
-                      frame.kind !== 'diff' && 'font-mono',
-                      isCurrent
-                        ? 'bg-foreground/[0.06] font-medium text-foreground'
-                        : 'text-muted-foreground hover:bg-foreground/[0.06] hover:text-foreground'
+                    {...stylex.props(
+                      styles.crumbButton,
+                      frame.kind !== 'diff' && styles.crumbMono,
+                      isCurrent ? styles.crumbCurrent : styles.crumbInactive
                     )}
                     title={frame.label}
                   >
@@ -1007,17 +1257,17 @@ export function WorktreeReviewWorkspace({
           </nav>
         </div>
 
-        <div className="flex shrink-0 items-center gap-1.5">
+        <div {...stylex.props(styles.headerRight)}>
           {canOpenInIde ? (
             <button
               type="button"
               data-review-open-ide-top=""
               onClick={() => openWorktreeInIde(topIdeFilePath, topIdeLine)}
               title={topIdeLine ? `${ideLauncherLabel} :${topIdeLine}` : ideLauncherLabel}
-              className="inline-flex h-[27px] items-center gap-1 rounded-[7px] bg-[color-mix(in_oklab,hsl(var(--primary))_13%,transparent)] px-2.5 text-[12px] font-medium text-[hsl(var(--primary))] transition-colors hover:bg-[color-mix(in_oklab,hsl(var(--primary))_20%,transparent)] cursor-pointer whitespace-nowrap"
+              {...stylex.props(styles.ideTopButton)}
             >
               <span aria-hidden="true">↗</span>
-              <span className="font-mono">{topIdeLabel}</span>
+              <span {...stylex.props(styles.crumbMono)}>{topIdeLabel}</span>
             </button>
           ) : null}
 
@@ -1026,7 +1276,7 @@ export function WorktreeReviewWorkspace({
               type="button"
               data-review-toggle-chat=""
               onClick={() => threadControl.setHidden(!threadControl.hidden)}
-              className="inline-flex h-[27px] items-center rounded-[7px] border border-border bg-background px-2.5 text-[12px] text-foreground transition-colors hover:bg-[hsl(var(--hover))] cursor-pointer whitespace-nowrap"
+              {...stylex.props(styles.chatToggleButton)}
             >
               {threadControl.hidden ? '展开对话' : '收起对话'}
             </button>
@@ -1037,20 +1287,18 @@ export function WorktreeReviewWorkspace({
             data-review-close=""
             aria-label="Close"
             onClick={onClose}
-            className="inline-flex h-[27px] w-[27px] items-center justify-center rounded-[7px] border border-border bg-background text-muted-foreground transition-colors hover:bg-[hsl(var(--hover))] hover:text-foreground cursor-pointer"
+            {...stylex.props(styles.iconSquareButton, styles.treeToggleClosed)}
           >
-            <X className="h-3.5 w-3.5" aria-hidden="true" />
+            <X {...stylex.props(styles.iconSm)} aria-hidden="true" />
           </button>
         </div>
       </header>
 
       {/* Body: Left File Tree (collapsible / overlay on narrow viewports) + Main Diff / Traced File Canvas */}
       <div
-        className={cn(
-          'relative grid min-h-0 flex-1',
-          !isNarrowLayout && treeOpen
-            ? 'grid-cols-[248px_minmax(0,1fr)]'
-            : 'grid-cols-[minmax(0,1fr)]'
+        {...stylex.props(
+          styles.bodyGrid,
+          !isNarrowLayout && treeOpen ? styles.bodyGridWithTree : styles.bodyGridSingle
         )}
       >
         {!isNarrowLayout && treeOpen ? (
@@ -1073,12 +1321,9 @@ export function WorktreeReviewWorkspace({
               aria-hidden="true"
               data-review-tree-backdrop=""
               onClick={() => setTreeOpen(false)}
-              className="absolute inset-0 z-30 bg-black/25"
+              {...stylex.props(styles.treeBackdrop)}
             />
-            <div
-              data-review-tree-overlay=""
-              className="absolute inset-y-0 left-0 z-40 flex w-[248px] max-w-[85%] shadow-xl"
-            >
+            <div data-review-tree-overlay="" {...stylex.props(styles.treeOverlay)}>
               <WorktreeReviewFileTree
                 tree={treeModel}
                 activeFilePath={activeFilePath}
@@ -1089,13 +1334,13 @@ export function WorktreeReviewWorkspace({
                 onSelectFile={handleSelectTreeFile}
                 onSelectSymbol={handleSelectTreeSymbol}
                 initialTooltipRowKey={initialTreeTooltipRowKey}
-                className="w-full"
+                className={stylex.props(styles.fullWidth).className}
               />
             </div>
           </>
         ) : null}
 
-        <div className="relative isolate flex min-h-0 min-w-0 flex-1">
+        <div {...stylex.props(styles.canvasRow)}>
           {/* Diff scroll container stays mounted and keeps its scroll offset & expanded functions alive */}
           <div
             ref={setDiffScrollNode}
@@ -1103,7 +1348,8 @@ export function WorktreeReviewWorkspace({
             aria-label="Diff"
             hidden={topFrame.kind !== 'diff'}
             data-review-diff-scroll=""
-            className="scrollbar-pro min-h-0 flex-1 overflow-y-auto px-[18px] pb-7 pt-0"
+            {...scrollPaneProps}
+            className={cn('scrollbar-pro', scrollPaneProps.className)}
           >
             <WorktreeReviewDiffView
               filePaths={filePaths}
@@ -1146,7 +1392,8 @@ export function WorktreeReviewWorkspace({
                 role="region"
                 aria-label={topFrame.filePath}
                 data-review-file-scroll=""
-                className="scrollbar-pro min-h-0 flex-1 overflow-y-auto px-[18px] pb-7 pt-0"
+                {...scrollPaneProps}
+                className={cn('scrollbar-pro', scrollPaneProps.className)}
               >
                 <WorktreeReviewFileView
                   filePath={topFrame.filePath}

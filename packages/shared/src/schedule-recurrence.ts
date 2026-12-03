@@ -523,6 +523,8 @@ export function applyScheduleEditProposal(
     misfirePolicy: current.misfirePolicy,
     overlapPolicy: current.overlapPolicy,
     agent: current.agent,
+    ...(current.boardId ? { boardId: current.boardId } : {}),
+    ...(current.agentRole ? { agentRole: current.agentRole } : {}),
     ...(current.project ? { project: current.project } : {}),
     ...(current.mcpServerIds !== undefined ? { mcpServerIds: current.mcpServerIds } : {}),
     destination: current.destination,
