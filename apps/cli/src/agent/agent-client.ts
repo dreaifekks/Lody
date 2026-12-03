@@ -586,7 +586,7 @@ export interface AgentClientOptions {
   onPromptSuggestion?(suggestion: LodyPromptSuggestion): void;
   onThreadGoalUpdated?(goal: SessionGoalContent): void;
   onThreadGoalCleared?(threadId: string): void;
-  onSessionTitleUpdate?(title: string): void;
+  onSessionTitleUpdate?(update: AgentSessionTitleUpdate): void;
   onNativeWorkChanged?(work: NativeAgentWork): void;
   onAgentWarning?(warning: AgentSessionWarning): void;
   /**
@@ -612,6 +612,14 @@ export interface AgentClientOptions {
   onImageGenerationEnd?(event: ImageGenerationEndEvent): void;
   onWriteTextFile?(event: AcpWriteTextFileEvidence): void | Promise<void>;
 }
+
+export type AgentSessionTitleSource = 'explicit' | 'generated';
+
+export type AgentSessionTitleUpdate = {
+  title: string;
+  titleSource: AgentSessionTitleSource;
+  acpSessionId?: ACPSessionId;
+};
 
 export type NativeAgentWorkState = {
   readonly kind: 'running' | 'background';
@@ -1819,12 +1827,19 @@ export class AgentClient implements acp.Client {
     const hasTitleSource =
       typeof titleMeta === 'object' && titleMeta !== null && 'titleSource' in titleMeta;
     const ownsTitle = this.supportsSessionTitleGeneration();
-    const isAuthoritativeTitle = hasTitleSource
-      ? lodyTitleMeta.success &&
-        (lodyTitleMeta.data.titleSource === 'explicit' ||
-          (ownsTitle && lodyTitleMeta.data.titleSource === 'generated'))
-      : !ownsTitle && trustsUntaggedTitle;
-    if (!isAuthoritativeTitle) {
+    let titleSource: AgentSessionTitleSource | undefined;
+    if (hasTitleSource) {
+      if (lodyTitleMeta.success) {
+        if (lodyTitleMeta.data.titleSource === 'explicit') {
+          titleSource = 'explicit';
+        } else if (ownsTitle && lodyTitleMeta.data.titleSource === 'generated') {
+          titleSource = 'generated';
+        }
+      }
+    } else if (!ownsTitle && trustsUntaggedTitle) {
+      titleSource = 'generated';
+    }
+    if (!titleSource) {
       return;
     }
 
@@ -1833,7 +1848,18 @@ export class AgentClient implements acp.Client {
     if (!title) {
       return;
     }
-    this.options.onSessionTitleUpdate?.(title);
+    const rawSessionId =
+      typeof notification.sessionId === 'string' ? notification.sessionId.trim() : '';
+    const acpSessionId: ACPSessionId | undefined = rawSessionId
+      ? (rawSessionId as ACPSessionId)
+      : this.acpSessionId
+        ? (this.acpSessionId as ACPSessionId)
+        : undefined;
+    this.options.onSessionTitleUpdate?.({
+      title,
+      titleSource,
+      ...(acpSessionId ? { acpSessionId } : {}),
+    });
   }
 
   private isCodexAgent(): boolean {

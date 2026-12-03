@@ -1899,6 +1899,78 @@ describe('SessionManager failed agent creation', () => {
     );
     expect(freshPhases).toContainEqual({ phase: 'acp', detail: 'Creating ACP session' });
   });
+
+  it('tracks unhonored resume replacement ACP ids before persisting setACPSessionId without marking fresh starts, honored resumes, or forks', async () => {
+    const sourceDir = createLocalRepo(tempHome);
+    const docs = new Map<SessionId, FakeSessionDoc>();
+    const manager = new SessionManager(
+      createLogger(),
+      'token',
+      'machine-1' as MachineId,
+      'workspace-1' as WorkspaceId,
+      createWorkspaceDocument(docs),
+      {
+        sessionSandboxFactory: async () => createNoopSessionSandbox(),
+        cloudPort: createTestCloudPort(),
+      }
+    );
+
+    const makeDoc = (sid: SessionId, onSetAcpSessionId?: (id: ACPSessionId) => void) => {
+      docs.set(sid, {
+        getMetaState: async () => ({}),
+        setACPSessionId: async (id: ACPSessionId) => {
+          onSetAcpSessionId?.(id);
+        },
+      } as unknown as FakeSessionDoc);
+    };
+
+    const makeConfig = (sid: SessionId) =>
+      createSessionConfig({
+        sessionId: sid,
+        agentCliType: 'custom',
+        agentType: 'custom-agent',
+        customAcp: { command: 'agent', args: [] },
+        workdir: sourceDir,
+      });
+
+    const freshSid = 'sm-fresh-first-gen' as SessionId;
+    makeDoc(freshSid);
+    vi.spyOn(Session.prototype, 'createAgent').mockResolvedValueOnce('acp-first');
+    await manager.createSession(makeConfig(freshSid));
+    expect(manager.isReplacementAcpSession(freshSid, 'acp-first' as ACPSessionId)).toBe(false);
+
+    const honoredSid = 'sm-honored-resume' as SessionId;
+    makeDoc(honoredSid);
+    vi.spyOn(Session.prototype, 'createAgent').mockResolvedValueOnce('acp-old');
+    await manager.createSession(makeConfig(honoredSid), {
+      resumeSessionId: 'acp-old' as ACPSessionId,
+    });
+    expect(manager.isReplacementAcpSession(honoredSid, 'acp-old' as ACPSessionId)).toBe(false);
+
+    const forkSid = 'sm-fork-first-gen' as SessionId;
+    makeDoc(forkSid);
+    vi.spyOn(Session.prototype, 'createAgent').mockResolvedValueOnce('acp-fork-child');
+    await manager.createSession(makeConfig(forkSid), {
+      forkSessionId: 'acp-fork-source' as ACPSessionId,
+      deferAcpSessionIdPersistence: true,
+    });
+    expect(manager.isReplacementAcpSession(forkSid, 'acp-fork-child' as ACPSessionId)).toBe(false);
+
+    const unhonoredSid = 'sm-unhonored-resume' as SessionId;
+    let markedBeforePersist = false;
+    makeDoc(unhonoredSid, (id) => {
+      markedBeforePersist = manager.isReplacementAcpSession(unhonoredSid, id);
+    });
+    vi.spyOn(Session.prototype, 'createAgent').mockResolvedValueOnce('acp-replacement');
+    await manager.createSession(makeConfig(unhonoredSid), {
+      resumeSessionId: 'acp-old' as ACPSessionId,
+    });
+    expect(markedBeforePersist).toBe(true);
+    expect(manager.isReplacementAcpSession(unhonoredSid, 'acp-replacement' as ACPSessionId)).toBe(
+      true
+    );
+    expect(manager.isReplacementAcpSession(unhonoredSid, 'acp-old' as ACPSessionId)).toBe(false);
+  });
 });
 
 describe('LAN runtime credential leases', () => {

@@ -39,6 +39,7 @@ import type { TerminalManager } from '@/session/terminal-manager';
 import {
   AgentClient,
   type AgentClientOptions,
+  type AgentSessionTitleUpdate,
   type AcpWriteTextFileEvidence,
   type AgentSessionWarning,
   type ImageGenerationBeginEvent,
@@ -144,7 +145,7 @@ export type CreateAcpClientOptions = {
   onPromptSuggestion?(suggestion: LodyPromptSuggestion): void;
   onThreadGoalUpdated?(goal: Extract<MessageContent, { type: 'goal' }>): void;
   onThreadGoalCleared?(threadId: string): void;
-  onSessionTitleUpdate?(title: string): void;
+  onSessionTitleUpdate?(update: AgentSessionTitleUpdate): void;
   onNativeWorkChanged?(work: import('./agent-client').NativeAgentWork): void;
   onAgentWarning?(warning: AgentSessionWarning): void;
   loadExternalMcpServers?: AgentClientOptions['loadExternalMcpServers'];

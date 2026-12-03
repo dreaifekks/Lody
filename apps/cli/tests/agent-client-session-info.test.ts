@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { ACPSessionId, SessionId } from '@lody/shared';
 import type { PromptRequest, SessionNotification } from '@agentclientprotocol/sdk';
 
-import { AgentClient } from '../src/agent/agent-client';
+import { AgentClient, type AgentSessionTitleUpdate } from '../src/agent/agent-client';
 import type { Logger } from '../src/utils/logger';
 
 const createSilentLogger = (): Logger => ({
@@ -88,30 +88,76 @@ describe('AgentClient goal prompt transport', () => {
 
 describe('AgentClient session title updates', () => {
   it.each([
-    ['claude', false, undefined, 'Accepted'],
-    ['grok', false, undefined, 'Accepted'],
-    ['codex', false, { codex: { titleSource: 'explicit' } }, undefined],
-    ['codex', false, undefined, undefined],
-    ['kimi', false, undefined, undefined],
-    ['custom', true, { lody: { titleSource: 'generated' } }, 'Accepted'],
-    ['custom', true, { lody: { titleSource: 'explicit' } }, 'Accepted'],
-    ['custom', true, { lody: { titleSource: 'fallback' } }, undefined],
-    ['custom', true, { lody: { titleSource: 'unset' } }, undefined],
-    ['custom', true, undefined, undefined],
-    ['custom', false, { lody: { titleSource: 'generated' } }, undefined],
-    ['claude', true, { lody: { titleSource: 'fallback' } }, undefined],
-    ['claude', true, undefined, undefined],
     [
+      'builtin',
+      'claude',
+      false,
+      undefined,
+      { title: 'Accepted', titleSource: 'generated', acpSessionId: 'acp-test' },
+    ],
+    [
+      'builtin',
+      'grok',
+      false,
+      undefined,
+      { title: 'Accepted', titleSource: 'generated', acpSessionId: 'acp-test' },
+    ],
+    [
+      'builtin',
+      'antigravity',
+      false,
+      undefined,
+      { title: 'Accepted', titleSource: 'generated', acpSessionId: 'acp-test' },
+    ],
+    [
+      'registry',
+      'antigravity-acp',
+      false,
+      undefined,
+      { title: 'Accepted', titleSource: 'generated', acpSessionId: 'acp-test' },
+    ],
+    ['builtin', 'codex', false, { codex: { titleSource: 'explicit' } }, undefined],
+    ['builtin', 'codex', false, undefined, undefined],
+    ['builtin', 'kimi', false, undefined, undefined],
+    [
+      'custom',
+      'custom',
+      true,
+      { lody: { titleSource: 'generated' } },
+      { title: 'Accepted', titleSource: 'generated', acpSessionId: 'acp-test' },
+    ],
+    [
+      'custom',
+      'custom',
+      true,
+      { lody: { titleSource: 'explicit' } },
+      { title: 'Accepted', titleSource: 'explicit', acpSessionId: 'acp-test' },
+    ],
+    [
+      'custom',
+      'custom',
+      false,
+      { lody: { titleSource: 'explicit' } },
+      { title: 'Accepted', titleSource: 'explicit', acpSessionId: 'acp-test' },
+    ],
+    ['custom', 'custom', true, { lody: { titleSource: 'fallback' } }, undefined],
+    ['custom', 'custom', true, { lody: { titleSource: 'unset' } }, undefined],
+    ['custom', 'custom', true, undefined, undefined],
+    ['custom', 'custom', false, { lody: { titleSource: 'generated' } }, undefined],
+    ['builtin', 'claude', true, { lody: { titleSource: 'fallback' } }, undefined],
+    ['builtin', 'claude', true, undefined, undefined],
+    [
+      'builtin',
       'codex',
       true,
       { lody: { titleSource: 'fallback' }, codex: { titleSource: 'explicit' } },
       undefined,
     ],
-    ['claude', false, { lody: { titleSource: 'unknown' } }, undefined],
+    ['builtin', 'claude', false, { lody: { titleSource: 'unknown' } }, undefined],
   ] as const)(
-    'routes %s title with capability=%s and metadata=%j',
-    async (provider, advertised, meta, expected) => {
-      const titles: string[] = [];
+    'routes %s/%s title with capability=%s and metadata=%j',
+    async (cliType, provider, advertised, meta, expected) => {
+      const titles: AgentSessionTitleUpdate[] = [];
       const { client } = createTestClient(provider);
       Object.assign(client, {
         lodyExtensionCapabilities: advertised ? { sessionTitle: { version: 1 } } : {},
@@ -122,10 +168,10 @@ describe('AgentClient session title updates', () => {
           // @ts-expect-error private options are only read for this boundary fixture
           ...client.options,
           agentConfig: {
-            cliType: provider === 'custom' ? 'custom' : 'builtin',
+            cliType,
             agentType: provider,
           },
-          onSessionTitleUpdate: (title: string) => titles.push(title),
+          onSessionTitleUpdate: (update: AgentSessionTitleUpdate) => titles.push(update),
         },
       });
       await client.sessionUpdate(sessionInfoNotification({ title: '  Accepted  ', _meta: meta }));
@@ -138,6 +184,43 @@ describe('AgentClient session title updates', () => {
       expect(titles).toEqual(expected ? [expected] : []);
     }
   );
+
+  it('falls back to the active acpSessionId when notification sessionId is empty', async () => {
+    const titles: AgentSessionTitleUpdate[] = [];
+    const { client } = createTestClient('antigravity');
+    Object.assign(client, {
+      acpSessionId: null,
+      options: {
+        // @ts-expect-error private options are only read for this boundary fixture
+        ...client.options,
+        agentConfig: { cliType: 'builtin', agentType: 'antigravity' },
+        onSessionTitleUpdate: (update: AgentSessionTitleUpdate) => titles.push(update),
+      },
+    });
+    await client.sessionUpdate({
+      sessionId: '   ',
+      update: { sessionUpdate: 'session_info_update', title: 'Untagged Title' },
+    } as unknown as SessionNotification);
+    expect(titles).toEqual([{ title: 'Untagged Title', titleSource: 'generated' }]);
+
+    Object.assign(client, { acpSessionId: 'acp-active' as ACPSessionId });
+    (
+      client as unknown as {
+        handleAgentSessionTitleUpdate(notification: SessionNotification): void;
+      }
+    ).handleAgentSessionTitleUpdate({
+      sessionId: '',
+      update: {
+        sessionUpdate: 'session_info_update',
+        title: 'Explicit Fallback ID',
+        _meta: { lody: { titleSource: 'explicit' } },
+      },
+    } as unknown as SessionNotification);
+    expect(titles).toEqual([
+      { title: 'Untagged Title', titleSource: 'generated' },
+      { title: 'Explicit Fallback ID', titleSource: 'explicit', acpSessionId: 'acp-active' },
+    ]);
+  });
 });
 
 describe('AgentClient agent warning updates', () => {

@@ -2262,4 +2262,129 @@ describe('Session linear rollover end-to-end execution (Form B & hard-trap regre
       usedAfter: 24_000,
     });
   });
+
+  it('marks rebuilt underlying ACP sessions before prompt across :renew, board freshAgentSession, history replay, and unhonored resume without marking normal resumes', async () => {
+    const normalObservations: boolean[] = [];
+    const normalHarness = createRolloverExecutionHarness({
+      metaPatch: { contextWindowUsage: { size: 1_000_000, used: 50_000 } },
+      onPrompt: ({ acpSessionId, service, writeActiveAssistantText }) => {
+        normalObservations.push(
+          service.hasRebuiltUnderlyingAcpSession(SESSION_ID, acpSessionId as ACPSessionId)
+        );
+        writeActiveAssistantText('Normal response.');
+      },
+    });
+    normalHarness.dropLiveAgent();
+    await normalHarness.sendContinue('Normal follow-up');
+    expect(normalObservations).toEqual([false]);
+    expect(
+      normalHarness.service.hasRebuiltUnderlyingAcpSession(SESSION_ID, 'acp-1' as ACPSessionId)
+    ).toBe(false);
+
+    const renewObservations: Array<{ phase: string; acpSessionId: string; rebuilt: boolean }> = [];
+    const renewHarness = createRolloverExecutionHarness({
+      onPrompt: ({ acpSessionId, text, service, setUsage, writeActiveAssistantText }) => {
+        if (text.includes('[Lody Internal Handoff Seal')) {
+          writeActiveAssistantText(
+            JSON.stringify({
+              oneLiner: 'Sealed for title test',
+              stateCard: {
+                goalAndPlan: 'G',
+                lockedInvariants: [],
+                decisionsAndDeadEnds: [],
+                workspaceFacts: '',
+                openAndNext: '',
+              },
+            })
+          );
+          return;
+        }
+        if (text.includes('[Lody Session Node Handoff')) {
+          renewObservations.push({
+            phase: 'renew',
+            acpSessionId,
+            rebuilt: service.hasRebuiltUnderlyingAcpSession(
+              SESSION_ID,
+              acpSessionId as ACPSessionId
+            ),
+          });
+          writeActiveAssistantText('Ready.');
+          setUsage(20_000);
+          return;
+        }
+        renewObservations.push({
+          phase: 'user',
+          acpSessionId,
+          rebuilt: service.hasRebuiltUnderlyingAcpSession(SESSION_ID, acpSessionId as ACPSessionId),
+        });
+        writeActiveAssistantText('Delivered M.');
+      },
+    });
+    await renewHarness.sendContinue('/rollover');
+    await renewHarness.sendContinue('Next message after rollover');
+    expect(renewObservations).toEqual([
+      { phase: 'renew', acpSessionId: 'acp-fresh-1', rebuilt: true },
+      { phase: 'user', acpSessionId: 'acp-fresh-1', rebuilt: true },
+    ]);
+
+    const boardObservations: boolean[] = [];
+    const boardHarness = createRolloverExecutionHarness({
+      metaPatch: { boardRole: 'coordinator' },
+      onPrompt: ({ acpSessionId, service, writeActiveAssistantText }) => {
+        boardObservations.push(
+          service.hasRebuiltUnderlyingAcpSession(SESSION_ID, acpSessionId as ACPSessionId)
+        );
+        writeActiveAssistantText('Ready.');
+      },
+    });
+    const outcome = await boardHarness.service.runBoardMaintenanceTurn({
+      sessionId: SESSION_ID,
+      stepTurnId: 'board-maintenance:bm-fresh:renew',
+      prompt: 'Reply with Ready.',
+      config: {
+        cliType: 'registry',
+        agentType: 'antigravity',
+        modelId: 'gemini-4-neon',
+      },
+      userId: 'owner-user',
+      userName: 'Owner',
+      userEmail: 'owner@example.com',
+      freshAgentSession: true,
+    });
+    expect(outcome).toBe('completed');
+    expect(boardObservations).toEqual([true]);
+
+    const replayObservations: boolean[] = [];
+    const replayHarness = createRolloverExecutionHarness({
+      metaPatch: { contextWindowUsage: { size: 1_000_000, used: 50_000 } },
+      resumeError: new Error('[ACP_RESUME_FAILED] session not found'),
+      onPrompt: ({ acpSessionId, service, writeActiveAssistantText }) => {
+        replayObservations.push(
+          service.hasRebuiltUnderlyingAcpSession(SESSION_ID, acpSessionId as ACPSessionId)
+        );
+        writeActiveAssistantText('Recovered response.');
+      },
+    });
+    replayHarness.dropLiveAgent();
+    await replayHarness.sendContinue('Continue after resume failure');
+    expect(replayObservations).toEqual([true]);
+
+    const mismatchObservations: boolean[] = [];
+    const mismatchHarness = createRolloverExecutionHarness({
+      metaPatch: { contextWindowUsage: { size: 1_000_000, used: 50_000 } },
+      onPrompt: ({ acpSessionId, service, writeActiveAssistantText }) => {
+        mismatchObservations.push(
+          service.hasRebuiltUnderlyingAcpSession(SESSION_ID, acpSessionId as ACPSessionId)
+        );
+        writeActiveAssistantText('Response on replacement ACP.');
+      },
+    });
+    mismatchHarness.dropLiveAgent();
+    const baseCreate = mismatchHarness.createSessionSpy.getMockImplementation()!;
+    mismatchHarness.createSessionSpy.mockImplementation(async (config, _opts) => {
+      return await baseCreate(config, undefined);
+    });
+    await mismatchHarness.sendContinue('Continue with unhonored resume');
+    expect(mismatchObservations).toEqual([true]);
+  });
 });

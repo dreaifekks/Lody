@@ -297,6 +297,10 @@ import {
   type MachineProtocolCapabilities,
   BOARD_MAINTENANCE_TURN_PREFIX,
   SESSION_ROLLOVER_TURN_PREFIX,
+  isBoardMaintenanceEntry,
+  isBoardMaintenanceTurnId,
+  isSessionRolloverEntry,
+  isSessionRolloverTurnId,
 } from '@lody/shared';
 import { getHostMachineProtocolCapabilities } from '../agent/managed-agent-runtime';
 import { ISession, SessionManager } from '../session/session-manager';
@@ -403,7 +407,11 @@ import {
   type AgentNoticeResult,
 } from './agent-notice';
 import { generateTitleIsolated, sanitizeTitle } from '@/agent/title-generator';
-import type { AgentSessionWarning, NativeAgentWork } from '@/agent/agent-client';
+import type {
+  AgentSessionTitleUpdate,
+  AgentSessionWarning,
+  NativeAgentWork,
+} from '@/agent/agent-client';
 import { SessionActivePresenceControllerLegacy } from './loro/session-active-presence-legacy';
 import {
   resolveImageGenerationPresencePhase,
@@ -5152,8 +5160,8 @@ export class MessageHandler {
       if (work === null) this.automationSessionAuthority?.notifyNativeIdle(sessionId);
     });
 
-    this.sessionManager.on('onSessionTitleUpdate', (sessionId, title) => {
-      void this.maybeStoreAgentSessionTitle(sessionId, title);
+    this.sessionManager.on('onSessionTitleUpdate', (sessionId, update) => {
+      void this.maybeStoreAgentSessionTitle(sessionId, update);
     });
 
     this.sessionManager.on('onAgentWarning', (sessionId, warning) => {
@@ -13041,23 +13049,44 @@ export class MessageHandler {
   }
 
   /**
-   * Stores a session title pushed by the agent via ACP session_info_update
-   * Builtin Claude skips the isolated local generator, so the pushed title is
-   * its only generated source. Never overwrites a user-set title; the conditional
-   * write guards against renames racing in via sync.
+   * Stores a session title pushed by the agent via ACP session_info_update.
+   * Preserves user renames and established non-draft titles across ACP rollovers/rebuilds.
    */
-  private async maybeStoreAgentSessionTitle(sessionId: SessionId, title: string): Promise<void> {
+  private async maybeStoreAgentSessionTitle(
+    sessionId: SessionId,
+    update: AgentSessionTitleUpdate
+  ): Promise<void> {
     try {
-      const sessionDoc = await this.workspaceDocument.getOrCreateSessionDoc(sessionId);
-      const sanitized = sanitizeTitle(sanitizeLodyInternalInstructions(title));
+      const sanitized = sanitizeTitle(sanitizeLodyInternalInstructions(update.title));
       if (!sanitized) {
         return;
       }
+      const sessionDoc = await this.workspaceDocument.getOrCreateSessionDoc(sessionId);
       const meta = await sessionDoc.getMetaState();
       const nextTitle = sanitized;
       if (meta?.title?.trim() === nextTitle) {
         return;
       }
+
+      if (
+        update.titleSource !== 'explicit' &&
+        Boolean(meta?.title?.trim()) &&
+        meta?.titleSource !== 'draft'
+      ) {
+        const blockReason = await this.resolvePreservedTitleAcrossRolloverReason(
+          sessionId,
+          sessionDoc,
+          meta,
+          update.acpSessionId
+        );
+        if (blockReason) {
+          this.logger.debug(
+            `[${sessionId}] Ignoring automatic agent title "${nextTitle}" after ${blockReason} (keeping "${meta?.title?.trim()}")`
+          );
+          return;
+        }
+      }
+
       const applied = await sessionDoc.setTitleIfSourceIn(nextTitle, 'generated', [
         'draft',
         'generated',
@@ -13070,6 +13099,100 @@ export class MessageHandler {
         `[${sessionId}] Failed to store agent-provided session title: ${formatErrorMessage(error)}`
       );
     }
+  }
+
+  private async resolvePreservedTitleAcrossRolloverReason(
+    sessionId: SessionId,
+    sessionDoc: SessionDocument,
+    meta: SessionMeta | undefined,
+    acpSessionId?: ACPSessionId
+  ): Promise<string | null> {
+    if (
+      this.executionService.hasRebuiltUnderlyingAcpSession(sessionId, acpSessionId) ||
+      this.sessionManager.isReplacementAcpSession?.(sessionId, acpSessionId)
+    ) {
+      return 'rebuilt-underlying-acp-session';
+    }
+    if (acpSessionId && meta?.acpSessionId && acpSessionId !== meta.acpSessionId) {
+      return 'replacement-acp-session-id';
+    }
+
+    try {
+      const rolloverState = await this.executionService.getSessionRolloverState(sessionId);
+      if (rolloverState && (rolloverState.generation > 0 || Boolean(rolloverState.pendingSwitch))) {
+        return rolloverState.pendingSwitch
+          ? 'pending-session-rollover'
+          : `session-rollover-gen-${rolloverState.generation}`;
+      }
+    } catch (error) {
+      this.logger.debug(
+        `[${sessionId}] Failed to inspect linear rollover state for agent title guard: ${formatErrorMessage(error)}`
+      );
+    }
+
+    return await this.findRebuiltSessionHistoryReason(sessionId, sessionDoc);
+  }
+
+  private async findRebuiltSessionHistoryReason(
+    sessionId: SessionId,
+    sessionDoc: SessionDocument
+  ): Promise<string | null> {
+    if (!('sessionData' in (sessionDoc as object)) && !sessionDoc.historyBackendFactory) {
+      return null;
+    }
+    try {
+      const backend = await this.getSessionBackend(sessionDoc);
+      const count = await backend.readHistoryCount();
+      if (count <= 0) {
+        return null;
+      }
+      const directory = await backend.readHistoryDirectory(0, count);
+      const systemTurnIds: string[] = [];
+      for (const row of directory) {
+        const entryId = row.scalars?.id ?? row.turnId;
+        const role = row.scalars?.role;
+        const userTurnId = row.scalars?.userTurnId;
+        if (
+          isSessionRolloverTurnId(entryId) ||
+          (role !== undefined && isSessionRolloverEntry({ role, userTurnId }))
+        ) {
+          return 'session-rollover-history';
+        }
+        if (
+          isBoardMaintenanceTurnId(entryId) ||
+          (role !== undefined && isBoardMaintenanceEntry({ role, userTurnId }))
+        ) {
+          return 'board-maintenance-history';
+        }
+        if (role === 'system' && entryId) {
+          systemTurnIds.push(entryId);
+        }
+      }
+      for (let index = systemTurnIds.length - 1; index >= 0; index -= 1) {
+        const turnId = systemTurnIds[index]!;
+        const read = backend.history.readTurnSelectingItems
+          ? await backend.history.readTurnSelectingItems(turnId, ['system_notice'])
+          : await backend.readTurn(turnId);
+        if (read.state !== 'ready' || !Array.isArray(read.turn.items)) {
+          continue;
+        }
+        const hasReplayNotice = read.turn.items.some((item) => {
+          if (!item || typeof item !== 'object') return false;
+          const record = item as { type?: unknown; name?: unknown };
+          return (
+            record.type === 'system_notice' && record.name === 'resume_from_external_chat_history'
+          );
+        });
+        if (hasReplayNotice) {
+          return 'history-replay-notice';
+        }
+      }
+    } catch (error) {
+      this.logger.debug(
+        `[${sessionId}] Failed to inspect session history for agent title guard: ${formatErrorMessage(error)}`
+      );
+    }
+    return null;
   }
 
   /**

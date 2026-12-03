@@ -73,6 +73,7 @@ import {
   type AcpWriteTextFileEvidence,
   type AcpStartupStageEvent,
   type AgentClientOptions,
+  type AgentSessionTitleUpdate,
   type AgentSessionWarning,
   type ImageGenerationBeginEvent,
   type ImageGenerationEndEvent,
@@ -357,7 +358,7 @@ export interface CreateAgentConfig {
   onPromptSuggestion?: (suggestion: LodyPromptSuggestion) => void;
   onThreadGoalUpdated: (goal: Extract<MessageContent, { type: 'goal' }>) => void;
   onThreadGoalCleared: (threadId: string) => void;
-  onSessionTitleUpdate: (title: string) => void;
+  onSessionTitleUpdate: (update: AgentSessionTitleUpdate) => void;
   onNativeWorkChanged?: (work: import('../agent/agent-client').NativeAgentWork) => void;
   onAgentWarning: (warning: AgentSessionWarning) => void;
   loadExternalMcpServers: NonNullable<AgentClientOptions['loadExternalMcpServers']>;
@@ -419,7 +420,7 @@ interface SessionManagerEvents {
     goal: Extract<MessageContent, { type: 'goal' }>
   ) => void;
   onThreadGoalCleared: (sessionId: SessionId, threadId: string) => void;
-  onSessionTitleUpdate: (sessionId: SessionId, title: string) => void;
+  onSessionTitleUpdate: (sessionId: SessionId, update: AgentSessionTitleUpdate) => void;
   onNativeWorkChanged: (
     sessionId: SessionId,
     work: import('../agent/agent-client').NativeAgentWork
@@ -450,6 +451,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
   private readonly pendingCreateParentBySession = new Map<SessionId, SessionId>();
   private readonly pendingCreateControllers = new Map<SessionId, AbortController>();
   private readonly pendingTerminationPromises = new Map<SessionId, Promise<void>>();
+  private readonly replacementAcpSessions = new Map<SessionId, Set<ACPSessionId>>();
   private readonly sessionSandboxFactory: SessionSandboxFactory;
   private readonly cloudPort: CloudPort;
   private readonly lanEnv: (() => Readonly<Record<string, string>>) | undefined;
@@ -532,6 +534,21 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
    */
   getPendingSession(sessionId: SessionId): Promise<ISession> | null {
     return this.pendingSessionCreates.get(sessionId) ?? null;
+  }
+
+  private markReplacementAcpSession(sessionId: SessionId, acpSessionId: ACPSessionId): void {
+    let ids = this.replacementAcpSessions.get(sessionId);
+    if (!ids) {
+      ids = new Set();
+      this.replacementAcpSessions.set(sessionId, ids);
+    }
+    ids.add(acpSessionId);
+  }
+
+  isReplacementAcpSession(sessionId: SessionId, acpSessionId?: ACPSessionId): boolean {
+    const ids = this.replacementAcpSessions.get(sessionId);
+    if (!ids || ids.size === 0) return false;
+    return acpSessionId ? ids.has(acpSessionId) : true;
   }
 
   /**
@@ -843,7 +860,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       },
       onThreadGoalUpdated: (goal) => this.emit('onThreadGoalUpdated', sessionId, goal),
       onThreadGoalCleared: (threadId) => this.emit('onThreadGoalCleared', sessionId, threadId),
-      onSessionTitleUpdate: (title) => this.emit('onSessionTitleUpdate', sessionId, title),
+      onSessionTitleUpdate: (update) => this.emit('onSessionTitleUpdate', sessionId, update),
       loadPromptSuggestionsEnabled: async () => (await loadWorkspaceSettings()).promptSuggestions,
       onNativeWorkChanged: (work) => {
         if (this.sessions.get(sessionId) === session)
@@ -1091,6 +1108,9 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
         (!requestedResumeSessionId || acpSessionId !== requestedResumeSessionId)
       )
         throw new Error('AUTOMATION_NATIVE_RESUME_UNCONFIRMED');
+      if (requestedResumeSessionId && acpSessionId && acpSessionId !== requestedResumeSessionId) {
+        this.markReplacementAcpSession(sessionId, acpSessionId as ACPSessionId);
+      }
       this.logger.debug(`[${sessionId}] About to persist ACP session ID to doc`);
       if (!agentStart?.deferAcpSessionIdPersistence) {
         await sessionDoc.setACPSessionId(acpSessionId as ACPSessionId);

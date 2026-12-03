@@ -1781,6 +1781,8 @@ export class SessionExecutionService {
    * first low usage reading past the `:renew` turn.
    */
   private readonly postRolloverUsageDropGrace = new Set<SessionId>();
+  private readonly rebuiltUnderlyingSessions = new Set<SessionId>();
+  private readonly rebuiltUnderlyingAcpSessionIds = new Map<SessionId, Set<ACPSessionId>>();
 
   constructor(private readonly deps: SessionExecutionServiceDeps) {
     this.acpAuthenticationManager = new AcpAuthenticationManager(deps.logger);
@@ -1807,6 +1809,54 @@ export class SessionExecutionService {
   /** Read machine-local linear rollover state for a session (used by dispatch watcher & tests). */
   async getSessionRolloverState(sessionId: SessionId): Promise<SessionRolloverState | undefined> {
     return await this.sessionRollover.getState(sessionId);
+  }
+
+  private markUnderlyingAcpSessionRebuilt(sessionId: SessionId, acpSessionId?: ACPSessionId): void {
+    this.rebuiltUnderlyingSessions.add(sessionId);
+    if (acpSessionId) {
+      let ids = this.rebuiltUnderlyingAcpSessionIds.get(sessionId);
+      if (!ids) {
+        ids = new Set();
+        this.rebuiltUnderlyingAcpSessionIds.set(sessionId, ids);
+      }
+      ids.add(acpSessionId);
+    }
+  }
+
+  hasRebuiltUnderlyingAcpSession(sessionId: SessionId, acpSessionId?: ACPSessionId): boolean {
+    if (this.rebuiltUnderlyingSessions.has(sessionId)) {
+      return true;
+    }
+    if (acpSessionId) {
+      return this.rebuiltUnderlyingAcpSessionIds.get(sessionId)?.has(acpSessionId) === true;
+    }
+    return false;
+  }
+
+  private withRebuiltUnderlyingSessionGuard<E, R>(
+    sessionId: SessionId,
+    effect: Effect.Effect<ISession, E, R>
+  ): Effect.Effect<ISession, E, R> {
+    return Effect.suspend(() => {
+      const markedBeforeCreate = !this.rebuiltUnderlyingSessions.has(sessionId);
+      let created = false;
+      this.markUnderlyingAcpSessionRebuilt(sessionId);
+      return effect.pipe(
+        Effect.tap((session) =>
+          Effect.sync(() => {
+            created = true;
+            this.markUnderlyingAcpSessionRebuilt(sessionId, session.acpSessionId ?? undefined);
+          })
+        ),
+        Effect.ensuring(
+          Effect.sync(() => {
+            if (markedBeforeCreate && !created) {
+              this.rebuiltUnderlyingSessions.delete(sessionId);
+            }
+          })
+        )
+      );
+    });
   }
 
   private recordAcpActivity(sessionId: SessionId): void {
@@ -8668,7 +8718,7 @@ export class SessionExecutionService {
         self.deps.logger.debug(
           `[${sessionId}] Session restore createSession started (resumeSessionId=${resumeSessionId ?? 'none'})`
         );
-        const restoredSession = yield* self.startWithTransientRetry({
+        const startRestoredSession = self.startWithTransientRetry({
           sessionId,
           runtime: ctx.runtime,
           config: restoreConfig,
@@ -8683,6 +8733,9 @@ export class SessionExecutionService {
               { terminateOnCancel: true }
             ),
         });
+        const restoredSession = yield* effectiveFreshAgentSession
+          ? self.withRebuiltUnderlyingSessionGuard(sessionId, startRestoredSession)
+          : startRestoredSession;
         self.deps.logger.debug(
           `[${sessionId}] Session restore createSession returned (acpSessionId=${restoredSession.acpSessionId ?? 'null'})`
         );
@@ -8694,6 +8747,9 @@ export class SessionExecutionService {
         if (pinnedNativeSessionId && actual !== pinnedNativeSessionId)
           return yield* Effect.fail(new Error('AUTOMATION_NATIVE_RESUME_UNCONFIRMED'));
         if (requested) {
+          if (actual && actual !== requested) {
+            self.markUnderlyingAcpSessionRebuilt(sessionId, actual);
+          }
           self.deps.logger.debug(
             `[${sessionId}] Session restore result (requestedAcpSessionId=${requested} actualAcpSessionId=${actual ?? 'null'} resumed=${actual === requested ? 'yes' : 'no'})`
           );
@@ -8713,6 +8769,7 @@ export class SessionExecutionService {
             );
             if (replayPromptResult.stats.messagesIncluded > 0) {
               usedHistoryReplay = true;
+              self.markUnderlyingAcpSessionRebuilt(sessionId, actual ?? undefined);
               if (
                 !isHiddenSystemDispatchSource(dispatchOptions?.dispatchSource) &&
                 (preTurnMeta?.boardId ?? meta?.boardId)
@@ -8801,9 +8858,12 @@ export class SessionExecutionService {
 
               const fallbackAttempt = Effect.gen(function* () {
                 self.deps.logger.debug(`[${sessionId}] Fallback restore createSession started`);
-                const fallbackSession = yield* ctx.trackPendingSession(
-                  () => self.deps.sessionManager.createSession(fallbackConfig),
-                  { terminateOnCancel: true }
+                const fallbackSession = yield* self.withRebuiltUnderlyingSessionGuard(
+                  sessionId,
+                  ctx.trackPendingSession(
+                    () => self.deps.sessionManager.createSession(fallbackConfig),
+                    { terminateOnCancel: true }
+                  )
                 );
                 self.deps.logger.debug(
                   `[${sessionId}] Fallback restore createSession returned (acpSessionId=${fallbackSession.acpSessionId ?? 'null'})`
@@ -9900,6 +9960,7 @@ export class SessionExecutionService {
             if (preparedRenew.kind === 'recovered') {
               justRolledOverInThisTurn = true;
               self.postRolloverUsageDropGrace.add(sessionId);
+              self.markUnderlyingAcpSessionRebuilt(sessionId, preparedRenew.acpSessionId);
               effectiveResumeSessionId = preparedRenew.acpSessionId;
               turnStartUsed = preparedRenew.usedAfter;
               turnStartAcpSessionId = preparedRenew.acpSessionId;

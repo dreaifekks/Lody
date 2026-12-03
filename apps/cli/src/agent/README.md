@@ -521,10 +521,17 @@ and custom providers. A custom command's cached source must match before hiding
 its title settings.
 
 `session_info_update` with `_meta.lody.titleSource` `generated` or `explicit`
-feeds the existing sanitized, conditional title write. Fallback/unset or malformed
-tags are rejected; user titles are preserved. The generated tag requires the
-capability. Legacy explicit tags remain compatible. Failed provider generation
-leaves the draft title; there is no timeout-triggered duplicate generation.
+feeds the existing sanitized, conditional title write, preserving both the
+classified `titleSource` (`explicit` vs `generated`) and `acpSessionId` through
+`MessageHandler`. Fallback/unset or malformed tags are rejected; user titles are
+preserved. Once an underlying ACP conversation has been rolled over (`:renew`),
+rebuilt by Board maintenance (`new_conversation`/`fold_rollover`), or replaced
+via History Replay / unhonored resume, automatic (`generated` or trusted
+untagged) updates no longer overwrite an established non-draft title, while
+`explicit` updates still apply to `draft`/`generated` titles without overriding
+`user` renames. The generated tag requires the capability. Legacy explicit tags
+remain compatible. Failed provider generation leaves the draft title; there is
+no timeout-triggered duplicate generation.
 
 The builtin Claude/Grok identity table remains compatibility for older
 managed runtimes. Overrides revoke that fallback, but can independently advertise
