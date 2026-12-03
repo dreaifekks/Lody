@@ -731,6 +731,8 @@ export type SessionMeta = SessionPullRequestRecordFields & {
   /** Schedule provenance only, a UUID of at most 50 UTF-8 bytes. */
   scheduleId?: string;
   acpSessionId?: ACPSessionId;
+  /** True once the underlying ACP conversation was replaced or rebuilt (rollover, Board maintenance, or history replay). */
+  acpSessionReplaced?: boolean;
   /** Exact Session or child Tab that created/opened this session, when known. */
   openedBySessionId?: SessionId;
   /**

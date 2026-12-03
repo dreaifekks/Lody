@@ -1014,11 +1014,19 @@ describe('SessionExecutionService', () => {
     const buildAcpPromptBlocks = vi.fn(async (args: { replayPromptText?: string }) => [
       { type: 'text' as const, text: args.replayPromptText ?? '' },
     ]);
+    let rebuiltDuringCreate = false;
+    let serviceRef: SessionExecutionService | undefined;
+    const createSession = vi.fn(async () => {
+      rebuiltDuringCreate =
+        serviceRef?.hasRebuiltUnderlyingAcpSession('session-late-history-create' as SessionId) ??
+        false;
+      return createdSession as unknown;
+    });
     const deps = createBaseDeps({
       sessionManager: {
         getSession: vi.fn(() => null),
         getPendingSession: vi.fn(() => null),
-        createSession: vi.fn(async () => createdSession as unknown),
+        createSession,
         setSessionError: vi.fn(),
         terminateSession: vi.fn(),
         validateSessionCredentials: vi.fn(async () => {}),
@@ -1035,6 +1043,7 @@ describe('SessionExecutionService', () => {
     });
 
     const service = new SessionExecutionService(deps);
+    serviceRef = service;
     await service.startSession({
       type: 'session/create',
       sessionId: 'session-late-history-create' as SessionId,
@@ -1048,6 +1057,16 @@ describe('SessionExecutionService', () => {
       userEmail: 'user@example.com',
     });
 
+    expect(rebuiltDuringCreate).toBe(true);
+    expect(createSession).toHaveBeenCalledWith(expect.anything(), {
+      markAcpSessionReplaced: true,
+    });
+    expect(
+      service.hasRebuiltUnderlyingAcpSession(
+        'session-late-history-create' as SessionId,
+        'acp-created' as ACPSessionId
+      )
+    ).toBe(true);
     expect(buildAcpPromptBlocks).toHaveBeenCalledWith(
       expect.objectContaining({
         replayPromptText: expect.stringContaining('Build this on the two MIT packages.'),
@@ -1130,6 +1149,13 @@ describe('SessionExecutionService', () => {
     expect(buildAcpPromptBlocks).toHaveBeenCalledWith(
       expect.objectContaining({ replayPromptText: undefined })
     );
+    expect(
+      service.hasRebuiltUnderlyingAcpSession(
+        'session-brand-new' as SessionId,
+        'acp-brand-new' as ACPSessionId
+      )
+    ).toBe(false);
+    expect(deps.sessionManager.createSession).toHaveBeenCalledWith(expect.anything());
   });
 
   it('continues without replay when expected create history cannot be read', async () => {

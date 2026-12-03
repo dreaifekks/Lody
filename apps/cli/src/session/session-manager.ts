@@ -385,6 +385,7 @@ export type AgentStartConfig = {
   deferAcpSessionIdPersistence?: boolean;
   /** A native continuation cannot adopt a replacement conversation or replay history. */
   requireExactResume?: boolean;
+  markAcpSessionReplaced?: boolean;
 };
 
 export type SessionTerminatedEvent = {
@@ -1108,12 +1109,20 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
         (!requestedResumeSessionId || acpSessionId !== requestedResumeSessionId)
       )
         throw new Error('AUTOMATION_NATIVE_RESUME_UNCONFIRMED');
-      if (requestedResumeSessionId && acpSessionId && acpSessionId !== requestedResumeSessionId) {
+      const markReplaced = Boolean(
+        agentStart?.markAcpSessionReplaced ||
+        (requestedResumeSessionId && acpSessionId && acpSessionId !== requestedResumeSessionId)
+      );
+      if (markReplaced && acpSessionId) {
         this.markReplacementAcpSession(sessionId, acpSessionId as ACPSessionId);
       }
       this.logger.debug(`[${sessionId}] About to persist ACP session ID to doc`);
       if (!agentStart?.deferAcpSessionIdPersistence) {
-        await sessionDoc.setACPSessionId(acpSessionId as ACPSessionId);
+        if (markReplaced) {
+          await sessionDoc.setACPSessionId(acpSessionId as ACPSessionId, { markReplaced: true });
+        } else {
+          await sessionDoc.setACPSessionId(acpSessionId as ACPSessionId);
+        }
       }
       signal?.throwIfAborted();
       usageState = 'active';

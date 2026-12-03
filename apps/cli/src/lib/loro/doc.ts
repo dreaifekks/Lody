@@ -4171,7 +4171,7 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
     }
   }
 
-  async setACPSessionId(acpSessionId: ACPSessionId) {
+  async setACPSessionId(acpSessionId: ACPSessionId, options?: { markReplaced?: boolean }) {
     if (!this.mirror) {
       throw new Error('SessionDocument not initialized');
     }
@@ -4186,18 +4186,32 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
       this.logger.debug(`[${this.sessionId}] setACPSessionId: doc deleted, skipping`);
       return;
     }
+    const existingAcpSessionId = (current?.meta as Partial<SessionMeta> | undefined)?.acpSessionId;
+    const markReplaced = Boolean(
+      options?.markReplaced || (existingAcpSessionId && existingAcpSessionId !== acpSessionId)
+    );
     this.logger.debug(
-      `[${this.sessionId}] setACPSessionId: calling upsertDocMeta (acpSessionId=${acpSessionId})`
+      `[${this.sessionId}] setACPSessionId: calling upsertDocMeta (acpSessionId=${acpSessionId}${markReplaced ? ' acpSessionReplaced=true' : ''})`
     );
     await withSlowOperationWarning(
       this.repo.upsertDocMeta(this.roomId, {
         acpSessionId,
+        ...(markReplaced ? { acpSessionReplaced: true } : {}),
       }),
       this.logger,
       'repo.upsertDocMeta(acpSessionId)',
       this.sessionId
     );
     this.logger.debug(`[${this.sessionId}] setACPSessionId: upsertDocMeta complete`);
+  }
+
+  async markAcpSessionReplaced() {
+    if (!this.mirror) {
+      throw new Error('SessionDocument not initialized');
+    }
+    const current = await this.repo.getDocMeta(this.roomId);
+    if (isLoroRepoDocDeleted(current)) return;
+    await this.repo.upsertDocMeta(this.roomId, { acpSessionReplaced: true });
   }
 
   async setTitle(title: string, source?: SessionTitleSource) {

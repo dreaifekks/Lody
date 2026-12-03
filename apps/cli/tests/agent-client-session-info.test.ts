@@ -12,6 +12,7 @@ const createSilentLogger = (): Logger => ({
   success: () => {},
   debug: () => {},
   trace: () => {},
+  setDebug: () => {},
   setLevel: () => {},
   child: () => createSilentLogger(),
   close: async () => {},

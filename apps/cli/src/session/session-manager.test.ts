@@ -1915,13 +1915,20 @@ describe('SessionManager failed agent creation', () => {
       }
     );
 
-    const makeDoc = (sid: SessionId, onSetAcpSessionId?: (id: ACPSessionId) => void) => {
+    const makeDoc = (
+      sid: SessionId,
+      onSetAcpSessionId?: (id: ACPSessionId, options?: { markReplaced?: boolean }) => void
+    ) => {
+      const setACPSessionId = vi.fn(
+        async (id: ACPSessionId, options?: { markReplaced?: boolean }) => {
+          onSetAcpSessionId?.(id, options);
+        }
+      );
       docs.set(sid, {
         getMetaState: async () => ({}),
-        setACPSessionId: async (id: ACPSessionId) => {
-          onSetAcpSessionId?.(id);
-        },
+        setACPSessionId,
       } as unknown as FakeSessionDoc);
+      return setACPSessionId;
     };
 
     const makeConfig = (sid: SessionId) =>
@@ -1934,31 +1941,34 @@ describe('SessionManager failed agent creation', () => {
       });
 
     const freshSid = 'sm-fresh-first-gen' as SessionId;
-    makeDoc(freshSid);
+    const freshSetAcp = makeDoc(freshSid);
     vi.spyOn(Session.prototype, 'createAgent').mockResolvedValueOnce('acp-first');
     await manager.createSession(makeConfig(freshSid));
     expect(manager.isReplacementAcpSession(freshSid, 'acp-first' as ACPSessionId)).toBe(false);
+    expect(freshSetAcp).toHaveBeenCalledWith('acp-first');
 
     const honoredSid = 'sm-honored-resume' as SessionId;
-    makeDoc(honoredSid);
+    const honoredSetAcp = makeDoc(honoredSid);
     vi.spyOn(Session.prototype, 'createAgent').mockResolvedValueOnce('acp-old');
     await manager.createSession(makeConfig(honoredSid), {
       resumeSessionId: 'acp-old' as ACPSessionId,
     });
     expect(manager.isReplacementAcpSession(honoredSid, 'acp-old' as ACPSessionId)).toBe(false);
+    expect(honoredSetAcp).toHaveBeenCalledWith('acp-old');
 
     const forkSid = 'sm-fork-first-gen' as SessionId;
-    makeDoc(forkSid);
+    const forkSetAcp = makeDoc(forkSid);
     vi.spyOn(Session.prototype, 'createAgent').mockResolvedValueOnce('acp-fork-child');
     await manager.createSession(makeConfig(forkSid), {
       forkSessionId: 'acp-fork-source' as ACPSessionId,
       deferAcpSessionIdPersistence: true,
     });
     expect(manager.isReplacementAcpSession(forkSid, 'acp-fork-child' as ACPSessionId)).toBe(false);
+    expect(forkSetAcp).not.toHaveBeenCalled();
 
     const unhonoredSid = 'sm-unhonored-resume' as SessionId;
     let markedBeforePersist = false;
-    makeDoc(unhonoredSid, (id) => {
+    const unhonoredSetAcp = makeDoc(unhonoredSid, (id) => {
       markedBeforePersist = manager.isReplacementAcpSession(unhonoredSid, id);
     });
     vi.spyOn(Session.prototype, 'createAgent').mockResolvedValueOnce('acp-replacement');
@@ -1966,10 +1976,22 @@ describe('SessionManager failed agent creation', () => {
       resumeSessionId: 'acp-old' as ACPSessionId,
     });
     expect(markedBeforePersist).toBe(true);
+    expect(unhonoredSetAcp).toHaveBeenCalledWith('acp-replacement', { markReplaced: true });
     expect(manager.isReplacementAcpSession(unhonoredSid, 'acp-replacement' as ACPSessionId)).toBe(
       true
     );
     expect(manager.isReplacementAcpSession(unhonoredSid, 'acp-old' as ACPSessionId)).toBe(false);
+
+    const explicitReplaceSid = 'sm-explicit-replace' as SessionId;
+    const explicitSetAcp = makeDoc(explicitReplaceSid);
+    vi.spyOn(Session.prototype, 'createAgent').mockResolvedValueOnce('acp-rebuilt');
+    await manager.createSession(makeConfig(explicitReplaceSid), {
+      markAcpSessionReplaced: true,
+    });
+    expect(explicitSetAcp).toHaveBeenCalledWith('acp-rebuilt', { markReplaced: true });
+    expect(manager.isReplacementAcpSession(explicitReplaceSid, 'acp-rebuilt' as ACPSessionId)).toBe(
+      true
+    );
   });
 });
 

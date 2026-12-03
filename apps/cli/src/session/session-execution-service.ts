@@ -8729,6 +8729,7 @@ export class SessionExecutionService {
                 self.deps.sessionManager.createSession(restoreConfig, {
                   resumeSessionId,
                   requireExactResume: !!pinnedNativeSessionId,
+                  ...(effectiveFreshAgentSession ? { markAcpSessionReplaced: true } : {}),
                 }),
               { terminateOnCancel: true }
             ),
@@ -8770,6 +8771,13 @@ export class SessionExecutionService {
             if (replayPromptResult.stats.messagesIncluded > 0) {
               usedHistoryReplay = true;
               self.markUnderlyingAcpSessionRebuilt(sessionId, actual ?? undefined);
+              yield* self
+                .tryPromise(() =>
+                  actual
+                    ? sessionDoc.setACPSessionId(actual, { markReplaced: true })
+                    : sessionDoc.markAcpSessionReplaced()
+                )
+                .pipe(Effect.catch(() => Effect.void));
               if (
                 !isHiddenSystemDispatchSource(dispatchOptions?.dispatchSource) &&
                 (preTurnMeta?.boardId ?? meta?.boardId)
@@ -8861,7 +8869,10 @@ export class SessionExecutionService {
                 const fallbackSession = yield* self.withRebuiltUnderlyingSessionGuard(
                   sessionId,
                   ctx.trackPendingSession(
-                    () => self.deps.sessionManager.createSession(fallbackConfig),
+                    () =>
+                      self.deps.sessionManager.createSession(fallbackConfig, {
+                        markAcpSessionReplaced: true,
+                      }),
                     { terminateOnCancel: true }
                   )
                 );
@@ -10962,16 +10973,30 @@ export class SessionExecutionService {
           // Session creation enriches its config with the acquired credential environment.
           // Preserve launch inputs for a replacement before handing them to the manager.
           const replacementConfig = { ...sessionConfig, resume: true };
-          let session = yield* self.startWithTransientRetry({
+          const hasCreateHistoryReplay = Boolean(
+            replayPromptResult && replayPromptResult.stats.messagesIncluded > 0
+          );
+          const startCreatedSession = self.startWithTransientRetry({
             sessionId,
             runtime,
             config: sessionConfig,
             abortIfCancelled,
             start: () =>
-              trackPendingSession(() => self.deps.sessionManager.createSession(sessionConfig), {
-                terminateOnCancel: true,
-              }),
+              trackPendingSession(
+                () =>
+                  hasCreateHistoryReplay
+                    ? self.deps.sessionManager.createSession(sessionConfig, {
+                        markAcpSessionReplaced: true,
+                      })
+                    : self.deps.sessionManager.createSession(sessionConfig),
+                {
+                  terminateOnCancel: true,
+                }
+              ),
           });
+          let session = yield* hasCreateHistoryReplay
+            ? self.withRebuiltUnderlyingSessionGuard(sessionId, startCreatedSession)
+            : startCreatedSession;
           bindSession(session);
           self.publishCodeCollabSharedStateOnSessionStart(sessionId);
           self.scheduleCreatedSessionCapabilityUpdate(session, sessionConfig);
@@ -11080,10 +11105,18 @@ export class SessionExecutionService {
                 self.assertEncryptedScopeWithin(authorizedIds, scopeInputs())
               );
             }
-            session = yield* trackPendingSession(
-              () => self.deps.sessionManager.createSession(replacementConfig),
+            const createReplacement = trackPendingSession(
+              () =>
+                hasCreateHistoryReplay
+                  ? self.deps.sessionManager.createSession(replacementConfig, {
+                      markAcpSessionReplaced: true,
+                    })
+                  : self.deps.sessionManager.createSession(replacementConfig),
               { terminateOnCancel: true }
             );
+            session = yield* hasCreateHistoryReplay
+              ? self.withRebuiltUnderlyingSessionGuard(sessionId, createReplacement)
+              : createReplacement;
             bindSession(session);
             yield* abortIfCancelled({ terminateSession: true });
             yield* configurePrompt(session);

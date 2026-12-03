@@ -297,10 +297,11 @@ import {
   type MachineProtocolCapabilities,
   BOARD_MAINTENANCE_TURN_PREFIX,
   SESSION_ROLLOVER_TURN_PREFIX,
-  isBoardMaintenanceEntry,
   isBoardMaintenanceTurnId,
-  isSessionRolloverEntry,
+  isSessionRolloverRenewEntry,
   isSessionRolloverTurnId,
+  readBoardMaintenance,
+  readSessionRolloverNotice,
 } from '@lody/shared';
 import { getHostMachineProtocolCapabilities } from '../agent/managed-agent-runtime';
 import { ISession, SessionManager } from '../session/session-manager';
@@ -1045,6 +1046,7 @@ export class MessageHandler {
   private readonly cancelledHistorySubscriptions = new Map<string, number>();
   private sessionActivePresence!: SessionActivePresenceControllerLegacy;
   private readonly titleGenerationInFlight = new Map<SessionId, Promise<string | null>>();
+  private readonly titleUpdateQueueBySession = new Map<SessionId, Promise<void>>();
   // Note: titleGenerationInFlight is self-cleaning
   // and stay as independent tracking. All other per-session state lives in this.store.
   private sessionLifecycleWatchHandles: RepoWatchHandle[] = [];
@@ -13052,7 +13054,24 @@ export class MessageHandler {
    * Stores a session title pushed by the agent via ACP session_info_update.
    * Preserves user renames and established non-draft titles across ACP rollovers/rebuilds.
    */
-  private async maybeStoreAgentSessionTitle(
+  private maybeStoreAgentSessionTitle(
+    sessionId: SessionId,
+    update: AgentSessionTitleUpdate
+  ): Promise<void> {
+    const previous = this.titleUpdateQueueBySession.get(sessionId) ?? Promise.resolve();
+    const current = previous
+      .catch(() => undefined)
+      .then(() => this.storeAgentSessionTitle(sessionId, update));
+    const tail = current.finally(() => {
+      if (this.titleUpdateQueueBySession.get(sessionId) === tail) {
+        this.titleUpdateQueueBySession.delete(sessionId);
+      }
+    });
+    this.titleUpdateQueueBySession.set(sessionId, tail);
+    return tail;
+  }
+
+  private async storeAgentSessionTitle(
     sessionId: SessionId,
     update: AgentSessionTitleUpdate
   ): Promise<void> {
@@ -13107,6 +13126,9 @@ export class MessageHandler {
     meta: SessionMeta | undefined,
     acpSessionId?: ACPSessionId
   ): Promise<string | null> {
+    if (meta?.acpSessionReplaced) {
+      return 'persisted-replaced-acp-session';
+    }
     if (
       this.executionService.hasRebuiltUnderlyingAcpSession(sessionId, acpSessionId) ||
       this.sessionManager.isReplacementAcpSession?.(sessionId, acpSessionId)
@@ -13119,8 +13141,12 @@ export class MessageHandler {
 
     try {
       const rolloverState = await this.executionService.getSessionRolloverState(sessionId);
-      if (rolloverState && (rolloverState.generation > 0 || Boolean(rolloverState.pendingSwitch))) {
-        return rolloverState.pendingSwitch
+      const hasActiveRenewSwitch = Boolean(
+        rolloverState?.pendingSwitch?.attemptingAcpSessionId ||
+        rolloverState?.pendingSwitch?.preparedAcpSessionId
+      );
+      if (rolloverState && (rolloverState.generation > 0 || hasActiveRenewSwitch)) {
+        return hasActiveRenewSwitch
           ? 'pending-session-rollover'
           : `session-rollover-gen-${rolloverState.generation}`;
       }
@@ -13147,36 +13173,54 @@ export class MessageHandler {
         return null;
       }
       const directory = await backend.readHistoryDirectory(0, count);
-      const systemTurnIds: string[] = [];
-      for (const row of directory) {
+      for (let index = directory.length - 1; index >= 0; index -= 1) {
+        const row = directory[index]!;
         const entryId = row.scalars?.id ?? row.turnId;
         const role = row.scalars?.role;
         const userTurnId = row.scalars?.userTurnId;
-        if (
-          isSessionRolloverTurnId(entryId) ||
-          (role !== undefined && isSessionRolloverEntry({ role, userTurnId }))
-        ) {
+        if (entryId?.startsWith('session-fork-origin:')) {
+          break;
+        }
+        if (role !== undefined && isSessionRolloverRenewEntry({ role, userTurnId })) {
           return 'session-rollover-history';
         }
-        if (
-          isBoardMaintenanceTurnId(entryId) ||
-          (role !== undefined && isBoardMaintenanceEntry({ role, userTurnId }))
-        ) {
-          return 'board-maintenance-history';
+        if (role !== 'system' || !entryId) {
+          continue;
         }
-        if (role === 'system' && entryId) {
-          systemTurnIds.push(entryId);
-        }
-      }
-      for (let index = systemTurnIds.length - 1; index >= 0; index -= 1) {
-        const turnId = systemTurnIds[index]!;
         const read = backend.history.readTurnSelectingItems
-          ? await backend.history.readTurnSelectingItems(turnId, ['system_notice'])
-          : await backend.readTurn(turnId);
+          ? await backend.history.readTurnSelectingItems(entryId, ['system_notice'])
+          : await backend.readTurn(entryId);
         if (read.state !== 'ready' || !Array.isArray(read.turn.items)) {
           continue;
         }
-        const hasReplayNotice = read.turn.items.some((item) => {
+        const turn = read.turn as SessionHistoryInput;
+        const hasForkOriginNotice = turn.items?.some((item) => {
+          if (!item || typeof item !== 'object') return false;
+          const record = item as { type?: unknown; name?: unknown };
+          return record.type === 'system_notice' && record.name === 'session_fork_origin';
+        });
+        if (hasForkOriginNotice) {
+          break;
+        }
+        if (isSessionRolloverTurnId(entryId)) {
+          const notice = readSessionRolloverNotice(turn);
+          if (notice && (notice.status === 'switching' || notice.status === 'done')) {
+            return 'session-rollover-history';
+          }
+          continue;
+        }
+        if (isBoardMaintenanceTurnId(entryId)) {
+          const notice = readBoardMaintenance(turn);
+          if (
+            notice &&
+            (notice.kind === 'new_conversation' || notice.kind === 'fold_rollover') &&
+            (notice.status === 'running' || notice.status === 'done')
+          ) {
+            return 'board-maintenance-history';
+          }
+          continue;
+        }
+        const hasReplayNotice = turn.items?.some((item) => {
           if (!item || typeof item !== 'object') return false;
           const record = item as { type?: unknown; name?: unknown };
           return (

@@ -69,37 +69,39 @@ type ConfigApplyRecord = {
   basedOnUserTurnId?: string;
 };
 
-function createRolloverExecutionHarness(options: {
-  metaPatch?: Partial<SessionMeta>;
-  board?: BoardMeta | null;
-  initialHistory?: SessionHistoryInput[];
-  resumeError?: Error;
-  observePromptContentForTurn?: (sessionId: SessionId, turnId: string) => boolean;
-  hasPromptEventsForTurn?: (sessionId: SessionId, turnId: string) => boolean;
-  nowMs?: () => number;
-  initialLastActivityMs?: number;
-  configOptions?: AcpConfigOptionSummary[];
-  nativeWork?: {
-    kind?: 'running' | 'background' | null;
-    unsettled?: boolean;
-  };
-  coldSummarizer?: (args: {
-    sessionId: SessionId;
-    meta?: SessionMeta;
-    prompt: string;
-    signal?: AbortSignal;
-  }) => Promise<string | null>;
-  onPrompt?: (ctx: {
-    callIndex: number;
-    acpSessionId: string;
-    blocks: ContentBlock[];
-    text: string;
-    signal: AbortSignal;
-    setUsage: (used: number, size?: number) => void;
-    writeActiveAssistantText: (text: string) => void;
-    service: SessionExecutionService;
-  }) => Promise<{ stopReason?: string } | void> | { stopReason?: string } | void;
-} = {}) {
+function createRolloverExecutionHarness(
+  options: {
+    metaPatch?: Partial<SessionMeta>;
+    board?: BoardMeta | null;
+    initialHistory?: SessionHistoryInput[];
+    resumeError?: Error;
+    observePromptContentForTurn?: (sessionId: SessionId, turnId: string) => boolean;
+    hasPromptEventsForTurn?: (sessionId: SessionId, turnId: string) => boolean;
+    nowMs?: () => number;
+    initialLastActivityMs?: number;
+    configOptions?: AcpConfigOptionSummary[];
+    nativeWork?: {
+      kind?: 'running' | 'background' | null;
+      unsettled?: boolean;
+    };
+    coldSummarizer?: (args: {
+      sessionId: SessionId;
+      meta?: SessionMeta;
+      prompt: string;
+      signal?: AbortSignal;
+    }) => Promise<string | null>;
+    onPrompt?: (ctx: {
+      callIndex: number;
+      acpSessionId: string;
+      blocks: ContentBlock[];
+      text: string;
+      signal: AbortSignal;
+      setUsage: (used: number, size?: number) => void;
+      writeActiveAssistantText: (text: string) => void;
+      service: SessionExecutionService;
+    }) => Promise<{ stopReason?: string } | void> | { stopReason?: string } | void;
+  } = {}
+) {
   const sessionId = SESSION_ID;
   const board = options.board === undefined ? makeBoard() : options.board;
   let currentMeta: SessionMeta = {
@@ -217,7 +219,11 @@ function createRolloverExecutionHarness(options: {
             ],
           },
         ],
-      prompt: async (id: string, blocks: ContentBlock[], promptOptions?: { signal?: AbortSignal }) => {
+      prompt: async (
+        id: string,
+        blocks: ContentBlock[],
+        promptOptions?: { signal?: AbortSignal }
+      ) => {
         const callIndex = promptCallIndex++;
         const text = blocks
           .map((block) => (block.type === 'text' ? block.text : `[${block.type}]`))
@@ -274,22 +280,44 @@ function createRolloverExecutionHarness(options: {
     live = null;
   });
   const createSessionSpy = vi.fn(
-    async (_config: unknown, createOptions?: { resumeSessionId?: string }) => {
+    async (
+      _config: unknown,
+      createOptions?: { resumeSessionId?: string; markAcpSessionReplaced?: boolean }
+    ) => {
       if (createOptions?.resumeSessionId && options.resumeError) {
         throw options.resumeError;
       }
       createdCount += 1;
       const nextId = createOptions?.resumeSessionId ?? `acp-fresh-${createdCount}`;
       live = makeAgent(nextId);
-      currentMeta = { ...currentMeta, acpSessionId: nextId as ACPSessionId };
+      currentMeta = {
+        ...currentMeta,
+        acpSessionId: nextId as ACPSessionId,
+        ...(createOptions?.markAcpSessionReplaced ? { acpSessionReplaced: true } : {}),
+      };
       return live;
     }
   );
+
+  const setACPSessionIdSpy = vi.fn(
+    async (acpSessionId: ACPSessionId, opts?: { markReplaced?: boolean }) => {
+      currentMeta = {
+        ...currentMeta,
+        acpSessionId,
+        ...(opts?.markReplaced ? { acpSessionReplaced: true } : {}),
+      };
+    }
+  );
+  const markAcpSessionReplacedSpy = vi.fn(async () => {
+    currentMeta = { ...currentMeta, acpSessionReplaced: true };
+  });
 
   const sessionDoc = withHistoryPort({
     sessionId,
     getMetaState: async () => currentMeta,
     getHistory: () => history,
+    setACPSessionId: setACPSessionIdSpy,
+    markAcpSessionReplaced: markAcpSessionReplacedSpy,
     setStatus: async () => {},
     setBaseBranch: async () => {},
     setLastMessageAt: async () => {},
@@ -311,7 +339,8 @@ function createRolloverExecutionHarness(options: {
       cwd: '/tmp/lody-rollover-test',
       gitBranch: 'feat/session-linear-rollover',
       gitHead: '65dec718d',
-      recentFiles: segmentEntries.length > 0 ? ['apps/cli/src/session/session-rollover-service.ts'] : [],
+      recentFiles:
+        segmentEntries.length > 0 ? ['apps/cli/src/session/session-rollover-service.ts'] : [],
     }),
     touchSession: vi.fn(() => {
       // Mirrors real MessageHandler.touchSession refreshing GC activity clock on request arrival.
@@ -1202,7 +1231,10 @@ describe('Session linear rollover end-to-end execution (Form B & hard-trap regre
       });
       // Only the user turn prompt ran — ZERO automatic `:seal` prompt!
       expect(h.prompts, `case: ${tc.name}`).toHaveLength(1);
-      expect((await h.rolloverStore.get(SESSION_ID))?.pendingSwitch, `case: ${tc.name}`).toBeUndefined();
+      expect(
+        (await h.rolloverStore.get(SESSION_ID))?.pendingSwitch,
+        `case: ${tc.name}`
+      ).toBeUndefined();
     }
   });
 
@@ -1247,7 +1279,9 @@ describe('Session linear rollover end-to-end execution (Form B & hard-trap regre
     await turnPromise;
 
     expect((await h.rolloverStore.get(SESSION_ID))?.pendingSwitch).toBeUndefined();
-    const divider = h.history.find((e) => e.role === 'system' && e.id.startsWith('session-rollover:'));
+    const divider = h.history.find(
+      (e) => e.role === 'system' && e.id.startsWith('session-rollover:')
+    );
     expect(divider).toBeDefined();
     const notice = readSessionRolloverNotice(divider!);
     expect(notice).toMatchObject({
@@ -1601,7 +1635,9 @@ describe('Session linear rollover end-to-end execution (Form B & hard-trap regre
     await Promise.resolve();
 
     expect((await h.rolloverStore.get(SESSION_ID))?.pendingSwitch).toBeUndefined();
-    const divider = h.history.find((e) => e.role === 'system' && e.id.startsWith('session-rollover:'));
+    const divider = h.history.find(
+      (e) => e.role === 'system' && e.id.startsWith('session-rollover:')
+    );
     expect(isSilentSessionRollover(readSessionRolloverNotice(divider!)!)).toBe(true);
     expect(enqueueSpy).toHaveBeenCalledWith(SESSION_ID);
   });
@@ -2040,7 +2076,10 @@ describe('Session linear rollover end-to-end execution (Form B & hard-trap regre
     const turn1 = h.sendContinue('Turn 1 triggering auto seal');
     (
       watcher as unknown as { sessionCheckChains: Map<SessionId, Promise<void>> }
-    ).sessionCheckChains.set(SESSION_ID, turn1.then(() => undefined));
+    ).sessionCheckChains.set(
+      SESSION_ID,
+      turn1.then(() => undefined)
+    );
     await sealStarted;
     expect(h.service.isAutoRolloverSealing(SESSION_ID)).toBe(true);
 
@@ -2061,7 +2100,9 @@ describe('Session linear rollover end-to-end execution (Form B & hard-trap regre
     await turn1;
     expect(h.service.isAutoRolloverSealing(SESSION_ID)).toBe(false);
     expect((await h.rolloverStore.get(SESSION_ID))?.pendingSwitch).toBeUndefined();
-    const divider = h.history.find((e) => e.role === 'system' && e.id.startsWith('session-rollover:'));
+    const divider = h.history.find(
+      (e) => e.role === 'system' && e.id.startsWith('session-rollover:')
+    );
     expect(isSilentSessionRollover(readSessionRolloverNotice(divider!)!)).toBe(true);
     expect(enqueueSpy).toHaveBeenCalledWith(SESSION_ID, { lifecycleGeneration: 1 });
   });
@@ -2280,6 +2321,9 @@ describe('Session linear rollover end-to-end execution (Form B & hard-trap regre
     expect(
       normalHarness.service.hasRebuiltUnderlyingAcpSession(SESSION_ID, 'acp-1' as ACPSessionId)
     ).toBe(false);
+    expect(
+      normalHarness.createSessionSpy.mock.calls[0]?.[1]?.markAcpSessionReplaced
+    ).toBeUndefined();
 
     const renewObservations: Array<{ phase: string; acpSessionId: string; rebuilt: boolean }> = [];
     const renewHarness = createRolloverExecutionHarness({
@@ -2326,6 +2370,7 @@ describe('Session linear rollover end-to-end execution (Form B & hard-trap regre
       { phase: 'renew', acpSessionId: 'acp-fresh-1', rebuilt: true },
       { phase: 'user', acpSessionId: 'acp-fresh-1', rebuilt: true },
     ]);
+    expect(renewHarness.createSessionSpy.mock.calls[0]?.[1]?.markAcpSessionReplaced).toBe(true);
 
     const boardObservations: boolean[] = [];
     const boardHarness = createRolloverExecutionHarness({
@@ -2353,6 +2398,7 @@ describe('Session linear rollover end-to-end execution (Form B & hard-trap regre
     });
     expect(outcome).toBe('completed');
     expect(boardObservations).toEqual([true]);
+    expect(boardHarness.createSessionSpy.mock.calls[0]?.[1]?.markAcpSessionReplaced).toBe(true);
 
     const replayObservations: boolean[] = [];
     const replayHarness = createRolloverExecutionHarness({
@@ -2368,6 +2414,26 @@ describe('Session linear rollover end-to-end execution (Form B & hard-trap regre
     replayHarness.dropLiveAgent();
     await replayHarness.sendContinue('Continue after resume failure');
     expect(replayObservations).toEqual([true]);
+    expect(replayHarness.createSessionSpy.mock.calls[1]?.[1]?.markAcpSessionReplaced).toBe(true);
+
+    const noResumeReplayHarness = createRolloverExecutionHarness({
+      metaPatch: {
+        acpSessionId: undefined,
+        contextWindowUsage: { size: 1_000_000, used: 50_000 },
+      },
+      onPrompt: ({ writeActiveAssistantText }) => {
+        writeActiveAssistantText('Recovered without prior acpSessionId.');
+      },
+    });
+    noResumeReplayHarness.dropLiveAgent();
+    await noResumeReplayHarness.sendContinue('Continue after earlier pre-ACP failure');
+    expect(
+      noResumeReplayHarness.service.hasRebuiltUnderlyingAcpSession(
+        SESSION_ID,
+        'acp-fresh-1' as ACPSessionId
+      )
+    ).toBe(true);
+    expect((await noResumeReplayHarness.sessionDoc.getMetaState())?.acpSessionReplaced).toBe(true);
 
     const mismatchObservations: boolean[] = [];
     const mismatchHarness = createRolloverExecutionHarness({

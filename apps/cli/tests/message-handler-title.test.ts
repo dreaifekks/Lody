@@ -12,6 +12,7 @@ import {
   type SessionId,
   type SessionMeta,
   type SessionTitleSource,
+  type WorkspaceId,
 } from '@lody/shared';
 import { describe, expect, it, vi, beforeEach } from 'vitest';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
@@ -20,7 +21,8 @@ import path from 'node:path';
 import type { AgentSessionTitleUpdate } from '../src/agent/agent-client';
 import * as codexProfiles from '../src/agent/codex-profile-store';
 import { MessageHandler } from '../src/lib/message-handler';
-import type { SessionExecutionService } from '../src/session/session-execution-service';
+import { createSessionBackend } from '../src/session/session-backend';
+import { cloneHistoryThroughTurn } from '../src/session/session-fork-service';
 import type { SessionRolloverState } from '../src/session/session-rollover-store';
 import type { Logger } from '../src/utils/logger';
 import type { SessionManager } from '../src/session/session-manager';
@@ -47,6 +49,7 @@ const createSilentLogger = (): Logger => ({
   success: () => {},
   debug: () => {},
   trace: () => {},
+  setDebug: () => {},
   setLevel: () => {},
   child: () => createSilentLogger(),
   close: async () => {},
@@ -89,7 +92,9 @@ const createHandler = async (
       watch: vi.fn(() => ({ unsubscribe: vi.fn() })),
       getDocMeta: vi.fn(async () => ({ meta: { needToArchiveSessions: {} } })),
     },
-    getOrCreateSessionDoc: vi.fn(async () => sessionDoc),
+    getOrCreateSessionDoc: vi.fn(
+      async (): Promise<SessionDocument | typeof sessionDoc> => sessionDoc
+    ),
     getAgentConfigById: vi.fn(async () => options?.agentConfigMeta ?? null),
   };
 
@@ -113,7 +118,7 @@ const createHandler = async (
     logger,
     {
       token: 't',
-      workspaceId: 'ws-1',
+      workspaceId: 'ws-1' as WorkspaceId,
       userId: 'u-1',
       machineId: 'm-1',
       machineName: 'machine',
@@ -536,7 +541,10 @@ describe('MessageHandler session title preservation across rollover and rebuild'
       sessionId: SessionId,
       update: AgentSessionTitleUpdate
     ): Promise<void>;
-    executionService: SessionExecutionService & {
+    titleUpdateQueueBySession: Map<SessionId, Promise<void>>;
+    executionService: {
+      getSessionRolloverState(sessionId: SessionId): Promise<SessionRolloverState | undefined>;
+      hasRebuiltUnderlyingAcpSession(sessionId: SessionId, acpSessionId?: ACPSessionId): boolean;
       markUnderlyingAcpSessionRebuilt(sessionId: SessionId, acpSessionId?: ACPSessionId): void;
     };
   };
@@ -592,7 +600,7 @@ describe('MessageHandler session title preservation across rollover and rebuild'
     ...overrides,
   });
 
-  it('blocks generated "Ready." titles during :renew (pendingSwitch) and after :renew (generation > 0), including legacy untagged titleSource', async () => {
+  it('allows same-gen updates before :renew starts and blocks generated "Ready." titles once :renew starts or completes, including legacy untagged titleSource', async () => {
     const sessionId = 's-rollover-state-guard' as SessionId;
     await withRealSessionDoc(
       sessionId,
@@ -620,11 +628,32 @@ describe('MessageHandler session title preservation across rollover and rebuild'
           })
         );
         await host.maybeStoreAgentSessionTitle(sessionId, {
+          title: 'Fix auth retry and backoff',
+          titleSource: 'generated',
+          acpSessionId: 'acp-1' as ACPSessionId,
+        });
+        expect((await doc.getMetaState())?.title).toBe('Fix auth retry and backoff');
+
+        rolloverSpy.mockResolvedValue(
+          makeRolloverState(sessionId, {
+            generation: 0,
+            pendingSwitch: {
+              runId: 'run-1',
+              targetGen: 1,
+              nodeId: 'node-1',
+              reason: 'manual_command',
+              sealedThroughTurnId: 'user-1',
+              sealedAtMs: 1_000,
+              attemptingAcpSessionId: 'acp-2',
+            },
+          })
+        );
+        await host.maybeStoreAgentSessionTitle(sessionId, {
           title: 'Ready.',
           titleSource: 'generated',
           acpSessionId: 'acp-1' as ACPSessionId,
         });
-        expect((await doc.getMetaState())?.title).toBe('Fix auth retry');
+        expect((await doc.getMetaState())?.title).toBe('Fix auth retry and backoff');
 
         await repo.upsertDocMeta(getSessionRoomId(sessionId), {
           acpSessionId: 'acp-2' as ACPSessionId,
@@ -640,7 +669,7 @@ describe('MessageHandler session title preservation across rollover and rebuild'
           titleSource: 'generated',
           acpSessionId: 'acp-2' as ACPSessionId,
         });
-        expect((await doc.getMetaState())?.title).toBe('Fix auth retry');
+        expect((await doc.getMetaState())?.title).toBe('Fix auth retry and backoff');
 
         await repo.upsertDocMeta(getSessionRoomId(sessionId), {
           title: 'Legacy Session Name',
@@ -656,7 +685,72 @@ describe('MessageHandler session title preservation across rollover and rebuild'
     );
   });
 
-  it('blocks generated titles using persisted rollover divider or hidden :renew entry when rollover store is empty', async () => {
+  it('distinguishes real linear :renew rollovers from interrupted :seal attempts in persisted history', async () => {
+    const interruptedSealId = 's-rollover-seal-interrupted' as SessionId;
+    const sealStepId = sessionRolloverStepId('run-interrupted', 'seal');
+    await withRealSessionDoc(
+      interruptedSealId,
+      {
+        meta: {
+          title: 'Same-Gen Title',
+          titleSource: 'generated',
+          acpSessionId: 'acp-1' as ACPSessionId,
+        },
+        history: [
+          sessionRolloverTurn(
+            'run-interrupted',
+            { kind: 'linear_rollover', trigger: 'manual', status: 'interrupted', generation: 1 },
+            '2026-12-04T00:00:00.000Z'
+          ),
+          {
+            id: `assistant:${sealStepId}`,
+            role: 'assistant',
+            userTurnId: sealStepId,
+            timestamp: '2026-12-04T00:00:01.000Z',
+            items: [{ type: 'text', text: '{"oneLiner":"aborted"}' }],
+            fileDiff: [],
+          },
+        ],
+      },
+      async ({ doc, host }) => {
+        vi.spyOn(host.executionService, 'getSessionRolloverState').mockResolvedValue(undefined);
+        await host.maybeStoreAgentSessionTitle(interruptedSealId, {
+          title: 'Refined Same-Gen Title',
+          titleSource: 'generated',
+          acpSessionId: 'acp-1' as ACPSessionId,
+        });
+        expect((await doc.getMetaState())?.title).toBe('Refined Same-Gen Title');
+      }
+    );
+
+    const switchingDividerId = 's-rollover-divider-switching' as SessionId;
+    await withRealSessionDoc(
+      switchingDividerId,
+      {
+        meta: {
+          title: 'Switching Rollover Title',
+          titleSource: 'generated',
+          acpSessionId: 'acp-2' as ACPSessionId,
+        },
+        history: [
+          sessionRolloverTurn(
+            'run-switching',
+            { kind: 'linear_rollover', trigger: 'manual', status: 'switching', generation: 1 },
+            '2026-12-04T00:00:00.000Z'
+          ),
+        ],
+      },
+      async ({ doc, host }) => {
+        vi.spyOn(host.executionService, 'getSessionRolloverState').mockResolvedValue(undefined);
+        await host.maybeStoreAgentSessionTitle(switchingDividerId, {
+          title: 'Ready.',
+          titleSource: 'generated',
+          acpSessionId: 'acp-2' as ACPSessionId,
+        });
+        expect((await doc.getMetaState())?.title).toBe('Switching Rollover Title');
+      }
+    );
+
     const dividerSessionId = 's-rollover-divider-only' as SessionId;
     await withRealSessionDoc(
       dividerSessionId,
@@ -718,10 +812,57 @@ describe('MessageHandler session title preservation across rollover and rebuild'
     );
   });
 
-  it('blocks generated titles across Board maintenance (persisted divider, hidden entry, and in-flight freshAgentSession)', async () => {
-    const dividerId = 's-board-maint-divider' as SessionId;
+  it('allows same-gen updates across Board in-place compact and blocks real Board conversation rollovers', async () => {
+    const compactId = 's-board-in-place-compact' as SessionId;
+    const compactRenewStepId = boardMaintenanceStepId('bm-compact-done', 'renew');
     await withRealSessionDoc(
-      dividerId,
+      compactId,
+      {
+        meta: {
+          title: 'Lody Lan Compact',
+          titleSource: 'generated',
+          acpSessionId: 'acp-1' as ACPSessionId,
+        },
+        history: [
+          boardMaintenanceTurn(
+            'bm-compact-unsupported',
+            { boardId: 'bd-1', kind: 'compact', trigger: 'idle', status: 'unsupported' },
+            '2026-12-04T00:00:00.000Z'
+          ),
+          boardMaintenanceTurn(
+            'bm-compact-done',
+            { boardId: 'bd-1', kind: 'compact', trigger: 'manual', status: 'done', renewed: true },
+            '2026-12-04T00:01:00.000Z'
+          ),
+          {
+            id: `assistant:${compactRenewStepId}`,
+            role: 'assistant',
+            userTurnId: compactRenewStepId,
+            timestamp: '2026-12-04T00:01:05.000Z',
+            items: [{ type: 'text', text: 'Re-injected board instructions.' }],
+            fileDiff: [],
+          },
+          boardMaintenanceTurn(
+            'bm-new-conv-requested',
+            { boardId: 'bd-1', kind: 'new_conversation', trigger: 'manual', status: 'requested' },
+            '2026-12-04T00:02:00.000Z'
+          ),
+        ],
+      },
+      async ({ doc, host }) => {
+        vi.spyOn(host.executionService, 'getSessionRolloverState').mockResolvedValue(undefined);
+        await host.maybeStoreAgentSessionTitle(compactId, {
+          title: 'Lody Lan Compact Updated',
+          titleSource: 'generated',
+          acpSessionId: 'acp-1' as ACPSessionId,
+        });
+        expect((await doc.getMetaState())?.title).toBe('Lody Lan Compact Updated');
+      }
+    );
+
+    const foldDividerId = 's-board-maint-divider' as SessionId;
+    await withRealSessionDoc(
+      foldDividerId,
       {
         meta: {
           title: 'Lody Lan Main',
@@ -738,7 +879,7 @@ describe('MessageHandler session title preservation across rollover and rebuild'
       },
       async ({ doc, host }) => {
         vi.spyOn(host.executionService, 'getSessionRolloverState').mockResolvedValue(undefined);
-        await host.maybeStoreAgentSessionTitle(dividerId, {
+        await host.maybeStoreAgentSessionTitle(foldDividerId, {
           title: 'Ready.',
           titleSource: 'generated',
           acpSessionId: 'acp-2' as ACPSessionId,
@@ -747,10 +888,9 @@ describe('MessageHandler session title preservation across rollover and rebuild'
       }
     );
 
-    const entryId = 's-board-maint-entry' as SessionId;
-    const stepId = boardMaintenanceStepId('bm-2', 'renew');
+    const newConvRunningId = 's-board-new-conv-running' as SessionId;
     await withRealSessionDoc(
-      entryId,
+      newConvRunningId,
       {
         meta: {
           title: 'Lody Lan Coordinator',
@@ -758,19 +898,16 @@ describe('MessageHandler session title preservation across rollover and rebuild'
           acpSessionId: 'acp-2' as ACPSessionId,
         },
         history: [
-          {
-            id: `assistant:${stepId}`,
-            role: 'assistant',
-            userTurnId: stepId,
-            timestamp: '2026-12-04T00:00:00.000Z',
-            items: [{ type: 'text', text: 'Ready.' }],
-            fileDiff: [],
-          },
+          boardMaintenanceTurn(
+            'bm-2',
+            { boardId: 'bd-1', kind: 'new_conversation', trigger: 'manual', status: 'running' },
+            '2026-12-04T00:00:00.000Z'
+          ),
         ],
       },
       async ({ doc, host }) => {
         vi.spyOn(host.executionService, 'getSessionRolloverState').mockResolvedValue(undefined);
-        await host.maybeStoreAgentSessionTitle(entryId, {
+        await host.maybeStoreAgentSessionTitle(newConvRunningId, {
           title: 'Ready.',
           titleSource: 'generated',
           acpSessionId: 'acp-2' as ACPSessionId,
@@ -798,6 +935,274 @@ describe('MessageHandler session title preservation across rollover and rebuild'
           acpSessionId: 'acp-2' as ACPSessionId,
         });
         expect((await doc.getMetaState())?.title).toBe('Lody Lan Fresh');
+      }
+    );
+  });
+
+  it('stops history scanning at session_fork_origin for native forks while still guarding post-fork rollovers', async () => {
+    const parentId = 's-fork-parent' as SessionId;
+    const childId = 's-fork-child' as SessionId;
+    const parentRenewStepId = sessionRolloverStepId('run-parent', 'renew');
+    const parentHistory: SessionHistoryInput[] = [
+      {
+        id: 'user-parent-1',
+        role: 'user',
+        timestamp: '2026-12-04T00:00:00.000Z',
+        items: [{ type: 'text', text: 'Investigate auth timeout' }],
+        fileDiff: [],
+      },
+      sessionRolloverTurn(
+        'run-parent',
+        { kind: 'linear_rollover', trigger: 'manual', status: 'done', generation: 1 },
+        '2026-12-04T00:01:00.000Z'
+      ),
+      {
+        id: `assistant:${parentRenewStepId}`,
+        role: 'assistant',
+        userTurnId: parentRenewStepId,
+        timestamp: '2026-12-04T00:01:05.000Z',
+        items: [{ type: 'text', text: 'Ready.' }],
+        fileDiff: [],
+      },
+      {
+        id: 'system-notice-parent-replay',
+        role: 'system',
+        timestamp: '2026-12-04T00:02:00.000Z',
+        items: [{ type: 'system_notice', name: 'resume_from_external_chat_history' }],
+        fileDiff: [],
+      },
+      {
+        id: 'assistant-parent-final',
+        role: 'assistant',
+        timestamp: '2026-12-04T00:03:00.000Z',
+        finished: true,
+        items: [{ type: 'text', text: 'Parent findings.' }],
+        fileDiff: [],
+      },
+    ];
+    const cloned = cloneHistoryThroughTurn(
+      parentHistory,
+      'assistant-parent-final',
+      parentId,
+      'Parent Auth Timeout',
+      childId
+    );
+    expect(cloned).not.toBeNull();
+
+    await withRealSessionDoc(
+      childId,
+      {
+        meta: {
+          title: 'Parent Auth Timeout',
+          titleSource: 'generated',
+          acpSessionId: 'acp-fork-child-1' as ACPSessionId,
+        },
+        history: [
+          ...cloned!.history,
+          {
+            id: 'user-child-1',
+            role: 'user',
+            timestamp: '2026-12-04T00:04:00.000Z',
+            items: [{ type: 'text', text: 'Try the alternate token cache' }],
+            fileDiff: [],
+          },
+        ],
+      },
+      async ({ doc, host }) => {
+        vi.spyOn(host.executionService, 'getSessionRolloverState').mockResolvedValue(undefined);
+        await host.maybeStoreAgentSessionTitle(childId, {
+          title: 'Alternate Token Cache',
+          titleSource: 'generated',
+          acpSessionId: 'acp-fork-child-1' as ACPSessionId,
+        });
+        expect((await doc.getMetaState())?.title).toBe('Alternate Token Cache');
+
+        const backend = await createSessionBackend(doc, await doc.getMetaState());
+        await backend.applyHistoryAction({
+          kind: 'upsert-turn',
+          turn: sessionRolloverTurn(
+            'run-child',
+            { kind: 'linear_rollover', trigger: 'manual', status: 'done', generation: 1 },
+            '2026-12-04T00:05:00.000Z'
+          ),
+        });
+        await host.maybeStoreAgentSessionTitle(childId, {
+          title: 'Ready.',
+          titleSource: 'generated',
+          acpSessionId: 'acp-fork-child-1' as ACPSessionId,
+        });
+        expect((await doc.getMetaState())?.title).toBe('Alternate Token Cache');
+      }
+    );
+
+    const customBoundaryId = 's-fork-custom-boundary' as SessionId;
+    await withRealSessionDoc(
+      customBoundaryId,
+      {
+        meta: {
+          title: 'Parent Custom Fork',
+          titleSource: 'generated',
+          acpSessionId: 'acp-fork-child-2' as ACPSessionId,
+        },
+        history: [
+          boardMaintenanceTurn(
+            'bm-parent',
+            { boardId: 'bd-1', kind: 'fold_rollover', trigger: 'idle', status: 'done' },
+            '2026-12-04T00:00:00.000Z'
+          ),
+          {
+            id: 'custom-fork-origin-turn',
+            role: 'system',
+            timestamp: '2026-12-04T00:01:00.000Z',
+            items: [
+              {
+                type: 'system_notice',
+                name: 'session_fork_origin',
+                meta: {
+                  sourceSessionId: parentId,
+                  sourceTurnId: 'assistant-parent-final',
+                  sourceTitle: 'Parent Custom Fork',
+                },
+              },
+            ],
+            fileDiff: [],
+          },
+        ],
+      },
+      async ({ doc, host }) => {
+        vi.spyOn(host.executionService, 'getSessionRolloverState').mockResolvedValue(undefined);
+        await host.maybeStoreAgentSessionTitle(customBoundaryId, {
+          title: 'Child Fork Title',
+          titleSource: 'generated',
+          acpSessionId: 'acp-fork-child-2' as ACPSessionId,
+        });
+        expect((await doc.getMetaState())?.title).toBe('Child Fork Title');
+      }
+    );
+  });
+
+  it('atomically persists acpSessionReplaced in setACPSessionId and preserves titles across simulated daemon restart without replay notices', async () => {
+    const sessionId = 's-persisted-replaced-restart' as SessionId;
+    const repo = await LoroRepo.create({});
+    const doc = new SessionDocument(repo, sessionId, async () => {}, createSilentLogger());
+    await doc.initOffline();
+    try {
+      await repo.upsertDocMeta(getSessionRoomId(sessionId), {
+        title: 'Debug SQLite lock',
+        titleSource: 'generated',
+      });
+
+      const upsertSpy = vi.spyOn(repo, 'upsertDocMeta');
+      await doc.setACPSessionId('acp-1' as ACPSessionId);
+      expect((await doc.getMetaState())?.acpSessionId).toBe('acp-1');
+      expect((await doc.getMetaState())?.acpSessionReplaced).toBeUndefined();
+
+      await doc.setACPSessionId('acp-1' as ACPSessionId);
+      expect((await doc.getMetaState())?.acpSessionReplaced).toBeUndefined();
+
+      upsertSpy.mockClear();
+      await doc.setACPSessionId('acp-2' as ACPSessionId);
+      expect(upsertSpy).toHaveBeenCalledTimes(1);
+      expect(upsertSpy).toHaveBeenCalledWith(getSessionRoomId(sessionId), {
+        acpSessionId: 'acp-2',
+        acpSessionReplaced: true,
+      });
+      expect((await doc.getMetaState())?.acpSessionReplaced).toBe(true);
+
+      const clearedId = 's-cleared-agent-config-replace' as SessionId;
+      const clearedDoc = new SessionDocument(repo, clearedId, async () => {}, createSilentLogger());
+      await clearedDoc.initOffline();
+      try {
+        await repo.upsertDocMeta(getSessionRoomId(clearedId), {
+          title: 'Board Coordinator Title',
+          titleSource: 'generated',
+          acpSessionId: 'acp-old' as ACPSessionId,
+        });
+        await clearedDoc.setAgentConfig({
+          agentConfigId: 'cfg-2' as AgentConfigMeta['id'],
+          cliType: 'builtin',
+          agentType: 'claude',
+        });
+        expect((await clearedDoc.getMetaState())?.acpSessionId).toBeUndefined();
+        upsertSpy.mockClear();
+        await clearedDoc.setACPSessionId('acp-new-agent' as ACPSessionId, { markReplaced: true });
+        expect(upsertSpy).toHaveBeenCalledTimes(1);
+        expect(upsertSpy).toHaveBeenCalledWith(getSessionRoomId(clearedId), {
+          acpSessionId: 'acp-new-agent',
+          acpSessionReplaced: true,
+        });
+        expect((await clearedDoc.getMetaState())?.acpSessionReplaced).toBe(true);
+      } finally {
+        await clearedDoc.destroy({ preserveStatus: true });
+      }
+
+      const { handler, workspaceDocument } = await createHandler();
+      workspaceDocument.getOrCreateSessionDoc.mockResolvedValue(doc);
+      const restartedHost = handler as unknown as TitleGuardHost;
+      vi.spyOn(restartedHost.executionService, 'getSessionRolloverState').mockResolvedValue(
+        undefined
+      );
+
+      await restartedHost.maybeStoreAgentSessionTitle(sessionId, {
+        title: 'Ready.',
+        titleSource: 'generated',
+        acpSessionId: 'acp-2' as ACPSessionId,
+      });
+      expect((await doc.getMetaState())?.title).toBe('Debug SQLite lock');
+
+      await restartedHost.maybeStoreAgentSessionTitle(sessionId, {
+        title: 'Explicit Rename After Restart',
+        titleSource: 'explicit',
+        acpSessionId: 'acp-2' as ACPSessionId,
+      });
+      expect((await doc.getMetaState())?.title).toBe('Explicit Rename After Restart');
+    } finally {
+      await doc.destroy({ preserveStatus: true });
+      await repo.destroy();
+    }
+  });
+
+  it('serializes concurrent title updates per session so an earlier slow generated update cannot overwrite a later explicit update', async () => {
+    const sessionId = 's-concurrent-title-order' as SessionId;
+    await withRealSessionDoc(
+      sessionId,
+      {
+        meta: {
+          title: 'Initial Title',
+          titleSource: 'generated',
+          acpSessionId: 'acp-1' as ACPSessionId,
+        },
+      },
+      async ({ doc, host }) => {
+        let releaseFirstCheck!: () => void;
+        const firstCheckEntered = new Promise<void>((resolveEntered) => {
+          vi.spyOn(host.executionService, 'getSessionRolloverState').mockImplementationOnce(
+            () =>
+              new Promise<SessionRolloverState | undefined>((resolve) => {
+                resolveEntered();
+                releaseFirstCheck = () => resolve(undefined);
+              })
+          );
+        });
+
+        const slowGenerated = host.maybeStoreAgentSessionTitle(sessionId, {
+          title: 'Stale Generated Title',
+          titleSource: 'generated',
+          acpSessionId: 'acp-1' as ACPSessionId,
+        });
+        await firstCheckEntered;
+
+        const laterExplicit = host.maybeStoreAgentSessionTitle(sessionId, {
+          title: 'New Explicit Title',
+          titleSource: 'explicit',
+          acpSessionId: 'acp-1' as ACPSessionId,
+        });
+
+        releaseFirstCheck();
+        await Promise.all([slowGenerated, laterExplicit]);
+
+        expect((await doc.getMetaState())?.title).toBe('New Explicit Title');
+        expect(host.titleUpdateQueueBySession.has(sessionId)).toBe(false);
       }
     );
   });
