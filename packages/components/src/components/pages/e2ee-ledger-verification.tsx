@@ -8,6 +8,7 @@ import { radius, space, text as type } from '@lody/ui/tokens/scales.stylex';
 import jsQR from 'jsqr';
 import QRCode from 'qrcode';
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { getSiteLocalizedUrl } from '@/lib/lody-urls';
 import { openExternalUrl } from '@/lib/native-browser';
 import { useTranslation } from 'react-i18next';
 import { Check, Copy, ScanLine, X } from 'lucide-react';
@@ -19,6 +20,7 @@ import {
   parseVerificationCode,
   type VerificationResult,
 } from '@/lib/e2ee-ledger-verification';
+import { copyTextToClipboard } from '@/lib/clipboard';
 
 const styles = stylex.create({
   card: {
@@ -212,13 +214,15 @@ function ResultAlert(props: { result: DialogResult }) {
   );
 }
 
-export type CameraState = 'idle' | 'starting' | 'scanning' | 'unavailable';
+export type CameraState = 'idle' | 'starting' | 'scanning' | 'denied' | 'unavailable';
 
 /** Decode passes at most this often (~14 fps): enough to scan, light on a phone. */
 const SCAN_INTERVAL_MS = 70;
 /** jsQR reads a frame downscaled so its longer side is at most this. */
 const SCAN_MAX_SIDE = 640;
-type BarcodeDetectorLike = { detect: (source: CanvasImageSource) => Promise<{ rawValue: string }[]> };
+type BarcodeDetectorLike = {
+  detect: (source: CanvasImageSource) => Promise<{ rawValue: string }[]>;
+};
 type BarcodeDetectorClass = new (options: { formats: string[] }) => BarcodeDetectorLike;
 
 /** Opens the rear camera at a modest size. Only a constraint or device mismatch is
@@ -284,10 +288,7 @@ export function useQrCamera(active: boolean, onCode: (text: string) => void) {
       latest.current(text);
     };
     const readWithJsQr = (element: HTMLVideoElement) => {
-      const scale = Math.min(
-        1,
-        SCAN_MAX_SIDE / Math.max(element.videoWidth, element.videoHeight)
-      );
+      const scale = Math.min(1, SCAN_MAX_SIDE / Math.max(element.videoWidth, element.videoHeight));
       const width = Math.max(1, Math.round(element.videoWidth * scale));
       const height = Math.max(1, Math.round(element.videoHeight * scale));
       if (canvas.width !== width) canvas.width = width;
@@ -352,10 +353,16 @@ export function useQrCamera(active: boolean, onCode: (text: string) => void) {
           setState('scanning');
           frame = requestAnimationFrame(tick);
         })
-        .catch(() => {
+        .catch((error: unknown) => {
           opening = false;
-          // Denied, absent or busy: reading the code by eye still works.
-          if (!stopped) setState('unavailable');
+          if (stopped) return;
+          const name = (error as { name?: unknown } | null)?.name;
+          // Denied vs absent/busy: reading the code by eye still works in both cases.
+          setState(
+            name === 'NotAllowedError' || name === 'PermissionDeniedError'
+              ? 'denied'
+              : 'unavailable'
+          );
         });
     };
     const restart = () => {
@@ -444,8 +451,14 @@ function VerifyDialog(props: {
                     {t('e2ee.verify.startCamera')}
                   </Button>
                 ))}
-              {state === 'unavailable' && (
-                <p {...stylex.props(styles.footnote)}>{t('e2ee.verify.cameraUnavailable')}</p>
+              {(state === 'denied' || state === 'unavailable') && (
+                <p {...stylex.props(styles.footnote)}>
+                  {t(
+                    state === 'denied'
+                      ? 'e2ee.verify.cameraDenied'
+                      : 'e2ee.verify.cameraUnavailable'
+                  )}
+                </p>
               )}
               <div {...stylex.props(styles.manual)}>
                 <p {...stylex.props(styles.hint)}>{t('e2ee.verify.manualHint')}</p>
@@ -488,10 +501,11 @@ function VerifyDialog(props: {
 
 /** Public docs section that explains how the security code works. */
 export function securityCodeDocsUrl(language: string | undefined): string {
-  const path = language?.toLowerCase().startsWith('zh')
-    ? '/zh/docs/encrypted-workspaces-security-code'
-    : '/docs/encrypted-workspaces-security-code';
-  return `https://lody.ai${path}`;
+  return getSiteLocalizedUrl(
+    '/docs/encrypted-workspaces-security-code',
+    language,
+    'https://lody.ai'
+  );
 }
 
 /** The ledger's verification code: what members compare out of band. */
@@ -503,7 +517,7 @@ export function LedgerVerificationCard(props: { history: VerifiedLedgerHistory }
   const [verifying, setVerifying] = useState(false);
   const copy = async () => {
     try {
-      await navigator.clipboard.writeText(`${t('e2ee.verify.copyHeader')}\n${groups.join(' ')}`);
+      await copyTextToClipboard(`${t('e2ee.verify.copyHeader')}\n${groups.join(' ')}`);
       setCopied(true);
     } catch {
       // Denied clipboard: the code stays selectable on screen.

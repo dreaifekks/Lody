@@ -11,9 +11,9 @@ import { Input } from '@lody/ui/input';
 import { Field, FormMessage } from './form-primitives';
 import { useSettingsPane } from './settings-page-header';
 import {
-  SETTINGS_EDITOR_DIALOG_LAYOUT,
   SETTINGS_EDITOR_DIALOG_WIDTH,
   settingsCatalog as catalog,
+  settingsEditorDialogStyles,
 } from './surface';
 
 export type LanMachineSshEntryProps = {
@@ -47,7 +47,7 @@ export function LanMachineSshEntry({ machine, entry, onClose, onChange }: LanMac
       <Dialog.Content
         width={SETTINGS_EDITOR_DIALOG_WIDTH}
         centerOn={settingsPane}
-        className={SETTINGS_EDITOR_DIALOG_LAYOUT}
+        xstyle={settingsEditorDialogStyles.panel}
       >
         <Dialog.Header>
           <Dialog.Title>

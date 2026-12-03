@@ -1,4 +1,5 @@
 import { useLegacyWorkspaceMutation } from '@/hooks/use-legacy-workspace-query';
+import { useReferralPolicyRefresh } from '@/hooks/use-referral-policy-refresh';
 import { text as uiText } from '@lody/ui/tokens/scales.stylex';
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -12,6 +13,11 @@ import { useRouter } from '@tanstack/react-router';
 import * as stylex from '@stylexjs/stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { cloudOperations } from '@/lib/cloud-api-operations';
+import { isE2eeActionTimeoutError } from '../../providers/cloud-e2ee-workspaces';
+import {
+  deleteAccountWorkspace,
+  hasEncryptedContentMode,
+} from '@/lib/workspace-removal-transition';
 import { usePlatform } from '@lody/platform/react';
 import { E2eeTeamSettingsHost } from './e2ee-team-settings';
 import { useCloudQuery, useCloudAction } from '@lody/platform/react';
@@ -38,13 +44,15 @@ import {
 } from '@/lib/organization-member-role';
 import {
   AccountSettingsPure,
+  deriveWorkspaceDeleteBillingGuard,
   type AccountSettingsSurface,
-  type WorkspaceDeleteBillingGuard,
 } from './account-setting-pure';
+import { useE2eeRecoverySection } from './e2ee/recovery-host';
 import { WorkspaceJoinRequestsSettings } from './workspace-join-requests-settings';
 import { WorkspaceOwnershipTransfer } from './workspace-ownership-transfer';
 import { DeletedWorkspaceBilling } from './deleted-workspace-billing';
 import { AccountMachinesOverview } from './account-machines-overview';
+import { copyTextToClipboard } from '@/lib/clipboard';
 
 const styles = stylex.create({
   empty: { margin: 0, fontSize: uiText.footnoteSize, color: colors.secondaryLabel },
@@ -123,18 +131,7 @@ function CloudAccountSettings({
   const signOut = useAuthSignOut();
   const router = useRouter();
   const closeSettings = useSetAtom(settingsDialogOpenAtom);
-  const recoveryEntry =
-    surface === 'account' && router?.options?.context?.recoveryPage ? (
-      <Button
-        variant="secondary"
-        onClick={() => {
-          closeSettings(false);
-          void router.navigate({ to: '/recovery' });
-        }}
-      >
-        {t('e2ee.recovery.manage')}
-      </Button>
-    ) : null;
+  const recoverySection = useE2eeRecoverySection();
   const {
     activeOrganization,
     organizations,
@@ -150,11 +147,17 @@ function CloudAccountSettings({
   const currentUser = session?.user ?? null;
   const currentUserId = currentUser?.id ?? null;
   const activeOrganizationId = activeOrganization?.id;
-  const encrypted = Boolean(
-    activeOrganization &&
-    'contentMode' in activeOrganization &&
-    activeOrganization.contentMode === 'e2ee'
-  );
+  const encrypted = hasEncryptedContentMode(activeOrganization);
+  const recoveryPage = router?.options?.context?.recoveryPage;
+  const handleOpenRecovery = useMemo(() => {
+    if (surface !== 'account' || !encrypted || !recoverySection || !recoveryPage) {
+      return undefined;
+    }
+    return () => {
+      closeSettings(false);
+      void router.navigate({ to: '/recovery' });
+    };
+  }, [closeSettings, encrypted, recoveryPage, recoverySection, router, surface]);
   const platform = usePlatform();
   const memberLimitState = useCloudQuery(
     cloudOperations.billing.getWorkspaceMemberLimitState,
@@ -164,41 +167,31 @@ function CloudAccountSettings({
   const refreshAdmissionBilling = useCloudAction(
     cloudOperations.billing.purchaseWorkspaceMemberSeat
   );
+  const [seatPolicyRefreshKey, refreshSeatPolicy] = useState(0);
   const seatInvitePreview = useCloudQuery(
     cloudOperations.billing.getWorkspaceSeatInvitePreview,
-    activeOrganizationId && !encrypted ? { workspaceId: activeOrganizationId } : 'skip'
+    activeOrganizationId && !encrypted
+      ? {
+          workspaceId: activeOrganizationId,
+          ...(seatPolicyRefreshKey > 0 ? { policyRefreshKey: seatPolicyRefreshKey } : {}),
+        }
+      : 'skip'
   );
-  // Deleting a paid workspace needs a billing-aware guard: a live subscription
-  // blocks deletion (cancel first); a cancel-scheduled one gets a warning that
-  // deletion preserves its scheduled end and any accrued charges.
+  useReferralPolicyRefresh(
+    seatInvitePreview?.status === 'billed'
+      ? (seatInvitePreview.policyNextChangeAt ?? seatInvitePreview.promoEndsAt)
+      : undefined,
+    refreshSeatPolicy
+  );
+  // Not skipped for encrypted workspaces: the subscription guard on deletion still applies.
   const billingOverview = useCloudQuery(
     cloudOperations.billing.getBillingOverview,
-    activeOrganizationId && !encrypted ? { workspaceId: activeOrganizationId } : 'skip'
+    activeOrganizationId ? { workspaceId: activeOrganizationId } : 'skip'
   );
-  const deleteBillingGuard: WorkspaceDeleteBillingGuard | null = useMemo(() => {
-    if (
-      !billingOverview ||
-      billingOverview.effectivePlanTier === 'free' ||
-      (billingOverview.entitlementSource === 'stripe_gift' && !billingOverview.autoRenewAfterGift)
-    ) {
-      return null;
-    }
-    if (billingOverview.cancelAtPeriodEnd) {
-      const entitlementEnd =
-        billingOverview.giftEndsAt && billingOverview.giftEndsAt > Date.now()
-          ? billingOverview.giftEndsAt
-          : billingOverview.currentPeriodEnd;
-      return {
-        kind: 'cancel-scheduled',
-        formattedPeriodEnd: entitlementEnd
-          ? new Intl.DateTimeFormat(undefined, { dateStyle: 'medium' }).format(
-              new Date(entitlementEnd)
-            )
-          : null,
-      };
-    }
-    return { kind: 'active-subscription' };
-  }, [billingOverview]);
+  const deleteBillingGuard = useMemo(
+    () => deriveWorkspaceDeleteBillingGuard(billingOverview, Date.now()),
+    [billingOverview]
+  );
 
   const sortedMembers = useMemo(() => {
     const members = activeOrganization?.members ?? [];
@@ -574,7 +567,7 @@ function CloudAccountSettings({
 
   const handleCopyInviteLink = async (link: string) => {
     try {
-      await navigator.clipboard.writeText(link);
+      await copyTextToClipboard(link);
     } catch (error) {
       console.error('Failed to copy link:', error);
       toast.error(t('workspace.invite.linkCopyError', 'Failed to copy invite link'));
@@ -612,7 +605,7 @@ function CloudAccountSettings({
         }
 
         try {
-          await navigator.clipboard.writeText(result.apiKey);
+          await copyTextToClipboard(result.apiKey);
           toast.success(t('settings.account.cliAuth.generated'), {
             description: t('settings.account.cliAuth.copiedToClipboard'),
           });
@@ -638,7 +631,7 @@ function CloudAccountSettings({
     if (!generatedCliApiKey) return;
 
     try {
-      await navigator.clipboard.writeText(generatedCliApiKey);
+      await copyTextToClipboard(generatedCliApiKey);
       toast.success(t('settings.account.cliAuth.copied'));
     } catch (error) {
       console.error('Failed to copy CLI API key:', error);
@@ -706,24 +699,26 @@ function CloudAccountSettings({
     } catch (error) {
       console.error('Failed to delete workspace:', error);
       toast.error(t('common.error'), {
-        description: t('common.tryAgain'),
+        description: isE2eeActionTimeoutError(error)
+          ? t('e2ee.delete.timeout')
+          : t('common.tryAgain'),
       });
     }
   };
 
   const handleDeleteAccount = useCallback(async () => {
     try {
-      // Per product decision, deleting your account deletes every workspace you
-      // own (including shared/team workspaces). Run the deletes in parallel.
-      // `organization.delete` is best-effort: it is only permitted for
-      // workspaces you own, so it fails harmlessly for workspaces where you are
-      // a non-owner member (those memberships are cleared when `deleteUser`
-      // removes your account below). A workspace that fails to delete must not
-      // block account deletion — removing the account is the critical step — so
-      // failures are logged, not thrown.
+      // Each service checks ownership. A refused workspace must not block account deletion.
       const ownedOrgs = organizations ?? [];
       const orgResults = await Promise.allSettled(
-        ownedOrgs.map((org) => authClient.organization.delete({ organizationId: org.id }))
+        ownedOrgs.map((org) =>
+          deleteAccountWorkspace(
+            org.id,
+            hasEncryptedContentMode(org),
+            authClient,
+            platform.e2eeWorkspaces
+          )
+        )
       );
       orgResults.forEach((result, index) => {
         if (result.status === 'rejected') {
@@ -749,136 +744,20 @@ function CloudAccountSettings({
       });
       throw error;
     }
-  }, [authClient, organizations, signOut, t]);
+  }, [authClient, organizations, platform.e2eeWorkspaces, signOut, t]);
 
   if (orgLoading) {
     return (
-      <>
-        {recoveryEntry}
-        <AccountSettingsPure
-          surface={surface}
-          loading
-          workspaceSecuritySlot={workspaceSecuritySlot}
-          currentUser={currentUser}
-          organization={{ id: '', name: '' }}
-          role="member"
-          hasAdminPermission={false}
-          members={[]}
-          pendingInvitations={[]}
-          onSignOut={() => {
-            void signOut();
-          }}
-          onInviteMember={handleInviteMember}
-          onRemoveMember={handleRemoveMember}
-          onUpdateRole={handleUpdateRole}
-          onCopyInviteLink={handleCopyInviteLink}
-          onCancelInvitation={handleCancelInvitation}
-          onLeaveOrganization={handleLeaveOrganization}
-          onDeleteOrganization={handleDeleteOrganization}
-          onDeleteAccount={handleDeleteAccount}
-          onRenameOrganization={handleRenameOrganization}
-          getInviteLink={getInviteLink}
-        />
-      </>
-    );
-  }
-
-  if (!activeOrganization) {
-    return (
-      <>
-        {recoveryEntry}
-        <>
-          <p {...stylex.props(styles.empty)}>No organization</p>
-          {surface === 'account' && billingUiAvailable ? <DeletedWorkspaceBilling /> : null}
-        </>
-      </>
-    );
-  }
-
-  return (
-    <>
-      {recoveryEntry}
       <AccountSettingsPure
         surface={surface}
-        currentUser={currentUser}
-        organization={activeOrganization}
-        role={role as 'owner' | 'admin' | 'member'}
-        hasAdminPermission={hasAdminPermission && !encrypted}
-        members={sortedMembers}
-        pendingInvitations={pendingInvitations}
-        accountMachinesSlot={surface === 'account' ? <AccountMachinesOverview /> : undefined}
-        accountBillingSlot={
-          surface === 'account' && billingUiAvailable ? <DeletedWorkspaceBilling /> : undefined
-        }
-        workspaceOwnershipSlot={
-          !encrypted && role === 'owner' && currentUserId ? (
-            <WorkspaceOwnershipTransfer
-              key={activeOrganization.id}
-              workspaceName={activeOrganization.name}
-              currentUserId={currentUserId}
-              members={sortedMembers}
-              onTransfer={async (targetMemberId) => {
-                await transferOwnership({ workspaceId: activeOrganization.id, targetMemberId });
-                // A cache refresh failure must never turn a committed transfer into a failure.
-                void Promise.all([authClient.updateSession(), refetchActiveOrganization()]).catch(
-                  console.error
-                );
-                toast.success(t('workspace.transfer.success'));
-              }}
-            />
-          ) : encrypted && role === 'owner' && onOpenEncryptionConsole ? (
-            <CompactRow
-              label={t('workspace.transfer.title')}
-              helper={t('workspace.transfer.encryptedHelper')}
-            >
-              <Button
-                variant="secondary"
-                size="small"
-                tone="destructive"
-                data-testid="e2ee-danger-transfer"
-                onClick={onOpenEncryptionConsole}
-              >
-                {t('workspace.transfer.encryptedButton')}
-              </Button>
-            </CompactRow>
-          ) : undefined
-        }
-        encryptedWorkspace={encrypted}
+        loading
         workspaceSecuritySlot={workspaceSecuritySlot}
-        workspaceJoinRequestsSlot={
-          encrypted &&
-          encryptedTeamManagement &&
-          platform.e2eeWorkspaces?.runtime &&
-          currentUserId ? (
-            <E2eeTeamSettingsHost
-              runtime={platform.e2eeWorkspaces.runtime}
-              workspaceId={activeOrganization.id}
-              accountId={currentUserId}
-              onOpenBilling={openAdmissionBilling}
-              onRefreshBilling={() =>
-                refreshAdmissionBilling({ workspaceId: activeOrganization.id })
-              }
-              labels={
-                new Map(
-                  activeOrganization.members.map(
-                    (member) => [member.id, member.user.name || member.user.email] as const
-                  )
-                )
-              }
-            />
-          ) : role === 'owner' && !encrypted ? (
-            <WorkspaceJoinRequestsSettings
-              key={`${currentUserId}:${activeOrganization.id}`}
-              workspaceId={activeOrganization.id}
-              onOpenBilling={openAdmissionBilling}
-              onMembersChanged={refetchActiveOrganization}
-            />
-          ) : undefined
-        }
-        memberLimit={memberLimitState?.memberLimit ?? null}
-        memberLimitReached={memberLimitReachedFromError || memberLimitState?.canInvite === false}
-        billingUiAvailable={billingUiAvailable}
-        seatPreview={seatInvitePreview}
+        currentUser={currentUser}
+        organization={{ id: '', name: '' }}
+        role="member"
+        hasAdminPermission={false}
+        members={[]}
+        pendingInvitations={[]}
         onSignOut={() => {
           void signOut();
         }}
@@ -889,44 +768,150 @@ function CloudAccountSettings({
         onCancelInvitation={handleCancelInvitation}
         onLeaveOrganization={handleLeaveOrganization}
         onDeleteOrganization={handleDeleteOrganization}
-        deleteBillingGuard={deleteBillingGuard}
         onDeleteAccount={handleDeleteAccount}
         onRenameOrganization={handleRenameOrganization}
-        onOpenBilling={
-          billingUiAvailable
-            ? () => {
-                if (!activeOrganization.slug) return;
-                void router.navigate({
-                  to: '/$workspaceName/settings/billing',
-                  params: { workspaceName: activeOrganization.slug },
-                });
-              }
-            : undefined
-        }
         getInviteLink={getInviteLink}
-        onUpdateUserName={handleUpdateUserName}
-        onUploadAvatar={handleUploadAvatar}
-        linkedAccounts={linkedAccounts}
-        isLoadingLinkedAccounts={isLoadingLinkedAccounts}
-        onConnectAccount={canLinkOAuthAccounts ? handleConnectProvider : undefined}
-        showLinkedAccounts={canLinkOAuthAccounts}
-        hasPasswordCredential={hasPasswordCredential}
-        onChangePassword={handleChangePassword}
-        onVerifyCurrentPassword={handleVerifyCurrentPassword}
-        onSetupPassword={handleSetupPassword}
-        canGenerateCliApiKey={canGenerateCliApiKey}
-        cliApiKeys={cliApiKeys}
-        cliApiKeyMachineNames={cliApiKeyMachineNames}
-        currentMachineId={localMachineId}
-        isLoadingCliApiKeys={isLoadingCliApiKeys}
-        isCreatingCliApiKey={isCreatingCliApiKey}
-        hasGeneratedCliApiKey={Boolean(generatedCliApiKey)}
-        onGenerateCliApiKey={handleGenerateCliApiKey}
-        onCopyGeneratedCliApiKey={handleCopyGeneratedCliApiKey}
-        onClearGeneratedCliApiKey={() => setGeneratedCliApiKey(null)}
-        onRevokeCliApiKey={handleRevokeCliApiKey}
-        revokingCliApiKeyId={revokingCliApiKeyId}
       />
-    </>
+    );
+  }
+
+  if (!activeOrganization) {
+    return (
+      <>
+        <p {...stylex.props(styles.empty)}>No organization</p>
+        {surface === 'account' && billingUiAvailable ? <DeletedWorkspaceBilling /> : null}
+      </>
+    );
+  }
+
+  return (
+    <AccountSettingsPure
+      surface={surface}
+      currentUser={currentUser}
+      organization={activeOrganization}
+      role={role as 'owner' | 'admin' | 'member'}
+      hasAdminPermission={hasAdminPermission && !encrypted}
+      members={sortedMembers}
+      pendingInvitations={pendingInvitations}
+      accountMachinesSlot={surface === 'account' ? <AccountMachinesOverview /> : undefined}
+      accountBillingSlot={
+        surface === 'account' && billingUiAvailable ? <DeletedWorkspaceBilling /> : undefined
+      }
+      workspaceOwnershipSlot={
+        !encrypted && role === 'owner' && currentUserId ? (
+          <WorkspaceOwnershipTransfer
+            key={activeOrganization.id}
+            workspaceName={activeOrganization.name}
+            currentUserId={currentUserId}
+            members={sortedMembers}
+            onTransfer={async (targetMemberId) => {
+              await transferOwnership({ workspaceId: activeOrganization.id, targetMemberId });
+              // A cache refresh failure must never turn a committed transfer into a failure.
+              void Promise.all([authClient.updateSession(), refetchActiveOrganization()]).catch(
+                console.error
+              );
+              toast.success(t('workspace.transfer.success'));
+            }}
+          />
+        ) : encrypted && role === 'owner' && onOpenEncryptionConsole ? (
+          <CompactRow
+            label={t('workspace.transfer.title')}
+            helper={t('workspace.transfer.encryptedHelper')}
+          >
+            <Button
+              variant="secondary"
+              size="small"
+              tone="destructive"
+              data-testid="e2ee-danger-transfer"
+              onClick={onOpenEncryptionConsole}
+            >
+              {t('workspace.transfer.encryptedButton')}
+            </Button>
+          </CompactRow>
+        ) : undefined
+      }
+      encryptedWorkspace={encrypted}
+      workspaceSecuritySlot={workspaceSecuritySlot}
+      workspaceJoinRequestsSlot={
+        encrypted &&
+        encryptedTeamManagement &&
+        currentUserId &&
+        (platform.e2eeWorkspaces?.runtime || role === 'owner' || role === 'admin') ? (
+          <E2eeTeamSettingsHost
+            runtime={platform.e2eeWorkspaces?.runtime}
+            workspaceId={activeOrganization.id}
+            accountId={currentUserId}
+            onOpenBilling={openAdmissionBilling}
+            onRefreshBilling={() => refreshAdmissionBilling({ workspaceId: activeOrganization.id })}
+            labels={
+              new Map(
+                activeOrganization.members.map(
+                  (member) => [member.id, member.user.name || member.user.email] as const
+                )
+              )
+            }
+          />
+        ) : role === 'owner' && !encrypted ? (
+          <WorkspaceJoinRequestsSettings
+            key={`${currentUserId}:${activeOrganization.id}`}
+            workspaceId={activeOrganization.id}
+            onOpenBilling={openAdmissionBilling}
+            onMembersChanged={refetchActiveOrganization}
+          />
+        ) : undefined
+      }
+      memberLimit={memberLimitState?.memberLimit ?? null}
+      memberLimitReached={memberLimitReachedFromError || memberLimitState?.canInvite === false}
+      billingUiAvailable={billingUiAvailable}
+      seatPreview={seatInvitePreview}
+      onSignOut={() => {
+        void signOut();
+      }}
+      onInviteMember={handleInviteMember}
+      onRemoveMember={handleRemoveMember}
+      onUpdateRole={handleUpdateRole}
+      onCopyInviteLink={handleCopyInviteLink}
+      onCancelInvitation={handleCancelInvitation}
+      onLeaveOrganization={handleLeaveOrganization}
+      onDeleteOrganization={handleDeleteOrganization}
+      deleteBillingGuard={deleteBillingGuard}
+      onDeleteAccount={handleDeleteAccount}
+      onRenameOrganization={handleRenameOrganization}
+      onOpenBilling={
+        billingUiAvailable
+          ? () => {
+              if (!activeOrganization.slug) return;
+              void router.navigate({
+                to: '/$workspaceName/settings/billing',
+                params: { workspaceName: activeOrganization.slug },
+              });
+            }
+          : undefined
+      }
+      onOpenRecovery={handleOpenRecovery}
+      getInviteLink={getInviteLink}
+      onUpdateUserName={handleUpdateUserName}
+      onUploadAvatar={handleUploadAvatar}
+      linkedAccounts={linkedAccounts}
+      isLoadingLinkedAccounts={isLoadingLinkedAccounts}
+      onConnectAccount={canLinkOAuthAccounts ? handleConnectProvider : undefined}
+      showLinkedAccounts={canLinkOAuthAccounts}
+      hasPasswordCredential={hasPasswordCredential}
+      onChangePassword={handleChangePassword}
+      onVerifyCurrentPassword={handleVerifyCurrentPassword}
+      onSetupPassword={handleSetupPassword}
+      canGenerateCliApiKey={canGenerateCliApiKey}
+      cliApiKeys={cliApiKeys}
+      cliApiKeyMachineNames={cliApiKeyMachineNames}
+      currentMachineId={localMachineId}
+      isLoadingCliApiKeys={isLoadingCliApiKeys}
+      isCreatingCliApiKey={isCreatingCliApiKey}
+      hasGeneratedCliApiKey={Boolean(generatedCliApiKey)}
+      onGenerateCliApiKey={handleGenerateCliApiKey}
+      onCopyGeneratedCliApiKey={handleCopyGeneratedCliApiKey}
+      onClearGeneratedCliApiKey={() => setGeneratedCliApiKey(null)}
+      onRevokeCliApiKey={handleRevokeCliApiKey}
+      revokingCliApiKeyId={revokingCliApiKeyId}
+    />
   );
 }

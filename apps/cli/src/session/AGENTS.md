@@ -2,9 +2,8 @@
 
 `CLAUDE.md` links here; edit this file.
 
-The 1,340-word ceiling preserves complete dispatch identity, commit identity precedence and
-output-lifetime rules alongside existing authorization and execution boundaries, including
-encrypted starts that run only signed input; the default ceiling had no room for those rules.
+The 1,380-word ceiling preserves dispatch identity, commit identity precedence, output lifetime,
+and the isolation of Roost reads alongside authorization and execution boundaries.
 
 [Docs](README.md); [worktree rules](worktree/AGENTS.md).
 
@@ -21,17 +20,13 @@ encrypted starts that run only signed input; the default ceiling had no room for
 - Git: the owner's repository identity, an approved requester, the owner's native config,
   then LodyAI. Only a decided identity is exported as env. Non-owners never read machine config.
   `CloudPort` profiles: 60s deadline, retry failures, reject placeholders.
-  Commit attribution never restarts ACP; owner changes retire the runtime.
+  Attribution preserves ACP. Owner changes replace ACP before prompt submission.
 
 ## Dispatch
 
-- Reconcile with four global slots, filling free slots independently. Follow README bounds; no per-trigger scans/throttles. Close dead turns. Acknowledge empty queues only with causal proof.
-- Promotion preserves frozen fields and removes input only after history+activation succeed. Queue/history dispatch share normalized config; JS undefined fields cannot invalidate unchanged encrypted inputs. Hold missing metadata as unknown in the TTL-bounded RPC stash until metadata or a definitive verdict arrives. Subscribe before Doc Room join/sync; never dispatch from the RPC handler. History sync is the durable fallback.
-- Missing-history recovery never advances `lastHandledUserMsgId`: retain failed IDs in
-  `missingHistoryUserMsgIds`, read legacy acknowledgements, and surface `chat_failed`.
-- Retire a terminal stale activation into `settledActivationUserMsgId`; never claim the
-  marker or rewrite `latestUserMsgId`, and report settled only if none survives.
-- Late history never replays; recovery sends anew. Use last rows by id; stop no-progress repairs. Only hasPendingUserTurnActivation decides pending work, never pointer comparisons. Keep Stop data in control docs, pointers in meta. Never scan old docs or change presence owned by ../lib/loro/session-active-presence.ts.
+- Metadata reconciliation keeps four global slots, filling free slots independently; close dead turns and acknowledge empty queues only with causal proof.
+- [Queue promotion](README.md#queue-promotion) preserves frozen fields; remove only after history+activation succeed. Queue/history dispatch share normalized config; JS-only undefined fields cannot invalidate unchanged encrypted inputs. Hold missing metadata in the TTL-bounded RPC stash; subscribe before join/sync.
+- Missing-history recovery keeps `lastHandledUserMsgId` unchanged, records `missingHistoryUserMsgIds`, and surfaces `chat_failed`. Retire terminal stale activations into `settledActivationUserMsgId`. Late history never replays; only `hasPendingUserTurnActivation` decides pending work. Keep Stop data in control docs and pointers in meta.
 - Encrypted promotion marks the row `queuedInput` and copies the queue item's signed
   `e2eeIntent`; start verifies that signature, never the row's writer, and encrypted rows
   take their resume target from Session metadata. An encrypted start runs only its signed
@@ -60,12 +55,12 @@ encrypted starts that run only signed input; the default ceiling had no room for
 - Turn execution writes only `processingUserMsgId` and `lastHandledUserMsgId`; no start
   or terminal path may read-await-rewrite the other slots.
 - Never steer after cancellation or infer delivery from it. Stop uses
-  preserve/discard and cancels pre-Stop queued eligibility; Edit & Resend uses preserve/keep,
+  preserve/discard; paused drafts require explicit resends; Edit & Resend uses preserve/keep,
   access revocation preserve/discard. Limit create/restore fences to initialization.
 - Promote only proven non-delivery via `steerTurnStatuses`, never producer pointers.
   Unknown never replays; RPC ACKs never revive history. Encrypted recovery preserves terminal
   decisions and newer pointers, closes partial replies with one notice, and isolates unrelated failures.
-- MCP selection changes retire ACP between prompts; changed-selection steer returns to dispatch for a new turn.
+- MCP selection or mounted-configuration changes retire ACP between prompts; such steers become new turns.
 - Config uses its owner signal; fence mutations after interrupt.
 - Resume must REOPEN the in-progress assistant entry, clearing
   `finished`/`endedAt`/`permissionWaitMs` there only; never write `finished=false` from teardown.
@@ -81,12 +76,11 @@ encrypted starts that run only signed input; the default ceiling had no room for
 
 ## Lifecycle
 
-- Finish workspace results before release under the statistics budget. Timeout/shutdown cancels remaining work and fences late writes. Presentation/turn-bound image uploads may follow with owned bounded waits. Shutdown prioritizes release receipts; its final second fails stuck Inbox releases and clears execution ids, never during normal operation. All waits use turn-budgets.ts with tested ordering and Desktop's longer grace. Only freeTurnSlot releases slots.
-
-- [Roost](README.md#roost-history-paging) gates by owner/backend. Never add keyring, rotation, fallback, removed-history revival, uncertain steer replay/retry or receipt/log pruning. Keep edits/digests/meta atomic and agent v2/renderer v3. SDK owns input/permission/ branch; errors retain local causes and RPC stage/code/id. Native proofs gate path reuse and goal-read elision; head/watch replaces Loro cursors.
-- Session.createAgent gates ACP spawn; failures reject JSON-RPC. Terminals use argv (shell only for unsplit lines), direct exit and bounded drain. Only managed Codex reused-refresh retries once, after process cleanup, delay and live Provider recheck.
-- Child Tabs share parent workspaces. Publish only machine dotlodyPath, never Session paths; frontends derive them. Captured sandbox.spawn output requires captureOutput:true and a 4 MiB cap; ACP stdio does not capture.
-
+- Only committed archive transitions authorize [native synchronization](../../../../.agents/notes/proposed/feature/2026-11-03-agent-session-archive.md).
+- Workspace-reading turn results finish before release under one bounded budget; timeout/shutdown cancels remaining stats and fences late writes. Presentation and turn-bound image uploads may follow with owned waits. Shutdown prioritizes release receipts; its final second bypasses stuck finalizers with failed Inbox releases and clears execution IDs (never during normal operation). All waits come from `turn-budgets.ts` with Desktop's larger grace. Only `freeTurnSlot` frees slots.
+- [Roost](README.md#roost-history-paging): gate owner/backend. Writers forbid keyring/rotation/fallback, removed-history revival, uncertain steer replay/retry and log/receipt pruning. Atomic edits/digests/metadata; agent v2/renderer v3. Roost 0.4.0 `NodeLodyHistory` owns multi-writer input, `adoptPermissionOutcome` and `supersede`/`supersedeAndAppend` (rollback unsupported); local causes+RPC stage/code/ID. Native proofs gate path reuse/goal read elision; head/watch replaces Loro cursor. Scan catch-up receipts outside the writer queue, yield between body pages, verify retained bodies against one checkpoint (shared bounded repair cancels on retirement/shutdown), and sync plaintext Roost streams via Effect `makeDurableStream` on `{workspaceId}:sh:{sessionId}`.
+- `Session.createAgent` gates ACP spawn; failures reject JSON-RPC. Terminals: argv (shell for unsplit lines only), direct exit and bounded drain. Managed Codex reused-refresh retries once after process cleanup, delay and live Provider recheck; other auth errors do not.
+- Child tabs reuse parent workspace. Publish only `['dotlodyPath']` in `MachineMeta`; frontends derive session paths. `sandbox.spawn` returning output requires `captureOutput: true` and a 4 MiB cap; ACP stdio does not capture.
 - Keep startup stderr: [rules](README.md#start-failures).
 - Shutdown: `cleanUp({ keepWorkspaceDocumentOpen: true })`, MessageHandler's final flush, then `cleanUp()`; never close the doc first.
 

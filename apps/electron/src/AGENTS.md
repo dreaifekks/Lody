@@ -16,6 +16,7 @@ The latter own build, packaging, native dependencies and OSS composition.
 - Put domain services in `src/main/services/*`, IPC handlers and input validation in
   `src/main/ipc/*`, and local-project worker/storage code in
   `src/main/local-project/*`.
+- Exported helpers in `src/main/services/e2ee-recovery-vault.mts` are also consumed across repository boundaries by external test harnesses; retain backward-compatible parameter overloads until external callers migrate.
 - Main starts, awaits and signals processes only through `@lody/shared/node/process`
   (never `child_process` or `kill`); `check:cli-process-boundary` enforces it.
   Rules: [process layer](../../../packages/shared/src/node/AGENTS.md).
@@ -51,8 +52,8 @@ The latter own build, packaging, native dependencies and OSS composition.
   share that switch. GPU means process CPU/RSS, never hardware usage/VRAM.
   Runtime heap is approximate; only the startup override enables precise readings.
 
-- Updates may carry Markdown in `vendor.lodyChangelog.locales.{en,zh_CN}` with
-  English `releaseNotes` fallback. Main validates/bounds strings before exposing
+- Updates may carry Markdown in `vendor.lodyChangelog.locales.{en,zh_CN,zh_Hant,ja,ko,es,fr,ru}`
+  with English `releaseNotes` fallback. Main validates/bounds strings before exposing
   `ElectronUpdaterState`; render through shared safe Markdown, never raw HTML.
 - React root callbacks persist fatal IPC diagnostics; ErrorBoundary owns caught-error
   UI and PostHog. Deduplicate errors; report mounted only from a committed layout effect.
@@ -80,6 +81,10 @@ The latter own build, packaging, native dependencies and OSS composition.
 - `sessionControl.send` streams intermediate responses on `sessionControl.response`
   keyed by request id. The renderer subscribes before `invoke`, removes the
   listener after settlement, and treats only the final response as completion.
+- Product renderers frame only Today's YouTube no-cookie and X post players beyond local
+  previews (`frame-src`); a Today companion window admits only those subframe navigations
+  and sends their popups to the system browser. YouTube player requests carry the app id
+  as Referer because a packaged `file:` renderer sends none (`embed-frames-core.ts`).
 - Before changing public-browser routing, isolation or its callers, read
   [the service boundary](main/services/AGENTS.md#public-browser).
 - `services/image-export-service.ts` owns native image menus, clipboard and save
@@ -119,7 +124,6 @@ The latter own build, packaging, native dependencies and OSS composition.
   Each Range carries the initial revision; changes return 409. Save through an adjacent
   `.part` stream, never a whole-file buffer.
 - Direct HTML preview (`local-html-preview.ts`) is the one exception: after user
-  consent it serves a local HTML file's folder from a random per-preview
+  consent it serves local regular files from a random per-preview
   `lody-html-preview://` origin. Scripts run only when the user allowed them. Preview frames
-  cannot navigate off that scheme and receive no permissions. It never
-  serves dot-files or paths outside that folder, including through symlinks, and its tokens share the resource owner's lifetime.
+  cannot navigate off that scheme and receive no permissions, and tokens share the resource owner's lifetime.

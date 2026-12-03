@@ -2,15 +2,28 @@ vi.mock('@/lib/terminal-session-tools', () => ({
   resolveTerminalToolTarget: async () => ({ machineId: 'machine', workspaceId: 'workspace' }),
   callTerminalSessionTool: async (_target: unknown, name: string, args: object) => {
     const { ResourceListSchemas } = await import('@/lib/discovery-query');
-    const match = /^lody_(.+)_(list|get)$/.exec(name);
     const discovery = state.discovery;
-    if (!discovery || !match) throw new Error(`Unexpected tool ${name}`);
-    const resource = match[1] as keyof typeof ResourceListSchemas;
-    const input = JSON.parse(JSON.stringify(args)) as { id?: string };
-    if (match[2] === 'list')
-      return discovery.list(resource, ResourceListSchemas[resource].parse(input));
-    if (resource !== 'agent_config' && resource !== 'agent_role') throw new Error(`No ${name}`);
-    return discovery.get(resource, String(input.id));
+    const actionToResource: Record<string, keyof typeof ResourceListSchemas> = {
+      machines: 'machine',
+      projects: 'project',
+      mcp_servers: 'mcp',
+      agent_configs: 'agent_config',
+      agent_roles: 'agent_role',
+    };
+    if (!discovery || name !== 'lody_catalog') throw new Error(`Unexpected tool ${name}`);
+    const payload = JSON.parse(JSON.stringify(args)) as {
+      action?: string;
+      arguments?: { id?: string };
+    };
+    const resource = payload.action ? actionToResource[payload.action] : undefined;
+    if (!resource) throw new Error(`Unexpected catalog action ${payload.action}`);
+    const input = payload.arguments ?? {};
+    if (input.id !== undefined) {
+      if (resource !== 'agent_config' && resource !== 'agent_role')
+        throw new Error(`No get for ${resource}`);
+      return discovery.get(resource, String(input.id));
+    }
+    return discovery.list(resource, ResourceListSchemas[resource].parse(input));
   },
 }));
 import { mkdtemp, writeFile, rm } from 'node:fs/promises';
@@ -76,8 +89,9 @@ vi.mock('@lody/shared/node/local-ipc', () => ({
       }),
   }),
 }));
-vi.mock('@/lib/command-runtime', () => ({
-  classifyLocalDaemonIpcError: (error: unknown) => error,
+vi.mock('@/lib/command-runtime', async (importOriginal) => ({
+  // The daemon call itself stays real; it reaches the local IPC double above.
+  localMachineRpc: (await importOriginal<typeof import('@/lib/command-runtime')>()).localMachineRpc,
   getAuthContextOrThrow: () => ({ userId: 'user', machineId: 'machine' }),
   resolveWorkspaceOrThrow: async () => ({ id: 'workspace' }),
   withWorkspaceManager: async (

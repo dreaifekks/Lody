@@ -67,7 +67,7 @@ retry first recovers retained resources, then starts a replacement.
 `inbox/sqlite.ts` indexes results in the existing completion transaction, fixes release
 watermarks and persists input/batch/release receipts. `inbox/service.ts` owns coalesced
 signals, scoped workers and the shared admission gate. `inbox/legacy.ts` registers the
-single host runtime and the unfinished Session adapter. Interrupted executions retire without replay. Startup retires old active inputs and clears legacy
+single host runtime and the unfinished Session adapter. Interrupted executions retire without replay; the Session layer may follow one with a separate Lody-authored `continue` input, detected from Session metadata, not from this store ([continuation spec](../../../../specs/interrupted-turn-continuation.md)). Startup retires old active inputs and clears legacy
 blocks; `blocked` and `inbox_resources` are otherwise neither read nor written. Restart retirement
 currently emits a warning rather than a history notice because activation owns SQLite only.
 
@@ -139,7 +139,10 @@ Operation completion writes directly into `inbox_results` in the same transactio
 there is no Delivery table, insert trigger or separate per-result execution claim.
 A persistent sequence counter survives deletion so post-claim results cannot enter a fixed batch.
 Settlement records consumption time; consumed payloads expire after seven days, while
-unfinished creation progress keeps its Operation until projection is settled. Retired
+unfinished operation progress keeps its Operation until projection is settled. An
+idempotent one-time `chat_progress_settlements_backfilled` flag settles pre-existing
+finished `session_chat*` rows without bumping `schema_version` above 2, so upgrading
+does not retroactively publish progress cards for old chats. Retired
 Operation IDs still prevent replay. Pending result data is passive, not busy work;
 automation admission observes active Operations, executions and runnable intents.
 
@@ -156,6 +159,34 @@ No old binary downgrade or same-process Delivery scheduler handoff is supported.
 Session/ACP consumers. It is not an old Delivery scheduler or data compatibility layer.
 `operation_completion` and its stable `deliveryId` remain the batch member's display
 format; old per-member continuation statuses and notices are removed.
+
+## Output previews
+
+A succeeded item's `output` previews the target's visible assistant text: every text item,
+joined by blank lines. Up to 8 KiB it is the whole text; beyond that `output-preview.ts`
+keeps about half its characters from each end and records `totalChars`, the omitted
+`[from, to)` range and `continue {sessionId, turnId, offset}`, written before `text` so a
+reader that keeps only the start of the JSON still has them. Offsets count Unicode code
+points, like `lody_session_history` `maxChars`, and a history read by `turnId` pages the
+same joined text, so `continue` with `maxChars = to - from` (at most 100,000 per read,
+then `nextOffset`) returns exactly the omitted
+range. When the store bounds a whole completion to 64 KiB it re-cuts each preview from its
+own head and tail, keeping the range exact; previews stored before ranges keep their
+byte-only `omittedBytes` treatment. The copy written into Session history
+(`operation_completion`) keeps only `text`/`truncated`/`omittedBytes`, because older
+desktop and mobile readers parse that shape strictly
+([decision](../../../../.agents/notes/implemented/feature/2026-12-01-operation-output-continuation.md)).
+
+## Chain depth cap
+
+An automatic batch at `LODY_MAX_CHAIN_DEPTH` still runs: that Turn can read its results
+and report, but the MCP guard stops it from delegating. A deeper batch marks its intent
+`depth_limited` and leaves its results queued, so the next human input claims them.
+`CoordinatorWorkflow.reportDepthLimitedResults` upserts one `agent_warning` notice
+(`source: delegationChainResultsHeld`) per such intent, then marks it
+`depth_limited_reported`. A failed write warns and is retried on the next reconciliation;
+it never blocks other reconciliation. Rationale:
+[bound agent message chains](../../../../.agents/notes/implemented/bug-fix/2026-10-11-bound-agent-message-chains.md).
 
 ## Message-author snapshots
 

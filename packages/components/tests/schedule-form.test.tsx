@@ -8,7 +8,16 @@ import en from '../../../locales/en.json';
 import { ScheduledMessageTimeFields } from '../src/components/schedules/scheduled-message-time';
 import { ScheduleForm } from '../src/components/schedules/schedule-view';
 import { ScheduleMentionForm } from '../src/components/schedules/schedule-mention-form';
-import { evaluateSchedule, ScheduleDefinitionSchema, ScheduleAgentSchema } from '@lody/shared';
+import {
+  ACP_CAPABILITY_CACHE_VERSION,
+  evaluateSchedule,
+  getAcpCapabilityCacheKey,
+  getServerNow,
+  ScheduleAgentSchema,
+  ScheduleDefinitionSchema,
+  type AgentConfigMeta,
+  type MachineViewMeta,
+} from '@lody/shared';
 
 import { ScheduleAgentControls } from '../src/components/schedules/schedule-agent-controls';
 import { composerHandle } from './composer-test-utils';
@@ -49,13 +58,19 @@ vi.mock('../src/components/mentions/mention-agent-role-source', async (original)
 // Exercise the schedule adapter with the composer's typed change contract.
 vi.mock('../src/components/sessions/desktop-run-config-menu', () => ({
   DesktopRunConfigMenu: ({
+    onModelChange,
     onConfigOptionChange,
   }: {
+    onModelChange?: (modelId: string) => void;
     onConfigOptionChange: (id: string, value: string | boolean) => void;
   }) => (
     <>
       <button onClick={() => onConfigOptionChange('plan_mode', false)}>Plan off</button>
       <button onClick={() => onConfigOptionChange('select_flag', 'false')}>String choice</button>
+      <button onClick={() => onModelChange?.('openai/o3-mini')}>Switch Pi model</button>
+      <button onClick={() => onConfigOptionChange('model', 'model-high')}>
+        Switch custom model
+      </button>
     </>
   ),
   DesktopPermissionModeButton: () => null,
@@ -221,6 +236,166 @@ describe('Schedule editor', () => {
     act(() => container.querySelectorAll('button')[1]!.click());
     const saved = ScheduleAgentSchema.parse(value);
     expect(saved.configOptionValues).toEqual({ plan_mode: false, select_flag: 'false' });
+  });
+
+  it('reconciles model-dependent options when switching models in ScheduleAgentControls for Pi and custom ACP', () => {
+    const piConfig = {
+      id: 'pi-agent',
+      machineId: 'macbook',
+      name: 'Pi',
+      cliType: 'builtin',
+      agentType: 'pi',
+    } as unknown as AgentConfigMeta;
+    const customConfig = {
+      id: 'custom-agent',
+      machineId: 'macbook',
+      name: 'Custom',
+      cliType: 'custom',
+      agentType: 'acp',
+    } as unknown as AgentConfigMeta;
+    const machineWithCaps = {
+      id: 'macbook',
+      name: 'MacBook',
+      ownerUserId: 'owner',
+      acpCapabilities: {
+        [getAcpCapabilityCacheKey('pi-agent')]: {
+          modes: [],
+          models: [
+            { modelId: 'anthropic/claude-opus-4-6', name: 'Claude Opus 4.6' },
+            { modelId: 'openai/o3-mini', name: 'o3-mini' },
+          ],
+          configOptions: [
+            {
+              id: 'model',
+              name: 'Model',
+              category: 'model',
+              type: 'select',
+              currentValue: 'anthropic/claude-opus-4-6',
+              options: [
+                { value: 'anthropic/claude-opus-4-6', name: 'Claude Opus 4.6' },
+                { value: 'openai/o3-mini', name: 'o3-mini' },
+              ],
+            },
+            {
+              id: 'thinking',
+              name: 'Thinking',
+              category: 'thought_level',
+              type: 'select',
+              currentValue: 'high',
+              options: [
+                { value: 'low', name: 'Low' },
+                { value: 'high', name: 'High' },
+                { value: 'max', name: 'Max' },
+              ],
+            },
+          ],
+          declaredModelControls: {
+            'anthropic/claude-opus-4-6': { effortValues: ['low', 'high', 'max'] },
+            'openai/o3-mini': { effortValues: ['off', 'high'] },
+          },
+          cliType: 'builtin',
+          agentType: 'pi',
+          cacheVersion: ACP_CAPABILITY_CACHE_VERSION,
+          provenance: 'runtime',
+          updatedAt: getServerNow(),
+        },
+        [getAcpCapabilityCacheKey('custom-agent')]: {
+          modes: [],
+          models: [],
+          configOptions: [
+            {
+              id: 'model',
+              name: 'Model',
+              category: 'model',
+              type: 'select',
+              currentValue: 'model-max',
+              options: [
+                { value: 'model-max', name: 'Model Max' },
+                { value: 'model-high', name: 'Model High' },
+              ],
+            },
+            {
+              id: 'thinking',
+              name: 'Thinking',
+              category: 'thought_level',
+              type: 'select',
+              currentValue: 'max',
+              options: [
+                { value: 'low', name: 'Low' },
+                { value: 'high', name: 'High' },
+                { value: 'max', name: 'Max' },
+              ],
+            },
+          ],
+          observedModelConfigOptions: {
+            'model-high': [
+              {
+                id: 'thinking',
+                name: 'Thinking',
+                category: 'thought_level',
+                type: 'select',
+                currentValue: 'high',
+                options: [
+                  { value: 'off', name: 'Off' },
+                  { value: 'high', name: 'High' },
+                ],
+              },
+            ],
+          },
+          cliType: 'custom',
+          agentType: 'acp',
+          cacheVersion: ACP_CAPABILITY_CACHE_VERSION,
+          provenance: 'runtime',
+          updatedAt: getServerNow(),
+        },
+      },
+    } as unknown as MachineViewMeta;
+
+    let piValue: NonNullable<ComponentProps<typeof ScheduleAgentControls>['value']> = {
+      agentConfigId: 'pi-agent' as never,
+      modelId: 'anthropic/claude-opus-4-6',
+      configOptionValues: { thinking: 'max' },
+    };
+    act(() =>
+      root.render(
+        <ScheduleAgentControls
+          machine={machineWithCaps}
+          agentConfigs={[piConfig, customConfig]}
+          value={piValue}
+          onChange={(next) => {
+            piValue = next;
+          }}
+        />
+      )
+    );
+    act(() => container.querySelectorAll('button')[2]!.click());
+    expect(ScheduleAgentSchema.parse(piValue)).toEqual({
+      agentConfigId: 'pi-agent',
+      modelId: 'openai/o3-mini',
+      configOptionValues: { thinking: 'high' },
+    });
+
+    let customValue: NonNullable<ComponentProps<typeof ScheduleAgentControls>['value']> = {
+      agentConfigId: 'custom-agent' as never,
+      configOptionValues: { model: 'model-max', thinking: 'max' },
+    };
+    act(() =>
+      root.render(
+        <ScheduleAgentControls
+          machine={machineWithCaps}
+          agentConfigs={[piConfig, customConfig]}
+          value={customValue}
+          onChange={(next) => {
+            customValue = next;
+          }}
+        />
+      )
+    );
+    act(() => container.querySelectorAll('button')[3]!.click());
+    expect(ScheduleAgentSchema.parse(customValue)).toEqual({
+      agentConfigId: 'custom-agent',
+      configOptionValues: { model: 'model-high', thinking: 'high' },
+    });
   });
 
   it('has no time zone picker; the rule is read on the target machine clock', () => {
@@ -604,6 +779,7 @@ import {
   collectScheduleSaveIssues,
   type ScheduleSaveContext,
 } from '../src/components/schedules/schedule-save-blockers';
+import { diffPromptLines } from '../src/components/schedules/schedule-prompt-diff';
 import { CURRENT_MACHINE_PROTOCOL_CAPABILITIES } from '@lody/shared';
 describe('schedule-save-blockers', () => {
   let t: TFunction;
@@ -734,6 +910,31 @@ describe('schedule-save-blockers', () => {
         collectScheduleSaveBlockers(ready({ destination: { kind: 'own_session', epoch: 0 } }), t)
       ).toEqual([]);
     });
+
+    it('requires schedules v4 only when explicit mcpServerIds are configured', () => {
+      const v3Machine = {
+        ...machine!,
+        protocolCapabilities: { schedules: 3 },
+      };
+      // Inheriting defaults stays compatible with v3 machines.
+      expect(
+        collectScheduleSaveBlockers(ready({ machine: v3Machine, mcpServerIds: undefined }), t)
+      ).toEqual([]);
+      // Explicit empty [] or non-empty selections require v4.
+      expect(
+        collectScheduleSaveBlockers(ready({ machine: v3Machine, mcpServerIds: [] }), t)
+      ).toContain(en['schedules.mcp.upgrade']);
+      expect(
+        collectScheduleSaveBlockers(
+          ready({ machine: v3Machine, mcpServerIds: ['mcp-github' as never] }),
+          t
+        )
+      ).toContain(en['schedules.mcp.upgrade']);
+      // Current protocol (v4) allows explicit selections.
+      expect(
+        collectScheduleSaveBlockers(ready({ mcpServerIds: ['mcp-github' as never] }), t)
+      ).toEqual([]);
+    });
   });
   it('marks a Role that is gone, or cannot run on the machine, on the Agent at once', () => {
     // The Agent saved beside the reference still exists: it must not make the form look fine.
@@ -753,6 +954,31 @@ describe('schedule-save-blockers', () => {
       { field: 'machine', kind: 'invalid', message: en['schedules.roleUpgrade'] },
     ]);
     expect(collectScheduleSaveIssues(ready({ machine: older }), t)).toEqual([]);
+  });
+});
+
+describe('the prompt diff on an edit proposal card', () => {
+  const kinds = (before: string, after: string) =>
+    diffPromptLines(before, after)?.map((line) => `${line.kind}:${line.text}`);
+
+  it('marks changed lines and folds unchanged text away from them', () => {
+    const before = ['one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight'].join('\n');
+    expect(kinds(before, before.replace('seven', 'SEVEN'))).toEqual([
+      'gap:',
+      'same:five',
+      'same:six',
+      'del:seven',
+      'add:SEVEN',
+      'same:eight',
+    ]);
+  });
+
+  it('shows a prompt that only grew or shrank, and gives no diff when equal or too long', () => {
+    expect(kinds('keep', 'keep\nnew rule')).toEqual(['same:keep', 'add:new rule']);
+    expect(kinds('keep\nold rule', 'keep')).toEqual(['same:keep', 'del:old rule']);
+    const long = 'line\n'.repeat(2500);
+    expect(diffPromptLines(long, `${long}more`)).toBe(null);
+    expect(diffPromptLines('same\ntext', 'same\ntext')).toBe(null);
   });
 });
 
@@ -776,5 +1002,155 @@ describe('schedule MCP summary', () => {
     expect(describeMcpSelection(['search', 'gone'], servers, instance.t)).toBe(
       '指定：Search, gone'
     );
+  });
+});
+
+describe('Schedule MCP composer menu', () => {
+  let root: Root;
+  let container: HTMLDivElement;
+
+  beforeAll(async () => {
+    if (!i18next.isInitialized) {
+      await i18next.use(initReactI18next).init({
+        lng: 'en',
+        resources: { en: { translation: en } },
+        interpolation: { escapeValue: false },
+      });
+    }
+  });
+
+  beforeEach(() => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(() => {
+    act(() => root.unmount());
+    container.remove();
+  });
+
+  const servers = [
+    {
+      id: 'mcp-github' as never,
+      name: 'GitHub',
+      transport: 'http' as const,
+      connection: { transport: 'http' as const, url: 'https://mcp.github.example' },
+      enabledByDefault: true,
+      createdAt: 0,
+      updatedAt: 0,
+    },
+    {
+      id: 'mcp-linear' as never,
+      name: 'Linear',
+      transport: 'http' as const,
+      connection: { transport: 'http' as const, url: 'https://mcp.linear.example' },
+      createdAt: 0,
+      updatedAt: 0,
+    },
+  ];
+
+  it('distinguishes follow-default (undefined), explicit empty [], and explicit server selection in the composer "+" menu', async () => {
+    const { AttachmentAddMenu } = await import('@/components/chat/attachment-add-menu');
+    const { buildScheduleMcpMenu } = await import('@/components/schedules/schedule-mcp-menu');
+    const changes: (readonly string[] | undefined)[] = [];
+    const renderMenu = (value: readonly never[] | undefined, synced = true) => {
+      const mcp = buildScheduleMcpMenu({
+        value,
+        onChange: (next) => changes.push(next),
+        servers,
+        defaultIds: ['mcp-github' as never],
+        catalogLoaded: true,
+        catalogSynced: synced,
+        t: i18next.t.bind(i18next),
+      });
+      act(() => {
+        root.render(<AttachmentAddMenu isMobile isLanding menuSide="bottom" mcp={mcp} />);
+      });
+    };
+
+    renderMenu(undefined);
+    const trigger = () =>
+      container.querySelector<HTMLButtonElement>(
+        `button[aria-label="${en['session.mcp.title']}"]`
+      )!;
+    expect(trigger()).not.toBeNull();
+
+    // Open "+" menu, verify default summary row, then push into the MCP server panel.
+    await act(async () => {
+      trigger().click();
+    });
+    const mcpEntry = [...document.body.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(
+      (el) => el.textContent?.includes('MCP: Default (1)')
+    );
+    expect(mcpEntry).toBeDefined();
+    await act(async () => {
+      mcpEntry!.click();
+    });
+
+    // Toggling Linear while on default promotes default + Linear to an explicit list.
+    const linearItem = [...document.body.querySelectorAll('[role="menuitemcheckbox"]')].find((el) =>
+      el.textContent?.includes('Linear')
+    ) as HTMLElement | undefined;
+    expect(linearItem).toBeDefined();
+    await act(async () => {
+      linearItem!.click();
+    });
+    expect(changes.at(-1)).toEqual(['mcp-github', 'mcp-linear']);
+
+    // Explicit None emits [] and shows the disabled hint.
+    const disableAll = [...document.body.querySelectorAll('[role="menuitemcheckbox"]')].find((el) =>
+      el.textContent?.includes(en['schedules.mcp.disableAll'])
+    ) as HTMLElement | undefined;
+    expect(disableAll).toBeDefined();
+    await act(async () => {
+      disableAll!.click();
+    });
+    expect(changes.at(-1)).toEqual([]);
+
+    renderMenu([] as never);
+    expect(document.body.textContent).toContain(en['schedules.mcp.noneHint']);
+
+    // Follow default resets back to undefined.
+    const followDefault = [...document.body.querySelectorAll('[role="menuitemcheckbox"]')].find(
+      (el) => el.textContent?.includes(en['schedules.mcp.followDefault'])
+    ) as HTMLElement | undefined;
+    expect(followDefault).toBeDefined();
+    await act(async () => {
+      followDefault!.click();
+    });
+    expect(changes.at(-1)).toBeUndefined();
+  });
+
+  it('only flags unknown persisted server ids as removed after the catalog has synced', async () => {
+    const { buildScheduleMcpMenu, getMissingScheduleMcpIds } =
+      await import('@/components/schedules/schedule-mcp-menu');
+    expect(getMissingScheduleMcpIds(['mcp-deleted' as never], servers, false)).toEqual([]);
+    const unsynced = buildScheduleMcpMenu({
+      value: ['mcp-deleted' as never],
+      onChange: () => {},
+      servers,
+      defaultIds: [],
+      catalogLoaded: true,
+      catalogSynced: false,
+      t: i18next.t.bind(i18next),
+    });
+    expect(unsynced?.missingServerIds).toEqual([]);
+    expect(unsynced?.footerHint).toBeUndefined();
+
+    expect(getMissingScheduleMcpIds(['mcp-deleted' as never], servers, true)).toEqual([
+      'mcp-deleted',
+    ]);
+    const synced = buildScheduleMcpMenu({
+      value: ['mcp-deleted' as never],
+      onChange: () => {},
+      servers,
+      defaultIds: [],
+      catalogLoaded: true,
+      catalogSynced: true,
+      t: i18next.t.bind(i18next),
+    });
+    expect(synced?.missingServerIds).toEqual(['mcp-deleted']);
+    expect(synced?.footerHint).toBe(en['schedules.mcp.removedHint']);
   });
 });

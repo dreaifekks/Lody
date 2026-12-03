@@ -1,3 +1,4 @@
+import { nativeSessionCredentials } from '@/session/session-credentials';
 import { RequestError, type ContentBlock } from '@agentclientprotocol/sdk';
 import {
   getMachineRoomId,
@@ -796,6 +797,7 @@ describe('SessionExecutionService', () => {
       agentClient,
       terminalManager: {} as unknown,
       getWorkdir: () => '/tmp',
+      getGitHubCredentials: () => nativeSessionCredentials,
       getHostWorkdir: () => '/tmp',
       getParentSessionId: () => undefined,
       exec: vi.fn(async () => ''),
@@ -1056,6 +1058,7 @@ describe('SessionExecutionService', () => {
       agentClient,
       terminalManager: {} as unknown,
       getWorkdir: () => '/tmp',
+      getGitHubCredentials: () => nativeSessionCredentials,
       getHostWorkdir: () => '/tmp',
       getParentSessionId: () => undefined,
       exec: vi.fn(async () => ''),
@@ -1163,6 +1166,7 @@ describe('SessionExecutionService', () => {
       agentClient,
       terminalManager: {} as unknown,
       getWorkdir: () => '/tmp',
+      getGitHubCredentials: () => nativeSessionCredentials,
       getHostWorkdir: () => '/tmp',
       getParentSessionId: () => undefined,
       exec: vi.fn(async () => ''),
@@ -1300,6 +1304,7 @@ describe('SessionExecutionService', () => {
         agentClient,
         terminalManager: {} as unknown,
         getWorkdir: () => '/tmp',
+        getGitHubCredentials: () => nativeSessionCredentials,
         getHostWorkdir: () => '/tmp',
         getParentSessionId: () => undefined,
         exec,
@@ -1390,6 +1395,7 @@ describe('SessionExecutionService', () => {
       agentClient,
       terminalManager: {} as unknown,
       getWorkdir: () => '/tmp',
+      getGitHubCredentials: () => nativeSessionCredentials,
       getHostWorkdir: () => '/tmp',
       getParentSessionId: () => undefined,
       exec,
@@ -1474,6 +1480,7 @@ describe('SessionExecutionService', () => {
           agentClient,
           terminalManager: {} as unknown,
           getWorkdir: () => '/tmp',
+          getGitHubCredentials: () => nativeSessionCredentials,
           getHostWorkdir: () => '/tmp',
           getParentSessionId: () => undefined,
           exec,
@@ -1713,6 +1720,7 @@ describe('SessionExecutionService', () => {
         }),
         terminalManager: {} as unknown,
         getWorkdir: () => '/local/repo',
+        getGitHubCredentials: () => nativeSessionCredentials,
         getHostWorkdir: () => '/local/repo',
         getParentSessionId: () => parentSessionId,
         exec: vi.fn(async (_command: string, args: string[]) => {
@@ -1806,7 +1814,7 @@ describe('SessionExecutionService', () => {
       expect(text.startsWith('hello')).toBe(true);
       expect(text.includes('Before starting this task, rename the branch')).toBe(rename);
       expect(text.includes('gh pr create')).toBe(kind === 'github');
-      expect(text).toContain('Use the available Lody MCP tools when relevant');
+      expect(text.includes('Use the available Lody MCP tools when relevant')).toBe(!prior);
       expect(branchAtPrompt).toBe(initialBranch);
       if (rename) expect(text).toContain(`git branch -m ${initialBranch} <name>`);
       expect(publishedBranch).toBe('feature/local-finished');
@@ -1902,6 +1910,7 @@ describe('SessionExecutionService', () => {
       agentClient,
       terminalManager: {} as unknown,
       getWorkdir: () => '/tmp',
+      getGitHubCredentials: () => nativeSessionCredentials,
       getHostWorkdir: () => '/tmp',
       getParentSessionId: () => undefined,
       exec: vi.fn(async () => ''),

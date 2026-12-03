@@ -19,7 +19,7 @@ import {
   type CodeNavTruncatedReason,
 } from '@lody/shared';
 import { runCommandTextLegacy } from '@lody/shared/node/process';
-import { resolveAllChangesDiffBase } from '@/lib/code-collab/file-index-scan-core';
+import { resolveGitDiffBase } from '@/lib/code-collab/file-index-scan-core';
 import {
   buildSymbolUsageMatcher,
   collectCallSitesFromMatchedNodes,
@@ -300,11 +300,15 @@ export class AstGrepCodeNavProvider implements CodeNavProvider {
       }
       diffTarget = validated.commit;
     } else {
-      diffTarget = await resolveAllChangesDiffBase(
+      const resolvedBase = await resolveGitDiffBase(
         canonicalRoot,
-        input.preferredBaseBranch,
+        {
+          scope: 'branch',
+          ...(input.preferredBaseBranch ? { baseBranch: input.preferredBaseBranch } : {}),
+        },
         signal
       );
+      diffTarget = resolvedBase.ok ? resolvedBase.commit : null;
     }
 
     const [diffResult, untrackedResult] = await Promise.all([

@@ -1,8 +1,8 @@
 diff --git a/src/capabilities.ts b/src/capabilities.ts
-index d64e4a9..6a41816 100644
+index d10c920..30b92f0 100644
 --- a/src/capabilities.ts
 +++ b/src/capabilities.ts
-@@ -56,6 +56,13 @@ export type LodyRateLimitsCapability = LodyVersionOneCapability & {
+@@ -58,6 +58,13 @@ export type LodyRateLimitsCapability = LodyVersionOneCapability & {
    query?: true;
  };
  
@@ -13,20 +13,20 @@ index d64e4a9..6a41816 100644
 +  voices?: true;
 +};
 +
- export type LodyExtensionCapabilities = {
-   promptSuggestions?: LodyVersionOneCapability;
-   subagentEvents?: LodyVersionOneCapability;
-@@ -73,4 +80,5 @@ export type LodyExtensionCapabilities = {
-   worktreeProject?: LodyVersionOneCapability;
-   /** Pushes `_lody/session/activity_update` levels, including outside client prompts. */
+ /** Both operations preserve history and work without loading or prompting a session. */
+ export type LodySessionArchiveCapability = LodyVersionOneCapability & {
+   mode: 'native' | 'title-marker';
+@@ -83,4 +90,5 @@ export type LodyExtensionCapabilities = {
    sessionActivity?: LodyVersionOneCapability;
+   /** Serves `_lody/mcp_apps/*` for tool calls carrying `_meta.lody.mcpApp`. */
+   mcpApps?: LodyVersionOneCapability;
 +  voice?: LodyVoiceCapability;
  };
 diff --git a/src/index.ts b/src/index.ts
-index 6d3070c..b08d8e4 100644
+index 194fc71..986d3c8 100644
 --- a/src/index.ts
 +++ b/src/index.ts
-@@ -4,6 +4,7 @@ export * from './methods.js';
+@@ -5,6 +5,7 @@ export * from './methods.js';
  export * from './rate-limits.js';
  export * from './session.js';
  export * from './usage.js';
@@ -35,13 +35,13 @@ index 6d3070c..b08d8e4 100644
  export * from './subagent-events.js';
  export * from './subagent-emitter.js';
 diff --git a/src/methods.ts b/src/methods.ts
-index 16ea11a..8483ef9 100644
+index 1743a53..2c71e88 100644
 --- a/src/methods.ts
 +++ b/src/methods.ts
-@@ -15,6 +15,11 @@ export const LODY_EXTENSION_METHODS = {
-   subagentsList: '_lody/subagents/list',
-   subagentsCancel: '_lody/subagents/cancel',
-   subagentsOutput: '_lody/subagents/output',
+@@ -28,6 +28,11 @@ export const LODY_EXTENSION_METHODS = {
+   mcpAppsLoad: '_lody/mcp_apps/load',
+   mcpAppsResourceRead: '_lody/mcp_apps/resource/read',
+   mcpAppsToolCall: '_lody/mcp_apps/tool/call',
 +  voiceStart: '_lody/voice/start',
 +  voiceAppend: '_lody/voice/append',
 +  voiceStop: '_lody/voice/stop',
@@ -50,9 +50,9 @@ index 16ea11a..8483ef9 100644
  } as const;
  
  export type LodyExtensionMethod =
-@@ -49,6 +54,22 @@ export type LodyExtensionRequestMap<TPrompt = unknown> = {
-     params: LodySubagentOutputRequest;
-     result: LodySubagentOutputResponse;
+@@ -82,6 +87,22 @@ export type LodyExtensionRequestMap<TPrompt = unknown> = {
+     params: LodyMcpAppToolCallRequest;
+     result: LodyMcpAppToolCallResponse;
    };
 +  [LODY_EXTENSION_METHODS.voiceStart]: {
 +    params: LodyVoiceStartRequest;
@@ -73,7 +73,7 @@ index 16ea11a..8483ef9 100644
  };
  
  export type LodyExtensionNotificationMap = {
-@@ -58,6 +79,7 @@ export type LodyExtensionNotificationMap = {
+@@ -91,6 +112,7 @@ export type LodyExtensionNotificationMap = {
    [LODY_EXTENSION_METHODS.rateLimitsUpdate]: RateLimitsUpdate;
    [LODY_EXTENSION_METHODS.sessionSteerApplied]: LodySteerApplied;
    [LODY_EXTENSION_METHODS.sessionActivityUpdate]: LodySessionActivityUpdate;
@@ -81,7 +81,7 @@ index 16ea11a..8483ef9 100644
  };
  
  export type LodyExtensionRequestMethod = keyof LodyExtensionRequestMap;
-@@ -97,3 +119,11 @@ import type {
+@@ -132,3 +154,11 @@ import type {
    LodySubagentsListResponse,
  } from './session.js';
  import type { SessionUsageUpdate } from './usage.js';

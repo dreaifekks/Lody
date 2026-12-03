@@ -25,10 +25,11 @@ Ownership: [README.md](README.md).
   targets; never overlay or persist it.
 - Empty state stays outside the list even with an empty leading Fragment; zero-height
   caches can hide the first user row. Keep activity labels/tones and one header inset.
-- Creation cards: [contract](README.md#creation-progress). Bind status to the
-  target Turn (a Board main session's follows the thread) and subscribe only to its title; `progressMessageId` prevents
-  duplicates. Share a five-card scroller; retain full hydration.
-  Keep concrete cards; hide contentless successes and their empty batch rows.
+- Progress cards: [contract](README.md#creation-progress). Bind status to the
+  target Turn (a Board main session's follows the thread) and subscribe only to its
+  title; `progressMessageId` deduplicates creates only. Group same-kind cards (create
+  or chat) in a five-card scroller; retain hydration. Keep concrete cards; hide
+  contentless successes and empty batches.
 - Reveal scroll-to-latest during live work on hover/focus with StyleX selectors, not presence state.
 
 ## Turn Folding And Layout
@@ -55,7 +56,8 @@ Ownership: [README.md](README.md).
 - Thought/tool timelines are compact, transparent, 13px and glyph-free; verbs label
   steps. Execute calls are not cards. Disclosure labels lead, chevrons trail
   (desktop: hover-only, body type, no fill). Every provider shows thoughts:
-  adjacent thoughts and tools share one default-closed group; explicit toggles win.
+  adjacent thoughts and tools share one default-closed group; explicit toggles win
+  (opening one pins its `WorkedGroup` open unless closed; see [README](README.md#manual-disclosures)).
   Thought prose uses answer typography, secondary ink and shared work folding. Footers show config, not author identity.
 - An expanded tool step is ONE `ToolDetailSheet` (`tool-call-detail.tsx`): composer
   fill + card shadow, no header restating the row, sections in content order. Only

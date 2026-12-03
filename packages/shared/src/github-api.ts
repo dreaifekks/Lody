@@ -36,10 +36,6 @@ import {
   type ProjectSkillsResult,
 } from './acp/skills';
 
-// ============================================================================
-// Schemas
-// ============================================================================
-
 const GithubRepoDefaultBranchSchema = z.object({ default_branch: z.string() }).passthrough();
 
 const GithubBranchItemSchema = z.object({ name: z.string() }).passthrough();
@@ -308,10 +304,6 @@ const GithubReviewSchema = z
 
 const GithubReviewsResponseSchema = z.array(GithubReviewSchema);
 
-// ============================================================================
-// Types
-// ============================================================================
-
 export type GitHubIssueOrPR = {
   number: number;
   url: string;
@@ -365,10 +357,6 @@ export type GitHubCreateReviewCommentInput = {
   startLine?: number | null;
   startSide?: 'LEFT' | 'RIGHT' | null;
 };
-
-// ============================================================================
-// Errors
-// ============================================================================
 
 /**
  * Thrown when the GitHub API returns 401 (token expired/revoked).
@@ -451,10 +439,6 @@ export class GitHubFileTooLargeError extends Error {
     this.maxBytes = options.maxBytes;
   }
 }
-
-// ============================================================================
-// Helpers
-// ============================================================================
 
 const GITHUB_API_HEADERS = {
   accept: 'application/vnd.github+json',
@@ -1349,10 +1333,6 @@ export function lodyAnchorToGitHubParams(
   };
 }
 
-// ============================================================================
-// API Functions
-// ============================================================================
-
 /**
  * Fetch a file's content at a specific commit.
  * Falls back to raw.githubusercontent.com for large files.
@@ -1456,52 +1436,150 @@ export async function githubFetchFileBytesAtCommit(
   );
 }
 
+const GithubMatchingRefListSchema = z.array(z.object({ ref: z.string() }).passthrough());
+
+export const GITHUB_BRANCH_PAGE_SIZE = 100;
+
+export type GitHubBranchPage = {
+  branches: string[];
+  nextPageUrl: string | null;
+};
+
+export type GitHubBranchesFirstPageResult = GitHubBranchesResult & {
+  nextPageUrl: string | null;
+};
+
+function branchesPageUrl(repoFullName: string): string {
+  return `https://api.github.com/repos/${repoFullName}/branches?per_page=${GITHUB_BRANCH_PAGE_SIZE}`;
+}
+
 /**
- * List all branches in a repository, plus its default branch.
+ * The token is attached to every page request, so a cursor must point back at
+ * this repository's branch listing on the GitHub API host and nowhere else.
+ * GitHub's `next` links may use the `/repositories/<id>/branches` form.
  */
-export async function githubFetchBranches(
-  token: string,
-  repoFullName: string
-): Promise<GitHubBranchesResult> {
-  const repoMeta = await fetchGithubJson(
-    `https://api.github.com/repos/${repoFullName}`,
-    token,
-    GithubRepoDefaultBranchSchema
-  );
-  const defaultBranch = repoMeta.default_branch;
-
-  const branches = new Set<string>();
-  let nextUrl: string | null = `https://api.github.com/repos/${repoFullName}/branches?per_page=100`;
-
-  while (nextUrl) {
-    const res = await fetch(nextUrl, { headers: authHeaders(token) });
-    const text = await res.text();
-    if (!res.ok) {
-      if (res.status === 401) {
-        throw new GitHubAuthError();
-      }
-      throw new Error(`GitHub API error: ${res.status} ${text}`);
-    }
-    const page = GithubBranchListSchema.parse(JSON.parse(text) as unknown);
-    for (const item of page) {
-      const name = item.name.trim();
-      if (!name) continue;
-      branches.add(name);
-    }
-    nextUrl = parseNextLink(res.headers.get('link'));
+function assertBranchesPageUrl(repoFullName: string, pageUrl: string): void {
+  let url: URL;
+  try {
+    url = new URL(pageUrl);
+  } catch {
+    throw new Error(`Invalid GitHub branches page URL: ${pageUrl}`);
   }
+  const expectedPath = `/repos/${repoFullName}/branches`.toLowerCase();
+  const isRepoPath = url.pathname.toLowerCase() === expectedPath;
+  const isRepoIdPath = /^\/repositories\/\d+\/branches$/.test(url.pathname);
+  if (url.origin !== 'https://api.github.com' || (!isRepoPath && !isRepoIdPath)) {
+    throw new Error(`Unexpected GitHub branches page URL: ${pageUrl}`);
+  }
+}
 
-  const sortedBranches = Array.from(branches).sort((a, b) => a.localeCompare(b));
+async function fetchBranchesPage(token: string, pageUrl: string): Promise<GitHubBranchPage> {
+  const res = await fetch(pageUrl, { headers: authHeaders(token) });
+  const text = await res.text();
+  if (!res.ok) {
+    if (res.status === 401) {
+      throw new GitHubAuthError();
+    }
+    throw new Error(`GitHub API error: ${res.status} ${text}`);
+  }
+  const page = GithubBranchListSchema.parse(JSON.parse(text) as unknown);
+  const branches: string[] = [];
+  for (const item of page) {
+    const name = item.name.trim();
+    if (name) branches.push(name);
+  }
+  return { branches, nextPageUrl: parseNextLink(res.headers.get('link')) };
+}
 
+function withDefaultBranch(
+  branches: Iterable<string>,
+  defaultBranch: string
+): GitHubBranchesResult {
+  const sortedBranches = Array.from(new Set(branches)).sort((a, b) => a.localeCompare(b));
   // Only include defaultBranch if the repo actually has branches.
   if (sortedBranches.length > 0 && !sortedBranches.includes(defaultBranch)) {
     sortedBranches.push(defaultBranch);
     sortedBranches.sort((a, b) => a.localeCompare(b));
   }
-
   return {
     defaultBranch: sortedBranches.length > 0 ? defaultBranch : '',
     branches: sortedBranches,
+  };
+}
+
+export async function githubFetchBranchesFirstPage(
+  token: string,
+  repoFullName: string
+): Promise<GitHubBranchesFirstPageResult> {
+  const [repoMeta, page] = await Promise.all([
+    fetchGithubJson(
+      `https://api.github.com/repos/${repoFullName}`,
+      token,
+      GithubRepoDefaultBranchSchema
+    ),
+    fetchBranchesPage(token, branchesPageUrl(repoFullName)),
+  ]);
+  return {
+    ...withDefaultBranch(page.branches, repoMeta.default_branch),
+    nextPageUrl: page.nextPageUrl,
+  };
+}
+
+export async function githubFetchBranchesPage(
+  token: string,
+  repoFullName: string,
+  pageUrl: string
+): Promise<GitHubBranchPage> {
+  assertBranchesPageUrl(repoFullName, pageUrl);
+  return await fetchBranchesPage(token, pageUrl);
+}
+
+/**
+ * Branches whose name starts with `prefix` (GitHub matching-refs). Empty, `.`
+ * and `..` segments return no result: they survive `encodeURIComponent` and
+ * would normalize the request out of `refs/heads/`.
+ */
+export async function githubSearchBranches(
+  token: string,
+  repoFullName: string,
+  prefix: string
+): Promise<string[]> {
+  const segments = prefix.trim().split('/');
+  if (segments.some((segment) => !segment || segment === '.' || segment === '..')) return [];
+  const encodedPrefix = segments.map((segment) => encodeURIComponent(segment)).join('/');
+  const refs = await fetchGithubJson(
+    `https://api.github.com/repos/${repoFullName}/git/matching-refs/heads/${encodedPrefix}?per_page=${GITHUB_BRANCH_PAGE_SIZE}`,
+    token,
+    GithubMatchingRefListSchema
+  );
+  const branches = new Set<string>();
+  for (const { ref } of refs) {
+    if (!ref.startsWith('refs/heads/')) continue;
+    const name = ref.slice('refs/heads/'.length).trim();
+    if (name) branches.add(name);
+  }
+  return Array.from(branches).sort((a, b) => a.localeCompare(b));
+}
+
+/**
+ * List every branch in a repository, plus its default branch. This walks all
+ * pages serially; interactive pickers use {@link githubFetchBranchesFirstPage}.
+ */
+export async function githubFetchBranches(
+  token: string,
+  repoFullName: string
+): Promise<GitHubBranchesResult> {
+  const first = await githubFetchBranchesFirstPage(token, repoFullName);
+  const branches = new Set(first.branches);
+  let nextUrl = first.nextPageUrl;
+  while (nextUrl) {
+    const page = await githubFetchBranchesPage(token, repoFullName, nextUrl);
+    for (const branch of page.branches) branches.add(branch);
+    nextUrl = page.nextPageUrl;
+  }
+  return {
+    defaultBranch: first.defaultBranch,
+    branches: Array.from(branches).sort((a, b) => a.localeCompare(b)),
   };
 }
 
@@ -1912,10 +1990,6 @@ export async function githubFetchPullRequestReviews(
     .sort((a, b) => (a.submittedAt ?? '').localeCompare(b.submittedAt ?? ''));
   return submitted.slice(Math.max(0, submitted.length - 200));
 }
-
-// ============================================================================
-// Pull Request details / issue comments / check runs
-// ============================================================================
 
 const MERGEABLE_STATES = new Set<GitHubMergeableState>([
   'clean',

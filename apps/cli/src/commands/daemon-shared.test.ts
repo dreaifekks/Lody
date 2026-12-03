@@ -11,6 +11,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { NodeProcessApi } from '@lody/shared/node/process';
 import { FakeProcessTable } from '@lody/shared/node/process-testing';
 import { registerDaemonAutostart } from './daemon-autostart';
+import { buildDaemonStartPassthroughArgs } from './daemon-start-options';
+import { formatDaemonBackendStatus, type DaemonStatusPalette } from './daemon-status-format';
+import { releaseScopedMallocArenaLimit, withDaemonMallocArenaLimit } from '@/utils/malloc-arena';
 import {
   DAEMON_RUNNER_READY_TIMEOUT_MS,
   interpretDaemonRunnerLaunchOutcome,
@@ -20,8 +23,6 @@ import {
   terminateSpawnedDaemonRunner,
   writePidFile,
 } from './daemon-shared';
-import { buildDaemonStartPassthroughArgs } from './daemon-start-options';
-import { formatDaemonBackendStatus, type DaemonStatusPalette } from './daemon-status-format';
 
 const tempDirs: string[] = [];
 
@@ -76,6 +77,16 @@ describe('daemon PID ownership', () => {
 
     fs.writeFileSync(filePath, JSON.stringify({ version: 1, pid: 303 }), 'utf8');
     expect(readPidFileRecord(filePath)).toBeNull();
+  });
+
+  it('records credential-free start arguments for restarts and still reads older records', () => {
+    const filePath = createPidPath();
+    writePidFile(404, 'paired', 'token', filePath, ['--paired-workspace', 'acme/team']);
+    expect(readPidFileRecord(filePath)?.startArgs).toEqual(['--paired-workspace', 'acme/team']);
+
+    writePidFile(505, 'older', 'token', filePath);
+    expect(readPidFileRecord(filePath)).toMatchObject({ pid: 505, instanceId: 'older' });
+    expect(readPidFileRecord(filePath)?.startArgs).toBeUndefined();
   });
 });
 
@@ -299,6 +310,26 @@ it('starts the current local CLI despite a residual managed installation, withou
   }
 });
 
+describe('daemon child allocator limit', () => {
+  it('caps glibc arenas for daemon Node children without passing the cap to what they launch', () => {
+    const childEnv = { ...withDaemonMallocArenaLimit({ PATH: '/bin' }, 'linux') };
+    expect(childEnv.MALLOC_ARENA_MAX).toBe('2');
+
+    releaseScopedMallocArenaLimit(childEnv);
+    expect(childEnv).toEqual({ PATH: '/bin' });
+  });
+
+  it('keeps a caller-chosen limit for the child and everything it launches', () => {
+    const childEnv = { ...withDaemonMallocArenaLimit({ MALLOC_ARENA_MAX: '4' }, 'linux') };
+    releaseScopedMallocArenaLimit(childEnv);
+    expect(childEnv).toEqual({ MALLOC_ARENA_MAX: '4' });
+  });
+
+  it('leaves non-glibc platforms untouched', () => {
+    expect(withDaemonMallocArenaLimit({ PATH: '/bin' }, 'darwin')).toEqual({ PATH: '/bin' });
+  });
+});
+
 describe('buildDaemonStartPassthroughArgs', () => {
   it('never forwards auth credentials to the daemon runner', () => {
     expect(
@@ -309,6 +340,15 @@ describe('buildDaemonStartPassthroughArgs', () => {
         '--auth=inline-secret',
       ])
     ).toEqual(['--machine-name', 'build-host', '--debug']);
+  });
+
+  it('forwards --paired-workspace alongside machine name and unknown flags', () => {
+    expect(
+      buildDaemonStartPassthroughArgs(
+        { pairedWorkspace: 'acct-1/ws-1', machineName: 'build-host' },
+        ['--debug']
+      )
+    ).toEqual(['--machine-name', 'build-host', '--paired-workspace', 'acct-1/ws-1', '--debug']);
   });
 });
 

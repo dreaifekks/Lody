@@ -3,16 +3,20 @@ import {
   isAcpThoughtLevelConfigOption,
   EMPTY_AGENT_ROLE_FORM_VALUE,
   buildEmptyAgentRoleFormInstance,
-} from '@lody/shared';
-import type { TFunction } from 'i18next';
-import {
+  isModelScopedSessionDefaultConfigId,
+  isPerModelControlConfigId,
   isSensitiveAgentRoleConfigOptionKey,
   type AgentRoleFormInstance,
   type AgentRoleRunConfig,
 } from '@lody/shared';
+import type { TFunction } from 'i18next';
 import {
+  coerceFastModeConfigOptionValue,
   isConfigOptionValueValid,
   isFastModeOffWithoutToggle,
+  isFastModeSelector,
+  isSpeedTierSelector,
+  isThoughtLevelSelector,
   type AcpConfigOptionSelector,
   type AcpSelectConfigOptionSelector,
   type AcpSelectorOptions,
@@ -36,6 +40,13 @@ const findModelConfigSelector = (
       selector.category === 'model' && selector.type === 'select'
   );
 
+const isModelDependentRoleSelector = (selector: AcpConfigOptionSelector): boolean =>
+  isThoughtLevelSelector(selector) ||
+  isFastModeSelector(selector) ||
+  isSpeedTierSelector(selector) ||
+  isPerModelControlConfigId(selector.configId) ||
+  isModelScopedSessionDefaultConfigId(selector.configId);
+
 /**
  * Seed one instance with what its selected agent actually defaults to.
  *
@@ -47,7 +58,9 @@ const findModelConfigSelector = (
  *
  * Only unset fields are filled: a saved Role keeps its stored selection even
  * when it differs from the agent's current default, which is what makes an
- * incompatible value visible instead of silently replaced.
+ * incompatible value visible instead of silently replaced. Model-dependent
+ * controls (`thought_level`, `fast-mode`, etc.) borrowed from another model's
+ * snapshot are never auto-seeded until the target model's own schema is known.
  */
 export const applyAgentRoleRunConfigDefaults = (
   value: AgentRoleFormInstance,
@@ -72,6 +85,7 @@ export const applyAgentRoleRunConfigDefaults = (
         : (selectorOptions.defaultModeId ?? selectorOptions.modeOptions[0]?.value ?? null)
       : null);
 
+  const borrowedModelOptions = selectorOptions.modelConfigOptionsSource === 'borrowed';
   const configOptionValues = { ...value.configOptionValues };
   for (const selector of selectAuthorableAgentRoleConfigOptions(
     selectorOptions.configOptionSelectors
@@ -93,6 +107,7 @@ export const applyAgentRoleRunConfigDefaults = (
       configOptionValues[selector.configId] = value.modeId;
       continue;
     }
+    if (borrowedModelOptions && isModelDependentRoleSelector(selector)) continue;
     configOptionValues[selector.configId] = selector.currentValue;
   }
 
@@ -144,8 +159,10 @@ export const carryAgentRoleOptionsToModel = (
       }
       continue;
     }
-    if (next !== undefined && isConfigOptionValueValid(next, value)) {
-      carried[configId] = value;
+    if (!next) continue;
+    const coerced = coerceFastModeConfigOptionValue(next, value);
+    if (isConfigOptionValueValid(next, coerced)) {
+      carried[configId] = coerced;
     }
   }
   return carried;
@@ -249,7 +266,7 @@ export const findAgentRoleRunConfigIssues = (
       }
       continue;
     }
-    if (!isConfigOptionValueValid(selector, value)) {
+    if (!isConfigOptionValueValid(selector, coerceFastModeConfigOptionValue(selector, value))) {
       issues.push({ kind: 'option_value_unsupported', configId, value: String(value) });
     }
   }
@@ -298,30 +315,36 @@ export const prepareAgentRoleInstanceForSave = (
   selectorOptions: AcpSelectorOptions | null | undefined
 ): AgentRoleFormInstance => {
   if (selectorOptions?.capabilityAuthority !== 'authoritative') return value;
+  const borrowedModelOptions = selectorOptions.modelConfigOptionsSource === 'borrowed';
   const modeConfigSelector = findModeConfigSelector(selectorOptions.configOptionSelectors);
   const modelConfigSelector = findModelConfigSelector(selectorOptions.configOptionSelectors);
-  const configOptionValues = Object.fromEntries(
-    selectAuthorableAgentRoleConfigOptions(selectorOptions.configOptionSelectors).map(
-      (selector) => {
-        const current = value.configOptionValues[selector.configId];
-        // Keep retired mode/permission/model pins intact until the owner picks
-        // a new one, matching how top-level modeId/modelId behave for built-in agents.
-        if (
-          (selector.configId === modeConfigSelector?.configId ||
-            selector.configId === modelConfigSelector?.configId ||
-            selector.category === '_permission') &&
-          typeof current === 'string' &&
-          current.length > 0
-        ) {
-          return [selector.configId, current];
-        }
-        return [
-          selector.configId,
-          isConfigOptionValueValid(selector, current) ? current : selector.currentValue,
-        ];
-      }
-    )
-  );
+  const nextEntries: Array<[string, string | boolean]> = [];
+  for (const selector of selectAuthorableAgentRoleConfigOptions(
+    selectorOptions.configOptionSelectors
+  )) {
+    const current = value.configOptionValues[selector.configId];
+    // Keep retired mode/permission/model pins intact until the owner picks
+    // a new one, matching how top-level modeId/modelId behave for built-in agents.
+    if (
+      (selector.configId === modeConfigSelector?.configId ||
+        selector.configId === modelConfigSelector?.configId ||
+        selector.category === '_permission') &&
+      typeof current === 'string' &&
+      current.length > 0
+    ) {
+      nextEntries.push([selector.configId, current]);
+      continue;
+    }
+    if (borrowedModelOptions && current === undefined && isModelDependentRoleSelector(selector)) {
+      continue;
+    }
+    const coerced = coerceFastModeConfigOptionValue(selector, current);
+    nextEntries.push([
+      selector.configId,
+      isConfigOptionValueValid(selector, coerced) ? coerced : selector.currentValue,
+    ]);
+  }
+  const configOptionValues = Object.fromEntries(nextEntries);
   // Keep top-level modeId/modelId aligned with config-option mode/model edits on
   // registry/custom agents so a stale top-level field cannot override an edit.
   const modeId =
@@ -343,7 +366,6 @@ export const prepareAgentRoleInstanceForSave = (
     configOptionValues,
   };
 };
-
 /**
  * What a Role's row says it will run, in reading order: model, reasoning, then
  * whatever else it pins.

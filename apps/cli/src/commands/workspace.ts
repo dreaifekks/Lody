@@ -12,6 +12,7 @@ import { listWorkspacesForToken, type WorkspaceSummary } from '@/lib/workspace';
 import { Effect } from 'effect';
 import { getCliPlatformKind } from '@/lib/cli-platform';
 import { makeLocalWorkspaceCatalog } from '@/lib/local-workspace-catalog';
+import { workspaceExportCommand, workspaceImportCommand } from './workspace-bundle';
 
 type WorkspaceListOptions = Pick<CommonCommandOptions, 'json' | 'debug'>;
 
@@ -82,6 +83,9 @@ export const workspaceCommand = new Command('workspace')
         });
       })
   );
+
+workspaceCommand.addCommand(workspaceExportCommand);
+workspaceCommand.addCommand(workspaceImportCommand);
 
 workspaceCommand.addCommand(
   new Command('reset-identity')

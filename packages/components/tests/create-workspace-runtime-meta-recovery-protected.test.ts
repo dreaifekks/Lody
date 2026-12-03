@@ -1,7 +1,8 @@
+import { ScheduleRepository } from '@lody/shared/schedule-repository';
+import { createLoroStreamsJsonStreamClient } from '@lody/loro-streams-rpc';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   createLoroStreamsTokenProviderLegacy,
-  ScheduleRepository,
   getSessionRoomId,
   type MachineId,
   type SessionId,
@@ -202,6 +203,8 @@ vi.mock('loro-repo/transport/streams', () => ({
     constructor(readonly options: unknown) {
       mocks.streamsTransportConstructors(options);
     }
+    joinFlockDocRoom = vi.fn();
+    syncFlockDoc = vi.fn();
     connect = mocks.streamsConnect;
     close = vi.fn(async () => undefined);
     reconnect = vi.fn(async () => undefined);
@@ -213,6 +216,17 @@ vi.mock('loro-repo/transport/streams', () => ({
     });
   },
 }));
+
+vi.mock('@loro-dev/streams-crdt', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@loro-dev/streams-crdt')>();
+  return {
+    ...actual,
+    StreamsCrdt: class StreamsCrdt {
+      createStream = vi.fn(async () => ({ ok: true }));
+      close = vi.fn(async () => {});
+    },
+  };
+});
 
 vi.mock('@loro-dev/streams-crdt/loro', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@loro-dev/streams-crdt/loro')>();
@@ -740,7 +754,7 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
     // The regression this pins: a dual-homed room's cloud subscription failing
     // while the local plane stays healthy produced no signal anywhere and the
     // pending renderer-authored ops sat local-only. The repair loop must
-    // discover it via repo.transportRooms('cloud') and reconnect that plane.
+    // discover it via repo.transportRooms('cloud') and repair the cloud member.
     mocks.joinMetaRoom.mockResolvedValueOnce(createMetaSub(Promise.resolve()));
     enableElectronLocalDataPlane();
     Object.assign(navigator, { onLine: true });
@@ -752,8 +766,7 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
       apiBaseUrl: 'https://api.example.test',
       token: 'auth-token',
     });
-    // A dual-homed room needs resolved LOCAL ownership: the scan deliberately
-    // skips cloud-readiness rooms (their binding is already registry-tracked).
+    // Keep the document dual-homed with resolved local ownership.
     runtime.setLocalMachineId('local-machine' as MachineId);
     await runtime.setAuthToken('auth-token');
     await flushPromises();
@@ -771,7 +784,11 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
     await flushPromises();
     expect(mocks.reconnect).not.toHaveBeenCalled();
 
-    const brokenRejoin = vi.fn(async () => {});
+    const fullStreamReads: number[] = [];
+    const failedAt = Date.now();
+    const brokenRejoin = async () => {
+      fullStreamReads.push(Date.now() - failedAt);
+    };
     mocks.transportRooms.mockReturnValue([
       {
         room: { kind: 'doc', id: 'machine-local-machine' },
@@ -780,9 +797,10 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
     ]);
     await vi.advanceTimersByTimeAsync(120_000);
     await flushPromises();
-    expect(mocks.reconnect).toHaveBeenCalledWith({ transportIds: ['cloud'], resetBackoff: true });
-    // A failed loro-repo-level attach is only repaired by the per-room rejoin.
-    expect(brokenRejoin).toHaveBeenCalled();
+    // The 60s backstop discovers the room; only its own rejoin repairs failed
+    // attaches. Persistent error then waits 30s, followed by a full 60s.
+    expect(fullStreamReads).toEqual([60_000, 90_000]);
+    expect(mocks.reconnect).not.toHaveBeenCalled();
 
     mocks.transportRooms.mockReturnValue([]);
     await runtime.dispose();
@@ -856,6 +874,328 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
       await expect(store.firstSynced).resolves.toBeUndefined();
     } finally {
       releaseSync();
+      runtime.releaseSessionStoreRef(sessionId);
+      await runtime.dispose();
+    }
+  });
+
+  it('re-joins and syncs a session room after a pending initial sync outlives the release delay', async () => {
+    const { LoroRepo: RealRepo } = await vi.importActual<typeof import('loro-repo')>('loro-repo');
+    const sessionId = 'wedge-variant-a' as SessionId;
+    const roomId = getSessionRoomId(sessionId);
+    const joinAttempts: Array<{
+      resolveFirstSync: () => void;
+      unsubscribed: boolean;
+    }> = [];
+    const repo = await RealRepo.create({
+      metaDebounceCommitMs: 0,
+      resolveRoomTransports: () => ({ transportIds: ['local'] }),
+    });
+    const adapter: TransportAdapter = {
+      connect: async () => {},
+      close: async () => {},
+      isConnected: () => true,
+      getStatus: () => 'connected',
+      onStatusChange: () => () => {},
+      reconnect: async () => {},
+      syncMeta: async () => ({ ok: true }),
+      syncDoc: async () => ({ ok: true }),
+      joinMetaRoom: () => ({
+        status: 'joined',
+        firstSyncedWithRemote: Promise.resolve(),
+        onStatusChange: () => () => {},
+        unsubscribe: () => {},
+        waitUntilSynced: async () => {},
+        rejoin: async () => {},
+      }),
+      joinDocRoom: (docId) => {
+        let resolveFirstSync!: () => void;
+        const firstSyncedWithRemote = new Promise<void>((resolve) => {
+          resolveFirstSync = resolve;
+        });
+        const record = { resolveFirstSync, unsubscribed: false };
+        if (docId === roomId) {
+          joinAttempts.push(record);
+        } else {
+          resolveFirstSync();
+        }
+        let status: 'connecting' | 'joined' | 'disconnected' =
+          docId === roomId ? 'connecting' : 'joined';
+        const listeners = new Set<(next: typeof status) => void>();
+        return {
+          get status() {
+            return status;
+          },
+          firstSyncedWithRemote: firstSyncedWithRemote.then(() => {
+            if (!record.unsubscribed) {
+              status = 'joined';
+              for (const listener of listeners) listener(status);
+            }
+          }),
+          onStatusChange: (listener) => {
+            listeners.add(listener);
+            listener(status);
+            return () => listeners.delete(listener);
+          },
+          unsubscribe: () => {
+            // Mirrors LocalLoroTransportAdapter.closeRoom: tearing down a room
+            // marks status disconnected without resolving firstSyncedWithRemote.
+            record.unsubscribed = true;
+            status = 'disconnected';
+            for (const listener of listeners) listener(status);
+          },
+          waitUntilSynced: async () => {},
+          rejoin: async () => {},
+        };
+      },
+    };
+    const add = repo.addTransport.bind(repo);
+    vi.spyOn(repo, 'addTransport').mockImplementation((id, _adapter, options) =>
+      add(id, adapter, options)
+    );
+    mocks.repoOverride = repo;
+    enableElectronLocalDataPlane();
+    await repo.upsertDocMeta(roomId, { id: sessionId, machineId: 'local-machine' });
+
+    const runtime = await createWorkspaceRuntime({
+      content: { mode: 'plaintext' },
+      workspaceSlug: 'workspace',
+      workspaceId: 'workspace-1' as WorkspaceId,
+      apiBaseUrl: 'https://api.example.test',
+    });
+    runtime.setLocalMachineId('local-machine' as MachineId);
+    const store = await runtime.acquireSessionStore(sessionId);
+    let releaseSecondLease: (() => void) | null = null;
+    try {
+      const releaseFirstLease = store.acquireSync();
+      await vi.advanceTimersByTimeAsync(10);
+      expect(joinAttempts).toHaveLength(1);
+      expect(store.getSyncState()).toBe('connecting');
+
+      // User navigates away for >2s while the first join is still waiting on
+      // firstSyncedWithRemote; stopSyncNow tears the first subscription down.
+      releaseFirstLease();
+      await vi.advanceTimersByTimeAsync(2_500);
+      expect(joinAttempts[0]?.unsubscribed).toBe(true);
+      expect(store.getSyncState()).toBe('idle');
+
+      // User switches back: the store must start a fresh join instead of
+      // hanging forever on the first attempt's unsettled firstSyncedWithRemote.
+      releaseSecondLease = store.acquireSync();
+      await vi.advanceTimersByTimeAsync(10);
+      expect(joinAttempts).toHaveLength(2);
+
+      joinAttempts[1]!.resolveFirstSync();
+      await flushPromises();
+      expect(store.getSyncState()).toBe('synced');
+      await expect(store.firstSynced).resolves.toBeUndefined();
+      const inspection = await store.inspectSync({ uploadProbeTimeoutMs: 50 });
+      expect(inspection).toMatchObject({
+        transportId: 'local',
+        bindingStatus: 'joined',
+        syncState: 'synced',
+        leaseCount: 1,
+        joinInFlight: false,
+        roomSubPresent: true,
+      });
+    } finally {
+      releaseSecondLease?.();
+      runtime.releaseSessionStoreRef(sessionId);
+      await runtime.dispose();
+    }
+  });
+
+  it('retains a live synced session room when first sync finishes during the 2s release grace period and a lease returns', async () => {
+    const { LoroRepo: RealRepo } = await vi.importActual<typeof import('loro-repo')>('loro-repo');
+    const sessionId = 'wedge-variant-b' as SessionId;
+    const roomId = getSessionRoomId(sessionId);
+    let resolveFirstSync!: () => void;
+    let unsubscribedCount = 0;
+    const repo = await RealRepo.create({
+      metaDebounceCommitMs: 0,
+      resolveRoomTransports: () => ({ transportIds: ['local'] }),
+    });
+    const adapter: TransportAdapter = {
+      connect: async () => {},
+      close: async () => {},
+      isConnected: () => true,
+      getStatus: () => 'connected',
+      onStatusChange: () => () => {},
+      reconnect: async () => {},
+      syncMeta: async () => ({ ok: true }),
+      syncDoc: async () => ({ ok: true }),
+      joinMetaRoom: () => ({
+        status: 'joined',
+        firstSyncedWithRemote: Promise.resolve(),
+        onStatusChange: () => () => {},
+        unsubscribe: () => {},
+        waitUntilSynced: async () => {},
+        rejoin: async () => {},
+      }),
+      joinDocRoom: (docId) => {
+        const firstSyncedWithRemote =
+          docId === roomId
+            ? new Promise<void>((resolve) => {
+                resolveFirstSync = resolve;
+              })
+            : Promise.resolve();
+        let status: 'joined' | 'disconnected' = 'joined';
+        const listeners = new Set<(next: typeof status) => void>();
+        return {
+          get status() {
+            return status;
+          },
+          firstSyncedWithRemote,
+          onStatusChange: (listener) => {
+            listeners.add(listener);
+            listener(status);
+            return () => listeners.delete(listener);
+          },
+          unsubscribe: () => {
+            if (docId === roomId) unsubscribedCount += 1;
+            status = 'disconnected';
+            for (const listener of listeners) listener(status);
+          },
+          waitUntilSynced: async () => {},
+          rejoin: async () => {},
+        };
+      },
+    };
+    const add = repo.addTransport.bind(repo);
+    vi.spyOn(repo, 'addTransport').mockImplementation((id, _adapter, options) =>
+      add(id, adapter, options)
+    );
+    mocks.repoOverride = repo;
+    enableElectronLocalDataPlane();
+    await repo.upsertDocMeta(roomId, { id: sessionId, machineId: 'local-machine' });
+
+    const runtime = await createWorkspaceRuntime({
+      content: { mode: 'plaintext' },
+      workspaceSlug: 'workspace',
+      workspaceId: 'workspace-1' as WorkspaceId,
+      apiBaseUrl: 'https://api.example.test',
+    });
+    runtime.setLocalMachineId('local-machine' as MachineId);
+    const store = await runtime.acquireSessionStore(sessionId);
+    let releaseReturnedLease: (() => void) | null = null;
+    try {
+      const releaseFirstLease = store.acquireSync();
+      await vi.advanceTimersByTimeAsync(10);
+
+      // User briefly switches tabs (<2s): lease count drops to 0 and the 2s
+      // debounce timer starts, then firstSyncedWithRemote lands inside that
+      // window before the user switches back.
+      releaseFirstLease();
+      await vi.advanceTimersByTimeAsync(100);
+      resolveFirstSync();
+      await flushPromises();
+
+      releaseReturnedLease = store.acquireSync();
+      await vi.advanceTimersByTimeAsync(2_500);
+
+      expect(unsubscribedCount).toBe(0);
+      expect(store.getSyncState()).toBe('synced');
+      const inspection = await store.inspectSync({ uploadProbeTimeoutMs: 50 });
+      expect(inspection).toMatchObject({
+        bindingStatus: 'joined',
+        syncState: 'synced',
+        leaseCount: 1,
+        roomSubPresent: true,
+      });
+    } finally {
+      releaseReturnedLease?.();
+      runtime.releaseSessionStoreRef(sessionId);
+      await runtime.dispose();
+    }
+  });
+
+  it('fences a superseded join attempt when another lease keeps the Repo room alive across stopSyncNow', async () => {
+    const { LoroRepo: RealRepo } = await vi.importActual<typeof import('loro-repo')>('loro-repo');
+    const sessionId = 'wedge-variant-c' as SessionId;
+    const roomId = getSessionRoomId(sessionId);
+    let resolveSharedSync!: () => void;
+    const repo = await RealRepo.create({
+      metaDebounceCommitMs: 0,
+      resolveRoomTransports: () => ({ transportIds: ['local'] }),
+    });
+    const adapter: TransportAdapter = {
+      connect: async () => {},
+      close: async () => {},
+      isConnected: () => true,
+      getStatus: () => 'connected',
+      onStatusChange: () => () => {},
+      reconnect: async () => {},
+      syncMeta: async () => ({ ok: true }),
+      syncDoc: async () => ({ ok: true }),
+      joinMetaRoom: () => ({
+        status: 'joined',
+        firstSyncedWithRemote: Promise.resolve(),
+        onStatusChange: () => () => {},
+        unsubscribe: () => {},
+        waitUntilSynced: async () => {},
+        rejoin: async () => {},
+      }),
+      joinDocRoom: (docId) => ({
+        status: 'joined',
+        firstSyncedWithRemote:
+          docId === roomId
+            ? new Promise<void>((resolve) => {
+                resolveSharedSync = resolve;
+              })
+            : Promise.resolve(),
+        onStatusChange: (listener) => {
+          listener('joined');
+          return () => {};
+        },
+        unsubscribe: () => {},
+        waitUntilSynced: async () => {},
+        rejoin: async () => {},
+      }),
+    };
+    const add = repo.addTransport.bind(repo);
+    vi.spyOn(repo, 'addTransport').mockImplementation((id, _adapter, options) =>
+      add(id, adapter, options)
+    );
+    mocks.repoOverride = repo;
+    enableElectronLocalDataPlane();
+    await repo.upsertDocMeta(roomId, { id: sessionId, machineId: 'local-machine' });
+
+    // External caller holds a lease on the same Repo room so stopSyncNow's
+    // unsubscribe only decrements refCount without tearing down the room.
+    const externalSub = await repo.joinDocRoom(roomId);
+    const runtime = await createWorkspaceRuntime({
+      content: { mode: 'plaintext' },
+      workspaceSlug: 'workspace',
+      workspaceId: 'workspace-1' as WorkspaceId,
+      apiBaseUrl: 'https://api.example.test',
+    });
+    runtime.setLocalMachineId('local-machine' as MachineId);
+    const store = await runtime.acquireSessionStore(sessionId);
+    let releaseSecondLease: (() => void) | null = null;
+    try {
+      const releaseFirstLease = store.acquireSync();
+      await vi.advanceTimersByTimeAsync(10);
+
+      releaseFirstLease();
+      await vi.advanceTimersByTimeAsync(2_500);
+
+      // Re-acquire BEFORE the shared firstSyncedWithRemote resolves, then drop
+      // the external lease after sync completes: if the store's first attempt
+      // resurrected its already-unsubscribed handle into roomSub, releasing
+      // externalSub would drop refCount to 0 and detach the room!
+      releaseSecondLease = store.acquireSync();
+      await vi.advanceTimersByTimeAsync(10);
+      resolveSharedSync();
+      await flushPromises();
+      externalSub.unsubscribe();
+      await flushPromises();
+
+      expect(store.getSyncState()).toBe('synced');
+      const inspection = await store.inspectSync({ uploadProbeTimeoutMs: 50 });
+      expect(inspection.bindingStatus).toBe('joined');
+    } finally {
+      externalSub.unsubscribe();
+      releaseSecondLease?.();
       runtime.releaseSessionStoreRef(sessionId);
       await runtime.dispose();
     }
@@ -1486,9 +1826,10 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
       },
       snapshotUpload: { canUpload: () => false },
     };
+    let bucketId: string | null = 'synthetic-encrypted-content';
     const runtime = await createWorkspaceRuntime({
       content,
-      e2ee: { bucketId: () => 'synthetic-encrypted-content', createTokenProvider: provider },
+      e2ee: { bucketId: () => bucketId, createTokenProvider: provider },
       accountId: 'synthetic-account',
       e2eeLocalIdentity: {
         accountId: 'synthetic-account',
@@ -1503,6 +1844,24 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
     });
     try {
       expect(runtime.contentMode).toBe('e2ee');
+      expect(runtime.streamsContent).toBe(content);
+      expect(runtime.localDataScope).toMatchObject({
+        accountId: 'synthetic-account',
+        workspaceId: 'workspace-1',
+      });
+      expect(runtime.shortcutRole?.get()).toBe('read');
+      await expect(runtime.getWorkspaceStreamsGrant?.({ write: true })).rejects.toThrow(
+        'read_only'
+      );
+      await expect(runtime.getWorkspaceStreamsGrant?.()).resolves.toMatchObject({
+        token: 'streams-token',
+        bucketId: 'synthetic-encrypted-content',
+      });
+      bucketId = 'lody';
+      await expect(runtime.getWorkspaceStreamsGrant?.()).rejects.toThrow('bucket_unavailable');
+      bucketId = null;
+      await expect(runtime.getWorkspaceStreamsGrant?.()).rejects.toThrow('bucket_unavailable');
+      bucketId = 'synthetic-encrypted-content';
       await expect(runtime.ensureDocStream('encrypted-session')).resolves.toBeUndefined();
       await expect(
         runtime.requestFilePreview('machine-1' as MachineId, {} as never)
@@ -1532,5 +1891,416 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
     } finally {
       await runtime.dispose();
     }
+  });
+
+  it('waits for cold E2EE token fetch before reading bucketId in getWorkspaceStreamsGrant and shares one WS auth callback across transports', async () => {
+    const { LoroRepo: RealRepo } = await vi.importActual<typeof import('loro-repo')>('loro-repo');
+    const { createLoroStreamsTokenProviderLegacy: createRealTokenProvider } =
+      await vi.importActual<typeof import('@lody/shared')>('@lody/shared');
+    const repo = await RealRepo.create({});
+    mocks.repoOverride = repo;
+    vi.spyOn(repo, 'addTransport').mockImplementation(mocks.addTransport as never);
+    vi.spyOn(repo, 'joinMetaRoom').mockImplementation(mocks.joinMetaRoom as never);
+
+    let bucketId: string | null = null;
+    let fetchCount = 0;
+    const rejectedTokens: Array<string | undefined> = [];
+    const content = {
+      mode: 'protected' as const,
+      namespace: 'synthetic-genesis',
+      resolve: () => {
+        throw new Error('unused');
+      },
+      snapshotUpload: { canUpload: () => false },
+    };
+    const runtime = await createWorkspaceRuntime({
+      content,
+      streamsWebSocketEnabled: true,
+      e2ee: {
+        bucketId: () => bucketId,
+        createTokenProvider: (signal) =>
+          createRealTokenProvider({
+            endpoint: 'https://encrypted.example.test/token',
+            workspaceId: 'workspace-1',
+            authToken: () => 'synthetic',
+            storage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+            fetchImpl: async (_url, init) => {
+              signal.throwIfAborted();
+              const body = JSON.parse(String(init?.body)) as { rejectedToken?: string };
+              rejectedTokens.push(body.rejectedToken);
+              fetchCount += 1;
+              bucketId = 'lody-ec';
+              return new Response(
+                JSON.stringify({
+                  token: `e2ee-jwt-${fetchCount}`,
+                  expiresIn: 480,
+                  gatewayBaseUrl: 'https://streams.example.test',
+                }),
+                { status: 200, headers: { 'content-type': 'application/json' } }
+              );
+            },
+          }),
+      },
+      accountId: 'synthetic-account',
+      e2eeLocalIdentity: {
+        accountId: 'synthetic-account',
+        workspaceId: 'workspace-1',
+        genesisHash: '11'.repeat(32),
+        signingPublicKey: '22'.repeat(32),
+      },
+      workspaceSlug: 'workspace',
+      workspaceId: 'workspace-1' as WorkspaceId,
+      apiBaseUrl: 'https://api.example.test',
+      syncMode: 'cloud',
+    });
+
+    try {
+      await expect(runtime.getWorkspaceStreamsGrant?.()).resolves.toMatchObject({
+        token: 'e2ee-jwt-1',
+        bucketId: 'lody-ec',
+      });
+      await expect(
+        runtime.getWorkspaceStreamsGrant?.({ forceRefresh: true, previousToken: 'e2ee-jwt-1' })
+      ).resolves.toMatchObject({
+        token: 'e2ee-jwt-2',
+        bucketId: 'lody-ec',
+      });
+      expect(rejectedTokens).toEqual([undefined, 'e2ee-jwt-1']);
+
+      mocks.joinMetaRoom.mockResolvedValueOnce(createMetaSub(Promise.resolve()));
+      await runtime.setAuthToken('synthetic');
+
+      const adapterOpts = mocks.streamsTransportConstructors.mock.calls.at(-1)?.[0] as {
+        webSocket?: { auth?: unknown };
+      };
+      const presenceOpts = mocks.presenceStart.mock.calls.at(-1)?.[0] as {
+        webSocketAuth?: unknown;
+      };
+      expect(runtime.streamsWebSocketAuth).toBeTypeOf('function');
+      expect(adapterOpts.webSocket?.auth).toBe(runtime.streamsWebSocketAuth);
+      expect(presenceOpts.webSocketAuth).toBe(runtime.streamsWebSocketAuth);
+
+      const connected = await runtime.streamsWebSocketAuth!({ reason: 'connect' });
+      expect(connected).toBe('e2ee-jwt-3');
+      const refreshed = await runtime.streamsWebSocketAuth!({ reason: 'reauth' });
+      expect(refreshed).toBe('e2ee-jwt-4');
+      expect(rejectedTokens).toEqual([undefined, 'e2ee-jwt-1', undefined, 'e2ee-jwt-3']);
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it('closes encryptedDispatch and its RPC token provider when setAuthToken(null) tears down transports', async () => {
+    const closeEvents: string[] = [];
+    const { LoroRepo: RealRepo } = await vi.importActual<typeof import('loro-repo')>('loro-repo');
+    const repo = await RealRepo.create({});
+    mocks.repoOverride = repo;
+    vi.spyOn(repo, 'addTransport').mockImplementation(mocks.addTransport as never);
+    vi.spyOn(repo, 'joinMetaRoom').mockImplementation(mocks.joinMetaRoom as never);
+
+    const content = {
+      mode: 'protected' as const,
+      namespace: 'synthetic-genesis',
+      resolve: () => {
+        throw new Error('unused');
+      },
+      snapshotUpload: { canUpload: () => false },
+    };
+    let rpcTokenStarted!: () => void;
+    const rpcTokenStartedPromise = new Promise<void>((resolve) => {
+      rpcTokenStarted = resolve;
+    });
+    const runtime = await createWorkspaceRuntime({
+      content,
+      e2ee: {
+        bucketId: () => 'lody-ec',
+        supportsDispatch: true,
+        supportsRpc: true,
+        createTokenProvider: () =>
+          createLoroStreamsTokenProviderLegacy({
+            endpoint: 'https://encrypted.example.test/content-token',
+            workspaceId: 'workspace-1',
+            authToken: () => 'synthetic',
+          }),
+        createRpcTokenProvider: (signal) => {
+          const readToken = () => {
+            rpcTokenStarted();
+            return new Promise<string>((_resolve, reject) => {
+              signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+            });
+          };
+          return {
+            getToken: readToken,
+            invalidate: () => {},
+            getGatewayBaseUrl: () => 'https://streams.example.test',
+            getShardHostSuffix: () => undefined,
+            createAuthCallback: () => readToken,
+            close: async () => {
+              closeEvents.push('rpc-token-close');
+            },
+            retryCleanup: async () => {},
+          };
+        },
+        prepareDispatch: async () => ({
+          requestId: 'req-1',
+          targetMachineId: 'machine-1',
+          requesterDevice: 'dev-1',
+          frameHex: '00',
+        }),
+        acceptDispatchResponse: async () => ({ type: 'accepted', requestId: 'req-1' }) as never,
+        prepareFeatureRpc: async () => ({
+          requestId: 'req-1',
+          targetMachineId: 'machine-1',
+          requesterDevice: 'dev-1',
+          frameHex: '00',
+        }),
+        acceptFeatureRpcResponse: async () => ({ ok: true, data: {} }) as never,
+      },
+      accountId: 'synthetic-account',
+      e2eeLocalIdentity: {
+        accountId: 'synthetic-account',
+        workspaceId: 'workspace-1',
+        genesisHash: '11'.repeat(32),
+        signingPublicKey: '22'.repeat(32),
+      },
+      workspaceSlug: 'workspace',
+      workspaceId: 'workspace-1' as WorkspaceId,
+      apiBaseUrl: 'https://api.example.test',
+      syncMode: 'cloud',
+    });
+
+    try {
+      mocks.joinMetaRoom.mockResolvedValueOnce(createMetaSub(Promise.resolve()));
+      await runtime.setAuthToken('synthetic');
+      const prepared = await runtime.prepareEncryptedDispatch!('machine-1', {
+        userTurnId: 'turn-1',
+        sessionId: 'session-1',
+      } as never);
+      const sendPromise = prepared.send().catch(() => null);
+      await rpcTokenStartedPromise;
+      await runtime.setAuthToken(null);
+      await sendPromise;
+      expect(closeEvents).toEqual(['rpc-token-close']);
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it('keeps a new encrypted dispatch and its RPC token provider alive when created during a paused teardown, and still closes the content token provider if old RPC close fails', async () => {
+    const { LoroRepo: RealRepo } = await vi.importActual<typeof import('loro-repo')>('loro-repo');
+    const repo = await RealRepo.create({});
+    mocks.repoOverride = repo;
+    vi.spyOn(repo, 'addTransport').mockImplementation(mocks.addTransport as never);
+    vi.spyOn(repo, 'joinMetaRoom').mockImplementation(mocks.joinMetaRoom as never);
+
+    const requestId1 = 'aa'.repeat(16);
+    const requestId2 = 'bb'.repeat(16);
+    const frameHex = 'cd'.repeat(150);
+    const requesterDevice = '11'.repeat(32);
+
+    const closedRpcTokens: number[] = [];
+    const contentTokenClosed: number[] = [];
+    let rpcProviderSeq = 0;
+    let contentProviderSeq = 0;
+    let rpc1Started!: () => void;
+    const rpc1StartedPromise = new Promise<void>((resolve) => {
+      rpc1Started = resolve;
+    });
+    let rpc2Started!: () => void;
+    const rpc2StartedPromise = new Promise<void>((resolve) => {
+      rpc2Started = resolve;
+    });
+    let releaseRpc2!: () => void;
+    const rpc2Gate = new Promise<void>((resolve) => {
+      releaseRpc2 = resolve;
+    });
+    let failRpc1Close = false;
+
+    const content = {
+      mode: 'protected' as const,
+      namespace: 'synthetic-genesis',
+      resolve: () => {
+        throw new Error('unused');
+      },
+      snapshotUpload: { canUpload: () => false },
+    };
+    const runtime = await createWorkspaceRuntime({
+      content,
+      e2ee: {
+        bucketId: () => 'lody-ec',
+        supportsDispatch: true,
+        supportsRpc: true,
+        createTokenProvider: () => {
+          const id = ++contentProviderSeq;
+          const base = createLoroStreamsTokenProviderLegacy({
+            endpoint: 'https://encrypted.example.test/content-token',
+            workspaceId: 'workspace-1',
+            authToken: () => 'synthetic',
+          });
+          return {
+            ...base,
+            close: async () => {
+              contentTokenClosed.push(id);
+              await base.close();
+            },
+          };
+        },
+        createRpcTokenProvider: (signal) => {
+          const id = ++rpcProviderSeq;
+          let closed = false;
+          const readToken = async () => {
+            if (closed) throw new Error(`rpc-token-${id}-closed`);
+            if (id === 1) {
+              rpc1Started();
+              return await new Promise<string>((_resolve, reject) => {
+                signal.addEventListener('abort', () => reject(new Error('aborted')), {
+                  once: true,
+                });
+              });
+            }
+            if (id === 2) {
+              rpc2Started();
+              await rpc2Gate;
+              if (closed) throw new Error('rpc-token-2-closed');
+              return 'rpc-jwt-2';
+            }
+            return `rpc-jwt-${id}`;
+          };
+          return {
+            getToken: readToken,
+            invalidate: () => {},
+            getGatewayBaseUrl: () => 'https://streams.example.test',
+            getShardHostSuffix: () => undefined,
+            createAuthCallback: () => readToken,
+            close: async () => {
+              closed = true;
+              closedRpcTokens.push(id);
+              if (id === 1 && failRpc1Close) throw new Error('rpc-1-close-failed');
+            },
+            retryCleanup: async () => {},
+          };
+        },
+        prepareDispatch: async (_machineId, input) => ({
+          requestId: input.userTurnId === 'turn-1' ? requestId1 : requestId2,
+          targetMachineId: 'machine-1',
+          requesterDevice,
+          frameHex,
+        }),
+        acceptDispatchResponse: async (_machineId, input) =>
+          ({
+            type: 'accepted',
+            requestId: input.userTurnId === 'turn-1' ? requestId1 : requestId2,
+          }) as never,
+        prepareFeatureRpc: async () => ({
+          requestId: requestId2,
+          targetMachineId: 'machine-1',
+          requesterDevice,
+          frameHex,
+        }),
+        acceptFeatureRpcResponse: async () => ({ ok: true, data: {} }) as never,
+      },
+      accountId: 'synthetic-account',
+      e2eeLocalIdentity: {
+        accountId: 'synthetic-account',
+        workspaceId: 'workspace-1',
+        genesisHash: '11'.repeat(32),
+        signingPublicKey: '22'.repeat(32),
+      },
+      workspaceSlug: 'workspace',
+      workspaceId: 'workspace-1' as WorkspaceId,
+      apiBaseUrl: 'https://api.example.test',
+      syncMode: 'cloud',
+    });
+
+    const mockCreateJsonClient = vi.mocked(createLoroStreamsJsonStreamClient);
+    mockCreateJsonClient.mockImplementationOnce(((options: {
+      auth?: () => Promise<string | undefined>;
+    }) => {
+      let deliverBatch: ((batch: { messages: unknown[] }) => void) | undefined;
+      let listenerReady!: () => void;
+      const listenerReadyPromise = new Promise<void>((resolve) => {
+        listenerReady = resolve;
+      });
+      return {
+        webSocketEnabled: false,
+        ensureJsonStream: async () => {},
+        headJsonStream: async () => ({ nextOffset: '0' }),
+        appendJson: async (_streamId: string, payload: unknown) => {
+          const token = await options.auth?.();
+          expect(token).toBe('rpc-jwt-2');
+          await listenerReadyPromise;
+          deliverBatch?.({ messages: [payload] });
+        },
+        readJsonLive: async (
+          _streamId: string,
+          _state: unknown,
+          onBatch: (batch: { messages: unknown[] }) => void,
+          readOptions?: { signal?: AbortSignal }
+        ) => {
+          deliverBatch = onBatch;
+          listenerReady();
+          await new Promise<void>((resolve) => {
+            if (readOptions?.signal?.aborted) {
+              resolve();
+              return;
+            }
+            readOptions?.signal?.addEventListener('abort', () => resolve(), { once: true });
+          });
+        },
+      };
+    }) as never);
+
+    try {
+      mocks.joinMetaRoom.mockResolvedValueOnce(createMetaSub(Promise.resolve()));
+      await runtime.setAuthToken('synthetic');
+
+      const prepared1 = await runtime.prepareEncryptedDispatch!('machine-1', {
+        userTurnId: 'turn-1',
+        sessionId: 'session-1',
+      } as never);
+      const send1Promise = prepared1.send().catch(() => null);
+      await rpc1StartedPromise;
+
+      let presenceStopEntered!: () => void;
+      const presenceStopEnteredPromise = new Promise<void>((resolve) => {
+        presenceStopEntered = resolve;
+      });
+      let releasePresenceStop!: () => void;
+      const presenceStopGate = new Promise<void>((resolve) => {
+        releasePresenceStop = resolve;
+      });
+      mocks.presenceStop.mockImplementationOnce(async () => {
+        presenceStopEntered();
+        await presenceStopGate;
+      });
+
+      failRpc1Close = true;
+      const teardownPromise = runtime.setAuthToken(null);
+      await presenceStopEnteredPromise;
+
+      const prepared2 = await runtime.prepareEncryptedDispatch!('machine-1', {
+        userTurnId: 'turn-2',
+        sessionId: 'session-1',
+      } as never);
+      const send2Promise = prepared2.send();
+      await rpc2StartedPromise;
+
+      releasePresenceStop();
+      await expect(teardownPromise).rejects.toThrow('rpc-1-close-failed');
+      await send1Promise;
+
+      expect(closedRpcTokens).toEqual([1]);
+      expect(contentTokenClosed).toEqual([1]);
+
+      releaseRpc2();
+      await expect(send2Promise).resolves.toEqual({
+        type: 'accepted',
+        requestId: requestId2,
+      });
+      expect(closedRpcTokens).toEqual([1]);
+    } finally {
+      await runtime.dispose();
+    }
+    expect(closedRpcTokens).toEqual([1, 2]);
   });
 });

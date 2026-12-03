@@ -40,81 +40,60 @@
   Infrastructure failures use bounded backoff; all prehandoff work expires after
   its fixed dispatch age. Only unprepared pending automatic runs may be superseded.
 - Commands are transport-neutral: local CLI/MCP uses the private daemon socket;
-  cloud one-shot commands use the workspace Repo. MCP list/show/propose/pause are
-  available to all Agent Sessions. Create/edit/resume recheck current Session ownership
-  and cap both stored/resulting definitions and existing-chat execution by the invoking
-  permission tier; unknown requires a person. Human CLI has no Agent tier cap.
-  Retry interval rules use the landed request anchor, preserving requestId replay.
-  Record requesterSessionId and one idempotent system notice per Agent write.
-  Only the command client resolves `LODY_AGENT_SESSION_ID`
+  cloud one-shot commands use the workspace Repo. MCP list/show/propose/propose_edit/pause
+  are available to all Agent Sessions; create/edit/resume recheck Session ownership and cap
+  stored/resulting definitions and existing-chat runs by the invoking permission tier
+  (unknown requires a person; human CLI has no tier cap). Retry interval rules use the
+  landed request anchor (`requestId` replay), recording `requesterSessionId` and one
+  idempotent notice per write. Only the command client resolves `LODY_AGENT_SESSION_ID`
   from Agent/script children; human desktop terminals clear that marker. The
   service uses only the explicit requester and waits for workspace metadata before
   cloud Session-owner checks. Daemon environment never supplies request identity.
   These restrictions do not isolate arbitrary shell access.
-- Proposals use validated named rules, never cron, and take effect only after human
-  confirmation. Repeated requestIds report the card outcome. Ask when prompt, rule or
-  destination is unclear. Keep guidance aligned with the card.
-- Preserve optional `mcpServerIds`: explicit selection, including `[]`, wins; absent
-  new-chat selection uses project then workspace defaults. Existing chats inherit their
-  latest choice. Freeze before preparation and retain on retry. Resolve names to ids,
-  allowing stored removed ids during unrelated edits. MCP update null clears the field;
-  UI and proposal edits preserve it.
-
-- Schedule v2 preserves string/boolean configuration. At handoff project exact legacy
-  boolean literals for declared booleans and omitted semantic fast/fast-mode options;
-  explicit select declarations retain strings. Never migrate definitions or ledger
-  fingerprints. See the [Fast decision](../../../../../.agents/notes/implemented/bug-fix/2026-10-26-schedule-fast-compatibility.md).
-
-- Use ordinary Session configuration defaults/validation plus the Agent tier bound.
-  Never put credentials or provider exception text in Registry runtime rows or logs.
-
-- An absent definition.project means chat-only: no project lookup, target project,
-  repoFullName or baseBranch. Never infer a default. Validate present local projects
-  against the owning machine's Flock. Keep the production prepareSessionInput coverage
-  in schedule-session-preparation.test.ts; ownerTarget alone bypasses resolution.
-
-- Manual triggers have no next slot; Registry requests plan them. new_session derives
-  one Session per run. existing_session requires this owner's unarchived same-Agent chat.
-  own_session selects the first usable schedule/epoch/sequence id, skipping archived,
-  deleted and Board-detached chats; sequence zero preserves legacy identity. Persist the
-  selected Session with preparation; retries only validate it. Archiving after preparation
-  fails SESSION_UNAVAILABLE; before preparation it blocks recoverably without an attempt.
-
-- Optional `boardId` belongs to the definition and Registry fingerprint. Missing or
-  archived Boards block with `BOARD_UNAVAILABLE`; existing destinations must be
-  members other than the coordinator. Created Sessions carry only `boardId`, never
-  `boardRole`. Agent writes check both stored and requested Board membership;
-  proposal cards retain it. Board schedules default to `own_session`.
-- `_lodyScheduleId` follows scheduled input and its Inbox continuations, not human
-  follow-ups or edit-and-resend. It produces passive `schedule` Board events.
-  Archived dispatched chats finish once live work drains. [Flow](README.md).
-- A Role reference resolves at preparation from the owner's readable catalog through
-  `resolveScheduleRunRole`, pinned to this machine and the named or sole usable target.
-  Freeze its target/config/revision/prompt on the run; retries validate that Agent.
-  Missing/ambiguous Roles block recoverably as ROLE_NOT_FOUND/ROLE_INSTANCE_UNAVAILABLE;
-  never run the saved `definition.agent` copy or another target. Capacity delay uses this
-  final resolution too. Prefix only a newly created chat; record the Role snapshot on
-  its Turn and new Session. Saves resolve and overwrite the display Agent copy except
-  landed requestId replays. Reject existing_session and machines without scheduleAgentRoles.
-  Permission tiers use the current Role; unresolved means unknown. Explicit Agent selection
-  clears the reference; older builds reject these definitions.
-
-- Dispose Schedule workers before workspace teardown; timers/evaluations must not
-  survive revocation.
-
-- Tests use injected clocks, sync barriers and temporary SQLite, never sleeps or live providers.
-
-- Complete messages require schedules v3/messageVersion 1. Fingerprints and frozen
-  ledgers retain complete payloads and staged attachment bytes, never prompt projections.
-  Busy destination chats defer without interruption. Cancellation waits for durable
-  dispatch reconciliation; committed dispatch wins.
-- Skip only unprepared legacy Claude quota shortcuts without Turn association; retain
-  prepared/dispatched work and ordinary/changed-message schedules. See the
-  [decision](../../../../../.agents/notes/implemented/bug-fix/2026-10-30-discard-unassociated-quota-reservations.md).
+- `propose` uses validated named rules (`ScheduleProposalRuleSchema`), never cron, and takes
+  effect only after human confirmation; repeated `requestId` reports card outcome. Ask when
+  prompt, rule or destination is unclear. `propose_edit` publishes a `schedule_edit_proposal`
+  carrying only changed title/prompt/rule and `scheduleContentRevision`.
+  [Decision](../../../../../.agents/notes/implemented/feature/2026-09-24-machine-owned-scheduled-tasks.md).
+- Explicit `mcpServerIds` requires schedules v4: explicit selection (including `[]`) wins;
+  absent inherits existing-chat choice or project then workspace defaults after confirming
+  catalog baseline. Freeze before preparation, retain on retry; `null` clears on update,
+  UI/proposal edits preserve it.
+- Schedule v2 preserves string/boolean config. At handoff project exact legacy boolean
+  literals for declared booleans and omitted semantic fast/fast-mode options; explicit select
+  declarations retain strings. Never migrate definitions or ledger fingerprints.
+  [Fast decision](../../../../../.agents/notes/implemented/bug-fix/2026-10-26-schedule-fast-compatibility.md).
+- Use ordinary Session config defaults/validation plus the Agent tier bound. Never put
+  credentials or provider exception text in Registry runtime rows or logs.
+- Absent `definition.project` means chat-only: no lookup, target project, `repoFullName` or
+  `baseBranch`. Validate present local projects against the owning machine's Flock. Keep
+  production `prepareSessionInput` coverage in `schedule-session-preparation.test.ts`.
+- Manual triggers have no next slot; Registry requests plan them. `new_session` derives one
+  Session per run; `existing_session` requires the owner's unarchived same-Agent chat;
+  `own_session` picks the first usable schedule/epoch/sequence id (skipping archived/deleted/
+  Board-detached; sequence 0 keeps legacy identity). Persist selected Session with
+  preparation; retries validate it. Archiving after prep fails `SESSION_UNAVAILABLE`; before
+  prep blocks recoverably.
+- Optional `boardId` belongs to definition and Registry fingerprint. Missing/archived Boards
+  block with `BOARD_UNAVAILABLE`; existing destinations must be non-coordinator members.
+  Created Sessions carry only `boardId`. Board schedules default to `own_session`.
+  `_lodyScheduleId` follows scheduled input and Inbox continuations, producing passive
+  `schedule` Board events. [Flow](README.md).
+- A Role reference resolves at preparation via `resolveScheduleRunRole` on this machine,
+  freezing target/config/revision/prompt; retries validate that Agent. Missing/ambiguous
+  Roles block recoverably (`ROLE_NOT_FOUND`/`ROLE_INSTANCE_UNAVAILABLE`), never falling back
+  to `definition.agent`. Prefix only new chats and record Role snapshot. Reject
+  `existing_session` and machines without `scheduleAgentRoles`; explicit Agent clears it.
+- Dispose Schedule workers before workspace teardown; timers/evaluations must not survive
+  revocation. Tests use injected clocks, sync barriers and temporary SQLite.
+- Complete messages require schedules v3 / `messageVersion: 1`, retaining full payload and
+  staged attachment bytes in fingerprints/ledgers; busy destination chats defer without
+  interruption. Cancellation waits for durable dispatch reconciliation.
+- Skip only unprepared legacy Claude quota shortcuts without Turn association.
+  [Decision](../../../../../.agents/notes/implemented/bug-fix/2026-10-30-discard-unassociated-quota-reservations.md).
 - Retain terminal one-time messages for seven days from runtime projection, then purge
-  document/Registry/runtime/manual rows and tombstone them. Busy documents retry;
-  pending/active messages and generic Schedules are never swept. CRDT compaction is separate.
-
+  document/Registry/runtime/manual rows and tombstone. Busy docs retry; generic Schedules
+  are never swept. CRDT compaction is separate.
 - A complete-message Schedule ID is consumed by durable dispatch across all later
   activations. Consult the persistent ledger before planning/processing another run;
   derive cross-activation sent state from that ledger, never a cached runtime row.

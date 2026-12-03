@@ -197,6 +197,7 @@ function createBoardExecutionHarness(options: {
     acpSessionId,
     getMemoryBinding: () => null,
     getWorkdir: () => '/tmp',
+    getGitHubCredentials: () => ({ mode: 'native', source: 'native', authMethod: 'gh' }),
     getHostWorkdir: () => '/tmp',
     getParentSessionId: () => undefined,
     exec: async () => '',
@@ -239,6 +240,7 @@ function createBoardExecutionHarness(options: {
     sessionManager: {
       getSession: () => live,
       getPendingSession: () => null,
+      setSessionError: vi.fn(),
       validateSessionCredentials:
         options.validateSessionCredentials ?? vi.fn(async () => undefined),
       retireSessionForReconfiguration: vi.fn(async () => {

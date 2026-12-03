@@ -5,13 +5,17 @@ import {
   getWorkspacePinnedProjectKeys,
   getWorkspaceVoiceSetting,
   isWorkspacePromptSuggestionsEnabled,
+  getWorkspaceMemberGitIdentities,
   listWorkspaceAgentRoles,
   listWorkspaceBoards,
   type BoardMeta,
   listWorkspaceMcpServers,
+  listWorkspacePinSections,
   listWorkspaceProjects,
   readWorkspaceFlockRowsFromFlock,
   type AgentRole,
+  type MemberGitIdentityPreference,
+  type PinSection,
   type ProjectMcpDefault,
   type WorkspaceFlockEvent,
   type WorkspaceFlockRowMap,
@@ -41,8 +45,12 @@ export type WorkspaceCatalogSnapshot = {
   pinnedProjects: readonly string[];
   /** Multi-repository Project groups, sorted by name. */
   projects: WorkspaceProject[];
+  /** User pin sections in display order. */
+  pinSections: PinSection[];
   /** Explicit per-project default MCP selections, keyed by `getProjectMcpKey`. */
   projectMcpDefaults: Readonly<Record<string, ProjectMcpDefault>>;
+  /** Per-member Git commit identity preferences, keyed by userId. */
+  memberGitIdentities: Readonly<Record<string, MemberGitIdentityPreference>>;
   /**
    * True once the local document has been read. Defaults derived before this
    * would be derived from nothing, so default-dependent sends wait for it.
@@ -75,7 +83,9 @@ export const EMPTY_WORKSPACE_CATALOG: WorkspaceCatalogSnapshot = Object.freeze({
   promptSuggestions: false,
   pinnedProjects: Object.freeze([]) as readonly string[],
   projects: Object.freeze([]) as unknown as WorkspaceProject[],
+  pinSections: Object.freeze([]) as unknown as PinSection[],
   projectMcpDefaults: Object.freeze({}),
+  memberGitIdentities: Object.freeze({}),
   loaded: false,
   failed: false,
   synced: false,
@@ -155,9 +165,14 @@ function publish(room: SharedCatalogRoom, rows: WorkspaceFlockRowMap, synced: bo
       ? room.snapshot.pinnedProjects
       : nextPinnedProjects;
   const projects = reuseUnchanged(previous.projects, listWorkspaceProjects(rows));
+  const pinSections = reuseUnchanged(previous.pinSections, listWorkspacePinSections(rows));
   const projectMcpDefaults = reuseUnchangedRecord(
     previous.projectMcpDefaults,
     getProjectMcpDefaults(rows)
+  );
+  const memberGitIdentities = reuseUnchangedRecord(
+    previous.memberGitIdentities,
+    getWorkspaceMemberGitIdentities(rows)
   );
   if (
     boards === room.snapshot.boards &&
@@ -167,7 +182,9 @@ function publish(room: SharedCatalogRoom, rows: WorkspaceFlockRowMap, synced: bo
     promptSuggestions === room.snapshot.promptSuggestions &&
     pinnedProjects === room.snapshot.pinnedProjects &&
     projects === previous.projects &&
+    pinSections === previous.pinSections &&
     projectMcpDefaults === previous.projectMcpDefaults &&
+    memberGitIdentities === previous.memberGitIdentities &&
     previous.loaded &&
     previous.synced === synced
   ) {
@@ -181,7 +198,9 @@ function publish(room: SharedCatalogRoom, rows: WorkspaceFlockRowMap, synced: bo
     servers,
     roles,
     projects,
+    pinSections,
     projectMcpDefaults,
+    memberGitIdentities,
     loaded: true,
     failed: false,
     synced,

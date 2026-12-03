@@ -1,4 +1,5 @@
 import { localProjectsLegacy } from '@lody/shared/node/local-project';
+import { createHistoryWriter } from '@lody/shared/history-writer';
 import {
   runWithDaemonWorkspace,
   runWithEncryptedCommandAccess,
@@ -14,7 +15,6 @@ import { z } from 'zod';
 import { getSessionCancelProtocolFields } from './session';
 import { CURRENT_MACHINE_PROTOCOL_CAPABILITIES } from '@lody/shared';
 import { LoroDoc } from 'loro-crdt';
-import { createHistoryWriter } from '@lody/shared';
 import { createLoroSessionData } from '@lody/shared/session-data';
 import { appendUserPromptHistory } from './session';
 import { prepareSessionInput } from './session';
@@ -681,6 +681,79 @@ describe('session command helpers', () => {
     expect(validate('fable', { fast: false })).toThrow(/Unknown ACP config option/);
   });
 
+  it('validates and filters Codex ultrafast speed tiers per target model', () => {
+    const capability: AcpCapabilityCacheEntry = {
+      cliType: 'builtin',
+      agentType: 'codex',
+      modes: [{ id: 'agent', name: 'Agent' }],
+      models: [
+        { modelId: 'gpt-6.2-sol', name: '6.2 Sol' },
+        { modelId: 'gpt-6.2-astra', name: '6.2 Astra' },
+      ],
+      configOptions: [
+        {
+          id: 'model',
+          name: 'Model',
+          category: 'model',
+          type: 'select',
+          currentValue: 'gpt-6.2-astra',
+          options: [
+            { value: 'gpt-6.2-sol', name: '6.2 Sol' },
+            { value: 'gpt-6.2-astra', name: '6.2 Astra' },
+          ],
+        },
+        {
+          id: 'fast-mode',
+          name: 'Fast mode',
+          category: 'model_config',
+          type: 'boolean',
+          currentValue: false,
+          options: [],
+        },
+      ],
+      declaredModelControls: {
+        'gpt-6.2-sol': { fastMode: true, speedTiers: ['fast', 'ultrafast'] },
+        'gpt-6.2-astra': { fastMode: true },
+      },
+      fetchedAt: 1,
+    };
+    const target = createSessionMeta({ agentType: 'codex' });
+    expect(() =>
+      resolveEffectiveSessionChatDispatchConfig({
+        dispatchConfig: {
+          modelId: 'gpt-6.2-sol',
+          configOptionValues: { 'fast-mode': 'ultrafast' },
+        },
+        target,
+        capability,
+      })
+    ).not.toThrow();
+    expect(() =>
+      resolveEffectiveSessionChatDispatchConfig({
+        dispatchConfig: {
+          modelId: 'gpt-6.2-astra',
+          configOptionValues: { 'fast-mode': 'ultrafast' },
+        },
+        target,
+        capability,
+      })
+    ).toThrow(/Invalid speed tier for model gpt-6.2-astra: ultrafast/);
+    expect(
+      filterCompatibleTurnConfigOptionValues(
+        { 'fast-mode': 'ultrafast' },
+        capability,
+        'gpt-6.2-sol'
+      )
+    ).toEqual({ 'fast-mode': 'ultrafast' });
+    expect(
+      filterCompatibleTurnConfigOptionValues(
+        { 'fast-mode': 'ultrafast' },
+        capability,
+        'gpt-6.2-astra'
+      )
+    ).toBeUndefined();
+  });
+
   it('fills omitted chat follow-up selectors from the target turn and keeps explicit overrides', () => {
     const target = createSessionMeta();
     const capability: AcpCapabilityCacheEntry = {
@@ -1312,11 +1385,21 @@ describe('session command helpers', () => {
           waitUntilMetaSynced: async () => true,
           cleanSessionDoc: async () => {},
         } as unknown as Parameters<typeof runSessionOperationWithSyncedMetadata>[0];
+        const getMeta = vi.spyOn(repo, 'getMeta').mockImplementationOnce(() => {
+          throw new Error('flock query failed');
+        });
+        await expect(
+          runSessionOperationWithSyncedMetadata(manager, root.id, operation, async () => {})
+        ).rejects.toThrow('flock query failed');
+        expect((await repo.getDocMeta(getSessionRoomId(root.id)))?.meta).toEqual(root);
+
+        getMeta.mockReturnValueOnce(null as never);
         const listDoc = vi.spyOn(repo, 'listDoc').mockRejectedValueOnce(new Error('query failed'));
         await expect(
           runSessionOperationWithSyncedMetadata(manager, root.id, operation, async () => {})
         ).rejects.toThrow('query failed');
         expect((await repo.getDocMeta(getSessionRoomId(root.id)))?.meta).toEqual(root);
+        getMeta.mockRestore();
         listDoc.mockRestore();
         await repo.deleteDoc(getSessionRoomId(root.id));
         await expect(
@@ -2821,6 +2904,85 @@ describe('Machine Flock freshness fallback validation', () => {
     expect(failure.message).not.toContain('x'.repeat(121));
     expect(failure.message).not.toContain('private');
     expect(failure.message).not.toContain('credentials');
+  });
+
+  it('reconciles borrowed Role thought_level when target model lacks effort while rejecting invalid explicit values', async () => {
+    const capability = {
+      ...createAcpCapability(),
+      provenance: 'runtime' as const,
+      models: [
+        { modelId: 'model-a', name: 'Model A' },
+        { modelId: 'gemini-pro-orchestrator', name: 'Gemini Pro Orchestrator' },
+      ],
+      configOptions: [
+        {
+          id: 'model',
+          name: 'Model',
+          category: 'model',
+          type: 'select' as const,
+          currentValue: 'model-a',
+          options: [
+            { value: 'model-a', name: 'Model A' },
+            { value: 'gemini-pro-orchestrator', name: 'Gemini Pro Orchestrator' },
+          ],
+        },
+        {
+          id: 'thought_level',
+          name: 'Thinking Level',
+          category: 'thought_level',
+          type: 'select' as const,
+          currentValue: 'medium',
+          options: [
+            { value: 'low', name: 'Low' },
+            { value: 'medium', name: 'Medium' },
+          ],
+        },
+      ],
+      observedModelConfigOptions: {
+        'gemini-pro-orchestrator': [
+          {
+            id: 'model',
+            name: 'Model',
+            category: 'model',
+            type: 'select' as const,
+            currentValue: 'gemini-pro-orchestrator',
+            options: [
+              { value: 'model-a', name: 'Model A' },
+              { value: 'gemini-pro-orchestrator', name: 'Gemini Pro Orchestrator' },
+            ],
+          },
+        ],
+      },
+    };
+    const { manager } = readFixture(capability);
+    await expect(
+      resolve(
+        manager,
+        {
+          modelId: 'gemini-pro-orchestrator',
+          configOptionValues: { thought_level: 'medium' },
+        },
+        { agentRoleId: 'carbon-role' }
+      )
+    ).resolves.toMatchObject({
+      modelId: 'gemini-pro-orchestrator',
+    });
+    const reconciled = await resolve(
+      manager,
+      {
+        modelId: 'gemini-pro-orchestrator',
+        configOptionValues: { thought_level: 'medium' },
+      },
+      { agentRoleId: 'carbon-role' }
+    );
+    expect(reconciled.configOptionValues).toBeUndefined();
+
+    await expect(
+      resolve(manager, {
+        modelId: 'gemini-pro-orchestrator',
+        configOptionValues: { thought_level: 'medium' },
+      })
+    ).rejects.toThrow('Model gemini-pro-orchestrator does not offer a reasoning effort option.');
   });
 });
 

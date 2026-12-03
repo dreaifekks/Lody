@@ -1,3 +1,6 @@
+import { useLegacyWorkspaceQueryStatus } from '@/hooks/use-workspace-feature';
+import { useWorkspaceNotificationMutation } from '@/hooks/use-workspace-notifications';
+import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { useCloudMutation, useCloudQuery } from '@lody/platform/react';
 import { cloudOperations } from '@/lib/cloud-api-operations';
 import { createFileRoute } from '@tanstack/react-router';
@@ -10,20 +13,21 @@ import { useAtomValue, useSetAtom } from 'jotai';
 import { runtimeInitializingAtom, userAtom } from '@/atoms';
 import { useStableSession } from '@/hooks/useStableSession';
 import { useOnlineMachineIds } from '@/hooks/use-machine-online-status';
-import { usePostHog } from '@posthog/react';
-import { normalizeCurrentUserFromSessionUser } from '@/lib/current-user';
+import { usePostHog } from '@/lib/posthog-context';
+import { safeNormalizeCurrentUserFromSessionUser } from '@/lib/current-user';
 import { getAppCurrentPathWithSearch } from '@/lib/app-location';
 import { deriveConvexSiteUrl } from '@lody/shared';
 import {
   capturePostHogActiveUser,
   capturePostHogEvent,
+  capturePostHogOutcome,
   detectLaunchOsFromEnv,
   getAppLaunchPerformanceProperties,
   getDurationSinceMs,
   getPerformanceNowMs,
-  identifyPostHogWorkspace,
 } from '@/lib/posthog-analytics';
 import { identifyPostHogUser } from '@/lib/posthog-identity';
+import { inferIsNewUser, readAndClearPendingOAuth } from '@/lib/oauth-return-analytics';
 import { installPushPort, schedulePushTask } from '@/lib/push-notifications';
 import { PreloadedMainLayout } from '@/components/preloaded-main-layout';
 import { RouteMessage } from '@/components/route-message';
@@ -119,7 +123,7 @@ function CloudMainLayoutComponent({ workspaceName }: { workspaceName: string }) 
     if (!session?.user) {
       return null;
     }
-    return normalizeCurrentUserFromSessionUser(session.user);
+    return safeNormalizeCurrentUserFromSessionUser(session.user);
   }, [session?.user]);
   const analyticsUserWorkspaceKey = useMemo(() => {
     if (!currentUser || !currentWorkspaceId) {
@@ -144,23 +148,29 @@ function CloudMainLayoutComponent({ workspaceName }: { workspaceName: string }) 
   }, [error, isPending, isRetrying, session?.user, sessionSettled, setRuntimeInitializing]);
 
   useEffect(() => {
-    if (!currentUser) {
+    if (!postHog || !currentUser) {
       return;
     }
 
     identifyPostHogUser(postHog, currentUser);
-    identifyPostHogWorkspace(postHog, currentWorkspaceId);
-  }, [currentUser, currentWorkspaceId, postHog]);
+    const pendingOAuth = readAndClearPendingOAuth();
+    if (pendingOAuth) {
+      capturePostHogOutcome(postHog, 'auth/oauth_returned', 'success', {
+        provider: pendingOAuth.provider,
+        login_surface: pendingOAuth.login_surface,
+        is_new_user: inferIsNewUser(session?.user),
+      });
+    }
+  }, [currentUser, currentWorkspaceId, postHog, session?.user]);
 
   useEffect(() => {
-    if (!currentUser || !analyticsUserWorkspaceKey) {
+    if (!postHog || !currentUser || !analyticsUserWorkspaceKey) {
       return;
     }
     if (!fireAuthReadyOnce(analyticsUserWorkspaceKey)) {
       return;
     }
 
-    identifyPostHogWorkspace(postHog, currentWorkspaceId);
     const authReadyProperties = {
       user_id: currentUser.id,
       workspace_id: currentWorkspaceId ?? null,
@@ -186,7 +196,7 @@ function CloudMainLayoutComponent({ workspaceName }: { workspaceName: string }) 
   ]);
 
   useEffect(() => {
-    if (!currentUser || !analyticsUserWorkspaceKey || !hasOnlineMachine) {
+    if (!postHog || !currentUser || !analyticsUserWorkspaceKey || !hasOnlineMachine) {
       return;
     }
     if (!fireCliReadyOnce(analyticsUserWorkspaceKey)) {
@@ -211,21 +221,24 @@ function CloudMainLayoutComponent({ workspaceName }: { workspaceName: string }) 
     cloudOperations.pushSubscriptions.configuration,
     typeof window !== 'undefined' && window.__LODY_ELECTRON__ === true ? 'skip' : {}
   );
-  const registerPush = useCloudMutation(cloudOperations.pushSubscriptions.register);
+  const registerPush = useWorkspaceNotificationMutation(cloudOperations.pushSubscriptions.register);
+  const notificationRuntime = useAtomValue(activeWorkspaceRuntimeAtom);
+  const notificationAdmission = useLegacyWorkspaceQueryStatus(currentWorkspaceId, true);
   const unregisterPush = useCloudMutation(cloudOperations.pushSubscriptions.unregister);
   useEffect(
     () =>
       installPushPort({
-        register: registerPush,
+        register: (input) =>
+          registerPush({ ...input, workspaceId: currentWorkspaceId ?? undefined }),
         unregister: unregisterPush,
         selfHostedEnabled: pushConfiguration?.selfHostedEnabled,
       }),
-    [registerPush, unregisterPush, pushConfiguration?.selfHostedEnabled]
+    [registerPush, unregisterPush, currentWorkspaceId, pushConfiguration?.selfHostedEnabled]
   );
 
   useEffect(() => {
     const token = session?.session?.token;
-    if (!currentUser || !token || !pushConfiguration) {
+    if (!currentUser || !token || !pushConfiguration || notificationAdmission !== 'allowed') {
       return undefined;
     }
     if (typeof window !== 'undefined' && window.__LODY_ELECTRON__ === true) {
@@ -241,7 +254,14 @@ function CloudMainLayoutComponent({ workspaceName }: { workspaceName: string }) 
         console.error('Push login failed', loginError);
       }
     }, AUTH_ROUTE_PUSH_LOGIN_IDLE_TIMEOUT_MS);
-  }, [currentUser, session?.session?.token, pushConfiguration?.selfHostedEnabled]);
+  }, [
+    currentUser,
+    session?.session?.token,
+    pushConfiguration?.selfHostedEnabled,
+    registerPush,
+    currentWorkspaceId,
+    notificationAdmission,
+  ]);
 
   useEffect(() => {
     if (!isNativeIOSAppShell()) {
@@ -263,12 +283,13 @@ function CloudMainLayoutComponent({ workspaceName }: { workspaceName: string }) 
     bridge
       .configurePermissionActions({
         ...(token ? { authToken: token } : {}),
+        permissionActionsEnabled: notificationRuntime?.contentMode === 'plaintext',
         convexSiteUrl,
       })
       .catch((configureError: unknown) => {
         console.error('Failed to configure Live Activity permission actions', configureError);
       });
-  }, [session?.session?.token]);
+  }, [session?.session?.token, notificationRuntime?.contentMode]);
 
   if (confirmedUnauthenticated) {
     const currentPath = getAppCurrentPathWithSearch();

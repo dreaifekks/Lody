@@ -1,4 +1,3 @@
-import { openReaderView, flushReaderChanges } from './conversation-view-fixtures';
 import { describe, expect, it } from 'vitest';
 import { HistoryEntryWriteSchema, parseHistoryWrite, type SessionHistory } from '@lody/shared';
 import { LoroText, type LoroList, type LoroMap } from 'loro-crdt';
@@ -10,6 +9,7 @@ import {
   createManualIdle,
   FIXTURE_SESSION_ID,
   mirrorHistoryOf,
+  openReaderView,
   reimport,
 } from './conversation-view-fixtures';
 
@@ -33,7 +33,18 @@ describe('createHistoryWriter', () => {
       parseHistoryWrite(HistoryEntryWriteSchema, entry)
     ) as SessionHistory[];
     const { doc, view, writer } = await openWriterDoc();
+    const structureReady = new Promise<void>((resolve) => {
+      const unsubscribe = view.subscribe((change) => {
+        if (change.kind === 'structure' && view.turnCount === history.length) {
+          unsubscribe();
+          resolve();
+        }
+      });
+    });
     for (const entry of history) writer.append(entry);
+    await structureReady;
+    const liveTail = view.acquireRange(history.length - 2, history.length);
+    await liveTail.ready;
 
     // Raw Mirror writes are not the storage oracle: schema storage hints can
     // intentionally give new writes a different layout. Check values against
@@ -53,19 +64,30 @@ describe('createHistoryWriter', () => {
     const text = item.get('text') as LoroText;
     expect(text).toBeInstanceOf(LoroText);
     const cid = text.id;
+    const editedText = 'Round 0: please inspect module-0. continued';
+    const editVisible = new Promise<void>((resolve) => {
+      const unsubscribe = restoredView.subscribe(() => {
+        const first = restoredView.turn(0)?.items?.[0];
+        if (first?.type === 'text' && first.text === editedText) {
+          unsubscribe();
+          resolve();
+        }
+      });
+    });
     text.insert(text.length, ' continued');
     restored.commit();
-    await flushReaderChanges();
+    await editVisible;
     expect((item.get('text') as LoroText).id).toBe(cid);
     expect(restoredView.turn(0)?.items?.[0]).toEqual({
       type: 'text',
-      text: 'Round 0: please inspect module-0. continued',
+      text: editedText,
     });
     expect(mirrorHistoryOf(reimport(restored))[0]?.items?.[0]).toEqual(
       restoredView.turn(0)?.items?.[0]
     );
     expect(view.turnCount).toBe(history.length);
     expect(view.turn(history.length - 1)).toEqual(history[history.length - 1]);
+    liveTail.release();
     range.release();
     restoredView.dispose();
     view.dispose();

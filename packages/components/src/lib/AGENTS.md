@@ -7,12 +7,15 @@ Callers follow these rules. [Background](../../../../.agents/docs/components-pac
 
 - Send/RPC await local commits, never Repo flush. Save `humanInputReceipts` before activation; RPC is redundant.
 - Encrypted sends refuse a host-verified machine withdrawal before any write. [Gate](../../../../.agents/notes/proposed/architecture/2026-10-28-e2ee-machine-sharing.md#sender-withdrawal-gate).
-- Retry immutable Roost input; absent receipts stay unknown. Cache/refresh keeps
-  all input. Resolve owner routing per call.
+- Retry immutable Roost input; absent receipts stay unknown. Direct browser Roost writes follow [conversation-view rules](conversation-view/AGENTS.md).
+- Roost machine fallback, including after replica quota exhaustion, requires fresh owner authorization. Streams refusal ends that read route.
 
 - Markdown caches hold bounded raw ASTs per grammar; clone per use; skip streams.
 
 Organization queries require matching authenticated sessions.
+
+Plain-text copy/paste uses `clipboard.ts`, never `navigator.clipboard`: native
+shells supply `window.__LODY_CLIPBOARD__` (Android WebView denies the web API).
 
 ## Electron IPC types
 
@@ -28,38 +31,30 @@ Organization queries require matching authenticated sessions.
 - E2EE repair archives originals and uses account-bound native reads; keep conflicts.
   Readable evidence skips native work. Isolate bad intents.
 
-- Every build shows the real error and one-click report from
-  `error-boundary-report.ts`; `showErrorDetails` alone opts out of visible details.
-
-- Error/not-found screens use `components/status-page.tsx`. Pre-React
-  `boot-failure.ts` uses its V2 tokens in plain DOM, never React/StyleX/Tailwind.
-
-- Crash screens never reload/restart/reset themselves. `resetKeys` cannot clear
-  captured errors; retain copyable reports until explicit recovery.
-
-- Cloud queries keep throwing into render; optional surfaces own inline
-  `ErrorBoundary` instances to contain backend failures.
-
-- `lib/clear-local-cache.ts` owns `restartIntoCacheClear` (rebuildable `lody*` caches,
-  one-window reload, retain sign-in) and confirmed `startHardReset` (full wipe/sign-out,
-  host-native first). Delete at next boot; clear synchronous storage before the flag.
-  Record results; never repeat unasked.
-
-- IndexedDB clearing deletes only `clear-local-cache.ts`'s listed rebuildable
-  caches/replica/cursor families, for both discovered and caller-supplied names.
-  Preserve unknown databases, custody, installation receipts and unresolved originals.
-  Explicitly list new caches; durable host stores never use disposable cache names.
-
-- Clear localStorage with a DELETE list, never a keep-allowlist. Include Streams
-  JWT/gateway, cursor-bypass, workspace-info and new `lody:*` caches; preserve auth
-  tokens/preferences.
-
-- Reports include the compact `lib/session-render-trace.ts` tail. Traces never
-  drive behavior; mount/unmount traces use layout effects.
-
-- `client-log.ts` records crashes/unretried failures for bug reports using events/IDs,
-  never prompts, history or file content.
-
+- `ErrorBoundary`'s fallback shows the real error and one-click full-report copy on every
+  build, details visible (`showErrorDetails` opts out); `error-boundary-report.ts` builds it.
+- Error/not-found screens use `components/status-page.tsx`; pre-React `boot-failure.ts`
+  copies its V2 tokens into plain DOM, never React/StyleX/Tailwind.
+- Crash screens never reload/restart/reset themselves. `resetKeys` must not clear a captured
+  error; the copyable fallback stays until the user presses a recovery button.
+- Cloud queries never throw backend errors into render; surfaces that need explicit
+  failure/retry UI read `useCloudQueryState` instead of relying on an `ErrorBoundary`.
+- `lib/clear-local-cache.ts` owns `restartIntoCacheClear` (recoverable `lody*` caches,
+  still signed in; reloads one window) and `startHardReset` (full wipe/sign-out,
+  host-native first, own confirmation). Defer deletes to next boot; clear synchronous
+  storage BEFORE the flag. Record a clear's result; never re-run it unasked.
+- Ordinary IndexedDB cache clearing deletes only the known rebuildable cache names
+  and replica/cursor families in `clear-local-cache.ts`. Apply that policy to
+  enumerated and caller-supplied names alike. Preserve unknown databases, custody,
+  installation receipts and unresolved originals; new caches need an explicit entry.
+  Reserve disposable replica/cursor name families for caches, never durable host stores.
+- Cache clearing uses a localStorage DELETE list, never a keep-allowlist. Include
+  connection caches (Streams JWT/gateway, cursor-bypass, workspace-info) and new
+  `lody:*` cache keys; retain auth tokens and preferences.
+- Reports copy the `lib/session-render-trace.ts` tail; writers append one compact line,
+  never drive behavior from it; surface mount/unmount uses a layout effect.
+- Record crashes and unretried failures in `client-log.ts` (sent with bug reports):
+  events and ids, never prompts, history or file content.
 - `maybeClearLodyCacheOnBoot` runs once per page load; `RuntimeProvider` awaits it
   before opening repo IndexedDB.
 - Route waits use `BlockingWaitPlaceholder` with recovery at 30s, never bare
@@ -114,21 +109,20 @@ Organization queries require matching authenticated sessions.
 
 ## File identity, caching, and errors
 
-- `session-file-open-target.ts` preserves canonical paths/other local worktrees
-  and decodes Markdown URL/line suffixes/host roots. `resolveDirectMarkdownFileOpenTarget`
-  opens absolute/index-confirmed conversation paths without discovery. Copy retains
-  authored paths; anchors remain fields.
-
-- Cache opens under `response.path` for saves and requested paths for viewers/change
-  checks. Saves refresh every `cacheKeys` alias. Preview tolerates case; `save-text`
-  requires exact case.
-
-- File errors: "outside the workspace" means policy rejection, never "Access denied".
-  "owner session mismatch" advises retry.
-
-- Read [path provenance and skipped entries](../../../../.agents/docs/components-file-paths.md#known-gaps)
-  before repairs. Distinguish directory failures; preserve index
-  `readonly`; opening never makes files uneditable.
+- `session-file-open-target.ts` owns normalization: canonical paths travel verbatim;
+  Markdown hrefs decode URL/line suffixes and host roots; local Electron preserves
+  other worktrees. Conversation links use `resolveDirectMarkdownFileOpenTarget`
+  to retain explicit absolute or index-confirmed paths without discovery. Copy
+  preserves the authored path independently of resolution. Anchors remain fields.
+- Cache resolved opens under BOTH `response.path` (the save identity) and the requested
+  path (viewer/change-check identity). After save, refresh EVERY `cacheKeys` alias.
+  Preview reads are case-tolerant; `save-text` writes are case-exact.
+- Before reason mapping in `session-file-error-state.tsx`, classify restricted or outside-workspace
+  messages as policy rejections, not "Access denied"; CLI keeps "File path is restricted".
+  Classify "owner session mismatch" as a startup race and advise "try again".
+- Known gaps and their repair constraints: [path provenance and skipped entries](../../../../.agents/docs/components-file-paths.md#known-gaps).
+  When repairing skipped entries, distinguish directory read failures and account for
+  `openFile` retaining index `readonly`; an openable result must not become uneditable.
 
 ## Dropped files and folders
 

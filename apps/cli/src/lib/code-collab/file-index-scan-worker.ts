@@ -17,8 +17,9 @@ import {
   classifyIgnoredDirectoryEntry,
   computeProjectAllChanges,
   resolveProjectGitDirectory,
+  type CodeCollabAllChangesPolicy,
   type ProjectGitMember,
-  isInsideGitWorktree,
+  resolveGitDiffBase,
   joinWorkspacePath,
   pathSegmentComparisonKey,
   restoreExpandedIgnoredDirectories,
@@ -58,6 +59,7 @@ export type FileIndexFullStateWorkerInput = {
   readonly priorityDirectories?: readonly string[];
   readonly preferredBaseBranch?: string;
   readonly expandedIgnoredDirectories?: readonly ExpandedIgnoredDirectory[];
+  readonly allChanges?: CodeCollabAllChangesPolicy;
   readonly providedAllChanges?: {
     readonly source: 'diff-store';
     readonly state: CodeCollabV2AllChangesState;
@@ -220,13 +222,17 @@ async function resolveFullStateAllChanges(input: FileIndexFullStateWorkerInput):
       allChangesMs: Date.now() - started,
     };
   }
-  if (!(await isInsideGitWorktree(input.workspaceRoot, input.signal))) {
+  const allChangesStartedAtMs = Date.now();
+  const resolvedBase = await resolveGitDiffBase(
+    input.workspaceRoot,
+    input.allChanges,
+    input.signal
+  );
+  if (!resolvedBase.ok) {
     return { status: 'needs-provided-all-changes', reason: 'not-git' };
   }
-
-  const allChangesStartedAtMs = Date.now();
   const allChanges = await computeAllChanges(input.workspaceRoot, {
-    preferredBaseBranch: input.preferredBaseBranch,
+    diffBase: resolvedBase.commit,
     signal: input.signal,
   });
   return {

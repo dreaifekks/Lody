@@ -112,6 +112,10 @@ describe('desktop E2EE content epoch safety', () => {
       epoch: 0,
       authToken: () => null,
     });
+    const roles: unknown[] = [];
+    const stopRoles = access.e2ee.memberRole.subscribe(() =>
+      roles.push(access.e2ee.memberRole.get())
+    );
     const seen: string[] = [];
     const unsubscribe = access.e2ee.codeCollabRole.subscribe(() =>
       seen.push(access.e2ee.codeCollabRole.get())
@@ -127,6 +131,8 @@ describe('desktop E2EE content epoch safety', () => {
     await access.close();
     expect(access.e2ee.codeCollabRole.get()).toBe('read');
     expect(seen).toEqual(['write', 'read', 'write', 'read']);
+    expect(roles).toEqual(['member', 'guest', 'admin', null]);
+    stopRoles();
     unsubscribe();
   });
   it('mints a fresh content token for a recreated runtime instead of hydrating storage', async () => {
@@ -758,6 +764,67 @@ describe('shared portable content lifetime', () => {
       await provider.close();
       await access.close();
       Object.defineProperty(AbortSignal, 'any', any);
+    }
+  });
+
+  it('consumes a prefetched streams token on first request and still validates bucketId', async () => {
+    let calls = 0;
+    const runtime = {
+      contentStreamsToken: async () => {
+        calls += 1;
+        return {
+          token: 'fallback-token',
+          bucketId: 'protected-content',
+          gatewayBaseUrl: 'https://streams.example.test',
+          expiresIn: 900,
+          expiresAt: 1_900_000_000_000,
+        };
+      },
+    } as unknown as E2eeWorkspaceRuntime;
+    const access = createDesktopE2eeContent({
+      runtime,
+      workspaceId: 'prefetched-workspace',
+      genesisHash: '11'.repeat(32),
+      epoch: 0,
+      authToken: () => 'account-token',
+      prefetchedStreamsToken: Promise.resolve({
+        token: 'prefetched-token',
+        bucketId: 'protected-content',
+        gatewayBaseUrl: 'https://streams.example.test',
+        expiresIn: 600,
+        expiresAt: 1_900_000_000_000,
+      }),
+    });
+    const provider = access.e2ee.createTokenProvider(new AbortController().signal);
+    try {
+      expect(await provider.getToken()).toBe('prefetched-token');
+      expect(calls).toBe(0);
+      expect(access.e2ee.bucketId()).toBe('protected-content');
+    } finally {
+      await provider.close();
+      await access.close();
+    }
+
+    const badAccess = createDesktopE2eeContent({
+      runtime,
+      workspaceId: 'prefetched-workspace',
+      genesisHash: '11'.repeat(32),
+      epoch: 0,
+      authToken: () => 'account-token',
+      prefetchedStreamsToken: Promise.resolve({
+        token: 'bad-token',
+        bucketId: 'lody',
+        gatewayBaseUrl: 'https://streams.example.test',
+        expiresIn: 600,
+        expiresAt: 1_900_000_000_000,
+      }),
+    });
+    const badProvider = badAccess.e2ee.createTokenProvider(new AbortController().signal);
+    try {
+      await expect(badProvider.getToken()).rejects.toThrow('e2ee_content_configuration');
+    } finally {
+      await badProvider.close();
+      await badAccess.close();
     }
   });
 });

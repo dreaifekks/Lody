@@ -10,7 +10,7 @@ import { useMachineMonitor } from '@/hooks/use-machine-monitor';
 import { Dialog } from '@/ui/dialog';
 import { DeviceResourceMonitor } from './device-resource-monitor';
 import { useSettingsPane } from './settings-page-header';
-import { SETTINGS_EDITOR_DIALOG_LAYOUT, SETTINGS_EDITOR_DIALOG_WIDTH } from './surface';
+import { SETTINGS_EDITOR_DIALOG_WIDTH, settingsEditorDialogStyles } from './surface';
 
 /**
  * The agent processes a machine of the LAN this window shows runs, as the
@@ -69,7 +69,7 @@ export function LanMachineProcesses({
       <Dialog.Content
         width={SETTINGS_EDITOR_DIALOG_WIDTH}
         centerOn={settingsPane}
-        className={SETTINGS_EDITOR_DIALOG_LAYOUT}
+        xstyle={settingsEditorDialogStyles.panel}
       >
         <Dialog.Header>
           <Dialog.Title>

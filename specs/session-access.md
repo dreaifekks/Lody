@@ -20,13 +20,14 @@ recipient to have machine/project access.
 
 Effective access is the maximum of these sources:
 
-| Source | Access |
-| --- | --- |
-| Machine owner | Manage and edit; always visible |
-| Shared machine and, for a local project, shared project | Edit |
-| Matching team or personal session read grant | Read only |
-| Assigned session owner | Read only, unless machine/project access permits editing |
-| None | Hidden |
+| Source                                                                     | Access                                                   |
+| -------------------------------------------------------------------------- | -------------------------------------------------------- |
+| Machine owner                                                              | Manage and edit; always visible                          |
+| Shared machine and, for a local project, shared project                    | Edit                                                     |
+| Matching team or personal session read grant                               | Read only                                                |
+| Assigned session owner                                                     | Read only, unless machine/project access permits editing |
+| Every member of the workspace it was imported into from a workspace bundle | Read only (its machine stays in the source workspace)    |
+| None                                                                       | Hidden                                                   |
 
 Grants apply only when their machine equals current Meta's machine. Only direct,
 same-machine contained Tabs and Side Chats inherit the root's grant. Missing
@@ -73,8 +74,17 @@ and v3 policy. Contained children resolve the same root. Long polls recheck befo
 after body reads and response encryption. Encrypted reads retain a ledger-generation
 and verified-policy fence through the entire response; observed withdrawal drops the reply. Read admission grants no writes, execution, file or
 terminal methods, or other sessions. Ordinary history writes require a separate
-editing proof. An offline/unavailable machine produces an explicit reading-unavailable
-state. Loro history retains its document reader.
+editing proof. Owner-served history requires the machine to be available. Loro retains its
+document reader.
+
+The machine owner and current workspace members with an explicit grant on that
+conversation can read published Roost history while the machine is offline.
+The service resolves the generation from an authenticated machine registration
+and checks the current protected sharing policy. Access inferred from assignment,
+containment, or machine/project sharing requires the serving machine. The
+detached read grant covers one stream and expires within 60 seconds. Each
+issuance reevaluates access and observes conversation removal. Editing still
+requires the owner.
 
 ## Interface
 
@@ -96,12 +106,12 @@ editing authority before writing; assignment/read grants do not pass that guard.
 
 ## Accepted trust boundary and later phases
 
-**This prevents accidental interface exposure for honest members; it does not
-isolate malicious members who directly edit synchronized data.** `machineId`,
+**Directory visibility and machine routing prevent accidental interface exposure
+for honest members.** `machineId`,
 containment and `userId` are mutable CRDT metadata. A malicious member can forge
 those fields and defeat these visibility/read-routing rules, including the assigned-owner
-fallback. Owner accepted that boundary on 2026-11-10; there is no authoritative
-session-to-machine registry in this phase.
+fallback. Owner accepted that boundary on 2026-11-10. Detached Roost grants use
+the protected publication and explicit sharing records.
 
 **E2EE privacy is interface hiding, not cryptographic privacy.** Members retain
 workspace content keys and may recover content outside this interface. Stronger

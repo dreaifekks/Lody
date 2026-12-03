@@ -1,3 +1,5 @@
+import { readScheduleAuthorization } from '@lody/shared/schedule-authorization';
+import { ScheduleRepository } from '@lody/shared/schedule-repository';
 import { build } from 'esbuild';
 import { createRequire } from 'node:module';
 import { chromium, webkit, type BrowserContext, type Page } from '@playwright/test';
@@ -8,9 +10,7 @@ import {
   decodeE2eeIntentRecord,
   E2EE_INTENT_KIND,
   getScheduleRoomId,
-  readScheduleAuthorization,
   scheduleDeclarationSubject,
-  ScheduleRepository,
   type ScheduleRepositoryPort,
   type WorkspaceId,
 } from '@lody/shared';
@@ -137,6 +137,9 @@ function bundleControlRoute() {
     const ports = fileURLToPath(
       new URL('../../components/tests/browser/e2ee-control-route-ports.tsx', import.meta.url)
     );
+    const stylexStub = fileURLToPath(
+      new URL('../../components/tests/browser/stylex-runtime-stub.ts', import.meta.url)
+    );
     const output = await build({
       entryPoints: [
         fileURLToPath(
@@ -161,6 +164,7 @@ function bundleControlRoute() {
               { filter: /^react(?:-dom)?(?:\/.*)?$|^effect$|^@lody\/e2ee-core\/protocol$/ },
               ({ path }) => ({ path: testRequire.resolve(path) })
             );
+            builder.onResolve({ filter: /^@stylexjs\/stylex$/ }, () => ({ path: stylexStub }));
             // Relatively imported lost-access display page and hosted workspace removal.
             builder.onResolve(
               {
@@ -394,7 +398,7 @@ it.each(['chromium', 'webkit'] as const)(
       expect((await call(page, 'memberApprove')).ok).toBe(false);
       const second = await good(page, 'memberSecondApplicant');
       expect(await good(page, 'memberList')).toEqual([applicant, second]);
-      expect((await call(page, 'memberAutomatic')).ok).toBe(false);
+      expect((await call(page, 'memberAutomatic')).reason).toBe('invalid-input');
       // Asked for the first request, the relay answers with the second listed package:
       // approving the first never admits the second.
       await good(page, 'memberReadSecondAsFirst');
@@ -420,8 +424,8 @@ it.each(['chromium', 'webkit'] as const)(
       expect(await good(page, 'memberApprove')).toMatchObject({ admitted: true });
       expect(await good(page, 'memberRecordCount')).toBe(beforeAdmission + 1);
       expect(await good(page, 'memberSecondAdmitted')).toBe(false);
-      // Unattended admission requires an email invitation this device verifies against its
-      // own ledger; a relay-written `source: 'email'` label grants nothing.
+      // Unattended email admission is disabled: both forged and genuine signed email
+      // invitations refuse 'automatic' mode and wait for explicit administrator approval.
       expect(await good(page, 'memberEmailInvite')).toBe('email');
       // Inviting the same email again re-sends the pending invitation; that is not a conflict.
       expect(await good(page, 'memberEmailReinvite')).toBe(
@@ -430,22 +434,21 @@ it.each(['chromium', 'webkit'] as const)(
       const emailApplicant = await good(page, 'memberEmailApplicant');
       expect(await good(page, 'memberList')).toContain(emailApplicant);
       const beforeEmail = (await good(page, 'memberRecordCount')) as number;
-      // A relay-signed offer verifies under the relay's own key, which the ledger never
-      // admitted; an altered offer fails its genuine endorser's signature.
-      for (const [forged, reason] of [
-        ['memberRelaySignedInvitation', 'invitation-endorser-ineligible'],
-        ['memberAlteredInvitation', 'invitation-invalid'],
+      for (const candidate of [
+        'memberRelaySignedInvitation',
+        'memberAlteredInvitation',
+        'memberGenuineInvitation',
       ] as const) {
-        await good(page, forged);
-        expect((await call(page, 'memberAutomatic')).reason).toBe(reason);
+        await good(page, candidate);
+        expect((await call(page, 'memberAutomatic')).reason).toBe('invalid-input');
       }
       expect(await good(page, 'memberRecordCount')).toBe(beforeEmail);
-      await good(page, 'memberGenuineInvitation');
-      expect(await good(page, 'memberAutomatic')).toMatchObject({ admitted: true });
+      expect(await good(page, 'memberApprove')).toMatchObject({ admitted: true });
       expect(await good(page, 'memberRecordCount')).toBe(beforeEmail + 1);
-      // The invitation admits one membership: a second device presenting it is told so.
+      // The invitation admits one membership: a second device presenting it is refused.
       expect(await good(page, 'memberReplayInvitation')).toBe(emailApplicant);
-      expect((await call(page, 'memberAutomatic')).reason).toBe('invitation-used');
+      expect((await call(page, 'memberAutomatic')).reason).toBe('invalid-input');
+      expect((await call(page, 'memberApprove')).ok).toBe(false);
       expect(await good(page, 'memberRecordCount')).toBe(beforeEmail + 1);
       // A key delivery's approval sessions never leak a reader: the last release
       // closes the workspace the approval opened.
@@ -759,6 +762,44 @@ it('a later key round on the approving device delivers to a member its approval 
     expect(((await good(opened.page, 'memberDeliveries')) as Deliveries).envelopes.at(-1)).toBe(
       true
     );
+    expect(((await good(opened.page, 'memberDeliveries')) as Deliveries).items).toEqual([
+      { requestId: opened.requestId, state: 'delivered' },
+    ]);
+  } finally {
+    await context?.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+it('retains undelivered member key delivery status and retry entry across runtime reload', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'lody-member-key-reload-'));
+  let context: BrowserContext | undefined;
+  try {
+    const opened = await approvedWhileMailboxRefuses(directory, true);
+    context = opened.context;
+    await expect
+      .poll(
+        async () => ((await good(opened.page, 'memberDeliveries')) as Deliveries).items[0]?.code,
+        { timeout: 30_000 }
+      )
+      .toBe('e2ee_key_not_sent');
+    await good(opened.page, 'close');
+    // Rebuild a fresh runtime instance (empty in-memory deliveries map) to simulate page reload.
+    await opened.page.evaluate(async () => {
+      await (globalThis as Surface).HostFixture.bootRuntime();
+    });
+    await good(opened.page, 'open');
+    const afterReload = (await good(opened.page, 'memberDeliveries')) as Deliveries;
+    expect(afterReload.items).toEqual([
+      { requestId: opened.requestId, state: 'failed', code: 'e2ee_key_not_sent' },
+    ]);
+    await good(opened.page, 'memberAcceptKeys');
+    await good(opened.page, 'memberRetry');
+    await expect
+      .poll(async () => ((await good(opened.page, 'memberDeliveries')) as Deliveries).items, {
+        timeout: 30_000,
+      })
+      .toEqual([{ requestId: opened.requestId, state: 'delivered' }]);
   } finally {
     await context?.close();
     await rm(directory, { recursive: true, force: true });

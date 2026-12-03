@@ -10,8 +10,9 @@ import { ReferralSettings } from './referral-settings';
 import type { BillingInvoiceDetail } from '@lody/cloud-api';
 import { BillingInvoiceDetails } from './billing-invoice-details';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { usePostHog } from '@posthog/react';
+import { usePostHog } from '@/lib/posthog-context';
 import { capturePostHogEvent } from '@/lib/posthog-analytics';
+import { consumeBillingEntrySource } from '@/lib/billing-funnel-analytics';
 import { useCloudAction } from '@lody/platform/react';
 import { getBillingErrorCode } from './billing-errors';
 import { cloudOperations } from '@/lib/cloud-api-operations';
@@ -21,7 +22,8 @@ import { toast } from '@/lib/toast';
 import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom } from '@/atoms';
 import { sessionMetaCountAtom } from '@/atoms/doc-meta';
 import { useAuthenticatedConvex } from '@/hooks/use-authenticated-convex';
-import { useCloudMutation, useCloudQuery } from '@lody/platform/react';
+import { useCloudMutation, useCloudQuery, useCloudQueryState } from '@lody/platform/react';
+import { Button } from '@lody/ui/button';
 import { isElectronRenderer } from '@/lib/electron';
 import { useAppCapability } from '@/lib/app-platform';
 import { openExternalUrl } from '@/lib/native-browser';
@@ -99,18 +101,20 @@ function CloudBillingSettings() {
   const workspaceId = useAtomValue(currentWorkspaceIdAtom);
   const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
   const localSessionCount = useAtomValue(sessionMetaCountAtom);
-  const fetchedOverview = useCloudQuery(
+  const [promoRefreshKey, refreshPromoPolicy] = useState(0);
+  const {
+    data: fetchedOverview,
+    error: overviewError,
+    retry: retryOverview,
+  } = useCloudQueryState(
     cloudOperations.billing.getBillingOverview,
-    workspaceId ? { workspaceId } : 'skip'
+    workspaceId
+      ? { workspaceId, ...(promoRefreshKey > 0 ? { policyRefreshKey: promoRefreshKey } : {}) }
+      : 'skip'
   );
   const overviewScope = workspaceId && authSessionId ? `${authSessionId}:${workspaceId}` : null;
   // Count visits, not reactive overview refreshes or StrictMode effect replay.
   const viewedScope = useRef<string | null>(null);
-  useEffect(() => {
-    if (!overviewScope || !postHog || viewedScope.current === overviewScope) return;
-    viewedScope.current = overviewScope;
-    captureBillingEvent(postHog, 'billing/page_viewed', { workspace_id: workspaceId });
-  }, [overviewScope, postHog, workspaceId]);
 
   const trackBilling = (event: string, properties?: Record<string, unknown>) => {
     captureBillingEvent(postHog, event, { workspace_id: workspaceId, ...properties });
@@ -132,6 +136,24 @@ function CloudBillingSettings() {
   // overview (live or persisted from an earlier confirmed one) may be shown as
   // "you cannot manage billing".
   const canManageBillingKnown = overviewResolved || persistedOverview !== null;
+  useEffect(() => {
+    if (
+      !overviewScope ||
+      !postHog ||
+      !canManageBillingKnown ||
+      !overview ||
+      viewedScope.current === overviewScope
+    ) {
+      return;
+    }
+    viewedScope.current = overviewScope;
+    captureBillingEvent(postHog, 'billing/page_viewed', {
+      workspace_id: workspaceId,
+      can_manage_billing: overview.canManageBilling,
+      current_tier: overview.effectivePlanTier,
+      entry_source: consumeBillingEntrySource(Boolean(referralCode)),
+    });
+  }, [canManageBillingKnown, overview, overviewScope, postHog, referralCode, workspaceId]);
 
   useEffect(() => {
     if (!workspaceId || !authSessionId || !overviewScope || fetchedOverview === undefined) return;
@@ -491,6 +513,14 @@ function CloudBillingSettings() {
     ),
     refreshPolicy
   );
+  useReferralPolicyRefresh(
+    Math.min(
+      overview?.pricing.promo?.nextChangeAt ?? Infinity,
+      overview?.pricing.promo?.policy?.nextChangeAt ?? Infinity,
+      overview?.pricing.promo?.retained?.expiresAt ?? Infinity
+    ),
+    refreshPromoPolicy
+  );
 
   // Credit pays toward the first subscription; members never see the Checkout.
   const dismissLead = useCloudMutation(cloudOperations.referrals.dismissLead);
@@ -769,6 +799,26 @@ function CloudBillingSettings() {
 
   return (
     <>
+      {overviewError && fetchedOverview === undefined && (
+        <div
+          role="status"
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 12,
+            marginBottom: 12,
+            padding: '8px 12px',
+            borderRadius: 8,
+            border: '1px solid var(--border, rgba(128, 128, 128, 0.25))',
+          }}
+        >
+          <span>{t('common.tryAgain')}</span>
+          <Button size="small" variant="ghost" onClick={retryOverview}>
+            {t('common.retry', 'Retry')}
+          </Button>
+        </div>
+      )}
       <BillingSettingsView
         overview={overview}
         sessionCount={localSessionCount}

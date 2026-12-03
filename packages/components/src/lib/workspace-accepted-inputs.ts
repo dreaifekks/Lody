@@ -13,9 +13,12 @@ import {
 import i18next from 'i18next';
 import { createAcceptedSessionInputs, SessionInputNotSentError } from './session-accepted-inputs';
 import { createSessionInputStorage } from './session-input-storage';
+import { requireEncryptedRoostOwner } from './encrypted-roost-history';
+import { assertProtectedAttachmentReferences } from './encrypted-session-attachment';
 import { encryptedLocalInstance, type E2eeLocalDataIdentity } from './e2ee-local-data';
 import {
   deliverUserTurn,
+  prepareSignedIntent,
   prepareUserTurnWrite,
   persistHumanInputReceipt,
   type SessionSendRuntime,
@@ -68,6 +71,15 @@ export function createWorkspaceAcceptedInputs(args: {
       throw new SessionInputNotSentError(text('sessions.inputTargetChanged'));
     }
     const machine = await runtime.repo.getDocMeta(getMachineRoomId(send.targetMachineId));
+    if (runtime.contentMode === 'e2ee') {
+      requireEncryptedRoostOwner(machine?.meta as MachineMeta | undefined);
+      if (send.entry.userId !== args.accountId)
+        throw new SessionInputNotSentError(text('sessions.sendError'));
+      assertProtectedAttachmentReferences([
+        ...normalizeSessionInputBlocks(send.entry.inputConfig?.inputBlocks, ''),
+        ...send.attachments.flatMap((item) => (item.ready ? [item.ready] : [])),
+      ]);
+    }
     if (
       !machineSupportsSessionInputAcceptance(machine?.meta as MachineMeta | undefined) ||
       (send.delivery.kind === 'dispatch' &&
@@ -96,6 +108,16 @@ export function createWorkspaceAcceptedInputs(args: {
         );
       return navigator.locks.request(`lody-session-input:${scope}:${sessionId}`, { signal }, work);
     },
+    ...(runtime.contentMode === 'e2ee' && {
+      prepareIntent: async (send: PendingSessionSend, signal: AbortSignal) => {
+        await validateTarget(send);
+        return prepareSignedIntent(runtime, send.sessionId, {
+          ...send.entry,
+          machineId: send.targetMachineId,
+          signal,
+        });
+      },
+    }),
     write: async (send, signal) => {
       await validateTarget(send);
       await prepareUserTurnWrite(runtime, send, signal);
@@ -113,10 +135,13 @@ export function createWorkspaceAcceptedInputs(args: {
           if (send.delivery.kind === 'dispatch') {
             const accept = store.sessionData.inputAcceptance.acceptAndDispatch;
             if (!accept) throw new SessionInputNotSentError(text('sessions.inputOwnerNeedsUpdate'));
-            return {
-              ...(await accept.call(store.sessionData.inputAcceptance, send.entry)),
-              dispatchHandled: true,
-            };
+            const accepted = await accept.call(store.sessionData.inputAcceptance, send.entry);
+            return accepted.status === 'accepted' && accepted.localReplica
+              ? accepted
+              : {
+                  ...accepted,
+                  dispatchHandled: true,
+                };
           }
           return store.sessionData.inputAcceptance.accept(send.entry);
         },
@@ -146,8 +171,21 @@ export function createWorkspaceAcceptedInputs(args: {
       if (send.delivery.kind === 'dispatch' && receipt.dispatchHandled) return undefined;
       await validateTarget(send);
       throwIfSendAborted(signal);
+      const deliverWithAck = (
+        waitForUploadAck?: (timeoutMs?: number, signal?: AbortSignal) => Promise<boolean>
+      ) =>
+        deliverUserTurn(
+          args.runtimeForDelivery?.(signal) ?? runtime,
+          send,
+          args.onGuideOutcome,
+          waitForUploadAck ? { waitForUploadAck, signal } : undefined
+        );
       if (send.delivery.kind === 'dispatch') {
-        return runtime.sendResources.withSessionStore(
+        if (receipt.status === 'accepted' && receipt.localReplica) {
+          await deliverWithAck(receipt.waitForUploadAck);
+          return undefined;
+        }
+        const delivered = await runtime.sendResources.withSessionStore(
           send.sessionId,
           (store) => {
             const port = store.sessionData.inputAcceptance;
@@ -157,27 +195,39 @@ export function createWorkspaceAcceptedInputs(args: {
           },
           signal
         );
+        if (delivered.status === 'accepted' && delivered.localReplica && delivered.active) {
+          await deliverWithAck(delivered.waitForUploadAck);
+          return undefined;
+        }
+        return delivered;
       }
+      const replicaWait =
+        receipt.status === 'accepted' && receipt.localReplica
+          ? receipt.waitForUploadAck
+          : undefined;
       const current = await runtime.sendResources.withSessionStore(
         send.sessionId,
         (store) => store.sessionData.history.readTurn(send.id),
         signal
       );
       if (current.state !== 'ready') {
-        if (current.state === 'missing') return undefined;
+        if (current.state === 'missing') {
+          if (send.delivery.kind === 'guide' && receipt.status === 'accepted' && receipt.active) {
+            throwIfSendAborted(signal);
+            await deliverWithAck(replicaWait);
+          }
+          return undefined;
+        }
         throw new Error('Accepted Roost input history is not readable');
       }
       if (
         !isSessionHistoryStatusAwaitingStart(current.turn.status) &&
         send.delivery.kind !== 'guide'
-      )
+      ) {
         return undefined;
+      }
       throwIfSendAborted(signal);
-      await deliverUserTurn(
-        args.runtimeForDelivery?.(signal) ?? runtime,
-        send,
-        args.onGuideOutcome
-      );
+      await deliverWithAck(replicaWait);
       return undefined;
     },
     visible: args.visible,

@@ -99,7 +99,7 @@ import {
   parseSteerAppliedParams,
   type AcknowledgedSteerCapability,
 } from './acknowledged-steer';
-import type { SessionMcpCatalogSelector } from './session-mcp-resolver';
+import type { SessionMcpCatalogSelector, SessionMcpMount } from './session-mcp-resolver';
 import { WorkspaceSyncUnavailableError } from '@/lib/command-runtime';
 import {
   getBuiltinToolPermissionOutcome,
@@ -606,6 +606,8 @@ export interface AgentClientOptions {
    * once before `initialize`; changes apply only to a newly started agent.
    */
   loadPromptSuggestionsEnabled?(): Promise<boolean>;
+  /** The workspace MCP mount of the ACP session now active, once it is started or adopted. */
+  onExternalMcpServersMounted?(mount: SessionMcpMount): void;
   onImageGenerationBegin?(event: ImageGenerationBeginEvent): void;
   onImageGenerationEnd?(event: ImageGenerationEndEvent): void;
   onWriteTextFile?(event: AcpWriteTextFileEvidence): void | Promise<void>;
@@ -642,6 +644,7 @@ export class AgentClient implements acp.Client {
   private supportsLoadSession = false;
   private supportsHttpMcp = false;
   private supportsClose = false;
+  private supportsDelete = false;
   private supportsFork = false;
   private supportsForkAtTurn = false;
   private agentInfo: acp.Implementation | undefined;
@@ -652,6 +655,8 @@ export class AgentClient implements acp.Client {
   /** Latest Core activity level, kept with the ACP session it describes. */
   private nativeActivity: LodySessionActivityUpdate | null = null;
   private readonly devinSubagentTaskIds = new Set<string>();
+  /** Edit-and-resend candidates' MCP mounts, applied only when one is adopted. */
+  private readonly preparedMcpMounts = new WeakMap<acp.NewSessionResponse, SessionMcpMount>();
   private worktreeProject?: LodyWorktreeProject;
   private additionalDirectories: string[] = [];
   private authMethods: acp.AuthMethod[] = [];
@@ -668,6 +673,7 @@ export class AgentClient implements acp.Client {
   /** Session config options returned by the agent; the source of model/mode choices and names. */
   private configOptions: acp.SessionConfigOption[] = [];
   private availableCommands: AcpCommandSummary[] | undefined;
+  private readonly availableCommandsWaiters = new Set<() => void>();
   private readonly configOptionsListeners = new Set<() => void>();
   /** Desired config retained across same-client replacement sessions. */
   private readonly configOptionValues: NonNullable<SessionTurnInputConfig['configOptionValues']>;
@@ -809,7 +815,7 @@ export class AgentClient implements acp.Client {
   private async buildMcpServers(
     workdir: string,
     externalLoad: Promise<SessionMcpCatalogSelector> | undefined
-  ): Promise<acp.McpServer[]> {
+  ): Promise<{ servers: acp.McpServer[]; mount?: SessionMcpMount }> {
     const builtin = this.options.disableBuiltinMcp
       ? []
       : this.buildBuiltinMcpServers(
@@ -818,7 +824,7 @@ export class AgentClient implements acp.Client {
           await this.options.loadBoardId?.()
         );
     if (!externalLoad) {
-      return builtin;
+      return { servers: builtin };
     }
 
     try {
@@ -854,7 +860,10 @@ export class AgentClient implements acp.Client {
             });
           })()
         : external.servers;
-      return [...builtin, ...(externalServers as acp.McpServer[])];
+      return {
+        servers: [...builtin, ...(externalServers as acp.McpServer[])],
+        ...(external.mount ? { mount: external.mount } : {}),
+      };
     } catch (error) {
       // A second cold result must leave initialization retryable, before any
       // provider session or Prompt can be created with a false empty selection.
@@ -864,7 +873,7 @@ export class AgentClient implements acp.Client {
       )}). The agent started with only the built-in Lody server.`;
       this.logger.debug(`[${this.options.sessionId}] ${message}`);
       this.options.onAgentWarning?.({ message, source: 'configWarning' });
-      return builtin;
+      return { servers: builtin, mount: { fingerprint: undefined, authRevisions: {} } };
     }
   }
 
@@ -1047,6 +1056,7 @@ export class AgentClient implements acp.Client {
           description: description ?? undefined,
         })
       );
+      for (const wake of [...this.availableCommandsWaiters]) wake();
     }
 
     if (notification.update.sessionUpdate === 'config_option_update') {
@@ -1369,8 +1379,16 @@ export class AgentClient implements acp.Client {
     return this.acknowledgedSteerCapability;
   }
 
-  findSteerConfigMismatch(input: SessionTurnInputConfig): string | null {
-    return findActiveSteerConfigMismatch(input, this.configOptions, this.currentModel?.modelId);
+  findSteerConfigMismatch(
+    input: SessionTurnInputConfig,
+    activeTurnInputConfig?: SessionTurnInputConfig
+  ): string | null {
+    return findActiveSteerConfigMismatch(
+      input,
+      this.configOptions,
+      this.currentModel?.modelId,
+      activeTurnInputConfig
+    );
   }
 
   async writeTextFile?(params: acp.WriteTextFileRequest): Promise<acp.WriteTextFileResponse> {
@@ -2118,6 +2136,7 @@ export class AgentClient implements acp.Client {
     const hasResumeMethod = typeof connection.resumeSession === 'function';
     const closeCapability = initResponse.agentCapabilities?.sessionCapabilities?.close;
     this.supportsClose = !!closeCapability;
+    this.supportsDelete = !!initResponse.agentCapabilities?.sessionCapabilities?.delete;
     const forkCapability = initResponse.agentCapabilities?.sessionCapabilities?.fork;
     this.supportsFork = !!forkCapability;
     const extensionMeta = initResponse.agentCapabilities?._meta as
@@ -2136,7 +2155,9 @@ export class AgentClient implements acp.Client {
         this.supportsResume ? 'yes' : 'no'
       } resumeMethod=${hasResumeMethod ? 'yes' : 'no'} close=${
         this.supportsClose ? 'yes' : 'no'
-      } closeMethod=${hasCloseMethod ? 'yes' : 'no'} acknowledgedSteer=${
+      } closeMethod=${hasCloseMethod ? 'yes' : 'no'} delete=${
+        this.supportsDelete ? 'yes' : 'no'
+      } acknowledgedSteer=${
         this.acknowledgedSteerCapability ? 'yes' : 'no'
       } fork=${this.supportsFork ? 'yes' : 'no'} forkMethod=${hasForkMethod ? 'yes' : 'no'})`
     );
@@ -2161,7 +2182,11 @@ export class AgentClient implements acp.Client {
     const newSessionStart = performance.now();
     this.options.onStartupStage?.({ type: 'new_session_start' });
     let sessionResponse: acp.NewSessionResponse;
-    const mcpServers = await this.buildMcpServers(workdir, externalMcpLoad);
+    const { servers: mcpServers, mount: mcpMount } = await this.buildMcpServers(
+      workdir,
+      externalMcpLoad
+    );
+    if (mcpMount) this.options.onExternalMcpServersMounted?.(mcpMount);
 
     const canLoadSession = this.supportsLoadSession && hasLoadSessionMethod;
     const canResumeSession = this.supportsResume && hasResumeMethod;
@@ -2506,15 +2531,28 @@ export class AgentClient implements acp.Client {
     }
 
     const acpSessionCwd = this.antigravitySessionCwd ?? workdir;
-    const mcpServers = await this.buildMcpServers(workdir, this.options.loadExternalMcpServers?.());
+    const { servers: mcpServers, mount } = await this.buildMcpServers(
+      workdir,
+      this.options.loadExternalMcpServers?.()
+    );
+    const prepared = (response: acp.NewSessionResponse) => {
+      if (mount) this.preparedMcpMounts.set(response, mount);
+      return response;
+    };
     if (!forkSessionTurnId) {
       try {
-        return await withTimeout(
-          connection.newSession({ cwd: acpSessionCwd, mcpServers, ...this.getSessionStartMeta() }),
-          this.logger,
-          'connection.newSession.editAndResend',
-          this.options.sessionId,
-          timeoutMs
+        return prepared(
+          await withTimeout(
+            connection.newSession({
+              cwd: acpSessionCwd,
+              mcpServers,
+              ...this.getSessionStartMeta(),
+            }),
+            this.logger,
+            'connection.newSession.editAndResend',
+            this.options.sessionId,
+            timeoutMs
+          )
         );
       } catch (error) {
         throw new Error(`[ACP_SESSION_PREPARE_FAILED] ${formatErrorMessage(error)}`, {
@@ -2532,17 +2570,19 @@ export class AgentClient implements acp.Client {
     }
 
     try {
-      return await withTimeout(
-        connection.unstable_forkSession({
-          sessionId: sourceSessionId as unknown as acp.SessionId,
-          cwd: acpSessionCwd,
-          mcpServers,
-          ...this.getSessionStartMeta(forkSessionTurnId),
-        }),
-        this.logger,
-        'connection.unstable_forkSession.editAndResend',
-        this.options.sessionId,
-        timeoutMs
+      return prepared(
+        await withTimeout(
+          connection.unstable_forkSession({
+            sessionId: sourceSessionId as unknown as acp.SessionId,
+            cwd: acpSessionCwd,
+            mcpServers,
+            ...this.getSessionStartMeta(forkSessionTurnId),
+          }),
+          this.logger,
+          'connection.unstable_forkSession.editAndResend',
+          this.options.sessionId,
+          timeoutMs
+        )
       );
     } catch (error) {
       throw new Error(`[ACP_FORK_FAILED] ${formatErrorMessage(error)}`, { cause: error });
@@ -2554,6 +2594,8 @@ export class AgentClient implements acp.Client {
     this.availableCommands = undefined;
     this.applySessionResponseState(sessionResponse);
     this.acpSessionId = sessionResponse.sessionId;
+    const mount = this.preparedMcpMounts.get(sessionResponse);
+    if (mount) this.options.onExternalMcpServersMounted?.(mount);
     const currentWork = this.getNativeWork();
     if (!nativeAgentWorkEqual(previousWork, currentWork))
       this.options.onNativeWorkChanged?.(currentWork);
@@ -2743,12 +2785,8 @@ export class AgentClient implements acp.Client {
    * woken by are live. Null when it is idle, reported nothing for the current
    * ACP session, or does not advertise the capability.
    */
-  /** Whether the agent advertised the Core `sessionActivity` level. */
+  /** Core `sessionActivity` v1 uses replace semantics: absent update means idle. */
   reportsSessionActivity(): boolean {
-    return this.hasCoreSessionActivityExtension();
-  }
-
-  private hasCoreSessionActivityExtension(): boolean {
     return this.lodyExtensionCapabilities.sessionActivity?.version === 1;
   }
 
@@ -2974,6 +3012,34 @@ export class AgentClient implements acp.Client {
     return true;
   }
   /**
+   * Removes a session Lody will never resume (title generation) from the agent's
+   * `session/list` history. Per ACP, `session/delete` closes an active session
+   * first. Returns false without a request when the agent does not advertise it.
+   */
+  async deleteSession(sessionId: ACPSessionId, timeoutMs: number = 5000): Promise<boolean> {
+    this.ensureSessionMatch(sessionId);
+    const connection = this.connection;
+    if (!this.supportsDelete || !connection) {
+      this.logger.debug(
+        `[${this.options.sessionId}] Skipping ACP session delete: agent did not advertise session.delete`
+      );
+      return false;
+    }
+    this.logger.debug(
+      `[${this.options.sessionId}] Deleting ACP session (acpSessionId=${sessionId} timeoutMs=${timeoutMs})`
+    );
+    await withTimeout(
+      connection.deleteSession({ sessionId }),
+      this.logger,
+      'connection.deleteSession',
+      this.options.sessionId,
+      timeoutMs,
+      Math.min(timeoutMs, 1000)
+    );
+    return true;
+  }
+
+  /**
    * Set a session configuration option via the new configOptions API.
    * Returns the updated configOptions array, or undefined on failure.
    */
@@ -3029,6 +3095,36 @@ export class AgentClient implements acp.Client {
 
   getAvailableCommands(): AcpCommandSummary[] | undefined {
     return this.availableCommands;
+  }
+
+  /** Commands observed for `acpSessionId`; undefined once this client serves another session. */
+  getAvailableCommandsForSession(acpSessionId: string): AcpCommandSummary[] | undefined {
+    return this.isCurrentAcpSession(acpSessionId) ? this.availableCommands : undefined;
+  }
+
+  /**
+   * Standard ACP agents advertise commands with `available_commands_update` after
+   * `session/new` returns. Resolves with the observed list as soon as one exists, or with
+   * `undefined` once `timeoutMs` elapses or `signal` aborts; never rejects.
+   */
+  waitForAvailableCommands(
+    timeoutMs: number,
+    signal?: AbortSignal
+  ): Promise<AcpCommandSummary[] | undefined> {
+    if (this.availableCommands !== undefined || signal?.aborted) {
+      return Promise.resolve(this.availableCommands);
+    }
+    return new Promise((resolve) => {
+      const finish = () => {
+        clearTimeout(timer);
+        this.availableCommandsWaiters.delete(finish);
+        signal?.removeEventListener('abort', finish);
+        resolve(this.availableCommands);
+      };
+      const timer = setTimeout(finish, timeoutMs);
+      this.availableCommandsWaiters.add(finish);
+      signal?.addEventListener('abort', finish, { once: true });
+    });
   }
 
   /** Returns the config options currently known for this session. */

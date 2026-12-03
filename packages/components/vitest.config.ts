@@ -4,7 +4,7 @@ import stylex from '@stylexjs/unplugin';
 import { defineConfig } from 'vitest/config';
 import wasm from 'vite-plugin-wasm';
 import type { Plugin } from 'vite';
-import { stylexOptions } from '../ui/stylex-options';
+import { componentsStylexOptions as stylexOptions } from './stylex-options';
 import { loroCrdtWasmUrlWorkaround, VITEST_INLINE_WASM_DEPS } from './vite-wasm-workarounds';
 
 // Inline Vitest projects do not carry the root plugin named `vitest` in v3.
@@ -32,6 +32,8 @@ const testFiles = ['tests', 'src'].flatMap((directory) =>
 // Module mocks also need a fresh registry; all other files can reuse their graph.
 const isolatedFiles = new Set([
   'tests/avatar-cache.test.ts',
+  // Pre-React telemetry starts with fresh in-memory usage-sharing state.
+  'tests/boot-failure.test.ts',
   'tests/client-log.test.tsx',
   'tests/boot-shell.test.tsx',
   'tests/cached-avatar-img.test.ts',
@@ -41,6 +43,9 @@ const isolatedFiles = new Set([
   // The release picker awaits native jsdom frames. Shared timer fixtures can
   // retire their backing interval without clearing jsdom's private frame queue.
   'tests/lan-app-update.test.tsx',
+  'tests/prompt-shortcut-form.test.tsx',
+  'tests/session-access-control.test.tsx',
+  'tests/session-file-binary-preview.test.tsx',
 ]);
 const reusable = { node: [] as string[], jsdom: [] as string[] };
 for (const file of testFiles) {
@@ -56,6 +61,14 @@ for (const file of testFiles) {
 
 export default defineConfig({
   define: {},
+  server: {
+    fs: {
+      allow: [
+        fileURLToPath(new URL('../..', import.meta.url)),
+        fileURLToPath(new URL('../../../node_modules', import.meta.url)),
+      ],
+    },
+  },
   plugins: [
     stylex.rollup({ ...stylexOptions, dev: false }),
     loroCrdtWasmUrlWorkaround(),

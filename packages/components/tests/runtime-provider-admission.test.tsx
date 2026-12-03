@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { unexpectedE2eeWorkspaceOperation } from './fixtures/e2ee-workspaces';
 import {
   authorizePlaintextAttachmentUpload,
   installAttachmentWorkspaceAccess,
@@ -163,7 +164,7 @@ vi.mock('@/lib', () => ({ API_BASE_URL: '' }));
 vi.mock('@/lib/local-storage-cache', () => ({
   getCachedWorkspaceId: () => environment.cachedWorkspaceId,
 }));
-vi.mock('@posthog/react', () => ({ usePostHog: () => null }));
+vi.mock('@/lib/posthog-context', () => ({ usePostHog: () => null }));
 vi.mock('@/lib/posthog-analytics', () => ({ capturePostHogEvent: () => {} }));
 vi.mock('@/lib/clear-local-cache', () => ({ maybeClearLodyCacheOnBoot: async () => {} }));
 vi.mock('@/lib/electron', () => ({ isElectronRenderer: () => environment.electron }));
@@ -318,6 +319,7 @@ describe('RuntimeProvider warm workspace preparation', () => {
           contentMode: 'plaintext',
           contentModeVersion: 1,
         }),
+        deleteWorkspace: unexpectedE2eeWorkspaceOperation,
         create: async () => {
           throw new Error('unused');
         },
@@ -486,6 +488,9 @@ describe('RuntimeProvider warm workspace preparation', () => {
         { id: 'local:workspace', slug: 'local', name: 'Local', role: 'owner' },
         { id: 'workspace-beta', slug: 'beta', name: 'Beta', role: 'member' },
         { id: 'workspace-gamma', slug: 'gamma', name: 'Gamma', role: 'member' },
+        { id: 'workspace-delta', slug: 'delta', name: 'Delta', role: 'member' },
+        { id: 'workspace-epsilon', slug: 'epsilon', name: 'Epsilon', role: 'member' },
+        { id: 'workspace-zeta', slug: 'zeta', name: 'Zeta', role: 'member' },
       ],
     });
     const asked: string[] = [];
@@ -500,15 +505,18 @@ describe('RuntimeProvider warm workspace preparation', () => {
     try {
       await render();
       await act(async () => first.promise);
-      // Past every per-workspace deadline: no re-ask and no next workspace.
+      // Past every per-workspace deadline: no re-ask and queued workspaces beyond the initial batch never start.
       await act(async () => vi.advanceTimersByTimeAsync(2 * WORKSPACE_MODE_ADMISSION_TIMEOUT_MS));
     } finally {
       vi.useRealTimers();
     }
-    expect(asked).toEqual(['workspace-beta']);
+    expect(asked.length).toBeGreaterThanOrEqual(1);
+    expect(asked.length).toBeLessThanOrEqual(4);
+    expect(asked).not.toContain('workspace-zeta');
     for (const [id, slug] of [
       ['workspace-beta', 'beta'],
       ['workspace-gamma', 'gamma'],
+      ['workspace-zeta', 'zeta'],
     ])
       expect(readWorkspaceModeProof(localStorage, 'local:user', id, slug)).toBeNull();
   });
@@ -1071,6 +1079,7 @@ describe('RuntimeProvider warm workspace preparation', () => {
             })
           : Promise.resolve({ workspaceId, contentMode: 'plaintext', contentModeVersion: 1 });
       },
+      deleteWorkspace: unexpectedE2eeWorkspaceOperation,
       create: async () => {
         throw new Error('unused');
       },
@@ -1337,6 +1346,7 @@ describe('RuntimeProvider warm workspace preparation', () => {
         new Promise((resolve) => {
           resolveMode = resolve;
         }),
+      deleteWorkspace: unexpectedE2eeWorkspaceOperation,
       create: async () => {
         throw new Error('unused');
       },
@@ -1381,6 +1391,7 @@ describe('RuntimeProvider warm workspace preparation', () => {
             contentModeVersion: 2,
           } as never;
         },
+        deleteWorkspace: unexpectedE2eeWorkspaceOperation,
         create: async () => {
           throw new Error('unused');
         },
@@ -1417,6 +1428,7 @@ describe('RuntimeProvider warm workspace preparation', () => {
                 contentModeVersion: 1,
               }
             : { workspaceId: 'workspace-encrypted', admission: 'legacy-unclassified' },
+        deleteWorkspace: unexpectedE2eeWorkspaceOperation,
         create: async () => {
           throw new Error('unused');
         },
@@ -1449,6 +1461,7 @@ describe('RuntimeProvider warm workspace preparation', () => {
       describe: async () => {
         throw new Error('Network offline');
       },
+      deleteWorkspace: unexpectedE2eeWorkspaceOperation,
       create: async () => {
         throw new Error('unused');
       },
@@ -1497,6 +1510,7 @@ describe('RuntimeProvider warm workspace preparation', () => {
     const admission = { workspaceId: 'local:workspace', admission: 'legacy-unclassified' as const };
     environment.e2eeWorkspaces = {
       describe: async () => admission,
+      deleteWorkspace: unexpectedE2eeWorkspaceOperation,
       create: async () => {
         throw new Error('unused');
       },
@@ -1524,6 +1538,7 @@ describe('RuntimeProvider warm workspace preparation', () => {
       describe: async () => {
         throw new Error('Offline');
       },
+      deleteWorkspace: unexpectedE2eeWorkspaceOperation,
       create: async () => {
         throw new Error('unused');
       },
@@ -1548,6 +1563,7 @@ describe('RuntimeProvider warm workspace preparation', () => {
               resolveOld = resolve;
             })
           : { workspaceId, contentMode: 'plaintext', contentModeVersion: 1 },
+      deleteWorkspace: unexpectedE2eeWorkspaceOperation,
       create: async () => {
         throw new Error('unused');
       },

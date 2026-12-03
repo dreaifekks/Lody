@@ -32,6 +32,7 @@ import { Dialog } from '@lody/ui/dialog';
 import { Input } from '@lody/ui/input';
 import { Field as UiField } from '@lody/ui/field';
 import { Select } from '@lody/ui/select';
+import { SearchableSelect } from '@/components/shared/searchable-select';
 import { Switch } from '@lody/ui/switch';
 import { Textarea } from '@lody/ui/textarea';
 import { colors } from '@lody/ui/tokens/colors.stylex';
@@ -108,6 +109,7 @@ export type AgentRoleFormProps = {
   onSubmit: () => void;
   onCancel: () => void;
   className?: string;
+  xstyle?: stylex.StyleXStyles;
 };
 
 /**
@@ -142,6 +144,7 @@ export function AgentRoleForm({
   onSubmit,
   onCancel,
   className,
+  xstyle,
 }: AgentRoleFormProps) {
   const { t } = useTranslation();
   const fieldId = useId();
@@ -165,7 +168,7 @@ export function AgentRoleForm({
     t('settings.agentRoles.unknownMachine');
 
   return (
-    <form {...withClassName(stylex.props(catalog.editorForm), className)} onSubmit={submit}>
+    <form {...withClassName(stylex.props(catalog.editorForm, xstyle), className)} onSubmit={submit}>
       <div {...withClassName(stylex.props(catalog.editorBody), 'scrollbar-pro')}>
         {/* The Role's own label, shown as itself rather than inside a titled
             card: an emoji and a name need no section heading to be read. */}
@@ -503,6 +506,8 @@ function InstanceEditor({
                   value={instance.modelId}
                   options={selectorOptions.modelOptions}
                   onChange={(modelId) => onChange({ modelId })}
+                  searchPlaceholder={t('chat.runConfig.modelSearchPlaceholder', 'Search models')}
+                  emptyText={t('chat.runConfig.modelSearchEmpty', 'No models match')}
                 />
               </Field>
             ) : null}
@@ -513,6 +518,11 @@ function InstanceEditor({
                   value={instance.modeId}
                   options={selectorOptions.modeOptions}
                   onChange={(modeId) => onChange({ modeId })}
+                  searchPlaceholder={t(
+                    'settings.agent.dialog.optionSearchPlaceholder',
+                    'Search options'
+                  )}
+                  emptyText={t('settings.agent.dialog.optionSearchEmpty', 'No options match')}
                 />
               </Field>
             ) : null}
@@ -572,31 +582,28 @@ function ValueSelect({
   value,
   options,
   onChange,
+  searchPlaceholder,
+  emptyText,
 }: {
   label: string;
   value: string | null;
   options: readonly { value: string; label: string }[];
   onChange: (value: string) => void;
+  searchPlaceholder?: string;
+  emptyText?: string;
 }) {
+  const { t } = useTranslation();
   return (
-    <Select.Root
-      items={options}
+    <SearchableSelect
+      ariaLabel={label}
       value={value}
-      onValueChange={(next) => {
-        if (next != null) onChange(next);
-      }}
-    >
-      <Select.Trigger aria-label={label}>
-        <Select.Value />
-      </Select.Trigger>
-      <Select.Content>
-        {options.map((option) => (
-          <Select.Item key={option.value} value={option.value}>
-            {option.label}
-          </Select.Item>
-        ))}
-      </Select.Content>
-    </Select.Root>
+      options={options}
+      onChange={onChange}
+      searchPlaceholder={
+        searchPlaceholder ?? t('settings.agent.dialog.optionSearchPlaceholder', 'Search options')
+      }
+      emptyText={emptyText ?? t('settings.agent.dialog.optionSearchEmpty', 'No options match')}
+    />
   );
 }
 

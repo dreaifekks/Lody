@@ -16,6 +16,8 @@ export type SessionMachineRecord = {
   machineId?: string | null;
   userId?: string | null;
   project?: { kind?: string; localProjectId?: string | null } | null;
+  /** Set by a workspace bundle import; see `isImportedIntoWorkspace`. */
+  importFence?: { workspaceId?: string } | null;
 };
 
 type LocalProjectSessionMachineRecord = SessionMachineRecord & {
@@ -32,7 +34,18 @@ type SessionVisibilityOptions = {
   readSharedSessions?: ReadonlyMap<string, SessionAccessView>;
   sessionsById?: ReadonlyMap<string, SessionMachineRecord>;
   ownedMachineIds?: ReadonlySet<MachineId>;
+  /** The workspace being shown; scopes import fences to the import that set them. */
+  workspaceId?: string | null;
 };
+
+/** Imported into this workspace from a bundle: every member reads it, nobody edits it. */
+export function isImportedIntoWorkspace(
+  session: SessionMachineRecord,
+  workspaceId: string | null | undefined,
+  currentUserId: string | null | undefined
+): boolean {
+  return !!workspaceId && !!currentUserId && session.importFence?.workspaceId === workspaceId;
+}
 
 export function isLocalProjectSession(
   session: SessionMachineRecord
@@ -133,6 +146,8 @@ export function resolveSessionVisibilityState(
     )
   )
     return 'visible';
+  if (isImportedIntoWorkspace(session, options.workspaceId, options.currentUserId))
+    return 'visible';
   if (
     isSessionVisibleToUser(
       session,
@@ -167,7 +182,8 @@ export function filterSessionsByVisibility<T extends SessionMachineRecord>(
   workspaceHistoryReadable = false,
   ownedMachineIds?: ReadonlySet<MachineId>,
   readSharedSessions?: ReadonlyMap<string, SessionAccessView>,
-  sessionsById?: ReadonlyMap<string, SessionMachineRecord>
+  sessionsById?: ReadonlyMap<string, SessionMachineRecord>,
+  workspaceId?: string | null
 ): T[] {
   if (sessions.length === 0) return [];
   if (
@@ -188,6 +204,7 @@ export function filterSessionsByVisibility<T extends SessionMachineRecord>(
         ownedMachineIds,
         readSharedSessions,
         sessionsById,
+        workspaceId,
       }) === 'visible'
   );
 }
@@ -198,6 +215,55 @@ export function isSessionInMyScope(
   currentUserId: string | null | undefined
 ): boolean {
   return !!currentUserId && session.userId === currentUserId;
+}
+
+/**
+ * The sidebar's task filter: My Tasks, All Tasks (`team` with no people), or
+ * the tasks owned by the chosen people (`team` with `memberIds`). Ownership is
+ * the Session's current, transferable `userId`.
+ */
+export type TaskOwnerSelection = {
+  scope: 'my' | 'team';
+  memberIds: readonly string[];
+};
+
+/** Owners the selection admits; `null` admits every owner. */
+export function resolveTaskOwnerFilter(
+  selection: TaskOwnerSelection,
+  currentUserId: string | null | undefined,
+  workspaceMemberIds: readonly string[]
+): ReadonlySet<string> | null {
+  if (selection.scope === 'my') return new Set(currentUserId ? [currentUserId] : []);
+  // People who left drop out; an unloaded directory keeps the choice as stored.
+  const known = workspaceMemberIds.length > 0 ? new Set(workspaceMemberIds) : null;
+  const chosen = selection.memberIds.filter((id) => !known || known.has(id));
+  return chosen.length > 0 ? new Set(chosen) : null;
+}
+
+export function isSessionInTaskOwnerFilter(
+  session: SessionMachineRecord,
+  filter: ReadonlySet<string> | null
+): boolean {
+  return filter === null || (!!session.userId && filter.has(session.userId));
+}
+
+/**
+ * Ticks or unticks one person. Only yourself folds to My Tasks and nobody
+ * folds to All Tasks, so the two presets stay the one spelling of each.
+ */
+export function toggleTaskOwnerSelection(
+  selection: TaskOwnerSelection,
+  userId: string,
+  currentUserId: string | null | undefined
+): TaskOwnerSelection {
+  const current =
+    selection.scope === 'my' ? (currentUserId ? [currentUserId] : []) : selection.memberIds;
+  const next = current.includes(userId)
+    ? current.filter((id) => id !== userId)
+    : [...current, userId];
+  if (next.length === 0) return { scope: 'team', memberIds: [] };
+  if (next.length === 1 && next[0] === currentUserId) return { scope: 'my', memberIds: [] };
+  return { scope: 'team', memberIds: next };
 }
 
 /** Assignment may use existing access only; it never changes sharing. */

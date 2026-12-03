@@ -90,14 +90,22 @@ function isSessionHistoryChange(value) {
   if (value === null) return true;
   if (!isObjectRecord(value)) return false;
   if (value.kind === 'structure') {
-    return (
-      typeof value.from === 'number' &&
-      Number.isSafeInteger(value.from) &&
-      value.from >= 0 &&
-      typeof value.to === 'number' &&
-      Number.isSafeInteger(value.to) &&
-      value.to >= value.from
-    );
+    const hasFrom = typeof value.from !== 'undefined';
+    const hasTo = typeof value.to !== 'undefined';
+    if (hasFrom !== hasTo) return false;
+    const validBounds =
+      !hasFrom ||
+      (typeof value.from === 'number' &&
+        Number.isSafeInteger(value.from) &&
+        value.from >= 0 &&
+        typeof value.to === 'number' &&
+        Number.isSafeInteger(value.to) &&
+        value.to >= value.from);
+    const validIds =
+      typeof value.ids === 'undefined' ||
+      (Array.isArray(value.ids) &&
+        value.ids.every((id) => typeof id === 'string' && id.trim().length > 0));
+    return validBounds && validIds;
   }
   return (
     value.kind === 'changed' &&
@@ -745,7 +753,7 @@ function isLocalSessionControlRequest(value) {
     );
   }
 
-  if (value.type === 'session/history-read') {
+  if (value.type === 'session/history-read' || value.type === 'session/history-subscription') {
     return (
       typeof value.machineId === 'string' &&
       typeof value.workspaceId === 'string' &&
@@ -801,7 +809,8 @@ function isLocalSessionControlRequest(value) {
       typeof value.workspaceId === 'string' &&
       typeof value.sessionId === 'string' &&
       typeof value.requestedByUserId === 'string' &&
-      isOptionalString(value.reason)
+      isOptionalString(value.reason) &&
+      (value.stopProcess === undefined || typeof value.stopProcess === 'boolean')
     );
   }
 
@@ -1259,10 +1268,17 @@ function isLocalSessionControlResponse(value) {
       (typeof value.historyChange === 'undefined' || isSessionHistoryChange(value.historyChange)) &&
       (typeof value.pageTurns === 'undefined' || Array.isArray(value.pageTurns)) &&
       (!value.success ||
-        (Object.hasOwn(value, 'result') &&
-          typeof value.historyRevision === 'number' &&
-          typeof value.historyCount === 'number')) &&
+        (Object.hasOwn(value, 'result') && typeof value.historyRevision === 'number')) &&
       isOptionalString(value.error)
+    );
+  }
+
+  if (value.type === 'session/history-subscription_response') {
+    return (
+      typeof value.sessionId === 'string' &&
+      typeof value.subscriptionId === 'string' &&
+      ((value.event === 'publication' && isObjectRecord(value.publication)) ||
+        (value.event === 'closed' && isOptionalString(value.error)))
     );
   }
 
@@ -1275,9 +1291,7 @@ function isLocalSessionControlResponse(value) {
       isOptionalNonnegativeInteger(value.historyCount) &&
       (typeof value.historyChange === 'undefined' || isSessionHistoryChange(value.historyChange)) &&
       (!value.success ||
-        (typeof value.historyRevision === 'number' &&
-          typeof value.historyCount === 'number' &&
-          typeof value.historyChange !== 'undefined')) &&
+        (typeof value.historyRevision === 'number' && typeof value.historyChange !== 'undefined')) &&
       isOptionalString(value.error)
     );
   }

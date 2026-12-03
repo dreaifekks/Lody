@@ -54,17 +54,18 @@ context/message-flow.md "Upstream".
   Builtin Devin is a bundled proxy over the pinned official runtime; discovery hides duplicate
   registry Devin, Dimcode and Kimi entries while saved configurations keep their launch
   contracts ([decision and ablations](../../../../.agents/notes/implemented/feature/2026-09-30-builtin-devin.md)).
-  [Sorbet authentication](../../../../.agents/notes/proposed/feature/2026-11-02-sorbet-acp-authentication.md)
-  uses the existing protected ACP interaction path. Its `sorbet.dev` credentials v1
-  extension runs in a separate bounded builtin Sorbet ACP process, with no session or
-  terminal; the daemon verifies the local Provider identity and does not use stored
-  launch overrides. Socket disconnect cancels the operation. Authentication and logout
-  share a daemon-wide mutation owner across workspaces; unconfirmed process cleanup is
-  retried before a later mutation. Account management is also available through signed E2EE
-  owned execution when the target advertises `sorbetCredentialsRemote`: the target verifies
-  the signer belongs to its owner's membership. List and logout use the execution journal;
-  an interrupted logout can have an unknown result. Metadata lists saved credential types,
-  not account identities, remote validity or environment-provided credentials.
+  [Sorbet authentication and control](../../../../.agents/notes/implemented/feature/2026-11-02-sorbet-acp-authentication.md)
+  sends interactive sign-in, credential metadata, logout, Provider mutations, model refresh,
+  and model catalog reads directly through `@sorbetai/control@alpha` against the same
+  `<LodyDataDir>/sorbet` directory. Authentication prompts and progress still use the protected
+  Machine RPC interaction stream, but no temporary ACP process or duplicate management abstraction
+  sits between the handler and Sorbet. The daemon verifies the local Provider identity and ignores
+  stored launch overrides. Remote management in encrypted workspaces uses signed E2EE owned
+  execution when the target advertises `sorbetCredentialsRemote`; the target verifies the signer
+  belongs to its owner's membership. In ordinary shared workspaces, any workspace member can use
+  the explicit `machine/sorbet-control` allowlist. Its DTOs are sealed to one-time target keys before
+  entering the shared stream. Metadata lists saved credential types, not account identities,
+  remote validity or environment-provided credentials.
 - `deepseek-harness-runtime.ts` — Provider-scoped Harness homes, atomic host bundles,
   and npx launch wrapper around the `packages/acp-extension-dsh` submodule. DSH uses
   a supported standalone Node from the final launch PATH in the target working directory.
@@ -172,6 +173,23 @@ later load after its baseline uses ordinary reads without the cold warning. Exis
 startup owners retain process and relay cleanup. Other configuration diagnostics
 remain best effort. Empty selections skip the catalog entirely.
 
+Each load also returns an in-memory mount record. Its SHA-256 fingerprint covers, per
+selected ID, the catalog row's name, transport and connection, and the connection after
+`${VAR}` and passthrough resolution under the owner-only environment rule. Beside it, the
+record keeps each server's local credential revision, which `McpAuthenticationLegacy`
+advances on user-initiated configure, completed sign-in, sign-out, and whenever those
+close one of the CLI account's live relays even if the vault write then fails (never on
+token refresh). Only the CLI account's own turns observe revisions, because only they
+mount local credentials.
+`AgentClient` reports the record when a provider session starts, and for edit-and-resend
+only when the prepared candidate is adopted. Before the next prompt or steer, and again
+after a starting session becomes ready, session execution compares revisions first, then
+the fingerprint recomputed from the local catalog replica; a difference retires the ACP
+even when the selected IDs are unchanged. A changed revision retires it even when the
+catalog is unreadable; otherwise an unreadable catalog keeps the mounted servers, and a
+start that read no catalog records an unknown fingerprint, so the next readable catalog
+replaces it. The record hashes resolved secrets and is never persisted, synced or logged.
+
 ### Steer delivery classification
 
 AgentClient converts adapter evidence into `applied`, `not-applied`, or `unknown`. The
@@ -269,7 +287,11 @@ The fork ignores `runtimeOverrides.antigravitySkipPermissions` as a launch polic
 its schema and protocol field remain readable for upstream compatibility. Only a
 session selecting `yolo` appends the skip flag, as described below.
 Authentication
-uses methods returned by ACP initialize, not a native terminal login command.
+uses the official `agy acp --login --disable-telemetry` command. Lody opens
+the Google authorization link and forwards the returned code or callback URL to
+that command through the existing encrypted remote authentication-input channel.
+The command uses the selected managed runtime or `antigravityPath`, keeps its
+normal credential store, and disables auto-update.
 
 New Provider discovery omits `registry/antigravity-acp`. Persisted Providers retain
 the fork’s agy CLI launch definition from agy’s GitHub releases and show a Legacy
@@ -398,7 +420,10 @@ Which authentication path runs is decided by the provider, not the caller: a man
 runs its pinned login command; registry, custom ACP, and builtin Devin and Sorbet open a
 temporary standard ACP connection in the same bounded lifecycle. The authentication connection
 advertises credential form version 1; forms support text, secret and single-select fields.
-Kimi runs `acp --login`;
+Kimi runs `acp --login`; Antigravity runs `acp --login --disable-telemetry`
+and accepts a Google authorization code or callback URL through stdin. Its raw
+terminal output is not forwarded to progress; only its Google authorization URL
+is exposed.
 Grok runs the official `login --device-auth`; Claude Code runs the official
 `auth login --claudeai` subscription flow. Codex ChatGPT runs official
 `login --device-auth`; managed API profiles use the existing secret-input interaction
@@ -467,9 +492,14 @@ Codex only — other agents use the same brackets for unrelated variants (Claude
 is a context window). Vendor model `_meta` never enters the CLI.
 
 Commands have separate ownership: only independent probes replace the Provider's
-startup command preview. Real sessions retain their commands in `AgentClient` and
+startup command preview. Standard ACP agents (Antigravity among them) advertise commands
+with `available_commands_update` after `session/new` returns, so a probe without a
+response list waits up to `ACP_PROBE_COMMANDS_WAIT_MS` (2 s), overlapped with its other
+reads, for that notification. Real sessions retain their commands in `AgentClient` and
 publish them through the existing Session runtime-config path; an explicit empty
-list clears that Session's menu. Session capability writes preserve the latest
+list clears that Session's menu. The run-config snapshot reads the client's commands at
+write time, and a command notification arriving before any assistant entry patches the
+snapshot of the same ACP session instead of being dropped. Session capability writes preserve the latest
 same-runtime preview without copying project commands into it. A capability entry
 without a confirmed probe list is re-probed; an empty probed list is confirmed.
 
@@ -523,6 +553,13 @@ sending task text through native default credentials.
 Other isolated title sessions retain the Provider's current model unless a title model
 was explicitly saved. Catalog order does not define a model preference; inferred safe
 mode and reasoning options remain independent of the model choice.
+
+Isolated title sessions are never resumed. Shutdown sends ACP `session/delete` when the
+agent advertises `sessionCapabilities.delete`, so the scratch conversation leaves the
+agent's native history; otherwise it sends `session/close` as before. Delete failure only
+logs: the title and process termination proceed. What delete removes is agent-defined
+(builtin Codex archives the thread for a non-AIR client). Normal sessions never use this
+path, because Lody archive is reversible.
 
 Title output accepts normal assistant text with an absent message phase, as Codex
 providers do not all emit that optional field. Explicit `commentary` is excluded;

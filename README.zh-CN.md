@@ -164,6 +164,8 @@ Lody 为 Agent 提供创建或复用其他对话、读取状态和历史、追�
 
 - `apps/cli` — 连接机器并运行 Coding Agents；`src/lib/lan` 是 hub 和 LAN 相关功能
 - `apps/electron` — 桌面应用
+- [`apps/mobile-capacitor`](apps/mobile-capacitor/README.md) — iOS 与 Android 的 Capacitor 云端客户端
+- `packages/client-e2ee` — 浏览器与移动端共享的云端 E2EE 组合层
 - `packages/components` — 工作空间共享 UI
 - `packages/ui` — Base UI 基础组件与 StyleX 设计令牌
 - `packages/platform` — 平台能力与集成
@@ -178,5 +180,6 @@ Lody 为 Agent 提供创建或复用其他对话、读取状态和历史、追�
 - `packages/lan-share-reader` — LAN 分享对话的阅读页
 - `scripts/lan` — 随每次发布一起发布的安装脚本
 - `site-docs` — 上游的官网、文档与博客
+- [`skills`](skills/README.md) — 官方 Agent 技能子模块（`LodyAI/skills`），包含 `lody` 与 `lody-cli`
 
 开发环境配置请阅读 [CONTRIBUTING.md](./CONTRIBUTING.md)。

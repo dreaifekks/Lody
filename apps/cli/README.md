@@ -149,6 +149,21 @@ retain the production-only check. `tsconfig.tests.json` remains the explicit
 test-inclusive check; existing test typing errors are not part of the production
 check.
 
+## Roost history replication
+
+In ordinary cloud workspaces the daemon uploads signed active Roost histories
+to Streams. It backfills from the local store and schedules later batches from
+committed turn changes. After initial upload confirmation, it publishes the
+generation for exact-session read grants. The uploader resumes from Roost's
+durable upload state after restart.
+An authorized latest-page read promotes an already queued session between
+upload batches while background sessions continue to make progress.
+Detaching the remote bridge stops issuing new appends. The publisher retains its
+Roost lease until the dispatched append settles. Local workspace cleanup can
+continue while that request drains and joins a dispatched metadata write before
+closing the repo. Reattaching resumes the workspace queue after the previous
+publisher finishes, with outstanding frames retained in Roost's durable state.
+
 ## Roost cache recovery tests
 
 Regular `pnpm test` runs the Native recovery contract with 1 and 120 retained turns
@@ -216,6 +231,24 @@ A failed download leaves the old daemon running. Unconfirmed termination blocks
 replacement; a clean candidate failure restores the compatible retained release
 once. Remote disconnection does not roll back a locally healthy daemon.
 
+`lody upgrade` is the local one-step upgrade (`src/commands/upgrade.ts`). It classifies
+the running entry (`lib/cli-self-upgrade.ts`). A global npm/pnpm/Yarn/Bun/Volta install
+resolves the channel's dist-tag to an exact version (an explicit `--target-version` is
+compared locally, so downgrade confirmation never depends on the registry), installs that
+version, then runs `daemon restart` with the running daemon's recorded start arguments
+through the upgraded `lody` on PATH. Windows stops the daemon first because open files
+cannot be replaced. The runner records credential-free start arguments in `daemon.pid`
+(`startArgs`), and a bare `daemon restart` reuses them; a daemon from an older runner has
+no record and is never restarted automatically. A PATH that still resolves an old `lody`
+leaves the daemon running. A managed installation, or an npm CLI whose launcher forwards
+to a published managed service, sends a running POSIX daemon the `daemon upgrade` request
+above and polls its durable outcome, reporting `blocked` as possibly stopped; without a
+Host it downloads the verified release and runs that release's own `daemon install`.
+Managed channel switches and Windows managed upgrades go through the official installer,
+because each channel is a separate distribution and the Windows `lody` command runs the
+fixed entry it would replace. Desktop builds, npx caches and project-local dependencies are
+refused with instructions, and foreground or desktop Hosts are never stopped.
+
 Windows automatic updates and encrypted remote lifecycle control are unavailable
 until their ownership/authorization contracts are implemented. Containers and
 external package managers retain update ownership. Fixed-entry upgrades remain
@@ -224,6 +257,10 @@ cache collection. See [SEA packaging](scripts/sea/README.md) and the
 [installation contract](../../specs/daemon-upgrade-installation.md). The
 [ownership decision](../../.agents/notes/implemented/bug-fix/2026-10-03-daemon-upgrade-installation.md)
 explains why npm handoff and self-replacement were removed.
+
+The Worker's V8 heap limit is 20% of physical memory, between 768 and 4096 MiB.
+Hosts billed by memory can set `LODY_WORKER_MAX_OLD_SPACE_MB` (a whole number from 256
+to 65536) in the watchdog's service environment; an unusable value is logged and ignored.
 
 ## Structured Session output
 
@@ -250,9 +287,9 @@ lody operation list --workspace team --session SESSION_ID --state active --json
 lody session list --workspace team --query parser --machine-id MACHINE_ID --agent-role-id ROLE_ID --json
 ```
 
-Matching MCP tools are `lody_machine_list`, `lody_project_list`,
-`lody_agent_config_list/get`, `lody_agent_role_list/get`, `lody_mcp_list`, and
-`lody_operation_list`. Session list adds `query`, `machineId`, `agentConfigId`,
+Matching MCP tools are the read-only `lody_catalog` actions `machines`, `projects`,
+`agent_configs`, `agent_roles` and `mcp_servers`, and
+`lody_operation` action `list`. Session list adds `query`, `machineId`, `agentConfigId`,
 and `agentRoleId`. Creation provenance is what the Role filter matches.
 
 `lody_session_create_options` and Agent config discovery expose `runConfig.modes`
@@ -350,6 +387,8 @@ a custom OSS data root. No workspace is created automatically.
 
 This imports full Loro history and referenced local file attachments, keeps existing
 cloud conversations/settings, and disables execution of imported sessions/schedules.
+Encrypted targets require an approved paired CLI machine with the current epoch key;
+all uploaded content and attachments use its encrypted transports.
 Roost and unsupported formats fail before record uploads. Source data is retained;
 rerunning resumes the frozen snapshot. It does not copy code directories or native
 agent credentials. See [migration and recovery](src/lib/oss-migration/README.md).
@@ -363,3 +402,15 @@ protected replica used by chat, then writes JSON and Markdown on this device.
 are omitted; ordinary workspace exports keep their existing schedule data.
 Desktop conversation copy and image export likewise use the local history and
 save/clipboard bridges, without publishing a share.
+
+## Build platforms
+
+`pnpm --dir apps/cli build` builds the local platform by default. Set
+`LODY_PLATFORM=cloud` explicitly for cloud runtime support. Deployment values are
+read from the invoking process; the build never discovers deployment dotenv files.
+Both platforms use the same worker layout, native externals, bundled Loro WASM,
+and separate runtime/adapter build processes with a 2048 MiB heap.
+
+`prepare:publish` stages npm artifacts under `.publish/`; use pnpm to resolve
+catalog versions when packing. Release-script tests run with `test:release`.
+The [SEA publication guide](SEA.md) covers managed daemon artifacts and installers.

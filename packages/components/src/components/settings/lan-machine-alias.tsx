@@ -19,9 +19,9 @@ import { ToggleGroup } from '@lody/ui/toggle-group';
 import { Field } from './form-primitives';
 import { useSettingsPane } from './settings-page-header';
 import {
-  SETTINGS_EDITOR_DIALOG_LAYOUT,
   SETTINGS_EDITOR_DIALOG_WIDTH,
   settingsCatalog as catalog,
+  settingsEditorDialogStyles,
 } from './surface';
 
 const styles = stylex.create({
@@ -63,7 +63,7 @@ export function LanMachineAlias({ machine, onClose, onChange }: LanMachineAliasP
       <Dialog.Content
         width={SETTINGS_EDITOR_DIALOG_WIDTH}
         centerOn={settingsPane}
-        className={SETTINGS_EDITOR_DIALOG_LAYOUT}
+        xstyle={settingsEditorDialogStyles.panel}
       >
         <Dialog.Header>
           <Dialog.Title>

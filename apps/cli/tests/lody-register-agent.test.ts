@@ -541,7 +541,7 @@ describe('Lody.registerAgent', () => {
 
 describe('Lody workspace cloud-port composition', () => {
   it.each([undefined, 'plaintext', 'e2ee'] as const)(
-    'uses host Git credentials only in encrypted workspaces (mode=%s)',
+    'retains account GitHub credentials without hosted PR linkage (mode=%s)',
     async (contentMode) => {
       const directory = mkdtempSync(join(tmpdir(), 'lody-execution-composition-'));
       const hostedTokenManager = {
@@ -562,7 +562,10 @@ describe('Lody workspace cloud-port composition', () => {
         });
       const documents = vi
         .spyOn(LoroDocumentManager, 'create')
-        .mockResolvedValue({ sessions: new Map() } as LoroDocumentManager);
+        .mockResolvedValue({
+          sessions: new Map(),
+          enableRoostCloudHistory: vi.fn(),
+        } as unknown as LoroDocumentManager);
       try {
         const { Lody } = await import('../src/lib/lody');
         const lody = await Lody.create({
@@ -603,19 +606,35 @@ describe('Lody workspace cloud-port composition', () => {
           expect(readdirSync(directory)).toEqual([]);
         }
 
-        // Invoke Lody's production factory and the real SessionManager policy
-        // method: a null broker means agent git/gh uses the host credentials.
+        // Invoke Lody's production factory and the real SessionManager resolution:
+        // Git commit identity follows WorkspaceFlock preferences (decoupled from GitHub
+        // Act as you), while encrypted GitHub credential policy stays owner-only.
         const sessions = runtime.sessionManagerFactory();
-        expect(await sessions.resolveGitIdentityOptions('user-1')).toEqual({
+        expect(await sessions.resolveGitIdentityOptions('user-1')).toMatchObject({
           preferMachineIdentity: true,
-          personalIdentityEnabled: contentMode !== 'e2ee',
+          preference: { mode: 'auto', overrideMyMachine: false },
         });
         expect(runtime.handlerConfig.cloudPort?.githubTokens).toBe(
-          contentMode === 'e2ee' ? null : cloudPort.githubTokens
+          lody.options.cloudPort.githubTokens
         );
-        expect(lody.options.cloudPort.githubTokens).toBe(
-          contentMode === 'e2ee' ? null : cloudPort.githubTokens
-        );
+        if (contentMode === 'e2ee') {
+          expect(lody.options.cloudPort.prAssociation).toBeNull();
+          const tokenManager = lody.options.cloudPort.githubTokens?.createTokenManager(
+            'synthetic-workspace' as WorkspaceId
+          );
+          expect(
+            await tokenManager?.getCredentialPolicy({
+              requesterUserId: 'another-user',
+              machineId: 'machine-1',
+            })
+          ).toEqual({ personalEnabled: false });
+          expect(await sessions.resolveGitIdentityOptions('another-user')).toMatchObject({
+            preferMachineIdentity: false,
+            preference: { mode: 'auto', overrideMyMachine: false },
+          });
+        } else {
+          expect(lody.options.cloudPort.githubTokens).toBe(cloudPort.githubTokens);
+        }
       } finally {
         rmSync(directory, { recursive: true, force: true });
         native.mockRestore();

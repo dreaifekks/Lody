@@ -21,8 +21,16 @@ import {
   type TurnResultAudience,
 } from '@lody/shared/notifications';
 import Database from 'better-sqlite3';
+import { Effect } from 'effect';
+import {
+  lazyExecutionJournal,
+  makeEncryptedAgentExecution,
+  type ExecutionAuthorization,
+  type VerifiedExecutionOriginal,
+} from '../src/lib/e2ee/agent-execution';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import * as quotaRunner from '../src/agent/acp-runner';
@@ -610,7 +618,7 @@ describe('Operation Inbox execution boundary', () => {
           ok: true,
           ownerSessionId: f.message.sessionId,
           workspaceRoot: root,
-          allChangesBaseBranch: 'main',
+          allChanges: { scope: 'branch', baseBranch: 'main' },
         }),
       });
       f.deps.turnFinalization.persistCodeCollabTurnDiffs = async (sessionId, turnId) => {
@@ -1028,6 +1036,12 @@ describe('Operation Inbox execution boundary', () => {
       const released = f.service.waitForInboxReleases();
       await vi.advanceTimersByTimeAsync(7_000);
       await released;
+      // Its prompt already ended: shutdown interrupts only bookkeeping, so the claim
+      // the next start would continue is cleared.
+      const meta = (await f.deps.workspaceDocument.repo.getDocMeta('')) as {
+        meta: SessionMeta;
+      };
+      expect(meta.meta.processingUserMsgId).toBeUndefined();
       expect(f.store.inbox.activeExecution('workspace-1', f.message.sessionId)).toBeUndefined();
       expect((f.service as any).liveInboxExecutionIds.size).toBe(0);
       const db = new Database(f.storePath, { readonly: true });
@@ -1041,6 +1055,46 @@ describe('Operation Inbox execution boundary', () => {
       }
     } finally {
       raw.resolve();
+      await run;
+      await f.close();
+      vi.useRealTimers();
+    }
+  });
+
+  it('a shutdown during a running prompt retires the input but leaves the crash trace that continues it once', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const started = createDeferred<void>(),
+      work = createDeferred<void>();
+    const f = inboxExecutionFixture(async () => {
+      started.resolve();
+      await work.promise;
+      return { stopReason: 'end_turn' };
+    });
+    let run: Promise<unknown> | undefined;
+    try {
+      await f.accept();
+      run = f.service.continueSession(f.message);
+      await started.promise;
+      f.service.quiesceInboxExecutions();
+      work.resolve();
+      const released = f.service.waitForInboxReleases();
+      await vi.advanceTimersByTimeAsync(7_000);
+      await released;
+      await run;
+      expect(f.store.inbox.inputEnded('workspace-1', f.message.sessionId, 'human-input')).toBe(
+        true
+      );
+      const meta = (await f.deps.workspaceDocument.repo.getDocMeta('')) as {
+        meta: SessionMeta;
+      };
+      expect(meta.meta).toMatchObject({ processingUserMsgId: 'human-input' });
+      expect(meta.meta.lastHandledUserMsgId).toBeUndefined();
+      const backend = await createSessionBackend(f.doc);
+      expect((await backend.readTurn('human-input')).turn).toMatchObject({
+        status: 'processing',
+      });
+    } finally {
+      work.resolve();
       await run;
       await f.close();
       vi.useRealTimers();
@@ -1436,6 +1490,100 @@ describe('Operation Inbox execution boundary', () => {
     }
   });
 
+  it('Stop preserves all queued drafts and an explicit resend runs only its selected task', async () => {
+    const prompting = createDeferred();
+    const release = createDeferred();
+    const received: string[] = [];
+    const f = inboxExecutionFixture(async (blocks) => {
+      const text = blocks.map((block) => (block.type === 'text' ? block.text : '')).join('');
+      received.push(text);
+      if (text === 'CURRENT_REQUEST') {
+        prompting.resolve();
+        await release.promise;
+      }
+      return {};
+    });
+    try {
+      await f.accept();
+      const running = f.service.continueSession(f.message);
+      await prompting.promise;
+      const turnId = f.service.getExecutionSnapshot(f.message.sessionId).activeTurnId!;
+      for (const id of ['B', 'C', 'D', 'E', 'F']) {
+        await f.doc.pushMessageQueue({
+          task: id,
+          userTurnId: id,
+          userId: 'user-1',
+          timestamp: '2026-11-20T00:00:00Z',
+          project: undefined,
+          acpSessionConfig: { ...f.message.acpSessionConfig, prompt: id },
+        });
+      }
+      const stop = {
+        type: 'session/cancel' as const,
+        sessionId: f.message.sessionId,
+        turnId,
+        machineId: 'machine-1',
+        workspaceId: 'workspace-1' as WorkspaceId,
+        cancelId: 'stop-A',
+      };
+      await f.service.cancelSession(stop);
+      release.resolve();
+      await running;
+      expect(received).toEqual(['CURRENT_REQUEST']);
+      const retained = await f.doc.getMessageQueue();
+      expect(retained.map((item) => [item.userTurnId, item.paused])).toEqual(
+        ['B', 'C', 'D', 'E', 'F'].map((id) => [id, true])
+      );
+      expect(await f.doc.peekReadyMessageQueue()).toBeNull();
+      const config = { ...f.message.acpSessionConfig, prompt: 'C' };
+      const inputId = 'queue-resend:C';
+      await f.doc.appendUserTurn({
+        id: inputId,
+        role: 'user',
+        userId: 'user-1',
+        timestamp: '2026-11-20T00:00:01Z',
+        status: 'pending',
+        items: [{ type: 'text', text: 'C' }],
+        inputConfig: config,
+      });
+      await f.service.acceptInboxHumanInput({
+        sessionId: f.message.sessionId,
+        inputId,
+        userId: 'user-1',
+        config,
+      });
+      await f.doc.removeMessageQueueItem(retained[1]!.$cid);
+      await f.service.continueSession({
+        ...f.message,
+        userTurnId: inputId,
+        acpSessionConfig: config,
+      });
+      expect(received).toEqual(['CURRENT_REQUEST', 'C']);
+      expect(f.service.isInboxInputCanceled(f.message.sessionId, 'C')).toBe(true);
+      expect((await f.doc.getMessageQueue()).map((item) => item.userTurnId)).toEqual([
+        'B',
+        'D',
+        'E',
+        'F',
+      ]);
+      expect(await f.doc.peekReadyMessageQueue()).toBeNull();
+      // A duplicate old Stop cannot pause a later queued input.
+      await f.doc.pushMessageQueue({
+        task: 'G',
+        userTurnId: 'G',
+        userId: 'user-1',
+        timestamp: '2026-11-20T00:00:02Z',
+        project: undefined,
+        acpSessionConfig: { ...config, prompt: 'G' },
+      });
+      await f.service.cancelSession(stop);
+      expect(await f.doc.peekReadyMessageQueue()).toMatchObject({ userTurnId: 'G' });
+    } finally {
+      release.resolve();
+      await f.close();
+    }
+  });
+
   // #2050: interrupt-and-send ends the running turn so the queued guidance runs
   // next. It must not use the Stop identity, which pauses the Inbox and cancels
   // the eligibility of every input queued before it.
@@ -1617,6 +1765,53 @@ describe('Operation Inbox execution boundary', () => {
     }
   });
 
+  it.each(['legacy', 'without Inbox'] as const)(
+    'retains queued drafts on %s Stop',
+    async (mode) => {
+      const prompting = createDeferred();
+      const release = createDeferred();
+      const received: string[] = [];
+      const f = inboxExecutionFixture(async (blocks) => {
+        received.push(blocks.map((b) => (b.type === 'text' ? b.text : '')).join(''));
+        prompting.resolve();
+        await release.promise;
+        return {};
+      });
+      if (mode === 'without Inbox') f.service.setOperationInbox(undefined);
+      try {
+        await f.accept();
+        const running = f.service.continueSession(f.message);
+        await prompting.promise;
+        await f.doc.pushMessageQueue({
+          task: 'B',
+          userTurnId: 'B',
+          userId: 'user-1',
+          timestamp: '2026-11-20T00:00:00Z',
+          project: undefined,
+          acpSessionConfig: { ...f.message.acpSessionConfig, prompt: 'B' },
+        });
+        const turnId = f.service.getExecutionSnapshot(f.message.sessionId).activeTurnId!;
+        await f.service.cancelSession({
+          type: 'session/cancel',
+          sessionId: f.message.sessionId,
+          turnId,
+          machineId: 'machine-1',
+          workspaceId: 'workspace-1' as WorkspaceId,
+        });
+        release.resolve();
+        await running;
+        expect(await f.doc.getMessageQueue()).toEqual([
+          expect.objectContaining({ userTurnId: 'B', paused: true }),
+        ]);
+        expect(await f.doc.peekReadyMessageQueue()).toBeNull();
+        expect(received).toEqual(['CURRENT_REQUEST']);
+      } finally {
+        release.resolve();
+        await f.close();
+      }
+    }
+  );
+
   it('Stop accepted while input is being built submits nothing and retains all eight results', async () => {
     const building = createDeferred();
     const release = createDeferred();
@@ -1707,6 +1902,105 @@ describe('Operation Inbox execution boundary', () => {
       }
       expect(received).toHaveLength(1);
     } finally {
+      await f.close();
+    }
+  });
+
+  it('cancelling an automatic inbox turn preserves a newer pending user turn activated for interrupt-and-send', async () => {
+    const inboxPrompting = createDeferred<void>();
+    const inboxRelease = createDeferred<void>();
+    const automaticDone = createDeferred<void>();
+    const received: ContentBlock[][] = [];
+    const f = inboxExecutionFixture(
+      async (blocks) => {
+        received.push(structuredClone(blocks));
+        if (received.length === 2) {
+          inboxPrompting.resolve();
+          await inboxRelease.promise;
+          return { stopReason: 'cancelled' };
+        }
+        return { stopReason: 'end_turn' };
+      },
+      undefined,
+      () => automaticDone.resolve()
+    );
+    const sessionId = f.message.sessionId;
+    try {
+      await f.accept();
+      await f.service.continueSession(f.message);
+      expect(received).toHaveLength(1);
+
+      f.add('completed-child-op');
+      f.wake();
+      await inboxPrompting.promise;
+
+      const activeTurnId = f.service.getExecutionSnapshot(sessionId).activeTurnId;
+      expect(activeTurnId).toBeDefined();
+
+      // Interrupt-and-send publishes the new user turn and latestUserMsgId before
+      // requesting cancellation of the active inbox completion turn.
+      const steerTurnId = 'steer-after-inbox';
+      const steerConfig = { ...f.message.acpSessionConfig, prompt: 'STEER_AFTER_INBOX' };
+      await f.doc.sessionData.commands.applyHistoryAction({
+        kind: 'upsert-turn',
+        turn: {
+          id: steerTurnId,
+          role: 'user',
+          userId: 'user-1',
+          timestamp: '2026-10-12T00:01:00Z',
+          status: 'pending',
+          read: false,
+          items: [{ type: 'text', text: 'STEER_AFTER_INBOX' }],
+          inputConfig: steerConfig,
+          finished: true,
+          fileDiff: [],
+        },
+      });
+      await f.deps.workspaceDocument.repo.upsertDocMeta(getSessionRoomId(sessionId), {
+        latestUserMsgId: steerTurnId,
+        processingUserMsgId: 'unrelated-claim',
+      });
+
+      const cancelResult = await f.service.cancelSession({
+        type: 'session/cancel',
+        sessionId,
+        machineId: 'machine-1',
+        workspaceId: 'workspace-1' as WorkspaceId,
+        turnId: activeTurnId!,
+        pauseInbox: false,
+      });
+      expect(cancelResult).toEqual({ success: true });
+
+      inboxRelease.resolve();
+      await automaticDone.promise;
+
+      const meta = (await f.deps.workspaceDocument.repo.getDocMeta(getSessionRoomId(sessionId)))
+        ?.meta as SessionMeta | undefined;
+      const backend = await createSessionBackend(f.doc);
+      const history = await backend.readHistory();
+      expect(['pending', 'seen']).toContain(
+        history.find((turn) => turn.id === steerTurnId)?.status
+      );
+      expect(meta?.lastHandledUserMsgId).toBe('human-input');
+      expect(meta?.processingUserMsgId).toBe('unrelated-claim');
+      expect(findNextDispatchableUserTurn(history, meta as SessionMeta)?.id).toBe(steerTurnId);
+
+      // The preserved user turn can now be dispatched and completes normally.
+      await f.service.acceptInboxHumanInput({
+        sessionId,
+        inputId: steerTurnId,
+        userId: 'user-1',
+        config: steerConfig,
+      });
+      await f.service.continueSession({
+        ...f.message,
+        userTurnId: steerTurnId,
+        acpSessionConfig: steerConfig,
+      });
+      expect(received).toHaveLength(3);
+      expect((await backend.readTurn(steerTurnId)).turn).toMatchObject({ status: 'handled' });
+    } finally {
+      inboxRelease.resolve();
       await f.close();
     }
   });
@@ -2035,5 +2329,151 @@ describe('session start retry pacing', () => {
     expect(jitterSessionStartRetryDelay(1_000, 0)).toBe(500);
     expect(jitterSessionStartRetryDelay(1_000, 0.999)).toBe(1_000);
     expect(jitterSessionStartRetryDelay(3_000, 0.5)).toBe(2_250);
+  });
+});
+
+describe('encrypted Inbox result continuations', () => {
+  type Original =
+    | VerifiedExecutionOriginal
+    | { state: 'refused'; reason: 'e2ee_signature_invalid' };
+  const encryptedInbox = () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'lody-encrypted-inbox-'));
+    const rows = new Map<string, Original>([
+      ['owner-turn', { requesterDevice: 'aa'.repeat(32), requesterCryptoUserId: 'owner-crypto' }],
+      ['tampered-turn', { state: 'refused', reason: 'e2ee_signature_invalid' }],
+    ]);
+    const grant: { value: ExecutionAuthorization } = {
+      value: { _tag: 'Authorized', principal: 'owner' },
+    };
+    const gate = makeEncryptedAgentExecution({
+      machineUserId: 'user-1',
+      genesis: '11'.repeat(32),
+      workspaceId: 'workspace-1',
+      targetMachineId: 'machine-1',
+      journal: lazyExecutionJournal(path.join(directory, 'execution.sqlite'), () => 0),
+      selfDevice: 'cc'.repeat(32),
+      resolveVerifiedOriginal: (intent) => Effect.sync(() => rows.get(intent.userTurnId)),
+      authorizeExecution: () => Effect.sync(() => grant.value),
+    });
+    const prompts: string[] = [];
+    const waiters: Array<() => void> = [];
+    let launches = 0;
+    const f = inboxExecutionFixture(
+      async (blocks) => {
+        prompts.push(
+          blocks
+            .filter((block) => block.type === 'text')
+            .map((block) => block.text)
+            .join('\n')
+        );
+        return { stopReason: 'end_turn' };
+      },
+      undefined,
+      () => {
+        launches++;
+        for (const resolve of waiters.splice(0)) resolve();
+      },
+      'encrypted-inbox-session' as SessionId,
+      gate
+    );
+    return {
+      f,
+      grant,
+      prompts,
+      launched: (count: number) =>
+        new Promise<void>((resolve) => {
+          const check = () => (launches >= count ? resolve() : waiters.push(check));
+          check();
+        }),
+      failures: async () =>
+        (await (await createSessionBackend(f.doc)).readHistory())
+          .flatMap((entry) => entry.items ?? [])
+          .flatMap((item) =>
+            item.type === 'system_notice' && item.name === 'chat_failed'
+              ? [String((item.meta as { message?: unknown } | undefined)?.message)]
+              : []
+          ),
+      results: () => {
+        const db = new Database(f.storePath, { readonly: true });
+        try {
+          return db
+            .prepare('SELECT operation_id,consumed,claim FROM inbox_results ORDER BY sequence')
+            .all();
+        } finally {
+          db.close();
+        }
+      },
+      close: async () => {
+        await f.close();
+        fs.rmSync(directory, { recursive: true, force: true });
+      },
+    };
+  };
+
+  it('runs the continuation with the authority of the owner Turn that delegated it', async () => {
+    const h = encryptedInbox();
+    try {
+      h.f.add('op-owner', 0, [], true, 'user-1', 'owner-turn');
+      await h.f.wake();
+      await h.launched(1);
+      expect(h.prompts).toHaveLength(1);
+      expect(h.prompts[0]).toContain('op-owner');
+      expect(await h.failures()).toEqual([]);
+      expect(h.results()).toEqual([
+        { operation_id: 'op-owner', consumed: 1, claim: expect.any(String) },
+      ]);
+      expect(h.f.store.inbox.pending('workspace-1')).toEqual([]);
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('runs the authorized part of a mixed batch and keeps refused results queued', async () => {
+    const h = encryptedInbox();
+    try {
+      h.f.add('op-owner', 0, [], true, 'user-1', 'owner-turn');
+      h.f.add('op-tampered', 0, [], true, 'user-1', 'tampered-turn');
+      await h.f.wake();
+      await h.launched(1);
+      expect(h.prompts).toHaveLength(1);
+      expect(h.prompts[0]).toContain('op-owner');
+      expect(h.prompts[0]).not.toContain('op-tampered');
+      await h.f.wake();
+      await h.launched(2);
+      expect(h.prompts).toHaveLength(1);
+      expect(await h.failures()).toEqual([expect.stringContaining('e2ee_signature_invalid')]);
+      expect(h.results()).toEqual([
+        { operation_id: 'op-owner', consumed: 1, claim: expect.any(String) },
+        { operation_id: 'op-tampered', consumed: 0, claim: null },
+      ]);
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('keeps the batch pending, not failed, until authority evidence is available', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const h = encryptedInbox();
+    try {
+      h.grant.value = { _tag: 'Denied', reason: 'unavailable' };
+      h.f.add('op-waiting', 0, [], true, 'user-1', 'owner-turn');
+      await h.f.wake();
+      await h.launched(1);
+      expect(h.prompts).toEqual([]);
+      expect(await h.failures()).toEqual([]);
+      expect(h.f.store.inbox.pending('workspace-1')).toHaveLength(1);
+      expect(h.f.service.getExecutionSnapshot(h.f.message.sessionId).hasActiveTurn).toBe(false);
+
+      h.grant.value = { _tag: 'Authorized', principal: 'owner' };
+      await vi.advanceTimersByTimeAsync(1_000);
+      await h.launched(2);
+      expect(h.prompts).toHaveLength(1);
+      expect(h.prompts[0]).toContain('op-waiting');
+      expect(await h.failures()).toEqual([]);
+      expect(h.f.store.inbox.pending('workspace-1')).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+      await h.close();
+    }
   });
 });

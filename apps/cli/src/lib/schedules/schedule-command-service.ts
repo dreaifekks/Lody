@@ -1,5 +1,8 @@
+import { ScheduleRepository } from '@lody/shared/schedule-repository';
 import {
   defaultScheduleDestination,
+  applyScheduleRecurrence,
+  getDeviceTimeZone,
   getMachineRoomId,
   getMachineFlockDocId,
   getMachineFlockLocalProjects,
@@ -14,18 +17,21 @@ import {
   higherPermissionTier,
   isPermissionTierWithin,
   machineSupportsScheduleAgentRoles,
+  machineSupportsScheduleMcpProtocol,
   machineSupportsSchedulesProtocol,
   normalizeSessionTurnInputConfig,
   ScheduleRuntimeRowSchema,
   previewSchedule,
   readMachineFlockRowsFromFlock,
   ScheduleCommandSchema,
-  ScheduleRepository,
+  scheduleContentRevision,
+  scheduleProposalRuleToRecurrence,
   scheduleProposalRuleToTrigger,
   validateSchedulePrompt,
   type AgentConfigId,
   type MachineId,
   type MachineMeta,
+  type McpServerId,
   type PermissionTierRunConfig,
   type ResolvedPermissionTier,
   type ScheduleCommand,
@@ -46,7 +52,7 @@ import type { WorkspaceSummary } from '../workspace';
 import { createSessionBackend } from '@/session/session-backend';
 import { readMergedAgentConfigById } from '../agent-config-machine-flock';
 import { readAgentRunConfigTier } from '../agent-permission-tier';
-import { publishScheduleProposal } from './schedule-proposal';
+import { publishScheduleEditProposal, publishScheduleProposal } from './schedule-proposal';
 import {
   findWorkspaceMcpServer,
   listWorkspaceMcpCatalog,
@@ -98,7 +104,10 @@ export function assertScheduleCommandAllowed(
   if (!requesterSessionId) return;
   const boundedWrite =
     requesterPermissionTier !== undefined && ['create', 'edit', 'resume'].includes(command.action);
-  if (!boundedWrite && !['list', 'show', 'pause', 'propose'].includes(command.action))
+  if (
+    !boundedWrite &&
+    !['list', 'show', 'pause', 'propose', 'propose_edit'].includes(command.action)
+  )
     throw new Error('Schedule enablement requires a human action');
 }
 
@@ -177,7 +186,10 @@ export async function executeScheduleCommand(
     const agentWrite =
       requesterPermissionTier !== undefined &&
       ['create', 'edit', 'resume'].includes(command.action);
-    if (!agentWrite && !['list', 'show', 'pause', 'propose'].includes(command.action))
+    if (
+      !agentWrite &&
+      !['list', 'show', 'pause', 'propose', 'propose_edit'].includes(command.action)
+    )
       throw new Error('Schedule enablement requires a human action');
     if (!localOnly) await ensureWorkspaceMetaSynced(manager, 'schedule:requester');
     const record = await manager.repo.getDocMeta(getSessionRoomId(requesterSessionId));
@@ -197,15 +209,21 @@ export async function executeScheduleCommand(
   }
   // Ids the schedule already saved stay as they are: one whose server was since
   // removed is skipped at run time, and must not block an unrelated edit.
-  const resolveMcpIds = async (selectors: string[] | undefined, saved: string[] = []) => {
-    if (selectors === undefined || selectors.every((selector) => saved.includes(selector)))
-      return selectors;
+  const resolveMcpIds = async (
+    selectors: readonly string[] | undefined,
+    saved: readonly McpServerId[] = []
+  ): Promise<McpServerId[] | undefined> => {
+    const savedSet = new Set<string>(saved);
+    if (selectors === undefined || selectors.every((selector) => savedSet.has(selector)))
+      return selectors as McpServerId[] | undefined;
     if (!localOnly) await syncMcpCatalog(manager, workspaceId);
     const servers = await listWorkspaceMcpCatalog(manager.repo, workspaceId);
     return [
       ...new Set(
         selectors.map((selector) =>
-          saved.includes(selector) ? selector : findWorkspaceMcpServer(servers, selector).id
+          savedSet.has(selector)
+            ? (selector as McpServerId)
+            : findWorkspaceMcpServer(servers, selector).id
         )
       ),
     ];
@@ -227,6 +245,36 @@ export async function executeScheduleCommand(
       nextOffset: nextOffset < rows.length ? nextOffset : undefined,
     };
   }
+  const proposalChannel = async (sessionId: SessionId) => {
+    const session = await manager.getOrCreateSessionDoc(sessionId);
+    const sessionRecord = await manager.repo.getDocMeta(getSessionRoomId(sessionId));
+    const sessionMeta = sessionRecord?.meta as SessionMeta | undefined;
+    const backend = await createSessionBackend(session, sessionMeta);
+    const actorConfig = sessionMeta?.agentConfigId
+      ? await readMergedAgentConfigById(
+          manager.repo,
+          workspaceId,
+          auth.machineId as MachineId,
+          sessionMeta.agentConfigId as AgentConfigId
+        ).catch(() => undefined)
+      : undefined;
+    return {
+      backend,
+      actor: {
+        ...(sessionMeta?.agentConfigId ? { agentConfigId: sessionMeta.agentConfigId } : {}),
+        ...(actorConfig?.config?.name ? { name: actorConfig.config.name } : {}),
+      },
+      confirm: async () => {
+        await manager.repo.flush();
+        if (
+          !localOnly &&
+          (!(await backend.waitUntilSynced(SYNC_CONFIRMATION)) ||
+            !(await session.waitUntilSynced(SYNC_CONFIRMATION)))
+        )
+          throw new Error('Proposal saved locally; sync pending. Retry with the same requestId.');
+      },
+    };
+  };
   if (command.action === 'propose') {
     if (!requesterSessionId) throw new Error('A proposal requires an invoking Session');
     authorizeBoard(command.boardId);
@@ -254,20 +302,9 @@ export async function executeScheduleCommand(
     // person confirms cannot fail validation afterwards.
     scheduleProposalRuleToTrigger(command.rule, getServerNow());
     validateSchedulePrompt(command.prompt);
-    const session = await manager.getOrCreateSessionDoc(requesterSessionId);
-    const sessionRecord = await manager.repo.getDocMeta(getSessionRoomId(requesterSessionId));
-    const sessionMeta = sessionRecord?.meta as SessionMeta | undefined;
-    const backend = await createSessionBackend(session, sessionMeta);
-    const actorConfig = sessionMeta?.agentConfigId
-      ? await readMergedAgentConfigById(
-          manager.repo,
-          workspaceId,
-          auth.machineId as MachineId,
-          sessionMeta.agentConfigId as AgentConfigId
-        ).catch(() => undefined)
-      : undefined;
+    const channel = await proposalChannel(requesterSessionId);
     const outcome = await publishScheduleProposal(
-      backend,
+      channel.backend,
       {
         proposalId: command.requestId,
         boardId: command.boardId,
@@ -278,18 +315,9 @@ export async function executeScheduleCommand(
         ...(command.destination ? { destination: command.destination } : {}),
         ...(command.target ? { target: command.target } : {}),
       },
-      {
-        ...(sessionMeta?.agentConfigId ? { agentConfigId: sessionMeta.agentConfigId } : {}),
-        ...(actorConfig?.config?.name ? { name: actorConfig.config.name } : {}),
-      }
+      channel.actor
     );
-    await manager.repo.flush();
-    if (
-      !localOnly &&
-      (!(await backend.waitUntilSynced(SYNC_CONFIRMATION)) ||
-        !(await session.waitUntilSynced(SYNC_CONFIRMATION)))
-    )
-      throw new Error('Proposal saved locally; sync pending. Retry with the same requestId.');
+    await channel.confirm();
     return { ok: true, requestId: command.requestId, enabled: false, ...outcome };
   }
   const id = command.scheduleId;
@@ -308,11 +336,10 @@ export async function executeScheduleCommand(
       runtimes,
       schedule: {
         ...document,
-        prompt: requesterSessionId ? document.prompt.slice(0, 8000) : document.prompt,
         timeline: document.timeline.slice(-20),
       },
       truncated: {
-        promptCharsOmitted: requesterSessionId ? Math.max(0, document.prompt.length - 8000) : 0,
+        promptCharsOmitted: 0,
         timelineEntriesOmitted: Math.max(0, document.timeline.length - 20),
       },
       next: previewSchedule(
@@ -324,12 +351,57 @@ export async function executeScheduleCommand(
   }
   const stored = await repository.read(id);
   authorizeBoard(stored?.definition.boardId);
+  if (command.action === 'propose_edit') {
+    if (!requesterSessionId) throw new Error('A proposal requires an invoking Session');
+    const { patch } = command;
+    const now = getServerNow();
+    if (patch.rule) scheduleProposalRuleToTrigger(patch.rule, now);
+    if (patch.prompt !== undefined) validateSchedulePrompt(patch.prompt);
+    const channel = await proposalChannel(requesterSessionId);
+    const outcome = await publishScheduleEditProposal(
+      channel.backend,
+      { proposalId: command.requestId, scheduleId: id, patch },
+      async () => {
+        const document = await repository.owned(id, auth.userId);
+        if (document.message) throw new Error('A scheduled message has its own editor');
+        const targetMachineRecord = await manager.repo.getDocMeta(
+          getMachineRoomId(document.definition.machineId as MachineId)
+        );
+        const machineTimeZone =
+          (targetMachineRecord?.meta as MachineMeta | undefined)?.timeZone ?? getDeviceTimeZone();
+        const ruleUnchanged = !patch.rule
+          ? true
+          : patch.rule.kind === 'manual'
+            ? document.definition.trigger.kind === 'manual'
+            : applyScheduleRecurrence(
+                scheduleProposalRuleToRecurrence(patch.rule, machineTimeZone)!,
+                now,
+                document.definition.trigger
+              ) === document.definition.trigger;
+        if (
+          ruleUnchanged &&
+          (patch.title ?? document.definition.title) === document.definition.title &&
+          (patch.prompt ?? document.prompt) === document.prompt
+        )
+          throw new Error('The proposal changes nothing');
+        return {
+          title: document.definition.title,
+          baseActivityId: scheduleContentRevision(document),
+        };
+      },
+      channel.actor
+    );
+    await channel.confirm();
+    return { ok: true, requestId: command.requestId, scheduleId: id, ...outcome };
+  }
   if (command.action === 'create' || command.action === 'edit')
     authorizeBoard(command.draft.boardId);
+  const existingDocument =
+    command.action === 'create' || command.action === 'edit' ? undefined : stored;
   const machineId =
     command.action === 'create' || command.action === 'edit'
       ? command.draft.machineId
-      : (await repository.read(id))?.definition.machineId;
+      : existingDocument?.definition.machineId;
   if (!machineId) throw new Error('Schedule not found');
   const needsTarget = command.action !== 'pause' && command.action !== 'delete';
   const board = needsTarget
@@ -367,6 +439,12 @@ export async function executeScheduleCommand(
     throw new Error('Schedules can run only on a machine owned by the creator');
   if (needsTarget && !machineSupportsSchedulesProtocol(machine))
     throw new Error('Update the target machine CLI to manage schedules');
+  const needsScheduleMcp =
+    command.action === 'create' || command.action === 'edit'
+      ? command.draft.mcpServerIds !== undefined
+      : existingDocument?.definition.mcpServerIds !== undefined;
+  if (needsTarget && needsScheduleMcp && !machineSupportsScheduleMcpProtocol(machine))
+    throw new Error('Update the target machine CLI to configure MCP servers for schedules');
   // A Role reference means what the Role says now, on the Schedule's machine.
   let roleCatalogCurrent = localOnly;
   const resolveRole = async (
@@ -545,7 +623,11 @@ export async function executeScheduleCommand(
           agentConfig: configId,
           ...buildProjectOptions(draft.project),
         },
-        dispatchConfig: { ...resolveTurnDispatchConfig({}), ...draft.agent },
+        dispatchConfig: {
+          ...resolveTurnDispatchConfig({}),
+          ...draft.agent,
+          ...(draft.mcpServerIds !== undefined ? { mcpServerIds: draft.mcpServerIds } : {}),
+        },
         skipMachineAvailabilityCheck: true,
       });
     }

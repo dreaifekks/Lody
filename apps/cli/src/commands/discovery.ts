@@ -98,6 +98,14 @@ const DiscoveryPageResultSchema = z
   .loose()
   .transform((page) => page as DiscoveryPageResult & Record<string, unknown>);
 
+const CATALOG_ACTION_BY_RESOURCE: Record<DiscoveryResource, string> = {
+  machine: 'machines',
+  project: 'projects',
+  mcp: 'mcp_servers',
+  agent_config: 'agent_configs',
+  agent_role: 'agent_roles',
+};
+
 /** A machine id, or the id of the one machine with that exact name. */
 async function resolveTerminalMachine(
   target: TerminalToolTarget,
@@ -107,7 +115,10 @@ async function resolveTerminalMachine(
   let cursor: string | undefined;
   do {
     const page = DiscoveryPageResultSchema.parse(
-      await callTerminalSessionTool(target, 'lody_machine_list', { limit: 100, cursor })
+      await callTerminalSessionTool(target, 'lody_catalog', {
+        action: 'machines',
+        arguments: { limit: 100, cursor },
+      })
     );
     machines.push(...page.items);
     cursor = page.nextCursor;
@@ -142,7 +153,10 @@ async function runTerminalDiscoveryList(
   };
   const read = async (cursor: string | undefined) =>
     DiscoveryPageResultSchema.parse(
-      await callTerminalSessionTool(target, `lody_${resource}_list`, { ...query, cursor })
+      await callTerminalSessionTool(target, 'lody_catalog', {
+        action: CATALOG_ACTION_BY_RESOURCE[resource],
+        arguments: { ...query, cursor },
+      })
     );
   let page = await read(options.cursor);
   const items: DiscoveryRow[] = [...page.items];
@@ -178,6 +192,7 @@ export async function runDiscoveryList(
         ...(machineId ? { machineId } : {}),
         ...(options.kind ? { kind: options.kind } : {}),
         ...(options.onlineStatus ? { onlineStatus: options.onlineStatus } : {}),
+        ...(resource === 'machine' ? { verbose: true } : {}),
       };
       let page = await discovery.list(resource, query);
       const items: DiscoveryRow[] = [...page.items];
@@ -214,7 +229,12 @@ export function discoveryGetCommand(resource: 'agent_config' | 'agent_role'): Co
       runOneShotCommand('discovery', options, async () => {
         if (getCliPlatformKind() === 'local') {
           const target = await resolveTerminalToolTarget(options.workspace);
-          printJson(await callTerminalSessionTool(target, `lody_${resource}_get`, { id }));
+          printJson(
+            await callTerminalSessionTool(target, 'lody_catalog', {
+              action: CATALOG_ACTION_BY_RESOURCE[resource],
+              arguments: { id },
+            })
+          );
           return;
         }
         const auth = getAuthContextOrThrow('discovery');

@@ -7,6 +7,7 @@ import type {
   MachineId,
   SupportedLanguage,
 } from '@lody/shared';
+import type { AppActionLink } from '@lody/shared/session-link';
 import type { MobileKeyboardAction } from '@/lib/mobile-keyboard-action';
 import { isSymbolFontFamily } from '@/lib/local-fonts';
 import { SETTINGS_DEFAULT_TAB, type SettingsTabId } from '@/components/settings/settings-tabs';
@@ -203,6 +204,22 @@ export const settingsActiveTabAtom = atom<SettingsTabId>(SETTINGS_DEFAULT_TAB);
 export const settingsSelectedMachineIdAtom = atom<MachineId | null>(null);
 export const settingsSelectedProjectKeyAtom = atom<string | null>(null);
 
+export type SettingsActionIntent = {
+  id: number;
+  action: Extract<AppActionLink, { kind: 'settings' }>;
+};
+
+let nextSettingsActionIntentId = 0;
+
+export function nextSettingsActionIntent(
+  action: Extract<AppActionLink, { kind: 'settings' }>
+): SettingsActionIntent {
+  nextSettingsActionIntentId += 1;
+  return { id: nextSettingsActionIntentId, action };
+}
+
+export const settingsActionIntentAtom = atom<SettingsActionIntent | null>(null);
+
 // Notification prompt dismissed state - persisted to localStorage
 // When true, the notification permission prompt will not be shown again
 export const notificationPromptDismissedAtom = atomWithStorage<boolean>(
@@ -213,6 +230,13 @@ export const notificationPromptDismissedAtom = atomWithStorage<boolean>(
 // Desktop app: whether to send a native notification when an AI turn completes.
 export const electronSessionCompletionNotificationsEnabledAtom = atomWithStorage<boolean>(
   'lody-electron-session-completion-notifications-enabled',
+  true
+);
+
+// Desktop app, per computer: while this window is focused, the Host that finishes
+// one of your turns skips the mobile push (published as `desktop-foreground` presence).
+export const electronSuppressMobilePushWhenFocusedAtom = atomWithStorage<boolean>(
+  'lody-electron-suppress-mobile-push-when-focused',
   true
 );
 

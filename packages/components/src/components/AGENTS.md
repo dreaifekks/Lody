@@ -1,8 +1,21 @@
 # Product surfaces (`src/components`)
 
-Ancestor rules apply. Edit `AGENTS.md`.
+Parent/child scopes apply. `CLAUDE.md` symlinks here; edit `AGENTS.md` only.
+
+## Styling
+
+- StyleX, not Tailwind; tokens/rules: `../../style/` and its `MIGRATION.md`.
 
 ## Sidebar and session rows
+
+- Sidebar top-level groups (machines, GitHub Worktrees, Chats) all use
+  `SIDEBAR_GROUP_LABEL_CLASS`, with no leading icon. Each top-level header sticks through
+  `SIDEBAR_STICKY_SECTION_HEADER_CLASS` on a direct child of its own section container,
+  so the next section pushes it out; project folders and repos pin below it through
+  `SIDEBAR_STICKY_SUBSECTION_HEADER_CLASS` ([Spec](../../../../specs/sidebar-section-scrolling.md)).
+  A pinned header box is exactly `sidebar.sectionHeaderHeight` tall; spacing is margin. Project, repo and conversation rows
+  are 1em. A machine is identified by its Offline pill and hover card
+  (`sidebar-machine-card.tsx`); never show "offline" while its status is unknown.
 
 - Sidebar rows represent Sessions, never Tasks.
 - Desktop project grouping applies `selectVisibleLocalProjectSections`; its
@@ -10,62 +23,58 @@ Ancestor rules apply. Edit `AGENTS.md`.
   Keep remote LAN projects visible before their first Session and retain sections
   holding populated project groups; pinned projects retain their independent order.
 - Desktop Workspace, Local Project, Updated and Pinned rows support mention drag
-  and Mark as unread (hide on unread). Use `lib/session-mention-drag.ts` for
-  conversation/landing drops; parent tabs use HTML5 drag, child tabs dnd-kit.
+  and Mark as unread (hidden when unread). Use `lib/session-mention-drag.ts` for
+  conversation/landing drops; parent tabs and unpinned rows use HTML5 drag, child
+  tabs and Pinned rows use dnd-kit via `dropSessionMentionAtPoint`.
   `startSessionMentionDrag` / `armSessionMentionDrag` must light
   `ConversationDropOverlay` before `dragenter`. Navigation overlays use
   `draggable={false}`; rows own `draggable`.
+  Sidebar `DndContext`s keep `autoScroll={false}`;
+  `use-session-drag-auto-scroll.ts` owns edge scrolling.
 - Workspace selection navigates in place and preserves the current workspace's route
   on reselection. Browser `/chat` links retain native modified-click, middle-click and
   context-menu actions without switching the source page. Electron Cmd-click
   (Ctrl-click on Windows/Linux) and context menus open native workspace windows.
-- Full-width sidebar stays mounted/inert with scroll; Cmd+B animates content width
-  (zero for reduced motion); pause hidden eager-sync/keyboard-nav. Compact/settings
+- Full-width sidebar stays mounted/inert with scroll. Cmd+B animates content width
+  (zero under reduced motion); hidden eager-sync/keyboard-nav pauses. Compact/settings
   remounts restore scroll. Compact nav is modal: inert content, restore focus,
   nested Escape first. [Spec](../../../../specs/desktop-windows.md). It opens only once
-  the synced compact state agrees, and a close that never finishes is unmounted.
+  the synced compact state agrees; a close that never finishes is unmounted.
 - Every list uses `lib/session-opened-by-tree.ts`; keyboard navigation uses
   `sidebar-navigation-model.ts`.
-- `openedBySessionId` identifies the precise opener; `openedByRowSessionId` its row.
-  `sessions/session-list-rows.ts`'s `buildSidebarOpenerRowResolver` walks `parentSessionId`
-  using `allActiveSessions`, never visible rows. Preserve exact openers/independent
-  child workspaces; exclude contained children from `sessionListAtom` rows.
-
-- Top-level opener/unrelated rows keep flat alignment. `session-row-leading-slot.tsx`
-  owns disclosure for openers and ├/└ for children; hover replaces a child's connector
-  or a resting glyph with ⋯ at same 7px centre, regardless of activity, while an
-  opener keeps its disclosure (its menu opens by right-click). Only child slots widen
-  14px→26px, indenting titles 12px without moving backgrounds.
-
+- `openedBySessionId` is the precise opener; `openedByRowSessionId` its row.
+  `buildSidebarOpenerRowResolver` walks `parentSessionId` to root using `allActiveSessions`,
+  never visible rows. Preserve openers/child workspaces; exclude contained children from
+  `sessionListAtom`. Read [provenance rules](sessions/AGENTS.md#opener-provenance).
+- Opener/unrelated top-level rows keep flat alignment. In the leading slot, an opener
+  shows disclosure and a child `├`/`└`; the `⋯` menu reveals in the end slot before
+  Archive, with no fill. Draw nesting regardless of activity. Children alone widen
+  14px→26px (12px title indent without moving backgrounds) in `session-row-leading-slot.tsx`.
 - Conversation titles stay `font-normal`; pin with the glyph, never weight.
 - Sidebar row radius, inset, ink, hover/selected fill and title clipping use
   `sidebar-surface.ts` / `sidebar.tokens.stylex.ts` on conversation, repo and nav rows.
-  Tailwind wins same-property conflicts; keep it only for groups, menu-open and focus states.
+  Compose overrides in the owner; native group/data hooks drive menu-open and focus states.
 - Desktop work/wait/unread/send status belongs only in `SessionRowStatusIndicator`
   inside `SidebarRowEndSlot`, never the leading slot; it replaces resting `Mergeable`,
   worktree, PR icon or mobile time with one 14px mark. +/- totals: hover card only.
   Mobile: [mobile/AGENTS.md](mobile/AGENTS.md). Folded groups: only
-  `SidebarGroupActivityMark`, no counts.
+  `SidebarGroupActivityMark`, no counts ([why](../../../../.agents/notes/implemented/feature/2026-09-26-sidebar-folded-group-status.md)).
 - Missing, cross-section, cyclic or deeper-than-one-level openers render top-level.
-  Workspace `placeWorkspaceSessionsWithOpeners` moves Sessions into their opener's
-  group. Pinned openers bring visible descendants into Pinned without changing
-  descendant pin flags. `MAX_VISIBLE_SESSIONS` and
-  `SHOW_FULL_BUCKET_THRESHOLD` count roots. Pass `rootRank` everywhere; an opener
-  ranks by its freshest opened Session.
-
+  `placeWorkspaceSessionsWithOpeners` moves Sessions into their opener's group; pinned
+  openers bring visible descendants into Pinned without changing pin flags.
+  `MAX_VISIBLE_SESSIONS` / `UPDATED_BUCKET_PREVIEW_MAX` count top-level rows. Pass
+  `rootRank` everywhere; rank openers by their freshest opened Session.
 - `sidebarCollapsedOpenedBySessionsAtom` defaults expanded (folded in low-stimulus mode:
-  `lib/low-stimulus.ts`). A folded opener draws its whole family's mark
-  (`sidebar-folded-family.ts`). Preserve both navigation directions through the tree, row
-  "Go to Opener Session", `SessionHeaderMenu.openedByRelations` and
-  successful-create/precise-opener cards. Mobile: same two fields, per-bucket tree; see
-  [mobile/AGENTS.md](mobile/AGENTS.md).
-
+  `lib/low-stimulus.ts`); a folded opener draws its whole family's mark
+  (`sidebar-folded-family.ts`). Keep both navigation directions, row "Go to Opener
+  Session", `SessionHeaderMenu.openedByRelations` and create/opener cards. Mobile:
+  same two fields, per-bucket tree ([mobile/AGENTS.md](mobile/AGENTS.md)).
 - Follow the [Session relation Spec](../../../../specs/session-relations.md): archive
-  contains Tabs and optionally opened Sessions via `useArchiveSessionWithConfirmation`.
-  Restore/delete includes direct child Tabs only; nested children are unsupported.
+  includes Tabs and optionally opened Sessions via `useArchiveSessionWithConfirmation`.
+  Restore/delete include direct child Tabs only; nested children are unsupported.
   `deleteArchivedSession` requires complete metadata; `deleteSessions(ids)` deletes
-  exactly those IDs without discovery. Preserve opener provenance and expose reverse
-  navigation only after opener/root hydration. Read the
+  exact ids without discovery. Preserve opener provenance; expose reverse navigation
+  only after opener/root hydration. See
   [tree rules](../../../../.agents/docs/components-sidebar-session-tree.md).
 
 ## Entry points, drafts, and layout
@@ -73,7 +82,7 @@ Ancestor rules apply. Edit `AGENTS.md`.
 - iOS divisions separate workspace panes; never save the temporary sidebar width. [Decision](../../../../.agents/notes/implemented/bug-fix/2026-10-28-ios-vertical-division.md).
 - Keep the touch resize grip and narrower navigation sidebar minimum scoped to wide mobile Web layouts.
 - The window is `bg-sidebar`; pages use one inset `WorkspaceCard`. Keep the sidebar on the
-  window, never as a floating surface. See [layout docs](../../../../.agents/docs/components-package.md).
+  window, never floating. See [layout docs](../../../../.agents/docs/components-package.md).
 - `handleSendDraft` in `sessions/session-detail.tsx` uses ordinary `startSession`
   acceptance to persist Session meta and the first user turn before promoting a
   child draft. `requestSessionDispatch` only accelerates the durable pointer.
@@ -81,14 +90,13 @@ Ancestor rules apply. Edit `AGENTS.md`.
   Preserve composer text through the draft cache, not refs. Close persists
   `isTabClosed`; legacy archives share the closed list and restore through the
   lifecycle. Surface failed writes.
-
 - Login handoff: confirm account; retain PKCE/channel on switch; allowlisted schemes only.
 - Desktop changelogs open in-app as sanitized Markdown with raw HTML off. Only
   missing notes fall back to the website, via `getChangelogUrl` and
   `openExternalUrl`, never a hardcoded link.
 - The live agent status shimmer, `ZoomableImageViewer`, and Electron image preview
   copy/save keep their own rules in [shared/AGENTS.md](shared/AGENTS.md);
-  `ZoomableImageViewer` is the ONE image viewer, so never add a second one.
+  `ZoomableImageViewer` is the ONE image viewer; never add a second.
 - `web-workspace-layout.tsx` owns top/side safe-area insets for desktop surfaces,
   including the iPad native shell. The bottom inset belongs to the adjacent surface
   (the composer uses `env(safe-area-inset-bottom)`); mobile insets per surface.
@@ -105,21 +113,18 @@ Ancestor rules apply. Edit `AGENTS.md`.
 
 ## Local projects
 
-- Visible shared project rows navigate and offer New chat regardless of machine
-  ownership; only removal is owner-only.
-
-- Folder addition is workspace-wide: every entry says "Add folder" and lets the
-  picker select a machine. Settings > Projects lists every addable machine, even
-  empty ones, and passes `initialMachineId`. Derive that set only through
-  `useAddLocalProjectMachines` and its `canAddProjects` ownership rule.
-  Onboarding's native picker is the explicit same-machine exception.
-
+- Project rows follow visibility: shared projects navigate and offer New chat;
+  only removal is owner-only.
+- Adding folders is workspace-scoped: say "Add folder"; the picker chooses the
+  machine. Settings > Projects lists every addable machine, including empty ones,
+  and passes `initialMachineId`. `useAddLocalProjectMachines` owns the addable set
+  and `canAddProjects`. Onboarding alone uses the this-machine desktop picker.
 - Directory registration and standalone display are independent. Missing
-  `standaloneVisible` means visible. Hide registrations only in standalone lists,
-  retaining member resolution, repository-copy selection and session access.
-- Delete local projects through existing action without confirmation/dependency
-  UI. Retain referenced registrations/sessions; delete unreferenced ones normally.
-  Explicit Add restores standalone display/identity.
+  `standaloneVisible` means visible. Standalone lists filter hidden registrations;
+  member resolution, repository-copy selection and session access retain them.
+- Local-project deletion uses the existing action without confirmation or dependency
+  UI. Retain referenced registrations and sessions; delete unreferenced ones normally.
+  Explicit Add restores standalone display and identity.
 - Direct folder selection is draft-only until save. Gate read-only inspection on
   `projectFolderSelection`; register missing directories before saving the complete
   Project. Retried saves reuse registrations; source paths stay out of definitions.
@@ -132,12 +137,5 @@ ErrorBoundary uploads one fixed-vocabulary exception per failure episode, includ
 
 ## Automation markers
 
-- Workspace/machine/invitation/membership/composer controls expose stable,
-  translation-independent `data-testid` values. Repeated rows preserve
-  `data-settings-machine-id`, `data-machine-id`, `data-membership-id`,
-  `data-request-id`, `data-device-key` and `data-agent-config-id` identities.
-  These contain public IDs, never invitation tokens, credentials or keys.
-
-- `workspace-ready` denotes scoped sidebar readiness, never execution permission.
-  Tests bind the workspace and observe required content/controls. Preserve semantic/
-  identity attributes for existing harnesses.
+Before changing workspace readiness or control identity markers, read
+[sessions/automation/AGENTS.md](sessions/automation/AGENTS.md#control-and-readiness-markers).

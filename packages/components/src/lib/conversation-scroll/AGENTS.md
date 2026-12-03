@@ -14,10 +14,15 @@ Design, invariants I1–I8 and the coverage lemma:
 - Every written position is derived from an anchor (`read`, `follow`, `sent`, glide
   frames interpolate `screenY`). Layout compensation in `read` is relative
   (`scrollBy`), navigation absolute.
-  On iOS hosts with native `scrollend`, positive read compensation during touch
-  scrolling shifts the content origin upward instead of writing the offset.
-  Absorb that shift at scroll end, physical top, cancellation or navigation;
-  shrinkage still writes immediately. Snapshot `contentTop` includes the shift.
+  On iOS hosts, read compensation during touch scrolling or overscroll shifts the
+  content origin (up for growth, down for shrinkage) instead of writing the
+  offset. The gesture ends at native `scrollend`; without it, the adapter's touch
+  tail ends it 150ms after the last scroll event and movement, and a late first
+  fling frame reopens it within 1s. Absorb the shift once the gesture has ended
+  in bounds, or on cancellation or navigation; a follow intent keeps it. A shrink
+  shift's gap above the first row stays an overscan above the viewport; nearer,
+  absorb or write immediately ([decision](../../../../../.agents/notes/implemented/architecture/2026-09-27-conversation-scroll-engine.md#touch-shifts-in-both-directions-2026-12-01)).
+  Snapshot `contentTop` includes the shift.
   Handle offsets, sizes and `onScroll` use unshifted coordinates; `contentOffset`
   supplies their item origin. Native input checks use physical offsets.
   Relative writes use the raw host offset as their baseline, while anchors and
@@ -31,7 +36,8 @@ Design, invariants I1–I8 and the coverage lemma:
   rows are on screen (engine and adapter both reset their last report).
   A React re-render that did not change the list must not start a new cycle (that
   layout-effect `onScroll` → setState loop is React #185). Never add timers, frame
-  retries or a hidden/reveal gate; the viewport is never hidden.
+  retries or a hidden/reveal gate; the viewport is never hidden. The touch tail
+  only ends input; it never retries layout.
 - The synchronous commit budget spans row changes and transaction restarts. Its
   microtask only resets bookkeeping, never retries layout. Exhaustion records
   `update-loop` and throws to the message-list boundary; only explicit retry
@@ -44,18 +50,29 @@ Design, invariants I1–I8 and the coverage lemma:
 - A viewport without a layout box (`display: none` tab, collapsed panel) pauses the
   engine through the scroller's `hidden` prop, fed from the host's `isVisible`: no
   transaction, measurement or `onScroll` until shown, then the kept intent is written.
-  A host that keeps a stream mounted off screen must pass it.
+  A host that keeps a stream mounted off screen must pass it. Restored `savedSizes`
+  and pre-hide sizes are warm estimates only: `Geometry` advances its measurement
+  epoch on mount, reshow and layout-version changes so mounted rows are synchronously
+  re-measured from the live DOM before paint, while `snapshot()` preserves
+  version-matching sizes for unmounted offscreen rows.
 - Reading anchors are separate from React row keys: resolve through `anchor.ts`
-  rules, never by list index. A row rendering several turns lists the others in
+  rules, never by list index. Exact/identity matches (rules 1–3) preserve `offsetPx`
+  and `screenY`; fallbacks (rules 4–7 or missing fixed rows) align to `offsetPx: 0`
+  and `screenY = 0` so a disappeared disclosure never pushes the fallback row down to
+  expose earlier turns. A row rendering several turns lists the others in
   `groupTurnIds`, or a grouped anchor falls back and can loop with hydration
   ([decision](../../../../../.agents/notes/implemented/bug-fix/2026-10-17-grouped-creation-record-anchor.md)).
 - Manual disclosures release follow and anchor the clicked header at its screen
   position. Only mobile expansion with entirely invisible details may reveal up
-  to 96px. Temporary reply room is bounded by one viewport and shrinks with reader
-  movement; layout changes must not re-arm follow.
+  to 96px. Temporary reply room is bounded by one viewport, persists with `read`
+  state (`replyRoom` / `disclosureSpace`) across unmount/remount so commit 0 does
+  not clamp upward, and shrinks as content grows or the reader scrolls; layout
+  changes must not re-arm follow.
 - Upward conversation touch input releases follow before the first scroll event;
-  post-touch momentum is reader input too. Taps, pinches, horizontal gestures,
-  cancelled touches and nested scrolling must not arm conversation momentum.
+  post-touch momentum is reader input too. Touch listeners run in the capture
+  phase, and `touchcancel` after conversation movement ends the drag like
+  `touchend`. Taps, pinches, horizontal gestures, cancelled touches without
+  movement and nested scrolling must not arm conversation momentum.
   Explicit follow navigation supersedes old momentum even without `scrollend`.
 - Automatic follow requires conversation input evidence. Elastic offsets are
   sampled in the valid scroll range and must not trigger correction writes.

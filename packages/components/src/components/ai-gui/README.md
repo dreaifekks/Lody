@@ -89,6 +89,9 @@ the reasoning behind those rules.
   `session-link-context.tsx`'s explicit-target deep-link dispatch for both same-
   and cross-workspace links. Ordinary related-session navigation remains separate
   so its last-active-tab restoration cannot override a resource destination.
+  Trusted HTTP(S) session URLs for the current workspace also dispatch their exact
+  conversation in-app on an ordinary click, including a selected child tab. Other
+  workspaces, external origins and modified clicks retain external navigation.
   Without live navigation, or on a read-only share, the chip is inert. The same
   URI written bare in prose (not in code) becomes that chip too, labelled by its
   short id; `parseSessionLink` decides what counts.
@@ -375,7 +378,10 @@ states, and the "no output" status).
 
 Opening or closing a work group, tool group, command detail or terminal detail
 switches the conversation to reading mode and holds the clicked header at its
-screen position. This also applies at the bottom: manually inspecting work takes
+screen position. Expanding an inner activity group also records its segment's
+`WorkedGroup` as open when previously unset, so live-opened thoughts/tools stay
+open when the turn finishes and collapsing the inner group later does not fold
+the outer region out from under the clicked header (explicit outer toggles still win). This also applies at the bottom: manually inspecting work takes
 precedence over following new output. The reader can resume following by scrolling
 to the real bottom or using the scroll-to-latest control.
 
@@ -393,21 +399,38 @@ anchor owns all positioning. Mobile checks the actual detail position after the
 new layout settles, including inline body padding and a group header's removed
 tail reserve. Nested file links remain file actions.
 
-`tests/conversation-scroll-engine.test.ts` covers header anchoring, later output,
-bounded collapse space and mobile reveal thresholds.
+When an expanded work group (`WorkedGroupHeader` or `ActivityGroupHeader`) scrolls
+above the top edge below the session header, `sticky-work-group.ts` resolves the
+innermost active expanded range from virtual row metadata and the scroll handle's
+item-space geometry — including after virtualization unmounts the original header
+row — and pins a matching summary control overlay below `--conversation-top-inset`.
+A worked group's span stops before non-folded prose so final answers are never
+occluded; leaving a group or meeting the next expanded group pushes the bar out
+with a `translateY` transform. Collapsing from the sticky control anchors the
+inline header at the top edge (or directly beneath an active parent sticky header
+for nested activity groups) via `preserveDisclosure` and transfers keyboard focus
+back to the collapsed inline button with `preventScroll: true`.
+
+`tests/conversation-scroll-engine.test.ts` covers header anchoring, sticky
+unmounted-header collapse, later output, bounded collapse space and mobile reveal
+thresholds. `tests/chat-virtual-rows-identity.test.ts` covers sticky work-group
+range bounds, nested handover, and collapse targets.
 `tests/engine-conversation-scroller.test.tsx` covers real click/state commits and
 keyboard focus. `tests/e2e/conversation-scroll-engine.spec.ts` exercises the actual
 command details in the `CommandDisclosureDesktop` and `CommandDisclosureMobile`
-stories. Native device touch acceptance remains separate from browser coverage.
+stories and sticky work-group headers in `StickyWorkGroupSummary`. Native device
+touch acceptance remains separate from browser coverage.
 
 ## Subagent tasks
 
 `subagent-task-panel.tsx` renders a turn's `subagent_task` items as one card of
-ruled rows. A row's first line is the task and its time; a running task adds a
-second line with its latest step, taken from the last `run.items` entry, then
-`run.progress`, then the legacy `summary`/`lastToolName`, so older tasks keep
-working. While any task is pending or running, the finished turn keeps this
-panel after its answer; once every task is terminal, the panel returns to the
+ruled rows. A row shows the task and its time, followed by any reported model
+and reasoning effort. The dialog header shows the same configuration alongside
+status and usage. Both surfaces read the child's run snapshot or the model on a
+legacy task row. Each missing field is omitted. A running task also shows its
+latest step from the last `run.items` entry, then `run.progress`, then the legacy
+`summary`/`lastToolName`. While any task is pending or running, the finished turn
+keeps this panel after its answer. Once every task is terminal, the panel returns to the
 folded work details. When a turn has both agent runs and other tasks (shell
 commands, MCP tasks, monitors, scheduled wakeups), the rows split into a Subagents
 tab, selected first, and a Tasks tab; each tab shows a spinner while live and
@@ -463,13 +486,15 @@ already complete task data. Export/copy/replay use authoritative full readers.
 
 ## Creation progress
 
-`created-session-operation-card.tsx` owns each navigable child card and its title
-subscription; `view.tsx` renders progress and completion rows. The stable
-`operation_progress` row appears after target materialization and changes in place,
-so a long-running child is reachable before its Operation completes. Status comes
-from the creating Operation's target Turn, not later Session activity. Completion
-rows linked by `progressMessageId` show a summary without creating a second set of
-cards. Older histories without progress rows retain successful-target cards.
+`created-session-operation-card.tsx` owns each navigable target card and its title
+subscription; `view.tsx` renders progress and completion rows. Both `session_create*`
+and `session_chat*` Operations maintain a stable `operation_progress` row after target
+materialization and update it in place, so a long-running target is reachable before
+its Operation completes. Status comes from the originating Operation's target Turn, not
+later Session activity. Creation completion rows linked by `progressMessageId` show a
+summary without creating a second set of cards; `session_chat*` completions never link
+`progressMessageId` and retain `OperationReplyCard` (with reply preview and full-reply
+dialog). Older histories without progress rows retain successful-target cards.
 
 A Board's main session is the exception: its creation cards are
 `BoardThreadStatusCard`s that follow each thread family's current state (family ✋ / working, thread-only
@@ -479,19 +504,23 @@ result batch that went along with one of its messages renders as one line instea
 of reply cards ([dispatcher model](../../../../../specs/project-coordinator/board-dispatcher-model.zh.md)).
 
 `created-session-list.tsx` uses the Subagent Task panel surface and ruled rows,
-with leading status marks and no repeated “Session created” labels. The header
-reports the total and expands/collapses lists longer than five rows; the default
-viewport holds five compact rows with internal scrolling. Expanded lists retain
-the Subagent Task panel’s 22rem height cap and internal scrollbar. Controls use `@lody/ui`.
-`buildChatVirtualRows` combines consecutive pure creation records (including
-separate MCP calls) under the first record's key; a different message or an
-unhydrated turn ends the group. The row retains its final turn index so visible
+with leading status marks and no repeated “Session created” labels. Create panels use
+`GitBranchPlus` with child-session counts (`data-created-session-list`); chat panels use
+`MessageSquare` with sent-message counts (`data-sent-message-list`) and announce the
+initial `created` status as “Sent”. The header reports the total and expands/collapses
+lists longer than five rows; the default viewport holds five compact rows with internal
+scrolling. Expanded lists retain the Subagent Task panel’s 22rem height cap and internal
+scrollbar. Controls use `@lody/ui`.
+`buildChatVirtualRows` combines consecutive pure progress records of the same kind
+(`create` vs `chat`, including separate MCP calls) under the first record's key without
+ever merging create and chat rows together; a different message or an unhydrated turn
+ends the group. The row retains its final turn index so visible
 range reporting keeps every grouped turn hydrated. Failure summaries
 remain outside the bounded card list, and card navigation/title/status remain live.
 Message-selection mode keeps original rows so each selected id matches one record.
 Completion summaries aggregate the original item results: all-failed batches show
 failure, all-cancelled batches show cancellation, and mixed outcomes show counts.
-Progress deduplication hides duplicate cards without removing successes from those
+Progress deduplication hides duplicate creation cards without removing successes from those
 counts. A result envelope alone does not imply successful work.
 See the [decision note](../../../../../.agents/notes/implemented/feature/2026-10-11-created-session-list.md).
 
@@ -510,7 +539,8 @@ Session data and action controls continue updating. This is independent of
 `message-selection.tsx`, which selects messages for image sharing.
 
 The chat quote action floats above the first visible selected line, centered on
-that line. It measures its rendered size, flips below the selection when there is
+that line, and stays beneath modal backdrops and panels. It measures its rendered
+size, flips below the selection when there is
 no room above, and stays inside the conversation and safe viewport bounds. A
 continuous selection may span text rows of the same turn when every intervening
 row is mounted and contains quoteable text. Other cross-region selections request
@@ -532,7 +562,7 @@ records lifecycle, alternatives, and platform verification limits.
 
 `message-author-identity.tsx` renders frozen Agent/Role identity in input avatars.
 Assistant replies do not show an author identity entry or its popover. It reads no catalogs or source documents. When session navigation is available, `view.tsx` also renders an inline source-conversation return link in the user message metadata row using the cached session title (or the generic source label). Human profiles remain
-in `view.tsx`; execution controls continue to describe the receiving turn. The
+in `view.tsx`, shared by `PendingMessageRow` and `UserMessageRowView` across local send, attachment preparation and hydrated history, and gated on multi-member workspaces ([human sender identity](../../../../../.agents/notes/implemented/feature/2026-09-08-chat-sender-identity.md)); execution controls continue to describe the receiving turn. The
 [identity contract](../../../../../specs/message-author-identity.md) defines capture,
 recovery and legacy behavior.
 

@@ -1,9 +1,13 @@
+import { createWorkspaceStreamsTransportAdapter } from '@lody/shared/workspace-streams-persistence';
+import { recordStreamsHttpFallback } from '@lody/shared/streams-transport-diagnostics';
 import { streamsSnapshotCodec } from '@lody/shared/streams-snapshot-codec';
-import type { RemoteCursorStore } from '@loro-dev/streams-crdt';
+import type { IncompleteRecoveryStore, RemoteCursorStore } from '@loro-dev/streams-crdt';
 import { createLoroSyncErrorTools } from '@lody/shared/loro-sync-errors';
 import { RepoSyncError, RepoTransportError } from 'loro-repo';
 import {
   createLoroStreamUrl,
+  loroStreamsWebSocketOptions,
+  type LoroStreamsWebSocketOptions,
   getLoroMetaStreamId,
   getLoroStreamIdForDocId,
   getLoroStreamsShardUrls,
@@ -31,8 +35,10 @@ const { getLoroSyncDiagnostic } = createLoroSyncErrorTools({ RepoSyncError, Repo
 
 export type WorkspaceStreamsTransportOptions = {
   repo: LoroRepo;
+  recoverFlockCheckpointsOnTimeout?: boolean;
   /** Runtime-owned budget identity; never contains or shares a replica cursor. */
   incompleteRecoveryScope?: object;
+  incompleteRecoveryStore?: IncompleteRecoveryStore;
   workspaceId: WorkspaceId;
   /**
    * LoroDoc room cursors only. Meta and named Flock progress is replica-bound:
@@ -42,6 +48,9 @@ export type WorkspaceStreamsTransportOptions = {
   documentRemoteCursorStore: RemoteCursorStore;
   auth: ConstructorParameters<typeof StreamsTransportAdapter>[0]['auth'];
   streamsBaseUrl: string;
+  webSocketEnabled?: boolean;
+  webSocketAuth?: LoroStreamsWebSocketOptions['auth'];
+  authPoolKey?: string;
   shardHostSuffix: string | undefined;
   /** Explicit transport policy, separate from workspace admission evidence. */
   content: WorkspaceStreamsContent;
@@ -111,48 +120,67 @@ export const createWorkspaceStreamsTransport = (
     throw new WorkspaceStreamsConfigurationError('Incomplete workspace Streams content protection');
   }
 
-  return new StreamsTransportAdapter({
-    incompleteRecoveryScope: options.incompleteRecoveryScope,
-    diagnostics: (event) => {
-      const diagnostic = getLoroSyncDiagnostic(event);
-      if (diagnostic) {
-        console[diagnostic.level]('[loro-streams] transport failure', {
-          workspaceId: options.workspaceId,
-          ...diagnostic,
-        });
-      }
-    },
-    bucketId: options.bucketId ?? LORO_STREAMS_BUCKET_ID,
-    metaStreamId: getLoroMetaStreamId(options.workspaceId),
-    docStreamId: (docId) => getLoroStreamIdForDocId(options.workspaceId, docId),
-    flockDocStreamId: (flockDocId) => flockDocId,
-    auth: options.auth,
-    // Every cursor save first awaits that resource's own durability barrier.
-    persistence: createRepoStreamsPersistence(options.repo, {
-      documentRemoteCursorStore: options.documentRemoteCursorStore,
-    }),
-    snapshotCodec:
-      content?.mode === 'protected'
-        ? (content.snapshotCodec ?? streamsSnapshotCodec)
-        : streamsSnapshotCodec,
-    baseUrl: options.streamsBaseUrl,
-    shardUrls: getLoroStreamsShardUrls(options.streamsBaseUrl, options.shardHostSuffix),
-    snapshotUpload:
-      content?.mode === 'protected' ? content.snapshotUpload : { canUpload: async () => true },
-    ...(content?.mode === 'protected'
-      ? {
-          payloadProtectionNamespace: content.namespace,
-          payloadProtection: ((room) => {
-            const selection = content.resolve(room);
-            if (selection?.mode !== 'protected') {
-              throw new WorkspaceStreamsConfigurationError(
-                'Workspace Streams room requires content protection'
-              );
+  if (options.webSocketEnabled !== true) {
+    recordStreamsHttpFallback('no-ws');
+  }
+
+  return createWorkspaceStreamsTransportAdapter(
+    (persistence) =>
+      new StreamsTransportAdapter({
+        incompleteRecoveryScope: options.incompleteRecoveryScope,
+        incompleteRecoveryStore: options.incompleteRecoveryStore,
+        diagnostics: (event) => {
+          const diagnostic = getLoroSyncDiagnostic(event);
+          if (diagnostic) {
+            console[diagnostic.level]('[loro-streams] transport failure', {
+              workspaceId: options.workspaceId,
+              ...diagnostic,
+            });
+          }
+        },
+        bucketId: options.bucketId ?? LORO_STREAMS_BUCKET_ID,
+        metaStreamId: getLoroMetaStreamId(options.workspaceId),
+        docStreamId: (docId) => getLoroStreamIdForDocId(options.workspaceId, docId),
+        flockDocStreamId: (flockDocId) => flockDocId,
+        auth: options.auth,
+        snapshotCodec:
+          content?.mode === 'protected'
+            ? (content.snapshotCodec ?? streamsSnapshotCodec)
+            : streamsSnapshotCodec,
+        ...loroStreamsWebSocketOptions(
+          options.webSocketEnabled === true,
+          options.streamsBaseUrl,
+          options.authPoolKey ?? options.workspaceId,
+          options.webSocketAuth
+        ),
+        baseUrl: options.streamsBaseUrl,
+        shardUrls: getLoroStreamsShardUrls(options.streamsBaseUrl, options.shardHostSuffix),
+        snapshotUpload:
+          content?.mode === 'protected' ? content.snapshotUpload : { canUpload: async () => true },
+        ...(content?.mode === 'protected'
+          ? {
+              payloadProtectionNamespace: content.namespace,
+              payloadProtection: ((room) => {
+                const selection = content.resolve(room);
+                if (selection?.mode !== 'protected') {
+                  throw new WorkspaceStreamsConfigurationError(
+                    'Workspace Streams room requires content protection'
+                  );
+                }
+                return selection;
+              }) satisfies StreamsRoomPayloadProtectionResolver,
             }
-            return selection;
-          }) satisfies StreamsRoomPayloadProtectionResolver,
-        }
-      : { payloadProtection: undefined }),
-    reconnectConfig: reconnectConfigFor(options.streamsBaseUrl),
-  });
+          : { payloadProtection: undefined }),
+        reconnectConfig: reconnectConfigFor(options.streamsBaseUrl),
+        persistence,
+      }),
+    {
+      auth: options.auth,
+      owner: options.incompleteRecoveryScope ?? options.repo,
+      persistence: createRepoStreamsPersistence(options.repo, {
+        documentRemoteCursorStore: options.documentRemoteCursorStore,
+      }),
+      recoverFlockCheckpointsOnTimeout: options.recoverFlockCheckpointsOnTimeout,
+    }
+  );
 };

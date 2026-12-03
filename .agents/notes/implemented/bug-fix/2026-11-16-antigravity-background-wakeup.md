@@ -18,9 +18,9 @@ unread/completion notifications, and polled `session/list` every 2 seconds for u
 hours. Lody now keeps only deterministic Antigravity compatibility (`isAntigravityServer`,
 `realpath` `cwd` negotiation, `session/resume` preference, `CommandLine`/`Cwd` and
 `Path`/`TargetFile` normalization), consumes Core `sessionActivity` and
-`_meta.lody.backgroundTaskId` only when an agent authoritatively emits them, and refreshes
-idle GC unconditionally in `MessageHandler.enqueueACPUpdate` whenever live post-turn
-model/tool output arrives.
+`_meta.lody.backgroundTaskId` only when an agent authoritatively emits them, and uses
+unconditional idle-GC refresh plus a bounded late-stream activity pulse whenever live
+post-turn model/tool output arrives.
 
 ## Problem
 
@@ -53,20 +53,25 @@ the former heuristic tracker:
   and `extractAntigravityBackgroundTaskId` are removed from `antigravity-background.ts` and
   `agent-client.ts`. `AgentClient.reportsSessionActivity()` returns `true` only when the
   agent advertises Core `sessionActivity` v1. Without an authoritative signal from `agy`,
-  turns finish immediately at `end_turn` and normal idle GC applies, matching
+  turns finish immediately at `end_turn` and normal completion notifications apply, matching
   [Session GC respects native agent work](2026-10-18-gc-respects-native-agent-work.md).
   Authoritative Core `sessionActivity` v1 presence (`backgroundTaskState`,
   `backgroundTaskCount`, `BackgroundTaskStatusRow`, breathing rings) and persisted
-  `_meta.lody.backgroundTaskId` handling in `packages/shared` and `packages/components`
-  remain intact for Claude, DeepSeek Harness, and any future `agy` release that advertises
-  Core `sessionActivity` v1.
-- **Keep live post-turn output safe from mid-stream idle GC.**
-  `MessageHandler.enqueueACPUpdate` calls `touchSession(sessionId)` unconditionally when
-  live post-turn model/tool output (`agent_message_chunk`, `agent_thought_chunk`,
-  `tool_call`, `tool_call_update`, `subagent_event`, `plan`, `plan_update`, `plan_removed`)
-  is routed to a `finalized_turn`, closing the gap where `agy 1.5.10+` could otherwise be
-  reaped mid-wakeup after `reportsSessionActivity()` returned `false`. Passive metadata
-  notifications (`session_info_update`, `available_commands_update`, etc.) do not touch.
+  `_meta.lody.backgroundTaskId` handling remain intact for Claude, DeepSeek Harness, and any
+  future `agy` release that advertises Core `sessionActivity` v1.
+- **Bounded late-stream activity pulse and idle-GC touch for reactive wakeups.** In `agy`
+  1.5.10+, subagent wakeups after `end_turn` actively stream visible ACP `session/update`
+  notifications (`tool_call`, `tool_call_update`, `agent_thought_chunk`,
+  `agent_message_chunk`, `subagent_event`, `plan`, `plan_update`, `plan_removed`) onto the
+  `finalized_turn` target. `MessageHandler.enqueueACPUpdate` unconditionally calls
+  `touchSession(sessionId)` on those live post-turn updates and, for agents without Core
+  `sessionActivity`, calls `SessionActivePresence.noteLateActivity(sessionId)` (ignoring
+  passive metadata updates). `SessionActivePresence` reconciles this on its existing 1-second
+  timer with a 30-second sliding TTL (`DEFAULT_LATE_STREAM_ACTIVITY_TTL_MS`), clearing it on
+  TTL expiry, next Turn `hold()`, stop/teardown (`clearLateActivity`), or `retire()`. While
+  active and the agent process is alive, `MessageHandler.getNativeWork` reports `'running'`
+  to `SessionGCManager`, protecting actively streaming wakeups from idle GC and memory
+  eviction without task-counting, polling, or 24-hour stuck states.
 - **Keep deterministic Antigravity compatibility.** `antigravity-background.ts` retains
   `isAntigravityServer` (builtin `antigravity` and custom `Antigravity ACP Server` parity,
   excluding legacy `antigravity-acp`). `AgentClient` retains `realpath` `cwd` negotiation,
@@ -97,5 +102,5 @@ placeholder `backgroundTaskId`, or `session/list` / `session/load` polling occur
 `end_turn` when Core `sessionActivity` is absent, that authoritative Core `sessionActivity`
 v1 and `_meta.lody.backgroundTaskId` are honored if advertised, and `realpath` `cwd`
 negotiation. `apps/cli/tests/message-handler-acp-batching.test.ts` pins that live
-post-turn output restarts the GC idle clock regardless of `reportsSessionActivity()` while
+post-turn output restarts the GC idle clock and late-stream activity pulse while
 passive metadata updates do not.

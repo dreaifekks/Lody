@@ -70,8 +70,12 @@ Keep device credentials in main; forbid arbitrary signing/content-key export. Re
 local composition before auth/native access and check the main account session.
 Encrypted adapters support Meta, Loro documents and owning workspace/machine/Code Collab
 index/signal Flocks only; close unsupported rooms/plaintext side channels.
-`e2ee-custody-electron.ts` gates native factory readiness. Reject unavailable encryption
-and Linux `basic_text`/unknown backends; never use cookie plaintext overrides or files.
+`e2ee-custody-electron.ts` gates native factory readiness; reject unavailable encryption
+and Linux `basic_text`/unknown backends without plaintext overrides.
+`safe-storage-classification.ts` classifies `auth-storage.ts` and `e2ee-custody.mts`:
+temporary keychain locks keep auth cookies and throw `DesktopSafeStorageLockedError`
+(`e2ee_custody_locked`) without touching `kek.safe-storage`; `EACCES`/`EPERM` stay
+`permissions`, text-only `permission denied` stays `storage`.
 
 New content seals prefer installed current keys inside core, never renderer hints.
 Only genuine absence permits retained published keys within the durable fifteen-minute
@@ -97,13 +101,9 @@ Retries preserve original bytes/metadata. Incomplete writes, unknown outcomes or
 never replace/delete keys. SQLite owns the cross-process mutex; drain admitted native
 work before release. This workflow has no network or plaintext data-plane activation.
 
-Synthetic safeStorage tests use real crypto/filesystem and another process; they
-do not prove OS-keychain or all-platform packaging. Native assurance requires an
-isolated platform run.
+The owning test uses synthetic safeStorage with real crypto, filesystem, and subprocesses; native keychain assurance requires an isolated platform run.
 
-`e2ee.readIdentity` reads retained verified identity bound to the expected account,
-granting no renderer reader/status/content capability. Preserve existing readers and
-release cold temporary hosts before replying. `status` requires a window reader.
+`e2ee.readIdentity` is an account-bound local read granting no renderer capability; preserve existing readers, release cold hosts before replying, and require a reader for `status`.
 
 The recovery vault (`services/e2ee-recovery-vault.mts`) is enabled by default unless
 main starts with `LODY_E2EE_RECOVERY_VAULT=off`. Main owns recovery file dialogs/bytes,

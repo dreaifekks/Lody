@@ -6,6 +6,11 @@ import { describe, expect, it } from 'vitest';
 import { LoroDoc } from 'loro-crdt';
 import { StreamsCrdt, createLoroDocAdapter } from '@loro-dev/streams-crdt/loro';
 
+import { createStreamsCrdt } from '../src/streams-crdt-factory';
+import {
+  getStreamsHttpFallbackCounts,
+  resetStreamsHttpFallbackCounts,
+} from '../src/streams-transport-diagnostics';
 import {
   DEFAULT_LORO_STREAMS_BASE_URL,
   DEFAULT_LORO_STREAMS_PRESENCE_BASE_URL,
@@ -15,6 +20,8 @@ import {
   LORO_STREAMS_LARGE_POST_SHARD_MIN_BYTES,
   getLoroStreamsRemoteCursorUrlAliases,
   getLoroStreamsBaseUrl,
+  isLoroStreamsWebSocketEnabled,
+  loroStreamsWebSocketOptions,
   getLoroStreamsPresenceBaseUrl,
   getLoroStreamsShardUrls,
   normalizeLoroStreamsShardHostSuffix,
@@ -26,6 +33,26 @@ const workspaceId = 'workspace-1' as WorkspaceId;
 const sessionId = 'session-1' as SessionId;
 
 describe('loro streams helpers', () => {
+  it.each([undefined, '', 'false', '0', 'TRUE', 'yes', true])(
+    'keeps WS disabled for non opt-in environment %s',
+    (value) => {
+      expect(
+        loroStreamsWebSocketOptions(
+          isLoroStreamsWebSocketEnabled(undefined, value),
+          'https://gateway.test',
+          'workspace'
+        )
+      ).toEqual({});
+    }
+  );
+  it.each(['1', 'true'])(
+    'accepts explicit WS environment %s, with explicit false taking precedence',
+    (value) => {
+      expect(isLoroStreamsWebSocketEnabled(undefined, value)).toBe(true);
+      expect(isLoroStreamsWebSocketEnabled(false, value)).toBe(false);
+      expect(isLoroStreamsWebSocketEnabled(true, '0')).toBe(true);
+    }
+  );
   it('lets a Convex isolate bundle and execute protocol helpers without loading snapshot compression', async () => {
     const result = await build({
       stdin: {
@@ -223,4 +250,39 @@ describe('Streams bootstrap with the Lody snapshot codec', () => {
       }
     }
   );
+});
+
+describe('createStreamsCrdt factory and HTTP fallback diagnostics', () => {
+  it('records no-ws fallback when webSocket is disabled and stays clean when enabled', async () => {
+    resetStreamsHttpFallbackCounts();
+    const docA = new LoroDoc();
+    const disabledTransport = createStreamsCrdt({
+      streamUrl: 'https://streams.example.com/v1/streams/disabled-ws',
+      adapter: createLoroDocAdapter(docA),
+      webSocket: 'disabled',
+      shardUrls: 'disabled',
+    });
+    expect(getStreamsHttpFallbackCounts()['no-ws']).toBe(1);
+
+    const docB = new LoroDoc();
+    const enabledTransport = createStreamsCrdt({
+      streamUrl: 'https://streams.example.com/v1/streams/enabled-ws',
+      adapter: createLoroDocAdapter(docB),
+      webSocket: {
+        enabled: true,
+        url: 'wss://streams.example.com/ds/ws',
+        auth: async () => 'token',
+      },
+      shardUrls: 'disabled',
+    });
+    expect(getStreamsHttpFallbackCounts()['no-ws']).toBe(1);
+
+    resetStreamsHttpFallbackCounts();
+    expect(getStreamsHttpFallbackCounts()['no-ws']).toBe(0);
+
+    await disabledTransport.close();
+    await enabledTransport.close();
+    docA.free();
+    docB.free();
+  });
 });

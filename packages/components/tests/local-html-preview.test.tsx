@@ -69,23 +69,45 @@ describe('desktop local HTML preview consent', () => {
   };
   const state = () => container.querySelector('[data-testid="state"]')?.textContent;
 
-  it('opens the preview with the chosen script setting when the user confirms', async () => {
+  it('checks Allow JavaScript by default, shows no folder-scope checkbox, and opens the preview when confirmed', async () => {
     let answer!: (value: unknown) => void;
     openHtmlPreview.mockReturnValue(new Promise((resolve) => (answer = resolve)));
     let cancelled = false;
     await act(async () => root.render(<Harness onCancel={() => (cancelled = true)} />));
 
-    await act(async () => document.querySelector<HTMLElement>('[role="checkbox"]')!.click());
+    const checkboxes = Array.from(document.querySelectorAll<HTMLElement>('[role="checkbox"]'));
+    expect(checkboxes).toHaveLength(1);
+    expect(checkboxes[0]!.getAttribute('aria-checked')).toBe('true');
+
     await act(async () => button('Preview').click());
-    await act(async () => answer({ status: 'ok', url: 'lody-html-preview://t/index.html' }));
+    await act(async () => answer({ status: 'ok', url: 'lody-html-preview://t/work/site/index.html' }));
 
     expect(openHtmlPreview).toHaveBeenCalledWith({
       machineId: 'local',
       path: '/work/site/index.html',
       allowScripts: true,
     });
-    expect(state()).toBe('ready lody-html-preview://t/index.html scripts=true');
+    expect(state()).toBe('ready lody-html-preview://t/work/site/index.html scripts=true');
     expect(cancelled).toBe(false);
+  });
+
+  it('allows unchecking scripts before confirming', async () => {
+    openHtmlPreview.mockResolvedValue({
+      status: 'ok',
+      url: 'lody-html-preview://t/work/site/index.html',
+    });
+    await act(async () => root.render(<Harness onCancel={() => {}} />));
+    const labels = Array.from(document.querySelectorAll('label'));
+    const scripts = labels.find((label) => label.textContent?.includes('Allow JavaScript'));
+    expect(scripts).toBeDefined();
+    await act(async () => scripts!.querySelector<HTMLElement>('[role="checkbox"]')!.click());
+    await act(async () => button('Preview').click());
+    expect(openHtmlPreview).toHaveBeenCalledWith({
+      machineId: 'local',
+      path: '/work/site/index.html',
+      allowScripts: false,
+    });
+    expect(state()).toBe('ready lody-html-preview://t/work/site/index.html scripts=false');
   });
 
   it('returns to the code view without opening anything when the user cancels', async () => {

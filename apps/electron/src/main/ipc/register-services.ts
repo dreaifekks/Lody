@@ -6,7 +6,7 @@ import { TerminalClientMessageSchema } from '@lody/shared/terminal-protocol'
 import { AppIpc, installNativeThemeWatch } from './services/app-ipc'
 import { AuthIpc } from './services/auth-ipc'
 import { CliIpc } from './services/cli-ipc'
-import { E2eeIpc } from './services/e2ee-ipc'
+import { E2eeIpc, installE2eePowerLifecycle } from './services/e2ee-ipc'
 import { ImageIpc } from './services/image-ipc'
 import { LanIpc } from './services/lan-ipc'
 import { LocalPlatformIpc } from './services/local-platform-ipc'
@@ -20,6 +20,7 @@ import { StorageGuardIpc } from './services/storage-guard-ipc'
 import { TerminalIpc } from './services/terminal-ipc'
 import { UpdaterIpc } from './services/updater-ipc'
 import { WidgetsIpc } from './services/widgets-ipc'
+import { WorkspaceBundleIpc } from './services/workspace-bundle-ipc'
 import { setIpcServiceDeps, type IpcServiceDeps } from './ipc-service-deps'
 import { onProductWindowMessage } from './product-window-ipc-service'
 import { registerClientLossProbe } from '../services/e2ee-client-loss-probe'
@@ -43,7 +44,8 @@ export const IPC_SERVICE_CONSTRUCTORS = [
   StorageGuardIpc,
   TerminalIpc,
   UpdaterIpc,
-  WidgetsIpc
+  WidgetsIpc,
+  WorkspaceBundleIpc
 ] as const
 
 function createRegisteredIpcServices() {
@@ -106,5 +108,10 @@ export function registerIpcServices(deps: IpcServiceDeps) {
     sendTerminalFireAndForget(event, 'close_session', payload)
   })
 
-  return createRegisteredIpcServices()
+  const services = createRegisteredIpcServices()
+  const e2eeService = Object.values(services).find(
+    (service): service is E2eeIpc => service instanceof E2eeIpc
+  )
+  if (e2eeService) installE2eePowerLifecycle(e2eeService)
+  return services
 }

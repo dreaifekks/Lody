@@ -1,3 +1,6 @@
+import { duration, radius, space } from '@lody/ui/tokens/scales.stylex';
+import { colors } from '@lody/ui/tokens/colors.stylex';
+import { avatar as avatarTokens } from '@lody/ui/avatar/avatar.tokens.stylex';
 import { EncryptedWorkspaceMark } from '@/components/e2ee/encrypted-workspace-mark';
 import { useWorkspaceFeature } from '@/hooks/use-workspace-feature';
 import { useTranslation } from 'react-i18next';
@@ -20,27 +23,35 @@ import {
   useState,
   useSyncExternalStore,
 } from 'react';
-import { useStore } from 'jotai';
+import { useAtomValue, useStore } from 'jotai';
 import { cn } from '@/lib/utils';
 import { BOOT_SHELL_SIDEBAR_WIDTH, isMobileSidebarDevice } from '@/lib/boot-shell-script';
 import { sidebarScrollTopByWorkspaceAtom } from '@/atoms/sidebar-state';
 import {
   WINDOW_DRAG_EXEMPT_CLASS,
-  WINDOW_DRAG_HEADER_CLASS,
-  useMacTrafficLightRowPadClass,
-  useWindowsCaptionRowPadClass,
+  WINDOW_DRAG_HEADER_STYLE,
+  useMacTrafficLightRowPadStyle,
+  useWindowsCaptionRowPadStyle,
 } from '@/ui/window-drag-region';
 import { useElectronFullscreen } from '@/lib/electron';
 import { Badge } from '@lody/ui/badge';
 import { Button } from '@lody/ui/button';
 import * as stylex from '@stylexjs/stylex';
 import { sidebarSurface } from './sidebar-surface';
-import { colors } from '@lody/ui/tokens/colors.stylex';
-import { radius, space } from '@lody/ui/tokens/scales.stylex';
-import { Kbd } from '@lody/ui/kbd';
+import { themeColors } from '../style/theme-colors.stylex';
+import {
+  themeFontWeight,
+  themeRadius,
+  themeSpace,
+  themeDuration,
+  themeEasing,
+  themeShadow,
+} from '../style/theme-scale.stylex';
+import { SidebarBindingPill } from '@/components/sidebar-shortcut-pill';
+import { sidebarShortcutOverlayActiveAtom } from '@/atoms/sidebar-shortcuts';
 import { Tooltip } from '@lody/ui/tooltip';
 import { WorkingGrid } from '@/ui/working-grid';
-import { commands, formatKeyBinding, type ShortcutCommandId } from '@/lib/commands';
+import { commands, type ShortcutCommandId } from '@/lib/commands';
 import { setCommandPaletteOpen } from '@/lib/commands/palette-state';
 import { Menu } from '@/ui/menu';
 import { ScrollArea } from '@lody/ui/scroll-area';
@@ -50,6 +61,7 @@ import {
   CircleHelp,
   BookOpen,
   Bug,
+  CalendarDays,
   ClipboardList,
   ListTodo,
   Github,
@@ -58,15 +70,13 @@ import {
   MessageSquareMore,
   Network,
   ArrowLeft,
-  ChevronLeft,
-  ChevronRight,
   Plus,
   Search,
   Settings,
   Users,
 } from 'lucide-react';
 import { MynauiEditOne } from '@lody/ui';
-import { CuidaSidebarExpandOutline } from './icons/cuida-sidebar-expand-outline';
+import { SidebarHistoryControls, useNavigationAvailability } from './sidebar-history-controls';
 import {
   SessionList,
   type SessionListProps,
@@ -79,11 +89,17 @@ import {
   type SidebarUpdatedItem,
   type SidebarUpdatedSessionListLabels,
 } from './sidebar-updated-session-list';
+import {
+  SidebarPinnedSections,
+  type SidebarPinSectionActions,
+  type SidebarPinnedSection,
+} from './sidebar-pinned-sections';
 import { SidebarFilterPopover, type SidebarFilterLabels } from './sidebar-filter-popover';
 import { WorkspaceAvatar } from './workspace-avatar';
 import { AuthRecoveryEntrySlot } from './auth-recovery-entry';
 import type { SidebarOrganizeMode } from '@/atoms/sidebar-state';
 import { useIsMobile } from '@/hooks/use-mobile';
+import { useSessionDragAutoScroll } from '@/hooks/use-session-drag-auto-scroll';
 import { useStableNow } from '@/hooks/use-stable-now';
 import {
   SIDEBAR_ROW_TEXT_CLASS,
@@ -93,7 +109,463 @@ import {
   type SidebarGroupActivity,
 } from './sidebar-row-shared';
 
-export type LoroSidebarNavKey = 'home' | 'archive' | 'schedules';
+/**
+ * The parts of the sidebar shell that were Tailwind. The rows' own box, ink
+ * and fills come from `sidebarSurface`; these are the pieces around it.
+ */
+const DARK_SCOPE =
+  ':where(.dark, .dark *, .dark-scope, .dark-scope *):not(:where(.light-scope, .light-scope *))';
+
+/** Keyboard focus scrolls a row clear of the pinned section and subsection headers. */
+const STICKY_SECTION_HEADER_CLEARANCE = '60px';
+
+const shellStyles = stylex.create({
+  recovery: {
+    marginTop: 'calc(var(--spacing) * 3)',
+    borderRadius: 'calc(infinity * 1px)',
+    borderColor: 'hsl(var(--sidebar-border) / 1)',
+    paddingInline: 'calc(var(--spacing) * 3)',
+    boxShadow: { default: 'none', ':focus-visible': 'none', ':active': 'none' },
+    backgroundColor: {
+      default: 'hsl(var(--sidebar-background) / 1)',
+      ':hover': {
+        default: 'hsl(var(--sidebar-background) / 1)',
+        '@media (hover: hover)': 'hsl(var(--sidebar-hover) / 1)',
+      },
+    },
+    color: {
+      default: 'hsl(var(--sidebar-foreground) / 1)',
+      ':hover': {
+        default: 'hsl(var(--sidebar-foreground) / 1)',
+        '@media (hover: hover)': 'hsl(var(--sidebar-hover-foreground) / 1)',
+      },
+    },
+  },
+  switcherGap: { gap: 'calc(var(--spacing) * 1.5)' },
+  headerTooltipRow: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: 'calc(var(--spacing) * 1.5)',
+  },
+  switcherAvatar: { fontSize: '9px', [avatarTokens.sizeMedium]: 'calc(var(--spacing) * 4)' },
+  switcherMenuAvatar: { fontSize: '10px', [avatarTokens.sizeMedium]: 'calc(var(--spacing) * 5)' },
+  switcherMenu: { width: 'calc(var(--spacing) * 64)' },
+  switcherMenuHeading: { fontWeight: 'var(--font-weight-medium)' },
+  switcherMenuChoice: {
+    paddingInlineStart: 'calc(var(--spacing) * 2)',
+  },
+
+  relative: { position: 'relative' },
+  navLabel: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+  flexFill: { minWidth: 0, flex: '1 1 0%' },
+  currentInk: { color: 'currentColor' },
+  nativeControl: {
+    outlineStyle: { default: 'none', '@media (forced-colors: active)': 'solid' },
+    outlineWidth: { default: null, '@media (forced-colors: active)': '2px' },
+    outlineColor: { default: null, '@media (forced-colors: active)': 'transparent' },
+    outlineOffset: { default: null, '@media (forced-colors: active)': '2px' },
+    transitionProperty:
+      'color, background-color, border-color, outline-color, text-decoration-color, fill, stroke',
+    transitionDuration: themeDuration[150],
+    transitionTimingFunction: themeEasing['in-out'],
+  },
+  unselectable: { userSelect: 'none' },
+  disabledControl: {
+    pointerEvents: 'none',
+    cursor: 'default',
+    color: 'hsl(var(--sidebar-foreground-muted) / 0.6)',
+  },
+  accessibleLabel: {
+    position: 'absolute',
+    width: '1px',
+    height: '1px',
+    padding: 0,
+    margin: '-1px',
+    overflow: 'hidden',
+    clipPath: 'inset(50%)',
+    whiteSpace: 'nowrap',
+    borderWidth: 0,
+  },
+  navControl: {
+    display: 'flex',
+    width: '100%',
+    userSelect: 'none',
+    alignItems: 'center',
+    textAlign: 'left',
+    outlineStyle: { default: 'none', '@media (forced-colors: active)': 'solid' },
+    outlineWidth: { default: null, '@media (forced-colors: active)': '2px' },
+    outlineColor: { default: null, '@media (forced-colors: active)': 'transparent' },
+    outlineOffset: { default: null, '@media (forced-colors: active)': '2px' },
+    transitionProperty:
+      'color, background-color, border-color, outline-color, text-decoration-color, fill, stroke',
+    transitionDuration: themeDuration[150],
+    transitionTimingFunction: themeEasing['in-out'],
+  },
+  navGapDesktop: { gap: themeSpace[1.5] },
+  navGapMobile: { gap: themeSpace[2] },
+  glass: {
+    position: 'relative',
+    overflow: 'hidden',
+    borderRadius: themeRadius.xl,
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: 'hsl(var(--sidebar-border) / 0.8)',
+    backgroundColor: 'hsl(var(--sidebar) / 0.8)',
+    color: themeColors.sidebarForeground,
+    boxShadow: themeShadow.xs,
+  },
+  trayPadding: { padding: themeSpace[1] },
+  trayItem: { marginBottom: { default: themeSpace[1], ':last-child': 0 } },
+  chatsPadding: { paddingTop: themeSpace[2] },
+  viewportDesktop: {
+    paddingInline: themeSpace[1.5],
+    paddingBottom: themeSpace[3],
+    scrollPaddingTop: STICKY_SECTION_HEADER_CLEARANCE,
+  },
+  viewportMobile: {
+    scrollPaddingTop: STICKY_SECTION_HEADER_CLEARANCE,
+    paddingLeft: 'calc(12px + env(safe-area-inset-left, 0px))',
+    paddingRight: 'calc(12px + env(safe-area-inset-right, 0px))',
+  },
+  /**
+   * The focus state these rows had before the migration. The header's icon
+   * button carried `focus-visible:ring-1 focus-visible:ring-sidebar-ring/40`,
+   * the footer's icon button carried
+   * `focus-visible:ring-1 focus-visible:ring-sidebar-ring/40`, the navigation
+   * row carried `focus-visible:ring-1 focus-visible:ring-sidebar-ring/30`, and
+   * the footer's workspace row carried
+   * `focus-visible:ring-1 focus-visible:ring-sidebar-ring/30`. Each of them
+   * declared a full box-shadow in the utilities layer, which erased the app's
+   * global inset focus ring, and the app forces Tailwind's own ring
+   * transparent — so the focused row painted NO focus indicator of its own.
+   * Keep that: no resting shadow, and no focus shadow.
+   */
+  noFocusRing: { boxShadow: { default: null, ':focus-visible': 'none' } },
+  /** A navigation row's own box. */
+  navRow: { position: 'relative', display: 'flex', width: '100%', alignItems: 'center' },
+  /** The navigation row's icon slot. */
+  navIcon: {
+    display: 'flex',
+    height: themeSpace[5],
+    width: themeSpace[4],
+    flexShrink: 0,
+    alignItems: 'center',
+    justifyContent: 'center',
+    transitionProperty:
+      'color, background-color, border-color, text-decoration-color, fill, stroke',
+    transitionDuration: '150ms',
+    transitionTimingFunction: 'cubic-bezier(0.4, 0, 0.2, 1)',
+  },
+  /** The icon rests one step quieter than the label. */
+  navIconIdle: {
+    color: {
+      default: themeColors.sidebarForegroundMuted,
+      '@media (hover: hover)': { [stylex.when.ancestor(':hover')]: 'currentColor' },
+    },
+  },
+  /** A navigation row's trailing control. */
+  navAction: { position: 'absolute', right: themeSpace[1], display: 'flex', alignItems: 'center' },
+  /** A clipped label. */
+  clipped: {
+    minWidth: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  },
+  /** The workspace switcher's trailing count. */
+  switcherMeta: {
+    marginLeft: 'auto',
+    flexShrink: 0,
+    fontVariantNumeric: 'tabular-nums',
+    color: themeColors.mutedForeground,
+  },
+  /** The sidebar's own plane. */
+  shell: {
+    position: 'relative',
+    height: '100%',
+    userSelect: 'none',
+    backgroundColor: themeColors.sidebar,
+    color: themeColors.sidebarForeground,
+  },
+  /** The column the sidebar's rows live in. */
+  column: {
+    position: 'relative',
+    display: 'flex',
+    height: '100%',
+    flexDirection: 'column',
+    overflow: 'hidden',
+  },
+  /** The header row. */
+  header: {
+    position: 'relative',
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: themeSpace[2],
+  },
+  headerDesktop: { height: themeSpace[11], paddingInline: themeSpace[1.5] },
+  headerMobile: {
+    paddingTop: 'calc(12px + var(--safe-area-top))',
+    paddingInlineStart: 'calc(12px + var(--safe-area-left))',
+    paddingInlineEnd: 'calc(12px + var(--safe-area-right))',
+  },
+  /** The wordmark. */
+  wordmark: {
+    userSelect: 'none',
+    paddingInlineStart: '9px',
+    fontSize: '18px',
+    fontWeight: themeFontWeight.semibold,
+    lineHeight: 1,
+    letterSpacing: '-0.03em',
+    color: themeColors.reading,
+  },
+  /** The header's trailing buttons. */
+  headerActions: {
+    marginLeft: 'auto',
+    display: 'flex',
+    flexShrink: 0,
+    alignItems: 'center',
+    gap: themeSpace[0.5],
+  },
+  /** The navigation rows' column. */
+  navColumn: { display: 'flex', flexDirection: 'column', gap: '1px' },
+  navColumnDesktop: { paddingInline: themeSpace[1.5] },
+  navColumnMobile: {
+    marginTop: themeSpace[2],
+    paddingInlineStart: 'calc(12px + var(--safe-area-left))',
+    paddingInlineEnd: 'calc(12px + var(--safe-area-right))',
+  },
+  /** The scroll area's own column. */
+  scrollColumn: { minHeight: 0, flexGrow: 1, flexShrink: 1, flexBasis: '0%' },
+  scrollColumnDesktop: { marginTop: themeSpace[3] },
+  scrollColumnMobile: {
+    marginTop: themeSpace[4],
+    paddingBottom: 'calc(12px + env(safe-area-inset-bottom, 0px))',
+  },
+  /** The empty state's own column. */
+  emptyState: {
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'center',
+    paddingInline: themeSpace[6],
+    paddingBottom: themeSpace[5],
+    paddingTop: themeSpace[7],
+    textAlign: 'center',
+  },
+  /** The empty state's mark. */
+  emptyMark: {
+    display: 'flex',
+    height: themeSpace[9],
+    width: themeSpace[9],
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderRadius: themeRadius.xl,
+    backgroundColor: 'hsl(var(--sidebar-accent))',
+    color: themeColors.sidebarForegroundMuted,
+    boxShadow: 'inset 0 0 0 1px hsl(var(--sidebar-border) / 0.6)',
+  },
+  emptyMarkGlyph: { width: themeSpace[4], height: themeSpace[4] },
+  emptyTitle: {
+    marginTop: themeSpace[3],
+    maxWidth: '220px',
+    fontWeight: themeFontWeight.medium,
+    color: themeColors.sidebarForeground,
+  },
+  emptyDescription: {
+    marginTop: themeSpace[0.5],
+    maxWidth: '220px',
+    color: themeColors.sidebarForegroundMuted,
+  },
+  /** A floating panel above the bottom dock. */
+  floating: {
+    pointerEvents: 'none',
+    position: 'absolute',
+    zIndex: 10,
+  },
+  floatingMobile: {
+    bottom: themeSpace[12],
+    left: 'calc(16px + var(--safe-area-left))',
+  },
+  floatingDesktop: { bottom: '44px', left: themeSpace[3], right: themeSpace[3] },
+  floatingContent: { pointerEvents: 'auto' },
+  /** The workspace identity row on mobile. */
+  identityMobile: {
+    display: 'flex',
+    width: '100%',
+    minWidth: 0,
+    userSelect: 'none',
+    alignItems: 'center',
+    gap: themeSpace[2],
+    borderRadius: themeRadius.lg,
+    paddingInline: themeSpace[2],
+    paddingBlock: themeSpace[1.5],
+    textAlign: 'left',
+    height: themeSpace[9],
+    color: {
+      default: themeColors.sidebarForeground,
+      [DARK_SCOPE]: 'color-mix(in oklab, hsl(var(--sidebar-foreground) / 1) 75%, transparent)',
+    },
+  },
+  /** The repository section's header. */
+  repoHeader: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: themeSpace[2],
+    paddingInline: themeSpace[1],
+    fontWeight: themeFontWeight.medium,
+    color: themeColors.sidebarForegroundMuted,
+  },
+  repoHeaderGlyph: { width: themeSpace[3.5], height: themeSpace[3.5] },
+  repoHeaderAction: { marginLeft: 'auto', flexShrink: 0 },
+  /** A repository's own row. */
+  repoRow: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: themeSpace[2],
+    borderRadius: themeRadius.lg,
+    paddingInline: themeSpace[2],
+    paddingBlock: themeSpace[2],
+  },
+  repoRowIdle: {
+    color: themeColors.sidebarForegroundMuted,
+    backgroundColor: { default: 'transparent', ':hover': themeColors.sidebarHover },
+  },
+  repoRowSelected: {
+    color: themeColors.sidebarSelectionForeground,
+    backgroundColor: themeColors.sidebarSelection,
+  },
+  repoDot: {
+    height: themeSpace[2],
+    width: themeSpace[2],
+    borderRadius: themeRadius.full,
+    backgroundColor: themeColors.sidebarBorder,
+  },
+  repoTitle: {
+    minWidth: 0,
+    flexGrow: 1,
+    flexShrink: 1,
+    flexBasis: '0%',
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  },
+  repoAge: { flexShrink: 0, color: themeColors.sidebarForegroundMuted },
+  /** The pinned section's own column. */
+  pinnedStack: { paddingTop: themeSpace[1] },
+  pinnedStackCollapsed: { paddingTop: themeSpace[1], paddingBottom: themeSpace[1] },
+  pinnedStackOpen: { paddingTop: themeSpace[1], paddingBottom: themeSpace[3] },
+  /** The floating content's own box. */
+  floatGlyph: { width: '100%', height: '100%' },
+  /** The shell's own glyphs. */
+  glyph16: { width: themeSpace[4], height: themeSpace[4] },
+  glyph12: { width: themeSpace[3], height: themeSpace[3] },
+  glyph14Spaced: { width: themeSpace[3.5], height: themeSpace[3.5], marginRight: themeSpace[1.5] },
+  glyphBox16: {
+    display: 'flex',
+    width: themeSpace[4],
+    height: themeSpace[4],
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  glyphBox20: {
+    display: 'flex',
+    width: themeSpace[5],
+    height: themeSpace[5],
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  /** The archive glyph, and the arrow that replaces it while hovered. */
+  glyphFull: { width: '100%', height: '100%' },
+  archiveRest: {
+    display: {
+      default: 'block',
+      '@media (hover: hover)': {
+        [stylex.when.ancestor(':is([aria-current="page"]):hover')]: 'none',
+      },
+      [stylex.when.ancestor(':is([aria-current="page"]):focus-visible')]: 'none',
+    },
+  },
+  archiveBack: {
+    display: {
+      default: 'none',
+      '@media (hover: hover)': {
+        [stylex.when.ancestor(':is([aria-current="page"]):hover')]: 'block',
+      },
+      [stylex.when.ancestor(':is([aria-current="page"]):focus-visible')]: 'block',
+    },
+  },
+  /** The desktop workspace row. */
+  desktopIdentity: {
+    display: 'flex',
+    width: '100%',
+    minWidth: 0,
+    userSelect: 'none',
+    alignItems: 'center',
+    gap: themeSpace[1.5],
+    textAlign: 'left',
+    outlineStyle: 'none',
+    transitionProperty:
+      'color, background-color, border-color, text-decoration-color, fill, stroke',
+    transitionDuration: '150ms',
+    transitionTimingFunction: 'cubic-bezier(0.4, 0, 0.2, 1)',
+  },
+  /** The mobile workspace row's hover. */
+  identityMobileHover: {
+    backgroundColor: { default: 'transparent', ':hover': themeColors.sidebarHover },
+    color: {
+      default: themeColors.sidebarForeground,
+      [DARK_SCOPE]: 'color-mix(in oklab, hsl(var(--sidebar-foreground) / 1) 75%, transparent)',
+      ':hover': {
+        default: themeColors.sidebarHoverForeground,
+        [DARK_SCOPE]: 'color-mix(in oklab, hsl(var(--sidebar-foreground) / 1) 75%, transparent)',
+      },
+    },
+  },
+  /** The workspace identity's own box and name. */
+  identityBox: { minWidth: 0, flexGrow: 1, flexShrink: 1, flexBasis: '0%' },
+  identityRow: {
+    display: 'flex',
+    minWidth: 0,
+    flexGrow: 1,
+    alignItems: 'center',
+    gap: themeSpace[2],
+  },
+  identityIconSlot: {
+    display: 'flex',
+    height: themeSpace[5],
+    width: themeSpace[4],
+    flexShrink: 0,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  identityName: {
+    minWidth: 0,
+    flexGrow: 1,
+    flexShrink: 1,
+    flexBasis: '0%',
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    fontWeight: themeFontWeight.medium,
+  },
+  /** A group label's type: a sentence, not a shout. */
+  groupLabelType: {
+    textTransform: 'none',
+    fontWeight: 400,
+    letterSpacing: '0rem',
+  },
+  /** The repository section's own column. */
+  repoStack: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: themeSpace[3],
+    paddingTop: themeSpace[1],
+  },
+  repoGroup: { display: 'flex', flexDirection: 'column', gap: themeSpace[2] },
+  pinnedBottom: { paddingBottom: themeSpace[1] },
+});
+
+export type LoroSidebarNavKey = 'home' | 'archive' | 'schedules' | 'today';
 
 export type LoroSidebarChatScope = 'my' | 'team';
 export type LoroSidebarOrganizeMode = SidebarOrganizeMode;
@@ -167,6 +639,7 @@ export type LoroSidebarLabels = {
 
 export interface LoroSidebarProps {
   className?: string;
+  xstyle?: stylex.StyleXStyles;
 
   workspaceName: string;
   userEmail: string;
@@ -219,6 +692,13 @@ export interface LoroSidebarProps {
   /** The filter trigger element rendered in-flow on the first visible section
       header. Caller-owned so its open state survives remounting between slots. */
   desktopFilterAction?: ReactNode;
+  /** Desktop only: the applied filter (Owner is …), held above the scrolling list. */
+  desktopFilterBar?: ReactNode;
+  /**
+   * Desktop only: `F` pressed inside the sidebar outside a text field. The
+   * caller opens its people filter, as Linear's filter shortcut does.
+   */
+  onFilterShortcut?: () => void;
   /**
    * In-flow content rendered after {@link sessionListProps} inside the scroll
    * viewport (workspace mode only). LoroAppSidebar uses this to place the Chats
@@ -243,6 +723,8 @@ export interface LoroSidebarProps {
   organizeMode?: LoroSidebarOrganizeMode;
   /** Current chat scope (My Tasks / All Tasks). Surfaced in the footer filter popover. */
   chatScope?: LoroSidebarChatScope;
+  /** All Tasks narrowed to chosen people; the empty state then offers to show every task. */
+  chatScopeNarrowed?: boolean;
   /** Items rendered when {@link organizeMode} is 'updated' or 'status'. */
   updatedItems?: SidebarUpdatedItem[];
   /** Pinned sessions rendered as a dedicated section above every organize mode. */
@@ -256,16 +738,35 @@ export interface LoroSidebarProps {
   pinnedProjectsContent?: ReactNode;
   /** What the pinned projects hide while the section is folded. */
   pinnedProjectsActivity?: SidebarGroupActivity | null;
+  /**
+   * Pinned sessions split into pin sections, default section first. When
+   * omitted, {@link pinnedItems} renders as the single default section.
+   */
+  pinnedSections?: SidebarPinnedSection[];
+  /** Folded user pin sections, by section id (the default uses `pinnedSectionCollapsed`). */
+  collapsedPinSectionIds?: Readonly<Record<string, boolean>>;
+  /**
+   * Rows the current sidebar scope hides from each pin section, keyed by
+   * `pinSectionKey(section.id)` (`'default'` for the default section). An
+   * expanded section with hidden rows says so under its rows.
+   */
+  pinnedHiddenCounts?: Readonly<Record<string, number>>;
+  onTogglePinSection?: (sectionId: string) => void;
+  /** Pin sections hidden on this device, by `pinSectionKey(section.id)`. */
+  hiddenPinSectionKeys?: Readonly<Record<string, boolean>>;
+  onSetPinSectionHidden?: (sectionKey: string, hidden: boolean) => void;
+  /** Create, rename, delete and move between pin sections; absent hides those controls. */
+  pinSectionActions?: SidebarPinSectionActions;
   /** Selected item id used to highlight a row in 'updated' mode. */
   updatedSelectedItemId?: string | null;
   /** Per-bucket collapse state for the 'updated' organize mode. */
   updatedBucketsCollapsed?: Partial<Record<SidebarUpdatedBucketKey, boolean>>;
   /**
-   * Per-bucket "show all" state for the 'updated' organize mode. Buckets above
-   * the threshold default to a compact preview; this map records which buckets
-   * the user has expanded.
+   * Per-bucket incremental reveal for the 'updated' organize mode. Buckets
+   * above the threshold default to a compact preview; each entry counts extra
+   * top-level rows "Show more" has uncovered beyond it.
    */
-  updatedShowFullBuckets?: Partial<Record<SidebarUpdatedBucketKey, boolean>>;
+  updatedRevealedRows?: Partial<Record<SidebarUpdatedBucketKey, number>>;
   /**
    * Loading state for the 'updated' organize mode. When true and there are no
    * items yet, the list renders a skeleton instead of the empty state — keeps
@@ -286,7 +787,8 @@ export interface LoroSidebarProps {
   onSelectUpdatedItem?: (id: string, tabSessionId?: string) => void;
   onTogglePinnedSection?: () => void;
   onToggleUpdatedBucket?: (key: SidebarUpdatedBucketKey) => void;
-  onToggleUpdatedShowFullBucket?: (key: SidebarUpdatedBucketKey) => void;
+  onShowMoreUpdatedRows?: (key: SidebarUpdatedBucketKey) => void;
+  onShowLessUpdatedRows?: (key: SidebarUpdatedBucketKey) => void;
   /**
    * Archive a session from the 'updated' organize mode. Mirrors `sessionListProps.onArchiveSession`
    * so both organize modes share the same destination handler.
@@ -298,6 +800,19 @@ export interface LoroSidebarProps {
   onRenameUpdatedItem?: (id: string, nextTitle: string) => void | Promise<void>;
   /** Toggle pin for an Updated row. Mirrors `sessionListProps.onTogglePinSession`. */
   onToggleUpdatedItemPinned?: (id: string, nextPinned: boolean) => void;
+  /** Snooze a session into Status Later until `snoozedUntil` (epoch ms). */
+  onSnoozeUpdatedItem?: (id: string, snoozedUntil: number) => void;
+  /** Mark a session as settled into Status Settled. */
+  onSettleUpdatedItem?: (id: string) => void;
+  /** Restore a snoozed or settled session back into Status Focus. */
+  onMoveUpdatedItemToFocus?: (id: string) => void;
+  /** Reorder, restore or unpin (via drag) a session into Status Focus at `toIndex`. */
+  onDropFocusItem?: (id: string, toIndex: number) => void;
+  /**
+   * The synced server clock the Status view was laid out at; rows, tiers and
+   * countdowns use it so they agree with the planned drops. Defaults to a local tick.
+   */
+  statusNow?: Date;
   /** Copy session URL for an Updated row. Mirrors `sessionListProps.onCopySessionUrl`. */
   onCopyUpdatedItemUrl?: (id: string) => void;
   /** Share an Updated row with the team. Mirrors `sessionListProps.onShareSessionWithTeam`. */
@@ -321,6 +836,8 @@ export interface LoroSidebarProps {
   onArchiveClicked?: () => void;
   /** Shows the Schedules entry; absent where there is nowhere to go. */
   onSchedulesClicked?: () => void;
+  /** Shows the Today entry (specs/today-outline.md). */
+  onTodayClicked?: () => void;
   onSettingsClicked?: () => void;
   onSettingsIntent?: () => void;
   settingsIcon?: ReactNode;
@@ -408,6 +925,17 @@ const resizeStyles = stylex.create({
 });
 
 const footerStyles = stylex.create({
+  layout: { display: 'flex', flexShrink: 0, alignItems: 'center', justifyContent: 'space-between' },
+  mobile: {
+    borderTopWidth: '0.5px',
+    borderTopStyle: 'solid',
+    borderTopColor: themeColors.sidebarBorder,
+    paddingLeft: 'calc(6px + var(--safe-area-left))',
+    paddingRight: 'calc(12px + var(--safe-area-right))',
+    paddingTop: themeSpace[1],
+    paddingBottom: themeSpace[2],
+  },
+  paddingDesktop: { paddingInline: themeSpace[2.5], paddingBlock: themeSpace[1.5] },
   desktop: { columnGap: space[1] },
   workspace: { display: 'flex', minWidth: 0, flex: 1, alignItems: 'center' },
   actions: {
@@ -472,10 +1000,6 @@ const defaultLabels: LoroSidebarLabels = {
     emptyTitle: 'Nothing yet',
     emptyDescription: 'Start a chat or open a worktree to see it here.',
   },
-};
-
-const PINNED_BUCKETS_COLLAPSED: Partial<Record<SidebarUpdatedBucketKey, boolean>> = {
-  all: true,
 };
 
 const defaultRepoSections: LoroSidebarRepoSection[] = [
@@ -564,13 +1088,8 @@ function clamp(value: number, min: number, max: number): number {
 
 function GlassSurface({ className, children }: { className?: string; children: ReactNode }) {
   return (
-    <div
-      className={cn(
-        'relative overflow-hidden rounded-xl border border-sidebar-border/80 bg-sidebar/80 text-sidebar-foreground shadow-xs',
-        className
-      )}
-    >
-      <div className="relative">{children}</div>
+    <div className={cn(stylex.props(shellStyles.glass).className, className)}>
+      <div {...stylex.props(shellStyles.relative)}>{children}</div>
     </div>
   );
 }
@@ -602,7 +1121,7 @@ function ConnectionPill({
   const badge = (
     <Badge
       tone={isLoading ? 'running' : 'danger'}
-      icon={isLoading ? <WorkingGrid className="h-3 w-3" /> : undefined}
+      icon={isLoading ? <WorkingGrid {...stylex.props(shellStyles.glyph12)} /> : undefined}
       aria-label={label}
       data-workspace-status={state}
     >
@@ -612,8 +1131,8 @@ function ConnectionPill({
   if (state !== 'offline' || !offlineDetail) return badge;
   return (
     <Tooltip.Root>
-      <Tooltip.Trigger render={<span className="inline-flex">{badge}</span>} />
-      <Tooltip.Content side="bottom" className="max-w-[280px]">
+      <Tooltip.Trigger render={<span {...stylex.props(themeStyles.row)}>{badge}</span>} />
+      <Tooltip.Content side="bottom" xstyle={themeStyles.glyph}>
         {offlineDetail}
       </Tooltip.Content>
     </Tooltip.Root>
@@ -642,15 +1161,19 @@ const IconButton = forwardRef<HTMLButtonElement, IconButtonProps>(function IconB
         aria-label={label}
         aria-current={active ? 'page' : undefined}
         className={cn(
-          stylex.props(sidebarSurface.iconButton, active && sidebarSurface.selected).className,
-          'select-none outline-hidden transition-colors',
-          'focus-visible:ring-1 focus-visible:ring-sidebar-ring/40',
+          stylex.props(
+            sidebarSurface.iconButton,
+            active && sidebarSurface.selected,
+            shellStyles.unselectable,
+            shellStyles.nativeControl,
+            shellStyles.noFocusRing
+          ).className,
           className
         )}
         {...buttonProps}
       >
-        <span className="flex size-4 items-center justify-center">{children}</span>
-        <span className="sr-only">{label}</span>
+        <span {...stylex.props(shellStyles.glyphBox16)}>{children}</span>
+        <span {...stylex.props(shellStyles.accessibleLabel)}>{label}</span>
       </button>
     );
   }
@@ -662,11 +1185,13 @@ const IconButton = forwardRef<HTMLButtonElement, IconButtonProps>(function IconB
       size="small"
       aria-label={label}
       aria-current={active ? 'page' : undefined}
-      className={cn('h-12 w-12', className)}
+      height="calc(var(--spacing) * 12)"
+      width="calc(var(--spacing) * 12)"
+      className={className}
       {...buttonProps}
     >
-      <span className="flex size-5 items-center justify-center">{children}</span>
-      <span className="sr-only">{label}</span>
+      <span {...stylex.props(shellStyles.glyphBox20)}>{children}</span>
+      <span {...stylex.props(shellStyles.accessibleLabel)}>{label}</span>
     </Button>
   );
   return active ? (
@@ -676,12 +1201,8 @@ const IconButton = forwardRef<HTMLButtonElement, IconButtonProps>(function IconB
   );
 });
 
-/**
- * The live binding for a command, formatted for this platform, or null when the
- * command is unbound (or not registered). Read from the registry rather than
- * `COMMAND_SHORTCUTS` so a rebound key is what the tooltip teaches.
- */
-function useCommandShortcutLabel(id: ShortcutCommandId): string | null {
+/** The live binding for a command in registry syntax, or null when unbound. */
+function useCommandBinding(id: ShortcutCommandId): string | null {
   const binding = useSyncExternalStore(
     (onChange) => commands.subscribe(onChange),
     // A string, not the array: `getKeybindingsFor` allocates, and an unstable
@@ -689,116 +1210,7 @@ function useCommandShortcutLabel(id: ShortcutCommandId): string | null {
     () => commands.getKeybindingsFor(id)[0] ?? '',
     () => ''
   );
-  return binding ? formatKeyBinding(binding) : null;
-}
-
-type NavigationAvailability = {
-  canGoBack: boolean;
-  canGoForward: boolean;
-};
-
-type WindowNavigation = {
-  canGoBack: boolean;
-  canGoForward: boolean;
-  addEventListener: (type: string, listener: () => void) => void;
-  removeEventListener: (type: string, listener: () => void) => void;
-};
-
-const readNavigationAvailability = (): NavigationAvailability => {
-  const navigation = (window as Window & { navigation?: WindowNavigation }).navigation;
-  if (navigation && typeof navigation.canGoBack === 'boolean') {
-    return { canGoBack: navigation.canGoBack, canGoForward: navigation.canGoForward };
-  }
-  return {
-    canGoBack: window.history.length > 1,
-    canGoForward: false,
-  };
-};
-
-let navigationAvailabilitySnapshot: NavigationAvailability = {
-  canGoBack: false,
-  canGoForward: false,
-};
-
-const getNavigationAvailabilitySnapshot = (): NavigationAvailability => {
-  const next = readNavigationAvailability();
-  if (
-    next.canGoBack === navigationAvailabilitySnapshot.canGoBack &&
-    next.canGoForward === navigationAvailabilitySnapshot.canGoForward
-  ) {
-    return navigationAvailabilitySnapshot;
-  }
-  navigationAvailabilitySnapshot = next;
-  return next;
-};
-
-const subscribeNavigationAvailability = (onStoreChange: () => void) => {
-  window.addEventListener('popstate', onStoreChange);
-  const navigation = (window as Window & { navigation?: WindowNavigation }).navigation;
-  navigation?.addEventListener('currententrychange', onStoreChange);
-  navigation?.addEventListener('navigate', onStoreChange);
-  return () => {
-    window.removeEventListener('popstate', onStoreChange);
-    navigation?.removeEventListener('currententrychange', onStoreChange);
-    navigation?.removeEventListener('navigate', onStoreChange);
-  };
-};
-
-function useNavigationAvailability(): NavigationAvailability {
-  return useSyncExternalStore(
-    subscribeNavigationAvailability,
-    getNavigationAvailabilitySnapshot,
-    () => navigationAvailabilitySnapshot
-  );
-}
-
-function SidebarHeaderIconButton({
-  label,
-  shortcut,
-  onClick,
-  className,
-  disabled = false,
-  children,
-}: {
-  label: string;
-  shortcut?: string | null;
-  onClick?: () => void;
-  className?: string;
-  disabled?: boolean;
-  children: ReactNode;
-}) {
-  const button = (
-    <button
-      type="button"
-      aria-label={label}
-      disabled={disabled}
-      onClick={onClick}
-      className={cn(
-        // The same box, ink and fills as the footer's icon buttons.
-        stylex.props(sidebarSurface.iconButton).className,
-        'outline-hidden transition-colors',
-        disabled
-          ? // pointer-events-none keeps the hover fill off a control that cannot act.
-            // 60% keeps a disabled Back or Forward legible as "unavailable"
-            // rather than missing.
-            'pointer-events-none cursor-default text-sidebar-foreground-muted/60'
-          : 'focus-visible:ring-1 focus-visible:ring-sidebar-ring/40',
-        className
-      )}
-    >
-      {children}
-    </button>
-  );
-  if (disabled) return button;
-  return (
-    <Tooltip.Root>
-      <Tooltip.Trigger render={button} />
-      <Tooltip.Content side="bottom" className="flex items-center gap-1.5">
-        <span>{label}</span>
-        {shortcut ? <Kbd>{shortcut}</Kbd> : null}
-      </Tooltip.Content>
-    </Tooltip.Root>
-  );
+  return binding || null;
 }
 
 function NavButton({
@@ -809,12 +1221,19 @@ function NavButton({
   onClick,
   badge,
   action,
+  shortcut,
 }: {
   active: boolean;
   isMobile: boolean;
   label: string;
   icon: ReactNode;
   onClick?: () => void;
+  /**
+   * The row's command binding (registry syntax), shown as key caps at the row's
+   * end while it is hovered or focused, so the resting sidebar stays quiet.
+   * Follows the live binding, so a rebound key is what it teaches.
+   */
+  shortcut?: string | null;
   /** Optional trailing count. Omitted (not zero-rendered) when there is nothing to report. */
   badge?: number;
   /**
@@ -825,7 +1244,7 @@ function NavButton({
   action?: ReactNode;
 }) {
   return (
-    <div className="relative flex w-full items-center">
+    <div {...stylex.props(shellStyles.navRow)}>
       <button
         type="button"
         onClick={onClick}
@@ -833,12 +1252,13 @@ function NavButton({
           // Same size as the session titles below: a smaller label reads as
           // undersized next to its 16px icon.
           SIDEBAR_ROW_TEXT_CLASS,
-          'group flex w-full select-none items-center text-left outline-hidden transition',
-          isMobile ? 'gap-2' : 'gap-1.5',
           // Desktop rows share a +15px icon and +37px text column with the
           // project, repository, and session rows below them. Same brightness as
           // unselected session titles; hover changes the fill only.
           stylex.props(
+            stylex.defaultMarker(),
+            shellStyles.navControl,
+            isMobile ? shellStyles.navGapMobile : shellStyles.navGapDesktop,
             sidebarSurface.row,
             // Desktop: the 20px icon slot plus 4px padding is the same 28px as a
             // Workspace conversation row (its 20px end slot sets that height), so
@@ -850,7 +1270,7 @@ function NavButton({
             // truncate under it.
             Boolean(action) && sidebarSurface.navAction
           ).className,
-          'focus-visible:ring-1 focus-visible:ring-sidebar-ring/30'
+          stylex.props(shellStyles.noFocusRing).className
         )}
       >
         {/* The slot is the 16px icon box itself, not a padded frame. On desktop,
@@ -859,41 +1279,44 @@ function NavButton({
         {/* Icons rest one step quieter than the label so the words lead; they
             come up to full ink with the hover or the selected fill. */}
         <span
-          className={cn(
-            'flex h-5 w-4 shrink-0 items-center justify-center transition-colors',
-            active ? 'text-current' : 'text-sidebar-foreground-muted group-hover:text-current'
+          {...stylex.props(
+            shellStyles.navIcon,
+            active ? shellStyles.currentInk : shellStyles.navIconIdle
           )}
         >
           {icon}
         </span>
-        <span className="truncate">{label}</span>
+        <span {...stylex.props(shellStyles.navLabel)}>{label}</span>
         {badge !== undefined && badge > 0 ? (
           <span
             className={cn(
               SIDEBAR_CAPTION_TEXT_CLASS,
-              'ml-auto shrink-0 tabular-nums text-muted-foreground'
+              stylex.props(shellStyles.switcherMeta).className
             )}
           >
             {badge > 99 ? '99+' : badge}
           </span>
         ) : null}
+        {shortcut && !isMobile ? <NavShortcut binding={shortcut} selected={active} /> : null}
       </button>
-      {action ? <span className="absolute right-1 flex items-center">{action}</span> : null}
+      {action ? <span {...stylex.props(shellStyles.navAction)}>{action}</span> : null}
     </div>
   );
 }
 
+function NavShortcut({ binding, selected }: { binding: string; selected: boolean }) {
+  const held = useAtomValue(sidebarShortcutOverlayActiveAtom);
+  return (
+    <span data-nav-shortcut="" {...stylex.props(shortcutStyles.slot, held && shortcutStyles.held)}>
+      <SidebarBindingPill binding={binding} selected={selected} />
+    </span>
+  );
+}
+
 export function getLoroSidebarFooterClassName(isMobile: boolean): string {
-  return cn(
-    'flex shrink-0 items-center justify-between',
-    isMobile
-      ? // The mobile drawer has no page card beside it, so its footer keeps the rule.
-        'border-t-[0.5px] border-sidebar-border pl-[calc(6px+var(--safe-area-left))] pr-[calc(12px+var(--safe-area-right))] pt-1 pb-2'
-      : // Desktop: the footer is the window's own colour and parts from the page
-        // card by lightness, not by a hairline that dead-ends at the card's corner.
-        // The 12px sides give the avatar and the Settings glyph the same 18px from
-        // the edge.
-        'px-2.5 py-1.5'
+  return (
+    stylex.props(footerStyles.layout, isMobile ? footerStyles.mobile : footerStyles.paddingDesktop)
+      .className ?? ''
   );
 }
 
@@ -903,6 +1326,7 @@ export const MAX_DESKTOP_SIDEBAR_WIDTH = BOOT_SHELL_SIDEBAR_WIDTH.max;
 
 export const LoroSidebar = memo(function LoroSidebar({
   className,
+  xstyle,
   workspaceName,
   userEmail,
   workspaces,
@@ -924,6 +1348,8 @@ export const LoroSidebar = memo(function LoroSidebar({
   topContent,
   boardsContent,
   desktopFilterAction,
+  desktopFilterBar,
+  onFilterShortcut,
   afterSessionListContent,
   bottomFloatingContent,
   repoSections = defaultRepoSections,
@@ -931,14 +1357,22 @@ export const LoroSidebar = memo(function LoroSidebar({
   sessionListProps,
   organizeMode = 'workspace',
   chatScope = 'my',
+  chatScopeNarrowed = false,
   updatedItems,
   pinnedItems,
   pinnedSectionCollapsed = false,
   pinnedProjectsContent,
   pinnedProjectsActivity,
+  pinnedSections,
+  collapsedPinSectionIds,
+  pinnedHiddenCounts,
+  onTogglePinSection,
+  hiddenPinSectionKeys,
+  onSetPinSectionHidden,
+  pinSectionActions,
   updatedSelectedItemId,
   updatedBucketsCollapsed,
-  updatedShowFullBuckets,
+  updatedRevealedRows,
   updatedIsLoading = false,
   showUpdatedProjectNames = true,
   onShowUpdatedProjectNamesChange,
@@ -951,11 +1385,17 @@ export const LoroSidebar = memo(function LoroSidebar({
   onSelectUpdatedItem,
   onTogglePinnedSection,
   onToggleUpdatedBucket,
-  onToggleUpdatedShowFullBucket,
+  onShowMoreUpdatedRows,
+  onShowLessUpdatedRows,
   onArchiveUpdatedItem,
   onMarkUpdatedItemUnread,
   onRenameUpdatedItem,
   onToggleUpdatedItemPinned,
+  onSnoozeUpdatedItem,
+  onSettleUpdatedItem,
+  onMoveUpdatedItemToFocus,
+  onDropFocusItem,
+  statusNow,
   onCopyUpdatedItemUrl,
   onShareUpdatedItemWithTeam,
   onOpenUpdatedItemPullRequest,
@@ -969,6 +1409,7 @@ export const LoroSidebar = memo(function LoroSidebar({
   onHomeClicked,
   onArchiveClicked,
   onSchedulesClicked,
+  onTodayClicked,
   onSettingsClicked,
   onSettingsIntent,
   settingsIcon,
@@ -985,11 +1426,12 @@ export const LoroSidebar = memo(function LoroSidebar({
   const schedulesAllowed = useWorkspaceFeature('schedules');
   const isMobile = useIsMobile();
   const isElectronFullscreen = useElectronFullscreen();
-  const macTrafficLightRowPadClass = useMacTrafficLightRowPadClass({ includeDesktopWeb: true });
-  const windowsCaptionRowPadClass = useWindowsCaptionRowPadClass();
+  const macTrafficLightRowPadStyle = useMacTrafficLightRowPadStyle({ includeDesktopWeb: true });
+  const windowsCaptionRowPadStyle = useWindowsCaptionRowPadStyle();
   const { t } = useTranslation();
   const store = useStore();
   const scrollViewportRef = useRef<HTMLDivElement>(null);
+  useSessionDragAutoScroll(scrollViewportRef);
   useLayoutEffect(() => {
     const viewport = scrollViewportRef.current;
     if (!viewport || !scrollStateKey) return undefined;
@@ -1002,17 +1444,18 @@ export const LoroSidebar = memo(function LoroSidebar({
       });
     };
   }, [collapsed, scrollStateKey, store]);
-  const collapseShortcut = useCommandShortcutLabel('sidebar.toggle');
-  const backShortcut = useCommandShortcutLabel('nav.back');
-  const forwardShortcut = useCommandShortcutLabel('nav.forward');
-  const { canGoBack, canGoForward } = useNavigationAvailability();
+  const newChatBinding = useCommandBinding('session.new');
+  const searchBinding = useCommandBinding('palette.toggle');
+  const todayBinding = useCommandBinding('today.open');
+  const { canGoBack } = useNavigationAvailability();
   const mergedLabels: LoroSidebarLabels = {
     ...defaultLabels,
     ...labels,
     filter: { ...defaultLabels.filter, ...(labels?.filter ?? {}) },
     updated: { ...defaultLabels.updated, ...(labels?.updated ?? {}) },
   };
-  const now = useStableNow();
+  const localNow = useStableNow();
+  const now = statusNow ?? localNow;
   const mobileResize = minWidth === undefined && isMobileSidebarDevice();
   const resolvedMinWidth = Math.max(
     160,
@@ -1156,7 +1599,47 @@ export const LoroSidebar = memo(function LoroSidebar({
         />
       ))
     : null;
-  const hasPinnedItems = Boolean(pinnedItems?.length) || Boolean(pinnedProjectsContent);
+  const resolvedPinnedSections = useMemo<SidebarPinnedSection[]>(
+    () => pinnedSections ?? [{ id: null, name: '', items: pinnedItems ?? [] }],
+    [pinnedItems, pinnedSections]
+  );
+  const pinnedListProps = useMemo(
+    () => ({
+      now,
+      isMobile,
+      showProjectContext: organizeMode !== 'workspace' && showUpdatedProjectNames,
+      selectedItemId: updatedSelectedItemId ?? null,
+      onSelectItem: onSelectUpdatedItem,
+      onArchiveItem: onArchiveUpdatedItem,
+      onMarkItemUnread: onMarkUpdatedItemUnread,
+      onRenameItem: onRenameUpdatedItem,
+      onTogglePinItem: onToggleUpdatedItemPinned,
+      onCopyItemUrl: onCopyUpdatedItemUrl,
+      onShareItemWithTeam: onShareUpdatedItemWithTeam,
+      onOpenPullRequest: onOpenUpdatedItemPullRequest,
+      getItemHref: getUpdatedItemHref,
+    }),
+    [
+      now,
+      isMobile,
+      organizeMode,
+      showUpdatedProjectNames,
+      updatedSelectedItemId,
+      onSelectUpdatedItem,
+      onArchiveUpdatedItem,
+      onMarkUpdatedItemUnread,
+      onRenameUpdatedItem,
+      onToggleUpdatedItemPinned,
+      onCopyUpdatedItemUrl,
+      onShareUpdatedItemWithTeam,
+      onOpenUpdatedItemPullRequest,
+      getUpdatedItemHref,
+    ]
+  );
+  // An empty user section still renders: it is where conversations get dragged to.
+  const hasPinnedItems =
+    Boolean(pinnedProjectsContent) ||
+    resolvedPinnedSections.some((section) => section.id !== null || section.items.length > 0);
   const isWorkspaceEmpty =
     organizeMode === 'workspace' &&
     !topContent &&
@@ -1164,48 +1647,53 @@ export const LoroSidebar = memo(function LoroSidebar({
     !hasPinnedItems &&
     !afterSessionListContent &&
     !sessionListProps?.isLoading;
+  const chatScopeIsFiltered = chatScope === 'my' || chatScopeNarrowed;
   const workspaceEmptyState = isWorkspaceEmpty ? (
-    <div
-      className="flex flex-col items-center px-6 pb-5 pt-7 text-center"
-      data-sidebar-empty-state={chatScope}
-    >
-      <div className="flex size-9 items-center justify-center rounded-xl bg-sidebar-accent text-sidebar-foreground-muted ring-1 ring-inset ring-sidebar-border/60">
-        {chatScope === 'my' ? (
-          <ListFilter className="size-4" strokeWidth={1.8} aria-hidden="true" />
+    <div {...stylex.props(shellStyles.emptyState)} data-sidebar-empty-state={chatScope}>
+      <div {...stylex.props(shellStyles.emptyMark)}>
+        {chatScopeIsFiltered ? (
+          <ListFilter
+            {...stylex.props(shellStyles.emptyMarkGlyph)}
+            strokeWidth={1.8}
+            aria-hidden="true"
+          />
         ) : (
-          <ClipboardList className="size-4" strokeWidth={1.8} aria-hidden="true" />
+          <ClipboardList
+            {...stylex.props(shellStyles.emptyMarkGlyph)}
+            strokeWidth={1.8}
+            aria-hidden="true"
+          />
         )}
       </div>
-      <p
-        className={cn(
-          SIDEBAR_CONTROL_TEXT_CLASS,
-          'mt-3 max-w-[220px] font-medium text-sidebar-foreground'
-        )}
-      >
-        {chatScope === 'my' ? mergedLabels.filter.emptyMyTasks : mergedLabels.filter.emptyAllTasks}
+      <p className={cn(SIDEBAR_CONTROL_TEXT_CLASS, stylex.props(shellStyles.emptyTitle).className)}>
+        {chatScopeIsFiltered ? mergedLabels.filter.emptyMyTasks : mergedLabels.filter.emptyAllTasks}
       </p>
       <p
         className={cn(
           SIDEBAR_HELPER_TEXT_CLASS,
-          'mt-0.5 max-w-[220px] text-sidebar-foreground-muted'
+          stylex.props(shellStyles.emptyDescription).className
         )}
       >
-        {chatScope === 'my'
+        {chatScopeIsFiltered
           ? mergedLabels.filter.emptyMyTasksHint
           : mergedLabels.filter.emptyAllTasksHint}
       </p>
-      {chatScope === 'my' && onChatScopeChange ? (
+      {chatScopeIsFiltered && onChatScopeChange ? (
         <Button
           type="button"
           variant="secondary"
           size="small"
-          className={cn(
-            SIDEBAR_HELPER_TEXT_CLASS,
-            'mt-3 h-7 rounded-full border-sidebar-border bg-sidebar px-3 font-medium text-sidebar-foreground shadow-none hover:bg-sidebar-hover hover:text-sidebar-hover-foreground'
-          )}
+          height="calc(var(--spacing) * 7)"
+          fontWeight="var(--font-weight-medium)"
+          xstyle={shellStyles.recovery}
+          className={SIDEBAR_HELPER_TEXT_CLASS}
           onClick={() => onChatScopeChange('team')}
         >
-          <Users className="mr-1.5 size-3.5" strokeWidth={1.8} aria-hidden="true" />
+          <Users
+            {...stylex.props(shellStyles.glyph14Spaced)}
+            strokeWidth={1.8}
+            aria-hidden="true"
+          />
           {mergedLabels.filter.showAllTasksAction}
         </Button>
       ) : null}
@@ -1229,10 +1717,9 @@ export const LoroSidebar = memo(function LoroSidebar({
         }}
         size="small"
       />
-      <span className="min-w-0 flex flex-1 items-center gap-2">
-        <span className="min-w-0 truncate font-medium">{workspaceName}</span>
+      <span {...stylex.props(shellStyles.identityRow)}>
+        <span {...stylex.props(shellStyles.identityName)}>{workspaceName}</span>
         {currentWorkspaceEncrypted ? <EncryptedWorkspaceMark /> : null}
-        <span className="flex-1" />
         {workspaceIdentityStatus ? (
           <ConnectionPill
             state={workspaceIdentityStatus}
@@ -1249,19 +1736,18 @@ export const LoroSidebar = memo(function LoroSidebar({
   // slot, as `NavButton`), then the name in the row's regular weight.
   const desktopWorkspaceIdentity = (
     <>
-      <span className="flex h-5 w-4 shrink-0 items-center justify-center">
+      <span {...stylex.props(shellStyles.identityIconSlot)}>
         <WorkspaceAvatar
           workspace={{
             name: workspaceName,
             logo: identityLogo ?? workspaces.find((ws) => ws.id === currentWorkspaceId)?.logo,
           }}
-          className="h-4 w-4 text-[9px]"
+          className={stylex.props(shellStyles.switcherAvatar).className}
         />
       </span>
-      <span className="flex min-w-0 flex-1 items-center gap-2">
-        <span className="min-w-0 truncate">{workspaceName}</span>
+      <span {...stylex.props(shellStyles.identityRow)}>
+        <span {...stylex.props(shellStyles.identityName)}>{workspaceName}</span>
         {currentWorkspaceEncrypted ? <EncryptedWorkspaceMark /> : null}
-        <span className="flex-1" />
         {workspaceIdentityStatus ? (
           <ConnectionPill
             state={workspaceIdentityStatus}
@@ -1275,13 +1761,13 @@ export const LoroSidebar = memo(function LoroSidebar({
   const desktopWorkspaceRowClassName = (interactive: boolean) =>
     cn(
       SIDEBAR_ROW_TEXT_CLASS,
-      'flex w-full min-w-0 select-none items-center gap-1.5 text-left outline-hidden transition',
       stylex.props(
         sidebarSurface.row,
         sidebarSurface.footerRow,
         interactive && sidebarSurface.hover
       ).className,
-      interactive && 'focus-visible:ring-1 focus-visible:ring-sidebar-ring/30'
+      stylex.props(shellStyles.desktopIdentity).className,
+      interactive && stylex.props(shellStyles.noFocusRing).className
     );
   const windowDrag = isElectron && !isElectronFullscreen;
   // One LAN leaves nothing to switch, but its name is still where a member
@@ -1290,11 +1776,10 @@ export const LoroSidebar = memo(function LoroSidebar({
     !workspaceSwitcherEnabled && workspaceSwitcherKind === 'lan' && Boolean(onManageLansClicked);
   const mobileWorkspaceIdentityClassName = cn(
     SIDEBAR_CONTROL_TEXT_CLASS,
-    'flex w-full min-w-0 select-none items-center gap-2 rounded-lg px-2 py-1.5 text-left',
-    'h-9',
-    'text-sidebar-foreground dark:text-sidebar-foreground/75',
-    (workspaceSwitcherEnabled || lanSettingsShortcut) &&
-      'hover:bg-sidebar-hover hover:text-sidebar-hover-foreground focus-visible:outline-hidden focus-visible:bg-sidebar-hover'
+    stylex.props(
+      shellStyles.identityMobile,
+      (workspaceSwitcherEnabled || lanSettingsShortcut) && shellStyles.identityMobileHover
+    ).className
   );
   const getPlanLabel = (planTier: LoroSidebarWorkspace['planTier']) =>
     planTier === 'enterprise'
@@ -1309,7 +1794,7 @@ export const LoroSidebar = memo(function LoroSidebar({
   const renderWorkspaceControl = (menuSide: 'top' | 'bottom') =>
     workspaceSwitcherEnabled ? (
       <Menu.Root modal={!isMobile}>
-        <div className="flex min-w-0 flex-1">
+        <div {...stylex.props(shellStyles.identityBox)}>
           <Menu.Trigger
             render={
               isMobile ? (
@@ -1344,11 +1829,14 @@ export const LoroSidebar = memo(function LoroSidebar({
             }
           />
         </div>
-        <Menu.Content align="start" side={menuSide} className="w-64">
+        <Menu.Content align="start" side={menuSide} {...stylex.props(shellStyles.switcherMenu)}>
           {accountWorkspaces ? (
             <>
               <Menu.GroupLabel
-                className={cn(SIDEBAR_HELPER_TEXT_CLASS, 'normal-case font-normal tracking-normal')}
+                className={cn(
+                  SIDEBAR_HELPER_TEXT_CLASS,
+                  stylex.props(shellStyles.groupLabelType).className
+                )}
               >
                 {userEmail}
               </Menu.GroupLabel>
@@ -1358,7 +1846,12 @@ export const LoroSidebar = memo(function LoroSidebar({
 
           {workspaces.length > 0 ? (
             <>
-              <Menu.GroupLabel className={cn(SIDEBAR_HELPER_TEXT_CLASS, 'font-medium')}>
+              <Menu.GroupLabel
+                className={cn(
+                  SIDEBAR_HELPER_TEXT_CLASS,
+                  stylex.props(shellStyles.switcherMenuHeading).className
+                )}
+              >
                 {accountWorkspaces ? mergedLabels.switchWorkspace : mergedLabels.switchLan}
               </Menu.GroupLabel>
               <Menu.RadioGroup
@@ -1414,10 +1907,10 @@ export const LoroSidebar = memo(function LoroSidebar({
                         icon={
                           <WorkspaceAvatar
                             workspace={{ name: ws.name, logo: ws.logo }}
-                            className="h-5 w-5 text-[10px]"
+                            className={stylex.props(shellStyles.switcherMenuAvatar).className}
                           />
                         }
-                        className="gap-1.5 ps-2"
+                        xstyle={[shellStyles.switcherMenuChoice, shellStyles.switcherGap]}
                         onClickCapture={(event) => {
                           if (workspaceHref) {
                             if (
@@ -1448,7 +1941,8 @@ export const LoroSidebar = memo(function LoroSidebar({
                             <span
                               className={cn(
                                 SIDEBAR_CAPTION_TEXT_CLASS,
-                                'truncate text-muted-foreground'
+                                stylex.props(shellStyles.switcherMeta).className,
+                                stylex.props(shellStyles.clipped).className
                               )}
                             >
                               {typeof ws.memberCount === 'number'
@@ -1469,8 +1963,8 @@ export const LoroSidebar = memo(function LoroSidebar({
                           ) : null
                         }
                       >
-                        <span className="flex min-w-0 items-center gap-1.5">
-                          <span className="truncate">{ws.name}</span>
+                        <span {...stylex.props(themeStyles.row2)}>
+                          <span {...stylex.props(themeStyles.layout)}>{ws.name}</span>
                           {ws.encrypted ? <EncryptedWorkspaceMark /> : null}
                         </span>
                       </Menu.RadioItem>
@@ -1498,21 +1992,33 @@ export const LoroSidebar = memo(function LoroSidebar({
           {accountWorkspaces ? (
             <>
               <Menu.Item
-                className="gap-1.5"
+                xstyle={shellStyles.switcherGap}
                 icon={Plus}
                 onClick={() => onCreateWorkspaceClicked?.()}
               >
                 {mergedLabels.createWorkspace}
               </Menu.Item>
-              <Menu.Item className="gap-1.5" icon={Users} onClick={() => onInviteClicked?.()}>
+              <Menu.Item
+                xstyle={shellStyles.switcherGap}
+                icon={Users}
+                onClick={() => onInviteClicked?.()}
+              >
                 {mergedLabels.inviteMembers}
               </Menu.Item>
-              <Menu.Item className="gap-1.5" icon={Link2} onClick={() => onLinkRepoClicked?.()}>
+              <Menu.Item
+                xstyle={shellStyles.switcherGap}
+                icon={Link2}
+                onClick={() => onLinkRepoClicked?.()}
+              >
                 {mergedLabels.connectGithubRepo}
               </Menu.Item>
             </>
           ) : (
-            <Menu.Item className="gap-1.5" icon={Network} onClick={() => onManageLansClicked?.()}>
+            <Menu.Item
+              xstyle={shellStyles.switcherGap}
+              icon={Network}
+              onClick={() => onManageLansClicked?.()}
+            >
               {mergedLabels.manageLans}
             </Menu.Item>
           )}
@@ -1548,7 +2054,7 @@ export const LoroSidebar = memo(function LoroSidebar({
         )}
       </div>
     ) : (
-      <div className="min-w-0 flex-1">
+      <div {...stylex.props(shellStyles.identityBox)}>
         <div
           className={
             isMobile ? mobileWorkspaceIdentityClassName : desktopWorkspaceRowClassName(false)
@@ -1560,15 +2066,33 @@ export const LoroSidebar = memo(function LoroSidebar({
       </div>
     );
 
+  const shellProps = stylex.props(shellStyles.shell, xstyle);
   return (
     <div
       // No overflow-hidden here: the resize sash extends past the right border
       // so its hit area straddles the edge; the inner content div clips instead.
-      className={cn('relative h-full select-none bg-sidebar text-sidebar-foreground', className)}
+      className={cn(shellProps.className, className)}
+      onKeyDown={
+        !isMobile && onFilterShortcut
+          ? (event) => {
+              if (event.key !== 'f' && event.key !== 'F') return;
+              if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
+              const target = event.target as HTMLElement;
+              if (target.closest('input, textarea, select, [contenteditable="true"]')) return;
+              event.preventDefault();
+              onFilterShortcut();
+            }
+          : undefined
+      }
       style={
         canResize
-          ? { width: sidebarWidth, minWidth: resolvedMinWidth, maxWidth: resolvedMaxWidth }
-          : undefined
+          ? {
+              ...shellProps.style,
+              width: sidebarWidth,
+              minWidth: resolvedMinWidth,
+              maxWidth: resolvedMaxWidth,
+            }
+          : shellProps.style
       }
     >
       {canResize && (
@@ -1601,17 +2125,14 @@ export const LoroSidebar = memo(function LoroSidebar({
         </div>
       )}
 
-      <div
-        id={mobileResize ? sidebarContentId : undefined}
-        className="relative flex h-full flex-col overflow-hidden"
-      >
+      <div id={mobileResize ? sidebarContentId : undefined} {...stylex.props(shellStyles.column)}>
         <div
-          className={cn(
-            'relative flex items-center justify-between gap-2',
-            isMobile
-              ? 'pl-[calc(12px+var(--safe-area-left))] pr-[calc(12px+var(--safe-area-right))] pt-[calc(12px+var(--safe-area-top))]'
-              : cn('h-11 px-1.5', macTrafficLightRowPadClass, windowsCaptionRowPadClass),
-            windowDrag && WINDOW_DRAG_HEADER_CLASS
+          {...stylex.props(
+            shellStyles.header,
+            isMobile ? shellStyles.headerMobile : shellStyles.headerDesktop,
+            !isMobile && macTrafficLightRowPadStyle,
+            !isMobile && windowsCaptionRowPadStyle,
+            windowDrag && WINDOW_DRAG_HEADER_STYLE
           )}
         >
           {isMobile ? (
@@ -1620,62 +2141,24 @@ export const LoroSidebar = memo(function LoroSidebar({
               <AuthRecoveryEntrySlot />
             </div>
           ) : isElectron ? (
-            <span className="min-w-0 flex-1" />
+            <span {...stylex.props(shellStyles.flexFill)} />
           ) : (
             <span
               aria-label="Lody"
-              className="select-none px-[9px] text-[18px] font-semibold leading-none tracking-[-0.03em] text-reading"
+              {...stylex.props(shellStyles.wordmark)}
               style={{ fontFamily: 'var(--font-wordmark)' }}
             >
               Lody
             </span>
           )}
           {!isMobile ? (
-            <Tooltip.Provider delay={400}>
-              <div
-                className={cn(
-                  // `gap-0.5` between full-size buttons keeps Back and Forward
-                  // apart as two targets instead of one fused control.
-                  'ml-auto flex shrink-0 items-center gap-0.5',
-                  windowDrag && WINDOW_DRAG_EXEMPT_CLASS
-                )}
-              >
-                {onRequestCollapse ? (
-                  <SidebarHeaderIconButton
-                    label={t('commands.sidebar.toggle', 'Toggle Sidebar')}
-                    shortcut={collapseShortcut}
-                    onClick={() => onRequestCollapse()}
-                    // Always visible: the collapse control is found where it
-                    // was last seen, not revealed by hovering the header.
-                    className="focus-visible:outline-hidden"
-                  >
-                    <CuidaSidebarExpandOutline className="h-4 w-4" />
-                  </SidebarHeaderIconButton>
-                ) : null}
-                <SidebarHeaderIconButton
-                  disabled={!canGoBack}
-                  label={t('commands.nav.back', 'Back')}
-                  shortcut={backShortcut}
-                  onClick={() => {
-                    if (!canGoBack) return;
-                    if (!commands.execute('nav.back')) window.history.back();
-                  }}
-                >
-                  <ChevronLeft className="h-4 w-4" strokeWidth={1.5} />
-                </SidebarHeaderIconButton>
-                <SidebarHeaderIconButton
-                  disabled={!canGoForward}
-                  label={t('commands.nav.forward', 'Forward')}
-                  shortcut={forwardShortcut}
-                  onClick={() => {
-                    if (!canGoForward) return;
-                    if (!commands.execute('nav.forward')) window.history.forward();
-                  }}
-                >
-                  <ChevronRight className="h-4 w-4" strokeWidth={1.5} />
-                </SidebarHeaderIconButton>
-              </div>
-            </Tooltip.Provider>
+            <SidebarHistoryControls
+              onToggleSidebar={onRequestCollapse}
+              className={cn(
+                stylex.props(shellStyles.headerActions).className,
+                windowDrag && WINDOW_DRAG_EXEMPT_CLASS
+              )}
+            />
           ) : null}
         </div>
 
@@ -1683,25 +2166,36 @@ export const LoroSidebar = memo(function LoroSidebar({
           className={cn(
             // `gap-px` keeps navigation rows from painting as one fused block
             // when both are selected-adjacent or hover-highlighted.
-            'flex flex-col gap-px',
-            isMobile
-              ? 'mt-2 pl-[calc(12px+var(--safe-area-left))] pr-[calc(12px+var(--safe-area-right))]'
-              : 'px-1.5'
+            stylex.props(
+              shellStyles.navColumn,
+              isMobile ? shellStyles.navColumnMobile : shellStyles.navColumnDesktop
+            ).className
           )}
         >
           <NavButton
             active={activeNav === 'home'}
             isMobile={isMobile}
             label={mergedLabels.home}
-            icon={<MynauiEditOne className="h-4 w-4" />}
+            icon={<MynauiEditOne {...stylex.props(shellStyles.glyph16)} />}
             onClick={onHomeClicked}
+            shortcut={newChatBinding}
           />
+          {onTodayClicked && !isMobile ? (
+            <NavButton
+              active={activeNav === 'today'}
+              isMobile={isMobile}
+              label={t('today.nav', 'Today')}
+              icon={<CalendarDays {...stylex.props(themeStyles.glyph2)} strokeWidth={1.5} />}
+              onClick={onTodayClicked}
+              shortcut={todayBinding}
+            />
+          ) : null}
           {onSchedulesClicked && schedulesAllowed ? (
             <NavButton
               active={activeNav === 'schedules'}
               isMobile={isMobile}
               label={mergedLabels.schedules}
-              icon={<ListTodo className="h-4 w-4" strokeWidth={1.5} />}
+              icon={<ListTodo {...stylex.props(shellStyles.glyph16)} strokeWidth={1.5} />}
               onClick={onSchedulesClicked}
             />
           ) : null}
@@ -1709,22 +2203,21 @@ export const LoroSidebar = memo(function LoroSidebar({
             active={false}
             isMobile={isMobile}
             label={t('common.search', 'Search')}
-            icon={<Search className="h-4 w-4" strokeWidth={1.5} />}
+            icon={<Search {...stylex.props(shellStyles.glyph16)} strokeWidth={1.5} />}
             onClick={() => setCommandPaletteOpen(true)}
+            shortcut={searchBinding}
           />
         </div>
 
+        {!isMobile ? desktopFilterBar : null}
         <ScrollArea
           viewportRef={scrollViewportRef}
           className={cn(
-            'min-h-0 flex-1',
-            // Desktop: 12px between navigation and the first group label, so the
-            // first group is set off like the 16px between the groups below it.
-            isMobile ? 'mt-4 pb-[calc(12px+env(safe-area-inset-bottom,0px))]' : 'mt-3'
+            stylex.props(
+              shellStyles.scrollColumn,
+              isMobile ? shellStyles.scrollColumnMobile : shellStyles.scrollColumnDesktop
+            ).className
           )}
-          // Overlay only while the list is scrolling. ScrollArea defaults to `hover`,
-          // which paints the thumb as soon as the pointer enters the sidebar.
-          visibility="scroll"
           // The horizontal gutter must live on the *viewport*, not the ScrollArea
           // root. The viewport is the scroll/clip container; with rows at
           // `w-full` and the gutter on the root, the selected row's 1px `outline`
@@ -1733,42 +2226,40 @@ export const LoroSidebar = memo(function LoroSidebar({
           // scrolls vertically. Padding the viewport insets the rows from that clip
           // edge so the highlight outline renders fully. Geometry/scrollbar position
           // are unchanged (the absolutely-positioned scrollbar tracks the root edge).
-          viewportClassName={cn(
-            isMobile
-              ? 'pl-[calc(12px+env(safe-area-inset-left,0px))] pr-[calc(12px+env(safe-area-inset-right,0px))]'
-              : 'px-1.5 pb-3'
-          )}
+          viewportClassName={
+            stylex.props(isMobile ? shellStyles.viewportMobile : shellStyles.viewportDesktop)
+              .className
+          }
         >
-          <div className="relative">
+          <div {...stylex.props(shellStyles.relative)}>
             {hasPinnedItems ? (
-              <div className={cn('pt-1', pinnedSectionCollapsed ? 'pb-1' : 'pb-3')}>
-                <SidebarUpdatedSessionList
-                  items={pinnedItems ?? []}
-                  now={now}
-                  isMobile={isMobile}
-                  showPinnedIcon={false}
-                  showProjectContext={organizeMode !== 'workspace' && showUpdatedProjectNames}
-                  selectedItemId={updatedSelectedItemId ?? null}
-                  collapsedBuckets={pinnedSectionCollapsed ? PINNED_BUCKETS_COLLAPSED : undefined}
-                  leadingContent={pinnedProjectsContent}
-                  leadingActivity={pinnedProjectsActivity}
-                  labels={{
-                    heading: mergedLabels.pinned,
-                    emptyTitle: mergedLabels.updated.emptyTitle,
-                    emptyDescription: mergedLabels.updated.emptyDescription,
-                  }}
-                  onSelectItem={onSelectUpdatedItem}
-                  onToggleBucket={onTogglePinnedSection}
-                  toggleBucketLabel={mergedLabels.pinned}
-                  onArchiveItem={onArchiveUpdatedItem}
-                  onMarkItemUnread={onMarkUpdatedItemUnread}
-                  onRenameItem={onRenameUpdatedItem}
-                  onTogglePinItem={onToggleUpdatedItemPinned}
-                  onCopyItemUrl={onCopyUpdatedItemUrl}
-                  onShareItemWithTeam={onShareUpdatedItemWithTeam}
-                  onOpenPullRequest={onOpenUpdatedItemPullRequest}
-                  getItemHref={getUpdatedItemHref}
+              <div
+                className={
+                  stylex.props(
+                    pinnedSectionCollapsed
+                      ? shellStyles.pinnedStackCollapsed
+                      : shellStyles.pinnedStackOpen
+                  ).className
+                }
+              >
+                <SidebarPinnedSections
+                  sections={resolvedPinnedSections}
+                  defaultLabel={mergedLabels.pinned}
+                  defaultCollapsed={pinnedSectionCollapsed}
+                  defaultLeadingContent={pinnedProjectsContent}
+                  defaultLeadingActivity={pinnedProjectsActivity}
+                  onToggleDefault={onTogglePinnedSection}
+                  collapsedSectionIds={collapsedPinSectionIds}
+                  hiddenCounts={pinnedHiddenCounts}
+                  onToggleSection={onTogglePinSection}
+                  hiddenSectionKeys={hiddenPinSectionKeys}
+                  onSetSectionHidden={onSetPinSectionHidden}
                   headerAction={sectionHeaderFilterAction ?? undefined}
+                  actions={pinSectionActions}
+                  onDropIntoFocus={organizeMode === 'status' ? onDropFocusItem : undefined}
+                  emptyTitle={mergedLabels.updated.emptyTitle}
+                  emptyDescription={mergedLabels.updated.emptyDescription}
+                  listProps={pinnedListProps}
                 />
               </div>
             ) : null}
@@ -1787,7 +2278,11 @@ export const LoroSidebar = memo(function LoroSidebar({
               // level affordances diverge. 'status' mode lists the same rows,
               // split into status groups.
               !hasPinnedItems || updatedIsLoading || Boolean(updatedItems?.length) ? (
-                <div className={hasPinnedItems ? undefined : 'pt-1'}>
+                <div
+                  className={
+                    hasPinnedItems ? undefined : stylex.props(shellStyles.pinnedStack).className
+                  }
+                >
                   <SidebarUpdatedSessionList
                     items={updatedItems ?? []}
                     now={now}
@@ -1798,14 +2293,20 @@ export const LoroSidebar = memo(function LoroSidebar({
                     selectedItemId={updatedSelectedItemId ?? null}
                     labels={mergedLabels.updated}
                     collapsedBuckets={updatedBucketsCollapsed}
-                    showFullBuckets={updatedShowFullBuckets}
+                    revealedRowsByBucket={updatedRevealedRows}
                     onSelectItem={onSelectUpdatedItem}
                     onToggleBucket={onToggleUpdatedBucket}
-                    onToggleFullBucket={onToggleUpdatedShowFullBucket}
+                    onShowMore={onShowMoreUpdatedRows}
+                    onShowLess={onShowLessUpdatedRows}
                     onArchiveItem={onArchiveUpdatedItem}
                     onMarkItemUnread={onMarkUpdatedItemUnread}
                     onRenameItem={onRenameUpdatedItem}
                     onTogglePinItem={onToggleUpdatedItemPinned}
+                    onSnoozeItem={onSnoozeUpdatedItem}
+                    onSettleItem={onSettleUpdatedItem}
+                    onMoveItemToFocus={onMoveUpdatedItemToFocus}
+                    onDropFocusSession={onDropFocusItem}
+                    onDropFocusIntoPinSection={pinSectionActions?.onDropItem}
                     onCopyItemUrl={onCopyUpdatedItemUrl}
                     onShareItemWithTeam={onShareUpdatedItemWithTeam}
                     onOpenPullRequest={onOpenUpdatedItemPullRequest}
@@ -1818,11 +2319,18 @@ export const LoroSidebar = memo(function LoroSidebar({
               ) : null
             ) : (
               <>
-                {/* pb-1 (not pb-3): the last topContent item is the GitHub
-                  Worktrees section header, whose repo list renders just below
-                  as the sibling SessionList — the header must hug its content. */}
+                {/* pb-1 (not pb-3): the GitHub Worktrees section, header and
+                  repo list, renders just below as the sibling SessionList. */}
                 {topContent ? (
-                  <div className={cn(hasPinnedItems ? 'pb-1' : 'pt-1 pb-1')}>{topContent}</div>
+                  <div
+                    className={
+                      stylex.props(
+                        hasPinnedItems ? shellStyles.pinnedBottom : shellStyles.pinnedStack
+                      ).className
+                    }
+                  >
+                    {topContent}
+                  </div>
                 ) : null}
                 {sessionListProps ? (
                   <SessionList
@@ -1840,44 +2348,48 @@ export const LoroSidebar = memo(function LoroSidebar({
               </>
             )}
             {organizeMode === 'workspace' && !topContent && !sessionListProps ? (
-              <div className="space-y-3 pt-1">
+              <div {...stylex.props(shellStyles.repoStack)}>
                 {repoSections.map((section, sectionIndex) => (
-                  <div key={section.id} className="space-y-2">
+                  <div key={section.id} {...stylex.props(shellStyles.repoGroup)}>
                     <div
                       className={cn(
                         SIDEBAR_CONTROL_TEXT_CLASS,
-                        'flex items-center gap-2 px-1 font-medium text-sidebar-foreground-muted'
+                        stylex.props(shellStyles.repoHeader).className
                       )}
                     >
-                      <Github className="h-3.5 w-3.5" />
-                      <span className="truncate">{section.repoFullName}</span>
+                      <Github {...stylex.props(shellStyles.repoHeaderGlyph)} />
+                      <span {...stylex.props(shellStyles.clipped)}>{section.repoFullName}</span>
                       {sectionIndex === 0 && sectionHeaderFilterAction ? (
-                        <span className="ml-auto shrink-0">{sectionHeaderFilterAction}</span>
+                        <span {...stylex.props(shellStyles.repoHeaderAction)}>
+                          {sectionHeaderFilterAction}
+                        </span>
                       ) : null}
                     </div>
 
                     {/* A project with no sessions yet is its header alone, not an empty tray. */}
                     {section.items.length > 0 ? (
-                      <GlassSurface className="p-1">
-                        <ul className="space-y-1">
+                      <GlassSurface className={stylex.props(shellStyles.trayPadding).className}>
+                        <ul>
                           {section.items.map((item) => (
-                            <li key={item.id}>
+                            <li key={item.id} {...stylex.props(shellStyles.trayItem)}>
                               <div
                                 className={cn(
                                   SIDEBAR_ROW_TEXT_CLASS,
-                                  'flex items-center gap-2 rounded-lg px-2 py-2',
-                                  item.isSelected
-                                    ? 'bg-sidebar-selection text-sidebar-selection-foreground'
-                                    : 'text-sidebar-foreground-muted hover:bg-sidebar-hover hover:text-sidebar-hover-foreground'
+                                  stylex.props(
+                                    shellStyles.repoRow,
+                                    item.isSelected
+                                      ? shellStyles.repoRowSelected
+                                      : shellStyles.repoRowIdle
+                                  ).className
                                 )}
                               >
-                                <span className="h-2 w-2 rounded-full bg-sidebar-border" />
-                                <span className="min-w-0 flex-1 truncate">{item.title}</span>
+                                <span {...stylex.props(shellStyles.repoDot)} />
+                                <span {...stylex.props(shellStyles.repoTitle)}>{item.title}</span>
                                 {item.ageLabel ? (
                                   <span
                                     className={cn(
                                       SIDEBAR_CAPTION_TEXT_CLASS,
-                                      'shrink-0 text-sidebar-foreground-muted'
+                                      stylex.props(shellStyles.repoAge).className
                                     )}
                                   >
                                     {item.ageLabel}
@@ -1892,7 +2404,7 @@ export const LoroSidebar = memo(function LoroSidebar({
                   </div>
                 ))}
 
-                <div className="pt-2">
+                <div {...stylex.props(shellStyles.chatsPadding)}>
                   {resolvedChatsSessionListProps ? (
                     <SessionList
                       {...resolvedChatsSessionListProps}
@@ -1908,13 +2420,13 @@ export const LoroSidebar = memo(function LoroSidebar({
         {bottomFloatingContent ? (
           <div
             className={cn(
-              'pointer-events-none absolute z-10',
-              isMobile
-                ? 'bottom-12 left-[calc(16px+var(--safe-area-left))] '
-                : 'bottom-[44px] left-3 right-3'
+              stylex.props(
+                shellStyles.floating,
+                isMobile ? shellStyles.floatingMobile : shellStyles.floatingDesktop
+              ).className
             )}
           >
-            <div className="pointer-events-auto">{bottomFloatingContent}</div>
+            <div {...stylex.props(shellStyles.floatingContent)}>{bottomFloatingContent}</div>
           </div>
         ) : null}
 
@@ -1936,11 +2448,11 @@ export const LoroSidebar = memo(function LoroSidebar({
               <Menu.Trigger
                 render={
                   <IconButton label={t('menu.help', 'Help')}>
-                    <CircleHelp className="size-full" strokeWidth={1.5} />
+                    <CircleHelp {...stylex.props(shellStyles.glyphFull)} strokeWidth={1.5} />
                   </IconButton>
                 }
               />
-              <Menu.Content side={isMobile ? 'top' : 'right'} align="end" className="min-w-[160px]">
+              <Menu.Content side={isMobile ? 'top' : 'right'} align="end" minWidth={160}>
                 <Menu.Item icon={BookOpen} onClick={() => onDocsClicked?.()}>
                   {mergedLabels.docs}
                 </Menu.Item>
@@ -1968,7 +2480,7 @@ export const LoroSidebar = memo(function LoroSidebar({
                 label={t('archive.leave', 'Leave Archive')}
                 title={t('archive.leave', 'Leave Archive')}
                 active
-                className="group"
+                className={stylex.props(stylex.defaultMarker()).className}
                 onClick={() => {
                   if (canGoBack && commands.execute('nav.back')) return;
                   if (canGoBack) {
@@ -1980,16 +2492,16 @@ export const LoroSidebar = memo(function LoroSidebar({
               >
                 <Archive
                   strokeWidth={1.5}
-                  className="size-full group-hover:hidden group-focus-visible:hidden"
+                  className={stylex.props(shellStyles.glyphFull, shellStyles.archiveRest).className}
                 />
                 <ArrowLeft
                   strokeWidth={1.5}
-                  className="hidden size-full group-hover:block group-focus-visible:block"
+                  className={stylex.props(shellStyles.glyphFull, shellStyles.archiveBack).className}
                 />
               </IconButton>
             ) : (
               <IconButton label={t('archive.title', 'Archive')} onClick={onArchiveClicked}>
-                <Archive className="size-full" strokeWidth={1.5} />
+                <Archive {...stylex.props(shellStyles.glyphFull)} strokeWidth={1.5} />
               </IconButton>
             )}
 
@@ -1999,7 +2511,9 @@ export const LoroSidebar = memo(function LoroSidebar({
               onPointerEnter={onSettingsIntent}
               onFocus={onSettingsIntent}
             >
-              {settingsIcon ?? <Settings className="size-full" strokeWidth={1.5} />}
+              {settingsIcon ?? (
+                <Settings {...stylex.props(shellStyles.glyphFull)} strokeWidth={1.5} />
+              )}
             </IconButton>
           </div>
 
@@ -2025,3 +2539,35 @@ export const LoroSidebar = memo(function LoroSidebar({
 });
 
 LoroSidebar.displayName = 'LoroSidebar';
+
+const themeStyles = stylex.create({
+  row: { display: 'inline-flex' },
+  glyph: { maxWidth: '280px' },
+  row2: { display: 'flex', minWidth: 0, alignItems: 'center', gap: themeSpace[1.5] },
+  layout: { minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+  glyph2: { height: themeSpace[4], width: themeSpace[4] },
+});
+
+const shortcutStyles = stylex.create({
+  slot: {
+    display: 'flex',
+    marginLeft: 'auto',
+    flexShrink: 0,
+    alignItems: 'center',
+    paddingLeft: themeSpace[2],
+    opacity: {
+      default: 0,
+      '@media (hover: hover)': { [stylex.when.ancestor(':hover')]: 1 },
+      [stylex.when.ancestor(':focus-visible')]: 1,
+    },
+  },
+  held: {
+    opacity: 1,
+    transitionProperty: {
+      default: 'opacity',
+      '@media (prefers-reduced-motion: reduce)': 'none',
+    },
+    transitionDuration: duration.slow,
+    transitionTimingFunction: 'cubic-bezier(0.42, 0, 1, 1)',
+  },
+});

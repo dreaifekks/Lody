@@ -22,6 +22,34 @@ async function selectPassage(page: Page, index: number) {
   return page.evaluate(() => getSelection()!.toString());
 }
 
+test('a modal covers the quote action when the background selection is restored', async ({
+  page,
+}) => {
+  await openQuoteStory(page, 'modal-over-selection');
+  await selectPassage(page, 11);
+  const range = await page.evaluateHandle(() => getSelection()!.getRangeAt(0).cloneRange());
+  await page.getByRole('button', { name: 'Open settings' }).click();
+  const dialog = page.getByRole('dialog', { name: 'Settings' });
+  await expect(dialog).toBeVisible();
+  const quote = page.getByText('Quote', { exact: true });
+  await page.evaluate(() => getSelection()!.removeAllRanges());
+  await expect(quote).toHaveCount(0);
+  await page.evaluate((retained) => getSelection()!.addRange(retained), range);
+  await expect(quote).toBeVisible();
+
+  const bounds = (await quote.boundingBox())!;
+  const panel = (await dialog.boundingBox())!;
+  expect(bounds.x).toBeGreaterThanOrEqual(panel.x);
+  expect(bounds.y).toBeGreaterThanOrEqual(panel.y);
+  expect(bounds.x + bounds.width).toBeLessThanOrEqual(panel.x + panel.width);
+  expect(bounds.y + bounds.height).toBeLessThanOrEqual(panel.y + panel.height);
+  const shot = () => page.screenshot({ clip: bounds, animations: 'disabled' });
+  const retained = await shot();
+  await page.evaluate(() => getSelection()!.removeAllRanges());
+  await expect(quote).toHaveCount(0);
+  expect((await shot()).equals(retained)).toBe(true);
+});
+
 test('native selection action does not resize or scroll the conversation, and quotes keep question order', async ({
   page,
 }, testInfo) => {
@@ -57,9 +85,9 @@ test('native selection action does not resize or scroll the conversation, and qu
   await page.getByRole('button', { name: 'Quote', exact: true }).click();
   await page.keyboard.insertText(' Question B? ');
   const value = await composerText(input(page));
-  expect(value.match(/\[Quote:/g)).toHaveLength(2);
-  expect(value.indexOf('Question A?')).toBeLessThan(value.lastIndexOf('[Quote:'));
-  expect(value.lastIndexOf('[Quote:')).toBeLessThan(value.indexOf('Question B?'));
+  expect(value.match(/\[Passage /g)).toHaveLength(2);
+  expect(value.indexOf('Question A?')).toBeLessThan(value.lastIndexOf('[Passage '));
+  expect(value.lastIndexOf('[Passage ')).toBeLessThan(value.indexOf('Question B?'));
   const quoteStyles = await input(page)
     .locator('[data-mention-value]')
     .evaluateAll((chips) =>
@@ -88,7 +116,7 @@ test('native selection action does not resize or scroll the conversation, and qu
   const bubble = page.locator('[data-user-message-bubble]').last();
   await expect(bubble).toContainText('Question A?');
   await expect(bubble).toContainText('Question B?');
-  const chips = bubble.getByRole('button').filter({ hasText: 'Quote:' });
+  const chips = bubble.getByRole('button').filter({ hasText: 'Passage ' });
   await expect(chips).toHaveCount(2);
   await chips.first().click();
   await expect(bubble).toContainText(first.trim());
@@ -112,7 +140,7 @@ test('quotes insert at the saved caret and grow the composer before typing resum
   await page.screenshot({ path: testInfo.outputPath('quote-caret-and-growth.png') });
   await page.keyboard.insertText('QUESTION');
   const value = await composerText(input(page));
-  expect(value).toMatch(/^Before the quote\n.*\[Quote:/s);
+  expect(value).toMatch(/^Before the quote\n.*\[Passage /s);
   expect(value).toContain('QUESTIONAfter the quote with trailing text');
 });
 
@@ -126,7 +154,7 @@ test('a capped composer reveals the insertion caret in a long draft', async ({
   await selectPassage(page, 11);
   await page.getByRole('button', { name: 'Quote', exact: true }).click();
   await expect(input(page)).toBeFocused();
-  expect(await composerText(input(page))).toMatch(/^(Existing draft line\n){18}.*\[Quote:/s);
+  expect(await composerText(input(page))).toMatch(/^(Existing draft line\n){18}.*\[Passage /s);
   // A collapsed native range immediately after a decorator has no client rect.
   // Its preceding quote's end is the visible insertion point; measure that DOM.
   const chip = input(page).locator('[data-mention-value]').last();
@@ -138,7 +166,7 @@ test('a capped composer reveals the insertion caret in a long draft', async ({
     .toBe(true);
   await page.screenshot({ path: testInfo.outputPath('quote-scrollable-draft.png') });
   await page.keyboard.insertText('VISIBLE_CARET');
-  expect(await composerText(input(page))).toMatch(/\[Quote:.*VISIBLE_CARET$/s);
+  expect(await composerText(input(page))).toMatch(/\[Passage .*VISIBLE_CARET$/s);
 });
 
 for (const theme of ['light', 'dark']) {
@@ -204,11 +232,30 @@ for (const navigation of ['ArrowLeft', 'Home', 'pointer'] as const) {
       const chip = (await composer.locator('[data-mention-value]').boundingBox())!;
       await page.mouse.click(chip.x - 2, chip.y + chip.height / 2);
     } else await composer.press(navigation);
+    const caretBoxHeight = await composer.evaluate(() => {
+      const range = getSelection()?.getRangeAt(0);
+      const element =
+        range?.startContainer instanceof Element
+          ? range.startContainer
+          : range?.startContainer.parentElement;
+      const style = getComputedStyle(element!);
+      return {
+        display: style.display,
+        height: element!.getBoundingClientRect().height,
+        fontSize: Number.parseFloat(style.fontSize),
+        beforeContent: getComputedStyle(element!, '::before').content,
+        afterContent: getComputedStyle(element!, '::after').content,
+      };
+    });
+    expect(caretBoxHeight.display).toBe('inline');
+    expect(caretBoxHeight.height).toBeGreaterThanOrEqual(caretBoxHeight.fontSize);
+    expect(caretBoxHeight.beforeContent).toBe('none');
+    expect(caretBoxHeight.afterContent).toBe('none');
     await page.keyboard.insertText('before');
-    expect(await composerText(composer)).toMatch(/^Previous line\nbefore.*\[Quote:/s);
+    expect(await composerText(composer)).toMatch(/^Previous line\nbefore.*\[A quote /s);
     await expect(composer.locator('[data-mention-value]')).toHaveCount(1);
     await composer.press('ControlOrMeta+z');
-    expect(await composerText(composer)).toMatch(/^Previous line\n.*\[Quote:/s);
+    expect(await composerText(composer)).toMatch(/^Previous line\n.*\[A quote /s);
     await page.screenshot({ path: testInfo.outputPath(`left-edge-${navigation}.png`) });
   });
 }
@@ -225,7 +272,7 @@ test('IME input at a line-start quote stays before the snapshot', async ({ page,
   await cdp.send('Input.imeSetComposition', { text: 'zhong', selectionStart: 5, selectionEnd: 5 });
   await expect(composer.locator('[data-mention-value]')).toHaveCount(1);
   await cdp.send('Input.insertText', { text: '中' });
-  await expect.poll(() => composerText(composer)).toMatch(/^Previous line\n中.*\[Quote:/s);
+  await expect.poll(() => composerText(composer)).toMatch(/^Previous line\n中.*\[A quote /s);
 });
 
 test('quote selection has no invisible tail and replaces the whole snapshot with undo', async ({
@@ -240,12 +287,16 @@ test('quote selection has no invisible tail and replaces the whole snapshot with
   const raw = await composerText(composer);
   const geometry = await chip.evaluate((node) => {
     const label = node.querySelector('[data-mention-label]')!;
+    const paddingRight = Number.parseFloat(getComputedStyle(node).paddingRight);
     return {
       text: node.textContent,
-      trailingWidth: node.getBoundingClientRect().right - label.getBoundingClientRect().right,
+      paddingRight,
+      trailingWidth:
+        node.getBoundingClientRect().right - label.getBoundingClientRect().right - paddingRight,
     };
   });
-  expect(geometry.text).toBe('Quote: Selecting text and scrolling');
+  expect(geometry.text).toBe('Selecting text and scrolling');
+  expect(geometry.paddingRight).toBe(6);
   expect(geometry.trailingWidth).toBeLessThan(0.5);
   await composer.click();
   await composer.press('ControlOrMeta+a');
@@ -367,7 +418,7 @@ test('a quote has read-only preview, explicit removal and atomic undo/redo', asy
   // A click inside the painted quote opens it, through the editor's chip hit testing.
   const chip = page
     .locator('[data-composer-editor] [data-mention-value]')
-    .filter({ hasText: 'Quote:' })
+    .filter({ hasText: 'Passage ' })
     .first();
   const box = (await chip.boundingBox())!;
   await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
@@ -396,10 +447,10 @@ test('a sent quote stays inside a narrow chat column in a wide window', async ({
   await openQuoteStory(page);
   await selectPassage(page, 11);
   await page.getByRole('button', { name: 'Quote', exact: true }).click();
-  await expect.poll(() => composerText(input(page))).toContain('[Quote:');
+  await expect.poll(() => composerText(input(page))).toContain('[Passage ');
   await page.locator('#storybook-root').getByRole('button', { name: 'Send', exact: true }).click();
   const bubble = page.locator('[data-user-message-bubble]').last();
-  await expect(bubble.getByRole('button').filter({ hasText: 'Quote:' })).toBeVisible();
+  await expect(bubble.getByRole('button').filter({ hasText: 'Passage ' })).toBeVisible();
   await page.evaluate(() => {
     document.body.style.width = '340px';
   });
@@ -503,7 +554,7 @@ test('a continuous selection across text rows in one response is quoted in full'
   await page.getByRole('button', { name: 'Quote', exact: true }).click();
   const chip = page
     .locator('[data-composer-editor] [data-mention-value]')
-    .filter({ hasText: 'Quote:' })
+    .filter({ hasText: 'Passage ' })
     .first();
   const box = (await chip.boundingBox())!;
   await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
@@ -518,7 +569,7 @@ test('a continuous selection across text rows in one response is quoted in full'
   await expect(page.getByRole('dialog')).not.toBeVisible();
   await page.getByRole('button', { name: 'Send', exact: true }).click();
   const bubble = page.locator('[data-user-message-bubble]').last();
-  await bubble.getByRole('button').filter({ hasText: 'Quote:' }).click();
+  await bubble.getByRole('button').filter({ hasText: 'Passage ' }).click();
   await expect(bubble).toContainText('Passage 11:');
   await expect(bubble).toContainText('**Critical** [guide](https://example.com/guide)');
   await expect(bubble).toContainText('A second rendered passage in the same response.');

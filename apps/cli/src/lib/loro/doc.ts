@@ -1,5 +1,8 @@
+import { createHistoryWriter } from '@lody/shared/history-writer';
+import { createSessionControlPlaneMirror } from '@lody/shared/session-control-plane';
 import { Cause, Effect } from 'effect';
 import { isDeepStrictEqual } from 'node:util';
+import { reportIfLoroMemoryLimit } from './wasm-memory-recovery';
 import type { CliE2eeWorkspaceLegacy } from '../e2ee/workspace-legacy';
 import { projectRunMetaPatch } from '@/session/project-run-state';
 import type { LodyRateLimitsCapability } from 'acp-extension-core';
@@ -7,6 +10,7 @@ import { terminalNotificationSchema, type TerminalNotification } from '@lody/sha
 import { createSessionAgentWrites, type SessionAgentWrites } from './session-agent-writes';
 import { WorkspaceCatalogSyncLegacy } from './workspace-catalog-sync-legacy';
 import { createSessionBackend, disposeSessionBackend } from '@/session/session-backend';
+import { RoostStreamsSyncLegacy, type RoostStreamsSyncAuth } from '@/session/roost-streams-sync';
 import type { SessionBackend, SessionBackendFactory } from '@/session/session-backend';
 import { readLatestTurn } from '@lody/shared/session-data';
 import { isContainer, type LoroDoc, type LoroList, type LoroMap } from 'loro-crdt';
@@ -15,8 +19,6 @@ import {
   AgentConfigCliType,
   AgentType,
   collectOnlineMachineIdsFromPresence,
-  createHistoryWriter,
-  createSessionControlPlaneMirror,
   SessionControlPlaneMirror,
   SessionControlPlaneState,
   SessionStatusFactory,
@@ -24,6 +26,7 @@ import {
   WorkspaceId,
   getSessionRoomId,
   getSessionIdFromRoomId,
+  SESSION_DOC_PREFIX,
   AgentConfigId,
   MachineId,
   ManagedBuiltinAgentType,
@@ -57,10 +60,12 @@ import {
   getServerNow,
   shouldRenewAcpCapabilityFetchTime,
   isLoroRepoDocDeleted,
+  hasPendingUserTurnActivation,
   NEW_SESSION_HISTORY_BACKEND,
   LEGACY_SESSION_HISTORY_BACKEND,
   getMachineFlockAcpCapabilities,
   getAcpConfigOptionsModelId,
+  getAcpConfigOptionStructureKey,
   writeAcpModelConfigOptionsToFlock,
   getMachineFlockProviderSetupCancellations,
   getMachineFlockProviderSetups,
@@ -72,6 +77,12 @@ import {
   isBuiltinAgentType,
   resolveSessionHistoryStatus,
   writeMachineFlockRowToFlock,
+  writeSorbetStoreMirrorToFlock,
+  writeMcpReadinessToFlock,
+  type SorbetStoreMirror,
+  type McpMachineReadiness,
+  type MachineFlockWritableFlock,
+  type McpServerId,
   type AcpConfigOptionSummary,
   type AcpCommandSummary,
   type AcpAuthMethodSummary,
@@ -87,6 +98,7 @@ import {
   BuiltinRuntimeOverridesSchema,
   CustomAcpLaunchSpecSchema,
   getCodeCollabFileIndexFlockDocId,
+  createLoroStreamsWebSocketAuth,
 } from '@lody/shared';
 import { LocalLoroDataPlaneServerLegacy } from '@lody/shared/local-loro-data-plane-server';
 import { getProcessLocalLoroWriterLegacy } from '@lody/shared/local-loro-writer/legacy';
@@ -103,6 +115,7 @@ import {
   RepoDocHandle,
   RepoSyncError,
   RepoWatchHandle,
+  ResourceBusyError,
   type RepoSyncReport,
   type TransportConnectionStatus,
   type RepoRoomSubscription,
@@ -115,6 +128,7 @@ import {
 } from './presence-legacy';
 import { CliMachineMonitorRuntime } from './machine-monitor';
 import { CliPromptSuggestions } from './prompt-suggestions';
+import { SqliteRepoMaintenanceLegacy } from './sqlite-repo-maintenance';
 import type { LodyPromptSuggestion } from 'acp-extension-core';
 import {
   attachAutoMarkLatestUserHistoryAsRead,
@@ -134,15 +148,17 @@ import {
   type LoroSessionData,
   type SessionTurn,
 } from '@lody/shared/session-data';
-import { redactProxyUrl, sanitizeUrlForLogging } from '@/utils/log-sanitize';
-import { getProxyForUrl } from 'proxy-from-env';
-import { HttpsProxyAgent } from 'https-proxy-agent';
+import { sanitizeUrlForLogging } from '@/utils/log-sanitize';
+import { resolveProxyAgent } from '@/utils/proxy';
 import type { RateLimit } from 'acp-extension-core';
 import type { RemoteCursorStore } from '@loro-dev/streams-crdt';
 import {
   createCliSqliteRepoStore,
   hasPersistedFlockRemoteState,
   createDocumentRemoteCursorStore,
+  createCliIncompleteRecoveryStore,
+  createSqliteRepoMaintenanceStore,
+  ProcessDocumentRemoteCursorStore,
   type DocumentCursorScope,
 } from './sqlite-repo-store';
 import {
@@ -161,6 +177,7 @@ import {
 } from '@/lib/agent-config-machine-flock';
 import { installCliHttpGlobalDispatcher } from '@/utils/http-transport';
 import { createCliStreamsTransport } from './streams-transport';
+import { resolveCliLoroStreamsWebSocketEnabled } from '@/platform/presence';
 
 // Cleanup failures can reach MCP and synced history. Project known causes instead
 // of copying arbitrary SDK messages, URLs, credentials, or Effect owner state.
@@ -342,17 +359,14 @@ class ProxiedWebSocket extends WebSocketOriginal {
   constructor(url: string | URL, protocols?: string | string[]) {
     const urlString = typeof url === 'string' ? url : url.toString();
 
-    const targetForProxyEnv = urlString.replace(/^ws:/, 'http:').replace(/^wss:/, 'https:');
-
-    const proxyUrl = getProxyForUrl(targetForProxyEnv);
-    const agent = proxyUrl ? new HttpsProxyAgent(proxyUrl) : undefined;
+    const { agent, proxyUrlRedacted } = resolveProxyAgent(urlString);
 
     const logger = getLogger('loro:websocket');
     logger.debug(
-      `Creating WebSocket url=${sanitizeUrlForLogging(urlString)} proxy=${proxyUrl ? redactProxyUrl(proxyUrl) : 'none'} agentValid=${!!agent}`
+      `Creating WebSocket url=${sanitizeUrlForLogging(urlString)} proxy=${proxyUrlRedacted ?? 'none'} agentValid=${!!agent}`
     );
 
-    if ((globalThis as GlobalWithOptionalBun).Bun && proxyUrl) {
+    if ((globalThis as GlobalWithOptionalBun).Bun && proxyUrlRedacted) {
       logger.debug(
         'Bun does not support WebSocket proxy yet: https://github.com/oven-sh/bun/issues/14522'
       );
@@ -424,7 +438,9 @@ export interface LoroDocumentManagerOptions {
   sqliteRepoStore?: CliSqliteRepoStore | null;
   /** LoroDoc Streams cursors for this process; see `DocumentCursorScope`. */
   documentRemoteCursorStore?: RemoteCursorStore | null;
+  documentCursorScope?: DocumentCursorScope;
   remoteStreamsAttached?: boolean;
+  attachCloudEphemeralSinks?: boolean;
   encryptedWorkspace?: Pick<
     CliE2eeWorkspaceLegacy,
     | 'content'
@@ -437,6 +453,8 @@ export interface LoroDocumentManagerOptions {
     | 'signScheduleDeclaration'
     | 'authorizeMachineTarget'
     | 'authorizeSessionTarget'
+    | 'requestFeature'
+    | 'resolveVerifiedExecutionOriginal'
   >;
   streamsTokens?: CloudStreamsTokenPort | null;
   cloudBilling?: CloudBillingPort | null;
@@ -493,6 +511,7 @@ export class LoroDocumentManager {
   private readonly localLoroDataPlaneServer: LocalLoroDataPlaneServerLegacy | null;
   private readonly sqliteRepoStore: CliSqliteRepoStore | null;
   private readonly documentRemoteCursorStore: RemoteCursorStore | null;
+  private readonly sqliteRepoMaintenance: SqliteRepoMaintenanceLegacy | null;
   private remoteStreamsAttached: boolean;
   private remoteStreamsGeneration: number;
   private machineExistenceWatcher: RepoWatchHandle | null = null;
@@ -512,6 +531,12 @@ export class LoroDocumentManager {
   private remoteStreamsTokens: Awaited<
     ReturnType<CliPresenceRuntimeLegacy['createStreamsTokens']>
   > | null = null;
+  private remoteStreamsConfig: {
+    readonly streamsBaseUrl: string;
+    readonly shardHostSuffix: string | undefined;
+    readonly webSocketEnabled: boolean;
+    readonly auth: RoostStreamsSyncAuth;
+  } | null = null;
   private remoteStreamsStatusUnsubscribe: (() => void) | null = null;
   private remoteTransportOpQueue: Promise<unknown> = Promise.resolve();
   private readonly encryptedWorkspace?: Pick<
@@ -526,6 +551,8 @@ export class LoroDocumentManager {
     | 'signScheduleDeclaration'
     | 'authorizeMachineTarget'
     | 'authorizeSessionTarget'
+    | 'requestFeature'
+    | 'resolveVerifiedExecutionOriginal'
   >;
   private readonly streamsTokens: CloudStreamsTokenPort | null;
   public readonly cloudBilling: CloudBillingPort | null;
@@ -538,6 +565,319 @@ export class LoroDocumentManager {
   private readonly sessionHistoryFactory?: SessionBackendFactory;
   private readonly ownerHistoryRouter?: SessionBackendFactory;
   private catalogSync?: WorkspaceCatalogSyncLegacy;
+  private roostCloudHistoryMachineId?: MachineId;
+  private roostCloudHistoryDrainBudgetMs = 5_500;
+  private roostCloudHistoryDraining?: Promise<void>;
+  private roostCloudHistory?: {
+    sync?: RoostStreamsSyncLegacy;
+    draining?: Promise<void>;
+    createSync: () => RoostStreamsSyncLegacy;
+    pending: Map<SessionId, 'probe' | 'enqueue' | 'remove'>;
+    unsubscribe: () => void;
+    unsubscribeOnline?: () => void;
+  };
+
+  enableRoostCloudHistory(machineId: MachineId): void {
+    if (!this.streamsTokens || this.encryptedWorkspace) return;
+    this.roostCloudHistoryMachineId = machineId;
+    try {
+      this.startRoostCloudHistory();
+    } catch (error) {
+      this.logger.warn('Roost cloud history could not start', formatErrorMessage(error));
+    }
+  }
+
+  private startRoostCloudHistory(): void {
+    const machineId = this.roostCloudHistoryMachineId;
+    const config = this.remoteStreamsConfig;
+    if (this.cleaningUp || !machineId || !this.remoteStreamsAttached || !config) return;
+    if (this.roostCloudHistory) {
+      const state = this.roostCloudHistory;
+      if (state.sync || state.draining) return;
+      state.sync = state.createSync();
+      for (const [sessionId, kind] of state.pending) {
+        if (kind === 'probe') this.probeRoostCloudHistory(sessionId);
+        else this.enqueueRoostCloudHistory(sessionId, kind === 'remove');
+      }
+      state.pending.clear();
+      return;
+    }
+    const metadata = async (sessionId: SessionId, signal: AbortSignal) => {
+      signal.throwIfAborted();
+      const doc = await this.repo.getDocMeta(getSessionRoomId(sessionId));
+      signal.throwIfAborted();
+      return isLoroRepoDocDeleted(doc) ? undefined : (doc?.meta as SessionMeta | undefined);
+    };
+    const owns = (meta: SessionMeta | undefined): meta is SessionMeta =>
+      meta?.machineId === machineId && meta.historyBackend === 'roost';
+    const trackedFields = [
+      'machineId',
+      'historyBackend',
+      'processingUserMsgId',
+      'latestUserMsgId',
+      'lastHandledUserMsgId',
+      'settledActivationUserMsgId',
+      'lastMissingHistoryUserMsgId',
+      'missingHistoryUserMsgIds',
+      'steerTurnStatuses',
+    ] as const;
+    type KnownRoostMeta = Partial<Record<(typeof trackedFields)[number], unknown>>;
+    const knownMeta = new Map<SessionId, KnownRoostMeta>();
+    const knownMetaVersion = new Map<SessionId, number>();
+    const bumpKnownMetaVersion = (sessionId: SessionId) => {
+      knownMetaVersion.set(sessionId, (knownMetaVersion.get(sessionId) ?? 0) + 1);
+    };
+    const captureMeta = (meta: SessionMeta): KnownRoostMeta => {
+      const entry: KnownRoostMeta = {};
+      for (const field of trackedFields) {
+        if (field in meta) entry[field] = meta[field];
+      }
+      return entry;
+    };
+    const isKnownOwned = (sessionId: SessionId): boolean => {
+      const entry = knownMeta.get(sessionId);
+      return entry?.machineId === machineId && entry.historyBackend === 'roost';
+    };
+    const createSync = () => {
+      const activeConfig = this.remoteStreamsConfig;
+      if (!activeConfig) throw new Error('Roost Streams config is unavailable');
+      return new RoostStreamsSyncLegacy({
+        workspaceId: this.workspaceId,
+        streamsBaseUrl: activeConfig.streamsBaseUrl,
+        shardHostSuffix: activeConfig.shardHostSuffix,
+        webSocketEnabled: activeConfig.webSocketEnabled,
+        auth: activeConfig.auth,
+        isOwned: async (sessionId, signal) => {
+          const versionBefore = knownMetaVersion.get(sessionId) ?? 0;
+          const meta = await metadata(sessionId, signal);
+          if ((knownMetaVersion.get(sessionId) ?? 0) === versionBefore) {
+            if (meta) knownMeta.set(sessionId, captureMeta(meta));
+            else knownMeta.delete(sessionId);
+          }
+          return owns(meta);
+        },
+        isSessionActive: (sessionId) => {
+          if (this.peekSessionDoc(sessionId) !== undefined) return true;
+          const entry = knownMeta.get(sessionId);
+          return entry !== undefined && hasPendingUserTurnActivation(entry as SessionMeta);
+        },
+        logger: this.logger,
+      });
+    };
+    const observation = this.repo.observeDocs(
+      (event) => {
+        if (event.kind !== 'doc-metadata' && event.kind !== 'doc-existence-changed') return;
+        const sessionId = getSessionIdFromRoomId(event.docId);
+        if (!sessionId) return;
+        if (
+          event.kind === 'doc-existence-changed' &&
+          (event.to === 'deleted' || event.to === 'missing')
+        ) {
+          bumpKnownMetaVersion(sessionId);
+          const wasOwned = isKnownOwned(sessionId);
+          knownMeta.delete(sessionId);
+          if (wasOwned) this.enqueueRoostCloudHistory(sessionId, true);
+        } else if (
+          event.kind === 'doc-existence-changed' &&
+          event.from === 'deleted' &&
+          event.to === 'active'
+        ) {
+          bumpKnownMetaVersion(sessionId);
+          this.roostCloudHistory?.pending.delete(sessionId);
+          this.roostCloudHistory?.sync?.cancelRemove(sessionId);
+          const restored = this.repo.listDocSync({ prefix: event.docId, limit: 1 })[0];
+          const meta =
+            restored && restored.docId === event.docId && !restored.deleted
+              ? (restored.meta as SessionMeta | undefined)
+              : undefined;
+          if (meta) knownMeta.set(sessionId, captureMeta(meta));
+          else knownMeta.delete(sessionId);
+          if (owns(meta)) {
+            if (
+              hasPendingUserTurnActivation(meta) ||
+              this.peekSessionDoc(sessionId) !== undefined
+            ) {
+              this.wakeRoostCloudHistory(sessionId);
+            } else {
+              this.probeRoostCloudHistory(sessionId);
+            }
+          }
+        } else if (event.kind === 'doc-metadata') {
+          bumpKnownMetaVersion(sessionId);
+          const wasOwned = isKnownOwned(sessionId);
+          const next: KnownRoostMeta = { ...(knownMeta.get(sessionId) ?? {}) };
+          for (const field of trackedFields) {
+            if (field in event.patch) next[field] = event.patch[field];
+          }
+          knownMeta.set(sessionId, next);
+          const nowOwned = next.machineId === machineId && next.historyBackend === 'roost';
+          const hasActivation = hasPendingUserTurnActivation(next as SessionMeta);
+          if (wasOwned && !nowOwned) {
+            this.recheckRoostCloudHistory(sessionId);
+          } else if (nowOwned) {
+            if (hasActivation) this.wakeRoostCloudHistory(sessionId);
+            else if (!wasOwned) this.probeRoostCloudHistory(sessionId);
+          }
+        }
+      },
+      {
+        query: { prefix: SESSION_DOC_PREFIX },
+        filter: {
+          kinds: ['doc-metadata', 'doc-existence-changed'],
+          metadataFields: [...trackedFields],
+        },
+      }
+    );
+    const unsubscribeOnline = this.connectionRecovery.onStreamsOnline(() => {
+      this.roostCloudHistory?.sync?.nudgeOnline();
+    });
+    this.roostCloudHistory = {
+      sync: createSync(),
+      createSync,
+      pending: new Map(),
+      unsubscribe: observation.unsubscribe,
+      unsubscribeOnline,
+    };
+    for (const row of observation.snapshot) {
+      const sessionId = getSessionIdFromRoomId(row.docId);
+      const meta = row.meta as SessionMeta | undefined;
+      if (!sessionId || row.deleted) continue;
+      if (meta) knownMeta.set(sessionId, captureMeta(meta));
+      if (!owns(meta)) continue;
+      if (hasPendingUserTurnActivation(meta) || this.peekSessionDoc(sessionId) !== undefined) {
+        this.wakeRoostCloudHistory(sessionId);
+      } else {
+        this.probeRoostCloudHistory(sessionId);
+      }
+    }
+  }
+
+  private probeRoostCloudHistory(sessionId: SessionId): void {
+    const state = this.roostCloudHistory;
+    if (!state) return;
+    if (state.sync) {
+      state.sync.enqueueIfPendingLocal(sessionId);
+    } else if (!state.pending.has(sessionId)) {
+      state.pending.set(sessionId, 'probe');
+    }
+  }
+
+  private enqueueRoostCloudHistory(
+    sessionId: SessionId,
+    removed = false,
+    localStreamId?: string
+  ): void {
+    const state = this.roostCloudHistory;
+    if (!state) return;
+    if (state.sync) {
+      if (removed) state.sync.remove(sessionId);
+      else state.sync.enqueue(sessionId, localStreamId);
+    } else if (removed || state.pending.get(sessionId) !== 'remove') {
+      state.pending.set(sessionId, removed ? 'remove' : 'enqueue');
+    }
+  }
+
+  private recheckRoostCloudHistory(sessionId: SessionId): void {
+    const state = this.roostCloudHistory;
+    if (!state) return;
+    if (state.sync) state.sync.recheck(sessionId);
+    else if (state.pending.get(sessionId) !== 'remove') state.pending.delete(sessionId);
+  }
+
+  private wakeRoostCloudHistory(sessionId: SessionId): void {
+    const state = this.roostCloudHistory;
+    if (!state) return;
+    if (state.sync) state.sync.wake(sessionId);
+    else if (state.pending.get(sessionId) !== 'remove') state.pending.set(sessionId, 'enqueue');
+  }
+
+  private async syncRoostCloudHistory(
+    sessionId: SessionId,
+    options?: { readonly timeoutMs?: number; readonly signal?: AbortSignal }
+  ): Promise<boolean> {
+    const sync = this.roostCloudHistory?.sync;
+    if (!sync) {
+      const expectsCloudSync =
+        Boolean(this.streamsTokens) &&
+        !this.encryptedWorkspace &&
+        this.roostCloudHistoryMachineId !== undefined;
+      return !expectsCloudSync;
+    }
+    return await sync.syncSession(sessionId, options);
+  }
+
+  private drainRoostCloudHistory(sync: RoostStreamsSyncLegacy): Promise<void> {
+    return sync.close().catch((error) => {
+      const reasons = cleanupFailureReasons(error).join(', ') || 'underlying reason unavailable';
+      this.logger.warn(`[${this.workspaceId}] Roost cloud history release failed: ${reasons}`);
+    });
+  }
+
+  private awaitBoundedRoostDrain(drain: Promise<void>): Promise<void> {
+    const budgetMs = this.roostCloudHistoryDrainBudgetMs;
+    if (budgetMs <= 0) return Promise.resolve();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, budgetMs);
+    });
+    return Promise.race([
+      drain.finally(() => {
+        if (timer !== undefined) clearTimeout(timer);
+      }),
+      timeout,
+    ]);
+  }
+
+  private pauseRoostCloudHistory(): Promise<void> {
+    const state = this.roostCloudHistory;
+    if (state) {
+      const sync = state.sync;
+      if (sync) {
+        state.sync = undefined;
+        for (const [sessionId, removed] of sync.pendingWork())
+          this.enqueueRoostCloudHistory(sessionId, removed);
+        for (const sessionId of sync.pendingBacklogProbes?.() ?? [])
+          this.probeRoostCloudHistory(sessionId);
+        const draining = this.drainRoostCloudHistory(sync);
+        state.draining = draining;
+        void draining
+          .then(() => {
+            if (state.draining === draining) state.draining = undefined;
+            if (this.roostCloudHistory === state) this.startRoostCloudHistory();
+          })
+          .catch((error) => {
+            this.logger.warn('Roost cloud history could not resume', formatErrorMessage(error));
+          });
+      }
+      if (state.draining) return this.awaitBoundedRoostDrain(state.draining);
+    }
+    return this.roostCloudHistoryDraining
+      ? this.awaitBoundedRoostDrain(this.roostCloudHistoryDraining)
+      : Promise.resolve();
+  }
+
+  private async closeRoostCloudHistory(): Promise<void> {
+    const state = this.roostCloudHistory;
+    this.roostCloudHistory = undefined;
+    try {
+      state?.unsubscribe();
+      state?.unsubscribeOnline?.();
+    } finally {
+      const draining = state?.sync ? this.drainRoostCloudHistory(state.sync) : state?.draining;
+      if (draining) {
+        this.roostCloudHistoryDraining = draining;
+        void draining.finally(() => {
+          if (this.roostCloudHistoryDraining === draining) {
+            this.roostCloudHistoryDraining = undefined;
+          }
+        });
+      }
+    }
+  }
+
+  prioritizeRoostCloudHistory(sessionId: SessionId): void {
+    this.roostCloudHistory?.sync?.prioritize(sessionId);
+  }
 
   /** Reader interest belongs to the daemon, never to a discovery request. */
   isEncryptedWorkspace(): boolean {
@@ -550,6 +890,14 @@ export class LoroDocumentManager {
   ): Promise<boolean> {
     if (!this.encryptedWorkspace) throw new Error('e2ee_access_unavailable');
     return Effect.runPromise(this.encryptedWorkspace.authorizeSessionTarget(target));
+  }
+
+  /** Encrypted workspaces: one feature request signed as this machine; `null` is no reply. */
+  requestEncryptedFeature(
+    request: Parameters<CliE2eeWorkspaceLegacy['requestFeature']>[0]
+  ): ReturnType<CliE2eeWorkspaceLegacy['requestFeature']> {
+    if (!this.encryptedWorkspace) return Promise.reject(new Error('e2ee_rpc_unavailable'));
+    return this.encryptedWorkspace.requestFeature(request);
   }
 
   /** Encrypted workspaces: a one-shot command's machine access, from this process's ledger. */
@@ -566,6 +914,24 @@ export class LoroDocumentManager {
   ): Promise<string> {
     if (!this.encryptedWorkspace) throw new Error('e2ee_signature_unavailable');
     return this.encryptedWorkspace.signScheduleDeclaration(document, manualRunKey);
+  }
+
+  async verifyRoostInput(sessionId: string, entry: SessionHistoryInput, signer: string) {
+    if (!this.encryptedWorkspace || entry.role !== 'user' || !entry.e2eeIntent)
+      throw new Error('e2ee_signature_missing');
+    const result = await Effect.runPromise(
+      this.encryptedWorkspace.resolveVerifiedExecutionOriginal(
+        {
+          workspaceId: this.workspaceId,
+          sessionId,
+          userTurnId: entry.id,
+          inputConfig: entry.inputConfig,
+        },
+        { readUserTurn: async () => entry }
+      )
+    );
+    if (!result || !('requesterDevice' in result) || result.requesterDevice !== signer)
+      throw new Error('e2ee_signature_invalid');
   }
 
   /** Encrypted workspaces: the signed intent for an input this machine writes itself, to
@@ -613,6 +979,7 @@ export class LoroDocumentManager {
     logger: Logger,
     options: {
       attachRemoteOnCreate?: boolean;
+      attachCloudEphemeralSinks?: boolean;
       /** Daemon-only reader lease; one-shot commands retain explicit sync ownership. */
       keepWorkspaceCatalogJoined?: boolean;
       /**
@@ -632,6 +999,8 @@ export class LoroDocumentManager {
         | 'signScheduleDeclaration'
         | 'authorizeMachineTarget'
         | 'authorizeSessionTarget'
+        | 'requestFeature'
+        | 'resolveVerifiedExecutionOriginal'
       >;
       streamsTokens?: CloudStreamsTokenPort | null;
       cloudBilling?: CloudBillingPort | null;
@@ -671,6 +1040,11 @@ export class LoroDocumentManager {
       `[${workspaceId}] Initializing local-first Loro repo: storageDb=${cliSqliteRepoStore.dbPath}`
     );
 
+    const documentRemoteCursorStore = createDocumentRemoteCursorStore(
+      cliSqliteRepoStore,
+      options.documentCursorScope ?? 'process',
+      options.encryptedWorkspace ? () => options.encryptedWorkspace?.bucketId() : undefined
+    );
     let repo: LoroRepo | null = null;
     let presenceRuntime: CliPresenceRuntimeLegacy | null = null;
     let manager: LoroDocumentManager | null = null;
@@ -685,6 +1059,9 @@ export class LoroDocumentManager {
             LoroRepo.create({
               storageAdapter: cliSqliteRepoStore.storageAdapter,
               metaDebounceCommitMs: 0,
+              // Session metadata (what lists a Session) must reach disk with its history;
+              // loro-repo's default 5 s trailing debounce let a crash drop new Sessions.
+              metaPersistDebounceMs: 0,
               flockDocRetentionMs: getFlockDocRetentionMs,
             }),
             createRepoTimeoutMs,
@@ -740,11 +1117,10 @@ export class LoroDocumentManager {
         promptSuggestions,
         localLoroDataPlaneServer,
         sqliteRepoStore: cliSqliteRepoStore,
-        documentRemoteCursorStore: createDocumentRemoteCursorStore(
-          cliSqliteRepoStore,
-          options.documentCursorScope ?? 'process'
-        ),
+        documentRemoteCursorStore,
+        documentCursorScope: options.documentCursorScope ?? 'process',
         remoteStreamsAttached: false,
+        attachCloudEphemeralSinks: options.attachCloudEphemeralSinks,
         streamsTokens: options.streamsTokens ?? null,
         encryptedWorkspace: options.encryptedWorkspace,
         cloudBilling: options.cloudBilling ?? null,
@@ -825,6 +1201,8 @@ export class LoroDocumentManager {
     return manager;
   }
 
+  private readonly attachCloudEphemeralSinks: boolean;
+
   constructor(options: LoroDocumentManagerOptions) {
     this.repo = options.repo;
     this.workspaceId = options.workspaceId;
@@ -834,6 +1212,7 @@ export class LoroDocumentManager {
     this.sqliteRepoStore = options.sqliteRepoStore ?? null;
     this.documentRemoteCursorStore = options.documentRemoteCursorStore ?? null;
     this.remoteStreamsAttached = options.remoteStreamsAttached ?? false;
+    this.attachCloudEphemeralSinks = options.attachCloudEphemeralSinks ?? true;
     this.streamsTokens = options.streamsTokens ?? null;
     this.encryptedWorkspace = options.encryptedWorkspace;
     this.cloudBilling = options.cloudBilling ?? null;
@@ -891,6 +1270,31 @@ export class LoroDocumentManager {
         void this.encryptedWorkspace?.refresh();
       }
     );
+    if (options.documentCursorScope === 'shared-durable' && this.sqliteRepoStore) {
+      this.sqliteRepoMaintenance = new SqliteRepoMaintenanceLegacy({
+        repo: this.repo,
+        store: createSqliteRepoMaintenanceStore(
+          this.sqliteRepoStore,
+          options.documentCursorScope,
+          this.encryptedWorkspace ? () => this.encryptedWorkspace?.bucketId() : undefined
+        ),
+        logger: this.logger,
+        isDocActive: (docId) => {
+          const sessionId = getSessionIdFromRoomId(docId);
+          if (
+            sessionId &&
+            (this.sessions.has(sessionId) ||
+              this.pendingSessionDocs.has(sessionId) ||
+              this.sessionDocCleanup.has(sessionId))
+          ) {
+            return true;
+          }
+          return this.localDocRoomBridges.has(docId);
+        },
+      });
+    } else {
+      this.sqliteRepoMaintenance = null;
+    }
   }
 
   private setTransportStatus(status: TransportConnectionStatus): void {
@@ -940,11 +1344,27 @@ export class LoroDocumentManager {
     );
     this.remoteStreamsTokens = streamsTokens;
     if (this.encryptedWorkspace) await streamsTokens.legacy.getToken();
+    const encryptedBucketId = this.encryptedWorkspace?.bucketId();
+    const streamsWebSocketEnabled = resolveCliLoroStreamsWebSocketEnabled(
+      undefined,
+      process.env.LODY_LORO_STREAMS_WS_ENABLED
+    );
+    const sharedWebSocketAuth = streamsWebSocketEnabled
+      ? createLoroStreamsWebSocketAuth(streamsTokens.legacy.createAuthCallback())
+      : undefined;
     const streamsTransport = await createCliStreamsTransport({
       incompleteRecoveryScope: this.incompleteRecoveryScope,
+      incompleteRecoveryStore: createCliIncompleteRecoveryStore(
+        this.sqliteRepoStore,
+        this.documentRemoteCursorStore instanceof ProcessDocumentRemoteCursorStore
+          ? 'process'
+          : 'shared-durable'
+      ),
       content: this.encryptedWorkspace?.content ?? { mode: 'plaintext' },
-      bucketId: this.encryptedWorkspace?.bucketId(),
+      bucketId: encryptedBucketId,
       workspaceId: this.workspaceId,
+      webSocketEnabled: streamsWebSocketEnabled,
+      webSocketAuth: sharedWebSocketAuth,
       tokenProvider: streamsTokens.legacy,
       repo: this.repo,
       documentRemoteCursorStore: this.documentRemoteCursorStore,
@@ -976,35 +1396,55 @@ export class LoroDocumentManager {
     );
 
     try {
-      await this.repo.addTransport('streams', streamsTransport.adapter, { ephemeral: true });
+      await this.repo.addTransport('streams', streamsTransport.adapter, {
+        ephemeral: this.attachCloudEphemeralSinks,
+      });
       this.remoteStreamsStatusUnsubscribe = detachStreamsTransportStatusListener;
       // The presence runtime already exists (created at repo init and producing
       // presence locally); attaching the cloud Streams sink additionally mirrors
       // it to the cloud presence stream.
-      const presenceAttach = this.presenceRuntime.attachStreams({
-        streamsBaseUrl: streamsTransport.gatewayBaseUrl,
-        auth: streamsTokens.native.createAuthCallback(),
-        shardHostSuffix: streamsTransport.tokenProvider.getShardHostSuffix(),
-        ...(this.encryptedWorkspace ? { bucketId: this.encryptedWorkspace.bucketId() } : {}),
-      });
-      if (this.encryptedWorkspace) {
-        // Liveness failure remains unknown and cannot roll back protected document sync.
-        await presenceAttach.catch(() => {
-          this.logger.warn(`[${this.workspaceId}] Presence unavailable; machine status is unknown`);
-        });
-      } else {
-        await presenceAttach;
-        this.promptSuggestions?.attachStreams({
+      if (this.attachCloudEphemeralSinks) {
+        const presenceAttach = this.presenceRuntime.attachStreams({
           streamsBaseUrl: streamsTransport.gatewayBaseUrl,
-          auth: streamsTransport.tokenProvider.createAuthCallback(),
+          auth: streamsTokens.native.createAuthCallback(),
           shardHostSuffix: streamsTransport.tokenProvider.getShardHostSuffix(),
+          webSocketEnabled: streamsWebSocketEnabled,
+          webSocketAuth: sharedWebSocketAuth,
+          ...(this.encryptedWorkspace
+            ? { bucketId: encryptedBucketId, requireExplicitBucketId: true }
+            : {}),
         });
-        this.machineMonitorRuntime?.attachStreams({
-          streamsBaseUrl: streamsTransport.gatewayBaseUrl,
-          auth: streamsTransport.tokenProvider.createAuthCallback(),
-          shardHostSuffix: streamsTransport.tokenProvider.getShardHostSuffix(),
-        });
+        if (this.encryptedWorkspace) {
+          // Liveness failure remains unknown and cannot roll back protected document sync.
+          await presenceAttach.catch(() => {
+            this.logger.warn(
+              `[${this.workspaceId}] Presence unavailable; machine status is unknown`
+            );
+          });
+        } else {
+          await presenceAttach;
+          this.promptSuggestions?.attachStreams({
+            streamsBaseUrl: streamsTransport.gatewayBaseUrl,
+            auth: streamsTransport.tokenProvider.createAuthCallback(),
+            shardHostSuffix: streamsTransport.tokenProvider.getShardHostSuffix(),
+            webSocketEnabled: streamsWebSocketEnabled,
+            webSocketAuth: sharedWebSocketAuth,
+          });
+          this.machineMonitorRuntime?.attachStreams({
+            streamsBaseUrl: streamsTransport.gatewayBaseUrl,
+            auth: streamsTransport.tokenProvider.createAuthCallback(),
+            shardHostSuffix: streamsTransport.tokenProvider.getShardHostSuffix(),
+            webSocketEnabled: streamsWebSocketEnabled,
+            webSocketAuth: sharedWebSocketAuth,
+          });
+        }
       }
+      this.remoteStreamsConfig = {
+        streamsBaseUrl: streamsTransport.gatewayBaseUrl,
+        shardHostSuffix: streamsTransport.tokenProvider.getShardHostSuffix(),
+        webSocketEnabled: streamsWebSocketEnabled,
+        auth: streamsTokens.native.createAuthCallback(),
+      };
       this.remoteStreamsAttached = true;
       this.remoteStreamsGeneration += 1;
       this.logger.info(`[${this.workspaceId}] Remote Streams transport attached`);
@@ -1016,6 +1456,7 @@ export class LoroDocumentManager {
       // here from running the rollback below, which would detach the transport
       // while the flag stays set and leave the workspace cloud-dead.
       try {
+        this.startRoostCloudHistory();
         const failedRooms = this.repo
           .transportRooms('streams')
           .filter((entry) => entry.subscription.status === 'error');
@@ -1053,6 +1494,7 @@ export class LoroDocumentManager {
         }
       }
       if (failures.length === 1) this.remoteStreamsTokens = null;
+      this.remoteStreamsConfig = null;
       this.remoteStreamsStatusUnsubscribe = null;
       // Back to local-only, which is a healthy state (see create()).
       this.setTransportStatus('connected');
@@ -1071,12 +1513,14 @@ export class LoroDocumentManager {
       return;
     }
     this.remoteStreamsAttached = false;
+    this.remoteStreamsConfig = null;
     this.remoteStreamsGeneration += 1;
     this.remoteStreamsStatusUnsubscribe?.();
     this.remoteStreamsStatusUnsubscribe = null;
-    // Keep local production alive, but revoke both cloud sinks before their shared token owner.
+    // Keep local production alive, but revoke cloud sinks before their shared token owner.
     const failures: unknown[] = [];
     const detached = await Promise.allSettled([
+      this.pauseRoostCloudHistory(),
       this.presenceRuntime?.detachStreams(),
       this.machineMonitorRuntime?.detachStreams(),
       this.promptSuggestions?.detachStreams(),
@@ -1164,6 +1608,34 @@ export class LoroDocumentManager {
     await this.repo.unloadDoc(docId);
     this.localLoroDataPlaneServer?.invalidateDocRoom(docId);
     this.logger.debug(`[${this.workspaceId}] Unloaded doc ${docId} and invalidated its local room`);
+  }
+
+  private isTransientDocOwned(docId: string, sessionId: SessionId | null): boolean {
+    return (
+      this.cleaningUp ||
+      (sessionId !== null &&
+        (this.sessions.has(sessionId) || this.pendingSessionDocs.has(sessionId))) ||
+      this.localDocRoomBridges.has(docId) ||
+      this.localRendererDocRooms.has(docId)
+    );
+  }
+
+  async releaseTransientDoc(docId: string): Promise<void> {
+    const sessionId = getSessionIdFromRoomId(docId);
+    if (this.isTransientDocOwned(docId, sessionId)) {
+      return;
+    }
+    await this.withLocalDocOwnership(docId, async () => {
+      if (this.isTransientDocOwned(docId, sessionId)) {
+        return;
+      }
+      try {
+        await this.unloadDocRoom(docId);
+      } catch (error) {
+        if (error instanceof ResourceBusyError) return;
+        throw error;
+      }
+    });
   }
 
   /** Capture a remote confirmation boundary without treating local-only as disconnected. */
@@ -1282,33 +1754,62 @@ export class LoroDocumentManager {
 
   async syncDocOrThrow(
     docId: string,
-    options: { timeoutMs?: number; reason?: string } = {}
+    options: { timeoutMs?: number; reason?: string; retainLoadedDocs?: boolean } = {}
   ): Promise<void> {
     const reason = options.reason ?? 'explicit-sync';
     const timeoutMs =
       options.timeoutMs ??
       readTimeoutEnv('LODY_LORO_SYNC_DOC_TIMEOUT_MS', SYNC_CONFIRMATION_TIMEOUT_MS);
     const timeoutMessage = `Timeout waiting for document sync (doc=${docId})`;
+    let syncSettled = false;
+    const syncPromise = this.repo
+      .sync({
+        scope: 'doc',
+        docIds: [docId],
+      })
+      .finally(() => {
+        syncSettled = true;
+      });
+    const releasePromise =
+      options.retainLoadedDocs === false
+        ? syncPromise.then(
+            () => this.releaseTransientDoc(docId),
+            () =>
+              this.releaseTransientDoc(docId).catch((releaseError) => {
+                this.logger.debug(
+                  `[${this.workspaceId}] Transient doc release after failed sync failed for ${docId}: ${formatErrorMessage(releaseError)}`
+                );
+              })
+          )
+        : null;
+    if (releasePromise) {
+      releasePromise.catch((error) => {
+        this.logger.debug(
+          `[${this.workspaceId}] Deferred transient doc release failed for ${docId}: ${formatErrorMessage(error)}`
+        );
+      });
+    }
 
     try {
-      await withTimeout(
-        this.repo.sync({ scope: 'doc', docIds: [docId] }),
-        timeoutMs,
-        timeoutMessage
-      );
+      await withTimeout(syncPromise, timeoutMs, timeoutMessage);
     } catch (error) {
+      reportIfLoroMemoryLimit(error);
       throw new Error(
         `Document sync failed for ${docId} (${reason}): ${formatErrorMessage(error)}`,
         {
           cause: error,
         }
       );
+    } finally {
+      if (releasePromise && syncSettled) {
+        await releasePromise;
+      }
     }
   }
 
   async syncRemoteDocOrThrow(
     docId: string,
-    options: { timeoutMs?: number; reason?: string } = {}
+    options: { timeoutMs?: number; reason?: string; retainLoadedDocs?: boolean } = {}
   ): Promise<void> {
     if (!this.remoteStreamsAttached) {
       throw new Error(`Remote Streams transport is not attached (doc=${docId})`);
@@ -1335,6 +1836,7 @@ export class LoroDocumentManager {
       reason?: string;
       /** Require evidence for catalog-dependent validation, not ordinary local-cache reads. */
       requireRemoteConfirmation?: boolean;
+      retainLoadedDocs?: boolean;
     } = {}
   ): Promise<void> {
     const reason = options.reason ?? 'explicit-sync';
@@ -1347,7 +1849,13 @@ export class LoroDocumentManager {
     if (!activeSync) {
       const generation = this.remoteStreamsGeneration;
       const started: Promise<RepoSyncReport> = this.repo
-        .sync({ scope: 'doc', flockDocIds: [flockDocId] })
+        .sync({
+          scope: 'doc',
+          flockDocIds: [flockDocId],
+          ...(options.retainLoadedDocs !== undefined
+            ? { retainLoadedDocs: options.retainLoadedDocs }
+            : {}),
+        })
         .finally(() => {
           if (this.activeFlockDocSyncs.get(flockDocId)?.promise === started) {
             this.activeFlockDocSyncs.delete(flockDocId);
@@ -1393,6 +1901,7 @@ export class LoroDocumentManager {
         }
       }
     } catch (error) {
+      reportIfLoroMemoryLimit(error);
       throw new Error(
         `Flock document sync failed for ${flockDocId} (${reason}): ${formatErrorMessage(error)}`,
         { cause: error }
@@ -1519,8 +2028,30 @@ export class LoroDocumentManager {
             }
 
             let sub: RepoRoomSubscription | null = null;
+            let timer: NodeJS.Timeout | undefined;
+            const bound = new Promise<'stop'>((resolve) => {
+              timer = setTimeout(() => resolve('stop'), TRANSIENT_DOC_ROOM_RETAIN_MS);
+              timer.unref?.();
+            });
+            const canceled = bridge.canceled.then(() => 'stop' as const);
             try {
-              sub = await this.repo.joinDocRoom(docId);
+              const joinPromise = this.repo.joinDocRoom(docId);
+              void joinPromise.catch(() => {});
+              const joined = await Promise.race([
+                joinPromise.then((room) => ({ kind: 'joined' as const, room })),
+                canceled.then((stop) => ({ kind: stop })),
+                bound.then((stop) => ({ kind: stop })),
+              ]);
+              if (joined.kind === 'stop') {
+                void joinPromise.then(
+                  (lateSub) => {
+                    lateSub.unsubscribe();
+                  },
+                  () => {}
+                );
+                return;
+              }
+              sub = joined.room;
               if (
                 this.cleaningUp ||
                 generation !== this.localDocRoomBridgeGeneration ||
@@ -1534,12 +2065,13 @@ export class LoroDocumentManager {
               // One cloud reconciliation is sufficient. A later active turn is
               // owned by SessionDispatchWatcher/SessionDocument; keeping this raw
               // subscription forever would recreate the historical-room leak.
-              await Promise.race([streamsRoomBinding(sub).firstSyncedWithRemote, bridge.canceled]);
+              await Promise.race([streamsRoomBinding(sub).firstSyncedWithRemote, canceled, bound]);
             } catch (error: unknown) {
               this.logger.debug(
                 `[${sessionId}] Local data-plane session cloud reconcile failed: ${formatErrorMessage(error)}`
               );
             } finally {
+              clearTimeout(timer);
               sub?.unsubscribe();
               if (this.localDocRoomBridges.get(docId) === bridge) {
                 this.localDocRoomBridges.delete(docId);
@@ -1572,7 +2104,8 @@ export class LoroDocumentManager {
               generation !== this.localDocRoomBridgeGeneration ||
               this.sessions.has(sessionId) ||
               this.pendingSessionDocs.has(sessionId) ||
-              this.localDocRoomBridges.has(docId)
+              this.localDocRoomBridges.has(docId) ||
+              this.localRendererDocRooms.has(docId)
             ) {
               return;
             }
@@ -1671,12 +2204,21 @@ export class LoroDocumentManager {
       });
   }
 
+  private assertHistoryBackend(backend: SessionHistoryBackendKind | undefined): void {
+    if (
+      this.encryptedWorkspace &&
+      backend &&
+      backend !== 'loro' &&
+      (backend !== 'roost' || !this.encryptedWorkspace.repositoryDirectory)
+    )
+      throw new Error('e2ee_history_backend_unavailable');
+  }
+
   async getOrCreateSessionDoc(
     sessionId: SessionId,
     options: { historyBackend?: SessionHistoryBackendKind; skipAutoRead?: boolean } = {}
   ): Promise<SessionDocument> {
-    if (this.encryptedWorkspace && options.historyBackend && options.historyBackend !== 'loro')
-      throw new Error('e2ee_history_backend_unavailable');
+    this.assertHistoryBackend(options.historyBackend);
     const docId = getSessionRoomId(sessionId);
     // An activated SessionDocument owns the live cloud room from here on. Stop
     // any one-shot renderer reconciliation without unloading the shared doc.
@@ -1731,7 +2273,11 @@ export class LoroDocumentManager {
         sessionId,
         (sessionDocId) => this.unloadDocRoom(sessionDocId),
         this.logger,
-        this.sessionHistoryFactory ?? this.ownerHistoryRouter
+        this.sessionHistoryFactory ?? this.ownerHistoryRouter,
+        this.encryptedWorkspace?.repositoryDirectory,
+        (localStreamId) => this.enqueueRoostCloudHistory(sessionId, false, localStreamId),
+        (syncOptions) => this.syncRoostCloudHistory(sessionId, syncOptions),
+        () => this.wakeRoostCloudHistory(sessionId)
       );
       const meta = options.historyBackend ? undefined : await this.repo.getDocMeta(docId);
       const historyBackend =
@@ -1739,8 +2285,7 @@ export class LoroDocumentManager {
         (!isLoroRepoDocDeleted(meta)
           ? (meta?.meta as Partial<SessionMeta> | undefined)?.historyBackend
           : undefined);
-      if (this.encryptedWorkspace && historyBackend && historyBackend !== 'loro')
-        throw new Error('e2ee_history_backend_unavailable');
+      this.assertHistoryBackend(historyBackend);
       // Observation commands own an isolated manager and must not arm execution's
       // auto-seen/model-summary writers. This option applies to a new open only;
       // it never changes the policies of an already-owned cached document.
@@ -1764,6 +2309,11 @@ export class LoroDocumentManager {
     this.pendingSessionDocs.set(sessionId, initPromise);
     try {
       return await initPromise;
+    } catch (error) {
+      // Opening imports and syncs the doc; a global-budget rejection here starts
+      // an immediate idle eviction pass so the caller's retry can fit.
+      reportIfLoroMemoryLimit(error);
+      throw error;
     } finally {
       this.pendingSessionDocs.delete(sessionId);
     }
@@ -1792,14 +2342,14 @@ export class LoroDocumentManager {
         sessionId,
         (snapshotDocId) => this.unloadDocRoom(snapshotDocId),
         this.logger,
-        this.sessionHistoryFactory ?? this.ownerHistoryRouter
+        this.sessionHistoryFactory ?? this.ownerHistoryRouter,
+        this.encryptedWorkspace?.repositoryDirectory
       );
       const meta = await this.repo.getDocMeta(docId);
       const historyBackend = !isLoroRepoDocDeleted(meta)
         ? (meta?.meta as Partial<SessionMeta> | undefined)?.historyBackend
         : undefined;
-      if (this.encryptedWorkspace && historyBackend && historyBackend !== 'loro')
-        throw new Error('e2ee_history_backend_unavailable');
+      this.assertHistoryBackend(historyBackend);
       await sessionDoc.init({
         skipAutoRead: true,
         ...(historyBackend ? { historyBackend } : {}),
@@ -1845,14 +2395,14 @@ export class LoroDocumentManager {
           await this.unloadDocRoom(readDocId);
         },
         this.logger,
-        this.sessionHistoryFactory ?? this.ownerHistoryRouter
+        this.sessionHistoryFactory ?? this.ownerHistoryRouter,
+        this.encryptedWorkspace?.repositoryDirectory
       );
       const meta = await this.repo.getDocMeta(docId);
       const historyBackend = !isLoroRepoDocDeleted(meta)
         ? (meta?.meta as Partial<SessionMeta> | undefined)?.historyBackend
         : undefined;
-      if (this.encryptedWorkspace && historyBackend && historyBackend !== 'loro')
-        throw new Error('e2ee_history_backend_unavailable');
+      this.assertHistoryBackend(historyBackend);
       await sessionDoc.init({
         skipAutoRead: true,
         remoteSync: false,
@@ -2387,6 +2937,23 @@ export class LoroDocumentManager {
     await this.machine.updateAcpAuthMethods(configId, authMethods);
   }
 
+  async recordObservedAcpModelConfigOptions(
+    machineId: MachineId,
+    configId: AgentConfigId,
+    sourceVersion: string,
+    configOptions: AcpConfigOptionSummary[]
+  ): Promise<boolean> {
+    if (!this.machine) {
+      this.machine = this.createMachineDocument(machineId);
+      await this.machine.init();
+    }
+    return await this.machine.recordObservedAcpModelConfigOptions(
+      configId,
+      sourceVersion,
+      configOptions
+    );
+  }
+
   async getAcpCapabilities(
     machineId: MachineId,
     configId: AgentConfigId
@@ -2396,6 +2963,28 @@ export class LoroDocumentManager {
       await this.machine.init();
     }
     return this.machine.getAcpCapabilities(configId);
+  }
+
+  /** Publishes one read of a machine's Sorbet store to its Flock; see `writeSorbetStoreMirror`. */
+  async writeSorbetStoreMirror(machineId: MachineId, mirror: SorbetStoreMirror): Promise<boolean> {
+    return await (await this.machineDocument(machineId)).writeSorbetStoreMirror(mirror);
+  }
+
+  /** Publishes this machine owner's MCP readiness observation to its own Machine Flock. */
+  async writeMcpReadiness(
+    machineId: MachineId,
+    mcpServerId: McpServerId,
+    readiness: McpMachineReadiness
+  ): Promise<boolean> {
+    return await (await this.machineDocument(machineId)).writeMcpReadiness(mcpServerId, readiness);
+  }
+
+  private async machineDocument(machineId: MachineId): Promise<MachineDocument> {
+    if (!this.machine) {
+      this.machine = this.createMachineDocument(machineId);
+      await this.machine.init();
+    }
+    return this.machine;
   }
 
   private createMachineDocument(machineId: MachineId): MachineDocument {
@@ -2452,6 +3041,9 @@ export class LoroDocumentManager {
         )
       );
     };
+    const stopRoostHistory = this.closeRoostCloudHistory().catch((error) => {
+      recordFailure('Roost cloud history', error);
+    });
     try {
       await this.catalogSync?.close();
     } catch (error) {
@@ -2476,6 +3068,7 @@ export class LoroDocumentManager {
         `[${this.workspaceId}] Failed to stop advisory workspace runtimes: ${formatErrorMessage(error)}`
       );
     }
+    await stopRoostHistory;
     if (this.remoteStreamsTokens) {
       try {
         await this.detachRemoteStreamsTransport();
@@ -2493,6 +3086,7 @@ export class LoroDocumentManager {
     }
     this.detachMachineFlockMetaRoomSyncedListener?.();
     this.detachMachineFlockMetaRoomSyncedListener = null;
+    await this.sqliteRepoMaintenance?.close();
     await this.machineFlockSync.cleanUp();
     await this.connectionRecovery.cleanUp();
     const attempt = async (scope: string, close: () => Promise<unknown>) => {
@@ -2756,9 +3350,20 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
      */
     private unloadDocRoom: (docId: string) => Promise<void>,
     private logger: Logger = getLogger('loro'),
-    readonly historyBackendFactory?: SessionBackendFactory
+    readonly historyBackendFactory?: SessionBackendFactory,
+    readonly encryptedRepositoryDirectory?: string,
+    readonly onRoostHistoryCommit?: (localStreamId?: string) => void,
+    readonly syncRoostHistory?: (options?: {
+      readonly timeoutMs?: number;
+      readonly signal?: AbortSignal;
+    }) => Promise<boolean>,
+    readonly wakeRoostHistory?: () => void
   ) {
     this.roomId = getSessionRoomId(this.sessionId);
+  }
+
+  get historyBackend(): SessionHistoryBackendKind | undefined {
+    return this.sessionBackendInstance?.kind;
   }
 
   /**
@@ -3424,6 +4029,30 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
     basedOnUserTurnId: string,
     patch: SessionAcpRuntimeConfigPatch
   ): Promise<boolean> {
+    return this.enqueueAcpRuntimeConfigPatch(() => basedOnUserTurnId, patch);
+  }
+
+  /**
+   * Applies a patch observed outside any turn to the snapshot of the same ACP session, at
+   * that snapshot's own user turn. Without such a snapshot the next turn's run-config
+   * capture carries the value, so nothing is written.
+   */
+  applyAcpRuntimeConfigPatchToCurrentSnapshot(
+    patch: SessionAcpRuntimeConfigPatch
+  ): Promise<boolean> {
+    return this.enqueueAcpRuntimeConfigPatch(
+      (current) =>
+        current?.acpSessionId === patch.acpSessionId ? current.basedOnUserTurnId : undefined,
+      patch
+    );
+  }
+
+  private enqueueAcpRuntimeConfigPatch(
+    resolveBasedOnUserTurnId: (
+      current: SessionAcpRuntimeConfigSnapshot | undefined
+    ) => string | undefined,
+    patch: SessionAcpRuntimeConfigPatch
+  ): Promise<boolean> {
     const next = this.acpRuntimeConfigPatchSerial.then(async () => {
       if (!this.mirror) {
         throw new Error('SessionDocument not initialized');
@@ -3449,20 +4078,23 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
       const rows = await history.readDirectory(0, count);
       const userTurnIndex = new Map<string, number>();
       let latestUserTurnIndex = -1;
-      for (const row of rows) {
+      for (const [idx, row] of rows.entries()) {
         if (row.state !== 'ready' || row.scalars?.role !== 'user' || !row.turnId) continue;
-        userTurnIndex.set(row.turnId, row.position);
-        latestUserTurnIndex = row.position;
+        const position = row.position ?? idx;
+        userTurnIndex.set(row.turnId, position);
+        latestUserTurnIndex = position;
       }
 
       const state = this.mirror?.getState();
       if (!state) throw new Error('SessionDocument not initialized');
+      const current = state.acpRuntimeConfig as SessionAcpRuntimeConfigSnapshot | undefined;
+      const basedOnUserTurnId = resolveBasedOnUserTurnId(current);
+      if (basedOnUserTurnId === undefined) return false;
       const incomingTurnIndex = userTurnIndex.get(basedOnUserTurnId) ?? -1;
       if (incomingTurnIndex < 0 || incomingTurnIndex !== latestUserTurnIndex) {
         return false;
       }
 
-      const current = state.acpRuntimeConfig as SessionAcpRuntimeConfigSnapshot | undefined;
       const currentTurnIndex = current ? (userTurnIndex.get(current.basedOnUserTurnId) ?? -1) : -1;
       if (currentTurnIndex > incomingTurnIndex) {
         return false;
@@ -4037,7 +4669,7 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
       return null;
     }
 
-    const first = queue[0];
+    const first = queue.find((item) => !item.paused);
     if (first?.isEditing) {
       // The editing client may never get a chance to clear `isEditing` (hard close,
       // crash, killed tab). Treat `editingStartedAt` as a lease; once it expires we
@@ -4051,6 +4683,17 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
     }
 
     return first ?? null;
+  }
+
+  async pauseMessageQueueItems(cids: readonly string[]): Promise<void> {
+    if (!this.mirror) throw new Error('SessionDocument not initialized');
+    const targets = new Set(cids);
+    this.mirror.setState((prev) => {
+      for (const item of (prev.mq ?? []) as MessageQueueItem[]) {
+        if (targets.has(item.$cid)) item.paused = true;
+      }
+      return prev;
+    });
   }
 
   async popMessageQueue(): Promise<MessageQueueItem | null> {
@@ -4309,6 +4952,7 @@ const serializeAcpCapabilityWithoutFetchTime = (entry: AcpCapabilityCacheEntry):
     authMethods: entry.authMethods,
     sessionFork: entry.sessionFork,
     acknowledgedSteer: entry.acknowledgedSteer,
+    goalActions: entry.goalActions,
     sessionTitle: entry.sessionTitle,
     rateLimits: entry.rateLimits,
     sessionForkWorktree: entry.sessionForkWorktree,
@@ -4540,6 +5184,17 @@ export class MachineDocument implements LoroDocument<{}, MachineMeta> {
       sourceVersion,
       modelAnswers
     );
+    // Keep the probe/default selection when only a session's model, mode or
+    // effort changed. Capture the session's own per-model answer above first.
+    if (
+      existing?.sourceVersion === sourceVersion &&
+      existing.configOptions &&
+      entry.configOptions &&
+      getAcpConfigOptionStructureKey(existing.configOptions) ===
+        getAcpConfigOptionStructureKey(entry.configOptions)
+    ) {
+      entry.configOptions = existing.configOptions;
+    }
     const capabilityUnchanged =
       existing &&
       serializeAcpCapabilityWithoutFetchTime(existing) ===
@@ -4583,7 +5238,7 @@ export class MachineDocument implements LoroDocument<{}, MachineMeta> {
     )[key];
     // No row yet means no probe has described this Provider: the panel discovers it.
     if (!existing) return;
-    if (JSON.stringify(existing.authMethods ?? []) === JSON.stringify(authMethods)) return;
+    if (JSON.stringify(existing.authMethods) === JSON.stringify(authMethods)) return;
     const changed = writeMachineFlockRowToFlock(handle.flock, {
       key: machineFlockKeys.acpCapability(configId),
       // Every other field stays the earlier probe's; this call only knows the methods.
@@ -4598,6 +5253,36 @@ export class MachineDocument implements LoroDocument<{}, MachineMeta> {
     }
   }
 
+  /**
+   * Passively records a model's live `configOptions` snapshot observed during an
+   * active session (model switch or `config_option_update`). Skips when no matching
+   * runtime capability row exists yet or when the stored per-model options are unchanged.
+   */
+  async recordObservedAcpModelConfigOptions(
+    configId: AgentConfigId,
+    sourceVersion: string,
+    configOptions: AcpConfigOptionSummary[]
+  ): Promise<boolean> {
+    const modelId = getAcpConfigOptionsModelId(configOptions);
+    if (!modelId || !sourceVersion || configOptions.length === 0) return false;
+    const handle = await this.openMachineFlockDoc();
+    const existing = getMachineFlockAcpCapabilities(
+      readMachineFlockRowsFromFlock(handle.flock, { families: ['acpCapability'] })
+    )[getAcpCapabilityCacheKey(configId)];
+    if (!existing || existing.sourceVersion !== sourceVersion) return false;
+    const changed = writeAcpModelConfigOptionsToFlock(handle.flock, configId, sourceVersion, {
+      [modelId]: configOptions,
+    });
+    if (!changed) return false;
+    await this.repo.flush();
+    if (this.markMachineFlockDirty) {
+      this.markMachineFlockDirty('acp-capability-update');
+    } else {
+      await handle.syncOnce().catch(() => undefined);
+    }
+    return true;
+  }
+
   async getAcpCapabilities(configId: AgentConfigId): Promise<AcpCapabilityCacheEntry | undefined> {
     const key = getAcpCapabilityCacheKey(configId);
     const handle = await this.openMachineFlockDoc();
@@ -4605,5 +5290,43 @@ export class MachineDocument implements LoroDocument<{}, MachineMeta> {
       readMachineFlockRowsFromFlock(handle.flock, { families: ['acpCapability'] })
     );
     return flockCapabilities[key];
+  }
+
+  /** Publishes this machine owner's credential-free MCP observation; see `mcp-readiness.ts`. */
+  async writeMcpReadiness(
+    mcpServerId: McpServerId,
+    readiness: McpMachineReadiness
+  ): Promise<boolean> {
+    return await this.publishFlockRows(
+      (flock, now) => writeMcpReadinessToFlock(flock, mcpServerId, readiness, now),
+      'mcp-readiness'
+    );
+  }
+
+  /**
+   * Publishes one read of this machine's Sorbet store to its Flock, so a client
+   * that cannot ask the machine — a browser in a plaintext workspace — can still
+   * draw its Providers. The rows are a mirror of Sorbet's own store, never a
+   * source of truth, and a write here is only reached from a daemon-side read.
+   * Returns whether any row changed.
+   */
+  async writeSorbetStoreMirror(mirror: SorbetStoreMirror): Promise<boolean> {
+    return await this.publishFlockRows(
+      (flock, now) => writeSorbetStoreMirrorToFlock(flock, mirror, now),
+      'sorbet-store-mirror'
+    );
+  }
+
+  /** One daemon-side write to this machine's Flock: write, persist, then sync. */
+  private async publishFlockRows(
+    write: (flock: MachineFlockWritableFlock, now: number) => boolean,
+    reason: string
+  ): Promise<boolean> {
+    const handle = await this.openMachineFlockDoc();
+    if (!write(handle.flock, getServerNow())) return false;
+    await this.repo.flush();
+    if (this.markMachineFlockDirty) this.markMachineFlockDirty(reason);
+    else await handle.syncOnce().catch(() => undefined);
+    return true;
   }
 }

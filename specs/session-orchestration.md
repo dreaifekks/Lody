@@ -11,12 +11,27 @@ such hops. A command issued by a turn already at depth 16 is rejected before an
 Operation or target Session is created, with the non-retryable
 `CHAIN_DEPTH_EXCEEDED` error.
 
-The depth is a causal delegation count, not a general `parentSessionId` tree
-depth. Creating a Session, sending work to another Session, and delivering an
-Operation continuation each advance the target turn by one. A missing depth on
-an ordinary human turn starts at zero. The limit remains fixed in the shared
-protocol contract; changing it requires updating every producer, recovery path,
-executable model, and this Spec.
+The depth counts machine-caused inputs since the last human turn, not a
+general `parentSessionId` tree depth, and not a property of any transport.
+Creating a Session, sending work to another Session, delivering an Operation
+continuation, and delivering an automation continuation each advance the target
+turn by one, whatever mechanism carried the input; the automation ledger is no
+exception ([Session automation events](session-automation-events.md)). A human
+turn resets the count, and a missing depth on an ordinary human turn starts at
+zero. The limit remains fixed in the shared protocol contract; changing it
+requires updating every producer, recovery path, executable model, and this
+Spec.
+
+The limit is visible before and when it is reached. From depth 8 (the soft limit),
+every accepted create or chat reply carries `chainBudget`: the hop the delegated Turn
+runs at, the maximum, and the hops that remain, stated as facts so the dispatching
+Agent can plan. A rejected command also leaves one notice in the calling Session so the
+human sees that delegation stopped and that a new message starts a fresh chain.
+
+An Operation continuation may run at depth 16: it can read its results and report,
+but cannot delegate further. A continuation that would exceed 16, such as results
+arriving after a Turn already at the cap, is not submitted. Its results stay queued
+for the next human input, and the Session shows one notice saying how many wait.
 
 The experimental Review agent automation is retired. It no longer runs outside
 this delegation chain; see [Review agent retirement](review-agent-retirement.md).
@@ -38,7 +53,7 @@ note tools or change result delivery timing.
 ## Agent chat to a busy Session
 
 An orchestrating Agent sends corrections or new information to a Session that is
-still working. `lody_session_chat` and `lody_session_chat_many` steer that input
+still working. `lody_session_chat`, in single or batch mode, steers that input
 into the running turn on either Machine when its agent accepts steering, regardless
 of the human's queue or guide preference and of who started the running turn. A
 target whose agent cannot acknowledge a steer queues the input as its next ordinary
@@ -117,15 +132,18 @@ lock tasks or reject sends as duplicates.
   default newest-first paging, or `forward` from the oldest), `role`, `since` and
   `maxChars`. Cursors keep absolute positions, so later inputs never shift a page.
   Text over `maxChars` is truncated with `truncated` and the original length,
-  never dropped.
+  never dropped. `turnId` reads one entry from a character `offset` instead of a
+  page. A truncated Operation output preview names the omitted range and the
+  `turnId`/`offset` read that returns it, so no part of a result is unreachable.
 - **Short Session ids.** A unique prefix of a Session id in the workspace
   resolves to that Session. An ambiguous prefix fails with
   `SESSION_ID_AMBIGUOUS` listing at most eight candidates with id and title.
 - **Queued inputs.** A requester may list, withdraw or replace its own queued
   inputs that have not started. A started input returns `ALREADY_STARTED` and is
   never cancelled by this path.
-- **Machine resources.** `lody_machine_list` reports agent quota with reset
-  times and disk usage. `lody_agent_config_list` and
+- **Machine resources.** `lody_catalog` action `machines` reports agent quota with reset
+  times and disk usage. A quota window whose reset has passed is not current usage and
+  is left out. Its `agent_configs` action and
   `lody_session_create_options` report an exhausted scoped quota as
   `quota_exhausted` with `availableAt`, so a coordinator stops dispatching to
   that config until the window resets. Lody does not manage or report agent-held
@@ -143,7 +161,7 @@ completion output, which already omits tool calls.
 ## Session creation configuration
 
 An orchestrator can select the target Agent's advertised configuration on
-`lody_session_create` and `lody_session_create_many` without creating an Agent Role.
+`lody_session_create`, in single or batch mode, without creating an Agent Role.
 Optional `modeId` uses ACP mode ids; `configOptionValues` uses actual option ids
 with string or boolean values. All advertised options are eligible, including
 permission options without a category. Discovery reports modes and option
@@ -234,10 +252,13 @@ that Agent holds the Session's tool binding, so Lody does not require it to repo
 its own activity; providers such as Codex report none.
 
 Recovery uses the frozen prompt, Role revision and dispatch configuration. Before
-replaying a missing target input, cloud confirms remote document catch-up; OSS
-confirms the authoritative daemon repo and rechecks the fixed Turn under the
-existing materialization claim. Missing cloud connectivity never counts as local
-authority in a cloud workspace. Completion writes directly to the native Inbox in
+replaying a missing target input, OSS and Cloud same-machine targets authored through
+the daemon's own repo confirm the authoritative daemon repo (`repo.flush()`) and
+recheck the fixed Turn under the existing materialization claim; Cloud remote-machine
+or locally absent targets confirm remote Streams document catch-up
+([availability trade-off](../.agents/notes/implemented/architecture/2026-11-21-cloud-same-machine-recovery-authority.md)).
+Missing cloud connectivity never counts as authority for remote targets or unverified
+cross-account access in a cloud workspace. Completion writes directly to the native Inbox in
 the same Operation transaction; the result-consumption rules below control execution.
 This changes local persisted storage, not the hosted API.
 

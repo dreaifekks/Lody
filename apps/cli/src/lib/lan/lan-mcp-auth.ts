@@ -74,6 +74,7 @@ type Reason = NonNullable<McpAuthenticationResult['reason']>;
 
 /** Public facade contract shared by `McpAuthenticationLegacy` and `LanMcpAuthentication`. */
 export interface McpAuthenticationPort {
+  getAuthRevision(serverId: string): number;
   status(server: WorkspaceMcpServerMeta): Promise<McpAuthenticationResult>;
   request(
     request: Extract<LocalMachineRpcRequestValidated, { method: 'mcp/authentication' }>
@@ -305,6 +306,7 @@ export class LanMcpAuthentication implements McpAuthenticationPort {
   private readonly attemptLocks = new Map<string, Promise<void>>();
   private leaseLock: Promise<void> = Promise.resolve();
   private readonly tokenCache = new Map<string, CachedToken>();
+  private readonly authRevisions = new Map<string, number>();
   private readonly localStates = new Map<string, LocalStateEntry>();
   private readonly attempts = new Map<string, Attempt>();
   private readonly leases = new Map<string, RelayLease>();
@@ -321,6 +323,14 @@ export class LanMcpAuthentication implements McpAuthenticationPort {
     this.hubFetch = options.hubFetch ?? fetch;
     this.now = options.now ?? Date.now;
     this.attemptTimeoutMs = options.attemptTimeoutMs ?? DEFAULT_ATTEMPT_TIMEOUT_MS;
+  }
+
+  getAuthRevision(serverId: string): number {
+    return this.authRevisions.get(serverId) ?? 0;
+  }
+
+  private bumpAuthRevision(serverId: string): void {
+    this.authRevisions.set(serverId, this.getAuthRevision(serverId) + 1);
   }
 
   private assertOpen(): void {
@@ -665,6 +675,7 @@ export class LanMcpAuthentication implements McpAuthenticationPort {
       const saved = await this.hubPutRecord(server.id, { target, settings });
       this.tokenCache.delete(server.id);
       this.localStates.delete(server.id);
+      this.bumpAuthRevision(server.id);
       return {
         ...authResult(saved.hasCredentials ? 'authorized' : 'required', saved.hasCredentials),
         mode: saved.mode,
@@ -861,6 +872,7 @@ export class LanMcpAuthentication implements McpAuthenticationPort {
             await this.hubPutRecord(server.id, completed.record, signal);
             this.tokenCache.delete(server.id);
             this.localStates.delete(server.id);
+            this.bumpAuthRevision(server.id);
             created.status = { ...authResult('authorized', true), mode: 'oauth' };
             saved = true;
           });
@@ -931,6 +943,7 @@ export class LanMcpAuthentication implements McpAuthenticationPort {
       this.tokenCache.delete(server.id);
       this.localStates.delete(server.id);
       await this.hubDeleteRecord(server.id);
+      this.bumpAuthRevision(server.id);
       return authResult('required');
     });
   }
@@ -939,22 +952,24 @@ export class LanMcpAuthentication implements McpAuthenticationPort {
     request: Extract<LocalMachineRpcRequestValidated, { method: 'mcp/authentication' }>
   ): Promise<McpAuthenticationResult> {
     this.assertOpen();
-    const { server: authoredServer, action, authentication, attemptId } = request.params;
-    if (request.params.requesterUserId !== this.userId) {
+    const params = request.params;
+    if (params.requesterUserId !== this.userId) {
       throw new Error('MCP authentication account mismatch.');
     }
-    const server = this.connectionTarget(authoredServer);
+    const server = this.connectionTarget(params.server);
     try {
-      switch (action) {
+      switch (params.action) {
         case 'configure':
-          if (!authentication || server.connection?.authentication !== 'local') {
+          if (!params.authentication || server.connection?.authentication !== 'local') {
             throw new McpAuthenticationError({ reason: 'unsupported' });
           }
-          return await this.configureInternal(server, authentication);
+          return await this.configureInternal(server, params.authentication);
         case 'authorize':
           return await this.authorizeInternal(server);
         case 'cancel':
-          return await this.cancelInternal(server, attemptId);
+          return await this.cancelInternal(server, params.attemptId);
+        case 'complete':
+          throw new McpAuthenticationError({ reason: 'unsupported' });
         case 'signout':
           return await this.signoutInternal(server);
         case 'status':

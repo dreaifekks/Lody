@@ -35,6 +35,13 @@ instance-id references remain exact target pins. Deleted targets never fall back
 to an Agent saved beside the Role reference. Permission-capped direct MCP writes
 and user-confirmed proposal cards share the same catalog and serialization.
 
+The Role editor shows the targets configured for the Role with each row naming its
+machine, Agent config and `@` token; opening a row edits that target's own settings
+and memory association (memories stay per-machine and are never merged). Adding a
+target preselects a matching Agent config and copies authored run options, surfacing
+any unsupported pins as explicit issues before saving rather than dropping them
+silently. Removing a target leaves other targets and shared fields untouched.
+
 Evidence: [model](../packages/shared/src/agent-role.ts),
 [authoring rules](../packages/shared/src/agent-role-form.ts),
 [CLI resolution](../apps/cli/src/lib/agent-role-create.ts),

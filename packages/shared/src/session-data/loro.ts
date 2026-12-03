@@ -4,6 +4,7 @@ import type { SubagentRunItem } from '../ai';
 import { resolveLatestSessionGoalFromHistory, type SessionGoalMessage } from '../goal';
 import type { SessionSubagentRun } from './types';
 import { selectTurnOutput } from './read';
+import { runStepPreview, type RunPreviewAccess } from './run-preview';
 import { applyHistoryAction, historyActionTarget } from './history-actions';
 import {
   HistoryImportCursorSchema,
@@ -23,6 +24,7 @@ import {
   type LoroMap,
   type LoroText,
 } from 'loro-crdt';
+import { historyIdIndex, historyStateStamp } from '../history-id-index';
 import type { SessionId } from '../ids';
 import type { SessionHistory, SessionHistoryInput } from '../schema';
 import {
@@ -47,6 +49,7 @@ import type {
   SessionEditableTailResult,
   SessionImportResult,
   SessionHistoryCommands,
+  SessionHistoryDirectoryPage,
   SessionHistoryReader,
   SessionModelSummaryReader,
   SessionObservation,
@@ -61,11 +64,7 @@ const HISTORY_ROOT_KEY = 'history';
 export type LoroSessionDataOptions = {
   sessionId: SessionId;
   doc: LoroDoc;
-  /**
-   * The already-owned shared writer for this doc. The session entrypoint passes
-   * the Mirror's `historyWriter` so exactly one writer instance owns local
-   * history writes; omit it only in tests that build a standalone adapter.
-   */
+  /** Reuse the composition's single HistoryWriter; omit only for standalone adapters. */
   writer?: HistoryWriter;
   /**
    * Control-plane cursor access for the composed history import: the adapter
@@ -130,8 +129,7 @@ const readLength = (value: unknown): number => {
   return isContainer(value) && value.kind() === 'List' ? (value as LoroList).length : 0;
 };
 
-/** Convert a map except its explicitly projected children, without a recursive
- * toJSON crossing those children. Plain legacy JSON has already been decoded. */
+/** Project selected children without recursively decoding their bodies. */
 const projectMap = (
   value: unknown,
   projections: Record<string, (field: unknown) => unknown>
@@ -170,36 +168,24 @@ const displayTextTail = (value: unknown): string | undefined =>
         )
       : undefined;
 
-/** The inline task row only needs a latest-action line. Never read tool content,
- * raw output or an entire child text just to derive that line. */
+/** Read only the latest-action preview, never the child transcript or tool content. */
+const loroRunPreviewAccess: RunPreviewAccess = {
+  field: (value, key) => readField(value, key),
+  string: (value) => readString(value),
+  textTail: (value) => displayTextTail(value),
+};
 const latestRunStep = (items: unknown): SubagentRunItem[] => {
   for (let index = readLength(items) - 1; index >= 0; index--) {
-    const item = listValueAt(items, index);
-    const type = readString(readField(item, 'type'));
-    if (type === 'tool_call')
-      return [
-        {
-          type,
-          toolCallId: readString(readField(item, 'toolCallId')) ?? '',
-          status: (readString(readField(item, 'status')) ?? 'pending') as Extract<
-            SubagentRunItem,
-            { type: 'tool_call' }
-          >['status'],
-          title: displayTextTail(readField(item, 'title')),
-          toolName: displayTextTail(readField(item, 'toolName')),
-        },
-      ];
-    if (type === 'thought') return [{ type, text: '' }];
-    if (type === 'plan') return [{ type, entries: [] }];
-    if (type === 'text') {
-      const tail = displayTextTail(readField(item, 'text')) ?? '';
-      if (tail.trim()) return [{ type, text: tail }];
-    }
+    const preview = runStepPreview(listValueAt(items, index), loroRunPreviewAccess);
+    if (preview) return [preview];
   }
   return [];
 };
 
-const displayTurn = (value: unknown): SessionTurn | undefined => {
+const displayTurn = (
+  value: unknown,
+  readItems: (items: unknown) => unknown[]
+): SessionTurn | undefined => {
   if (
     !value ||
     typeof value !== 'object' ||
@@ -207,17 +193,7 @@ const displayTurn = (value: unknown): SessionTurn | undefined => {
     (isContainer(value) && value.kind() !== 'Map')
   )
     return undefined;
-  const turn = projectMap(value, {
-    items: (items) =>
-      Array.from({ length: readLength(items) }, (_, index) => {
-        const item = listValueAt(items, index);
-        if (readString(readField(item, 'type')) !== 'subagent_task')
-          return isContainer(item) ? item.toJSON() : item;
-        return projectMap(item, {
-          run: (run) => (run == null ? run : projectMap(run, { items: latestRunStep })),
-        });
-      }),
-  });
+  const turn = projectMap(value, { items: readItems });
   return turn as unknown as SessionTurn;
 };
 
@@ -225,6 +201,55 @@ export function createLoroSessionData(options: LoroSessionDataOptions) {
   const { sessionId, doc } = options;
   const writer = options.writer ?? createHistoryWriter(doc);
   const list = doc.getList(HISTORY_ROOT_KEY);
+  // Weak, bounded projections reuse unchanged output without retaining evicted bodies.
+  const displayItems = new Map<string, WeakRef<object>>();
+  const displayLists = new Map<
+    string,
+    { value: WeakRef<unknown[]>; dirty: Set<number>; appended: number }
+  >();
+  const clearDisplayCache = () => {
+    displayItems.clear();
+    displayLists.clear();
+  };
+  let displayOpCount = doc.opCount();
+  const readDisplayItem = (item: unknown): unknown => {
+    if (readString(readField(item, 'type')) === 'subagent_task')
+      return projectMap(item, {
+        run: (run) => (run == null ? run : projectMap(run, { items: latestRunStep })),
+      });
+    if (!isContainer(item)) return item;
+    const cached = displayItems.get(item.id)?.deref();
+    if (cached) return cached;
+    const value: unknown = item.toJSON();
+    if (value !== null && typeof value === 'object') {
+      if (displayItems.has(item.id) || displayItems.size < 2048)
+        displayItems.set(item.id, new WeakRef(value));
+    }
+    return value;
+  };
+  const readDisplayItems = (items: unknown): unknown[] => {
+    const key = isContainer(items) && items.kind() === 'List' ? items.id : undefined;
+    const entry = key === undefined ? undefined : displayLists.get(key);
+    const previous = entry?.value.deref();
+    if (previous && entry && previous.length + entry.appended === readLength(items)) {
+      if (entry.dirty.size === 0 && entry.appended === 0) return previous;
+      const next = previous.slice();
+      for (const index of entry.dirty) next[index] = readDisplayItem(listValueAt(items, index));
+      entry.dirty.clear();
+      entry.appended = 0;
+      entry.value = new WeakRef(next);
+      return next;
+    }
+    const next = Array.from({ length: readLength(items) }, (_, index) =>
+      readDisplayItem(listValueAt(items, index))
+    );
+    if (key !== undefined) {
+      if (!displayLists.has(key) && displayLists.size >= 64)
+        displayLists.delete(displayLists.keys().next().value!);
+      displayLists.set(key, { value: new WeakRef(next), dirty: new Set(), appended: 0 });
+    }
+    return next;
+  };
 
   const issuesOf = (error: HistoryWriteError) => error.issues;
   /**
@@ -350,14 +375,55 @@ export function createLoroSessionData(options: LoroSessionDataOptions) {
     return { position, state: 'invalid' };
   };
 
+  const ids = historyIdIndex(doc);
+  let directoryRows: (SessionDirectoryRow | undefined)[] = [];
+  let directorySynced = '';
   const directory = (from: number, to: number): readonly SessionDirectoryRow[] => {
     const lo = Math.max(0, Math.min(from, list.length));
     const hi = Math.max(lo, Math.min(to, list.length));
+    const stamp = doc.getPendingTxnLength() === 0 ? historyStateStamp(doc) : undefined;
+    const cached = stamp !== undefined && (directorySynced === stamp || directoryRows.length === 0);
+    if (cached && directoryRows.length !== list.length) directoryRows = [];
+    if (cached) directorySynced = stamp;
     const rows: SessionDirectoryRow[] = [];
     for (let position = lo; position < hi; position += 1) {
-      rows.push(readDirectoryRow(position));
+      let row = cached ? directoryRows[position] : undefined;
+      if (!row) {
+        row = readDirectoryRow(position);
+        if (cached) {
+          if (directoryRows.length < list.length) directoryRows.length = list.length;
+          directoryRows[position] = row;
+        }
+      }
+      rows.push(row);
     }
+    if (cached && lo === 0 && hi === list.length)
+      ids.seed(stamp, (position) => {
+        const row = rows[position];
+        return row?.state === 'ready' ? row.turnId : readIdentity(list.get(position))?.turnId;
+      });
     return rows;
+  };
+  const invalidateDirectoryRows = (events: LoroEventBatch['events']) => {
+    for (const event of events) {
+      const path = event.path;
+      if (path[0] !== HISTORY_ROOT_KEY) continue;
+      if (path.length === 1) {
+        const ops = event.diff.type === 'list' ? event.diff.diff : undefined;
+        const [first, second, ...rest] = ops ?? [];
+        const tailAppend =
+          ops !== undefined &&
+          rest.length === 0 &&
+          ((first?.insert !== undefined && second === undefined && directoryRows.length === 0) ||
+            (first?.retain === directoryRows.length && second?.insert !== undefined));
+        if (tailAppend) directoryRows.length = list.length;
+        else directoryRows = [];
+        continue;
+      }
+      const position = path[1];
+      if (typeof position === 'number') directoryRows[position] = undefined;
+      else directoryRows = [];
+    }
   };
 
   const isTurnIdentityEdit = (event: LoroEventBatch['events'][number]) =>
@@ -445,12 +511,79 @@ export function createLoroSessionData(options: LoroSessionDataOptions) {
     return inRange.length > 0 ? { structural: false, positions: inRange } : undefined;
   };
 
-  // One shallow identity scan per structural/identity change, never per body.
   const positions = new Map<string, number>();
+  let scannedFrom = 0;
   let identityDirty = true;
   let indexedLength = -1;
   let indexedOpCount = -1;
+  const unsubscribeDirectoryRows = doc.subscribe((batch) => {
+    invalidateDirectoryRows(batch.events);
+    directorySynced = historyStateStamp(doc);
+  });
   const unsubscribeIdentity = doc.subscribe((batch) => {
+    for (const event of batch.events) {
+      if (event.path[0] !== HISTORY_ROOT_KEY) continue;
+      // Container identity survives moves; positional child paths may not.
+      let changed = doc.getContainerById(event.target);
+      while (changed) {
+        displayItems.delete(changed.id);
+        changed = changed.parent();
+      }
+      if (event.path.length === 3 && event.path[2] === 'items' && event.diff.type === 'list') {
+        const cached = displayLists.get(event.target);
+        const previous = cached?.value.deref();
+        if (!cached || !previous) {
+          displayLists.delete(event.target);
+          continue;
+        }
+        const oldLength = previous.length + cached.appended;
+        let cursor = 0;
+        let appended = 0;
+        let appendOnly = true;
+        for (const delta of event.diff.diff) {
+          if (delta.retain !== undefined) cursor += delta.retain;
+          else if (delta.delete !== undefined) appendOnly = false;
+          else if (delta.insert !== undefined) {
+            if (cursor !== oldLength + appended) appendOnly = false;
+            appended += delta.insert.length;
+            cursor += delta.insert.length;
+          }
+        }
+        if (!appendOnly || cached.dirty.size + appended > 256) displayLists.delete(event.target);
+        else {
+          cached.appended += appended;
+          for (let i = oldLength; i < oldLength + appended; i++) cached.dirty.add(i);
+        }
+        continue;
+      }
+      if (event.path.length < 4) {
+        if (
+          event.path.length < 2 ||
+          event.path[2] === 'items' ||
+          (event.path.length === 2 &&
+            event.diff.type === 'map' &&
+            Object.hasOwn(event.diff.updated, 'items'))
+        )
+          displayLists.clear();
+        continue;
+      }
+      if (event.path[2] !== 'items') continue;
+      const turnPosition = event.path[1];
+      const itemPosition = event.path[3];
+      if (typeof turnPosition !== 'number' || typeof itemPosition !== 'number') {
+        displayLists.clear();
+        continue;
+      }
+      const items = readField(list.get(turnPosition), 'items');
+      if (isContainer(items)) {
+        const cached = displayLists.get(items.id);
+        if (cached) {
+          if (cached.dirty.size >= 256) displayLists.delete(items.id);
+          else cached.dirty.add(itemPosition);
+        }
+      }
+    }
+    displayOpCount = doc.opCount();
     if (
       batch.events.some(
         (event) =>
@@ -459,21 +592,51 @@ export function createLoroSessionData(options: LoroSessionDataOptions) {
     )
       identityDirty = true;
   });
-  const ensureIdentityIndex = () => {
+  const locate = (turnId: string): number | undefined => {
+    const indexed = ids.positionsOf(turnId);
+    if (indexed) {
+      const last = indexed.at(-1);
+      if (last === undefined) return undefined;
+      if (readIdentity(list.get(last))?.turnId === turnId) return last;
+      ids.invalidate();
+    }
     // Pending writes are readable before subscription delivery. Reuse the scan
     // until another op arrives; merely having a pending transaction is not a change.
     // opCount includes pending ops and does not restart at commit, unlike pending length.
-    if (!identityDirty && indexedLength === list.length) {
-      if (doc.getPendingTxnLength() === 0 || indexedOpCount === doc.opCount()) return;
+    const fresh =
+      !identityDirty &&
+      indexedLength === list.length &&
+      (doc.getPendingTxnLength() === 0 || indexedOpCount === doc.opCount());
+    if (!fresh) {
+      positions.clear();
+      scannedFrom = list.length;
+      indexedLength = list.length;
+      indexedOpCount = doc.opCount();
+      identityDirty = false;
     }
-    positions.clear();
-    for (let i = 0; i < list.length; i++) {
-      const id = readIdentity(list.get(i))?.turnId;
-      if (id !== undefined) positions.set(id, i); // newest duplicate wins, like writer.locate
+    const known = positions.get(turnId);
+    if (known !== undefined) return known;
+    while (scannedFrom > 0) {
+      scannedFrom -= 1;
+      const id = readIdentity(list.get(scannedFrom))?.turnId;
+      if (id !== undefined && !positions.has(id)) positions.set(id, scannedFrom);
+      if (id === turnId) return scannedFrom;
     }
-    indexedLength = list.length;
-    indexedOpCount = doc.opCount();
-    identityDirty = false;
+    return undefined;
+  };
+
+  /** A bounded page ending at `end` (exclusive); the cursor is its start position. */
+  const directoryPage = (end: number, limit: number): SessionHistoryDirectoryPage => {
+    const totalCount = list.length;
+    const hi = Math.max(0, Math.min(end, totalCount));
+    const lo = Math.max(0, hi - Math.max(1, Math.floor(limit)));
+    return {
+      startPosition: lo,
+      totalCount,
+      rows: directory(lo, hi),
+      hasMoreOlder: lo > 0,
+      cursor: lo > 0 ? String(lo) : null,
+    };
   };
 
   const history = {
@@ -518,15 +681,19 @@ export function createLoroSessionData(options: LoroSessionDataOptions) {
       return readSlot(list, position);
     },
     readTurn(turnId: string): SessionTurnRead {
-      ensureIdentityIndex();
-      const position = positions.get(turnId);
+      const position = locate(turnId);
       return position === undefined ? { state: 'missing' } : readSlot(list, position);
     },
     readTurnForDisplay(turnId: string): SessionTurnRead {
-      ensureIdentityIndex();
-      const position = positions.get(turnId);
+      // Pending writes must invalidate without committing the caller's transaction.
+      const opCount = doc.opCount();
+      if (opCount !== displayOpCount) {
+        clearDisplayCache();
+        displayOpCount = opCount;
+      }
+      const position = locate(turnId);
       if (position === undefined) return { state: 'missing' };
-      const turn = displayTurn(list.get(position));
+      const turn = displayTurn(list.get(position), readDisplayItems);
       return turn ? { state: 'ready', turn } : { state: 'invalid' };
     },
     readSubagentRun(
@@ -534,8 +701,7 @@ export function createLoroSessionData(options: LoroSessionDataOptions) {
       rootSessionId: string,
       runId: string
     ): SessionSubagentRun | undefined {
-      ensureIdentityIndex();
-      const position = positions.get(turnId);
+      const position = locate(turnId);
       if (position === undefined) return undefined;
       const items = readField(list.get(position), 'items');
       for (let index = 0; index < readLength(items); index++) {
@@ -561,14 +727,20 @@ export function createLoroSessionData(options: LoroSessionDataOptions) {
     readDirectory(from: number, to: number) {
       return directory(from, to);
     },
+    async readLatestDirectoryPage(limit: number) {
+      return directoryPage(list.length, limit);
+    },
+    async readOlderDirectoryPage(cursor: string, limit: number) {
+      const end = Number(cursor);
+      if (!Number.isSafeInteger(end) || end <= 0) throw new Error('invalid_directory_cursor');
+      return directoryPage(end, limit);
+    },
     readAll() {
-      // One detached synchronous read of the stored list: a single consistent
-      // snapshot, never a stitched count + paginated read.
+      // One consistent detached read, never stitched pages.
       return writer.readStored();
     },
     observe(listener: import('./types').SessionDataChangeListener) {
-      // Subscribe first, then snapshot in the same synchronous block: a change
-      // can neither be missed between the two nor delivered before `initial`.
+      // Subscribe and snapshot synchronously, leaving no observation gap.
       const unsubscribeDoc = doc.subscribe((batch) => {
         const scope = changeScopeOf(batch);
         // A batch that does not touch `history` (e.g. a control root) is not a
@@ -585,10 +757,12 @@ export function createLoroSessionData(options: LoroSessionDataOptions) {
           listener({ kind: 'changed', ids });
         }
       });
-      const initial = Promise.resolve(directory(0, list.length));
+      let initial: Promise<readonly SessionDirectoryRow[]> | undefined;
       let active = true;
       return {
-        initial,
+        get initial() {
+          return (initial ??= Promise.resolve(directory(0, list.length)));
+        },
         unsubscribe() {
           if (!active) return;
           active = false;
@@ -752,6 +926,8 @@ export function createLoroSessionData(options: LoroSessionDataOptions) {
 
   const dispose = () => {
     unsubscribeIdentity();
+    unsubscribeDirectoryRows();
+    clearDisplayCache();
     positions.clear();
     identityDirty = true;
   };

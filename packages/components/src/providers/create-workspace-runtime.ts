@@ -17,10 +17,13 @@ import {
   machineSupportsSessionHistoryIncremental,
   machineSupportsSessionHistoryInspection,
   machineSupportsSessionHistoryPatches,
-  machineSupportsSessionHistoryWatch,
+  machineSupportsSessionHistoryProtocol,
+  machineSupportsSessionHistorySubscription,
 } from '@lody/shared';
 import type { AgentConfigId, MachineProviderRateLimitsRefreshResponse } from '@lody/shared';
 import { createWorkspacePendingSends } from './workspace-pending-sends';
+import { preserveHeldSendTextDrafts } from '../lib/session-text-draft-cache';
+import { clearSessionImageCache } from '../lib/session-image-cache';
 import { createLoroSyncErrorTools } from '@lody/shared/loro-sync-errors';
 import { createSessionSendResources } from '@/lib/session-send-resources';
 import {
@@ -28,11 +31,6 @@ import {
   waitForScheduleWriteSync,
   withScheduleWrite,
 } from './schedule-write-sync';
-import {
-  getScheduleRoomId,
-  scheduleDocSchema,
-  scheduleDocumentFromMirrorState,
-} from '@lody/shared';
 import type { ScheduleDocStore } from '@/atoms/runtime';
 import {
   createLocalWindowBootstrap,
@@ -47,7 +45,12 @@ import {
   rpcDeliveredTurnsAtom,
 } from '@/atoms/session-dispatch-delivery';
 import { desktopWindowId } from '@/lib/desktop-window';
-import { encryptedLocalNamespace, type E2eeLocalDataIdentity } from '../lib/e2ee-local-data';
+import { isElectronRenderer } from '@/lib/electron';
+import {
+  encryptedLocalInstance,
+  encryptedLocalNamespace,
+  type E2eeLocalDataIdentity,
+} from '../lib/e2ee-local-data';
 import { navigationSidebarHiddenAtom } from '@/atoms/layout-state';
 import { isLocalCliRuntimeStarting } from '@/atoms/local-probe';
 import {
@@ -64,13 +67,27 @@ import {
   type RepoRoomSubscription,
   type RepoWatchHandle,
 } from 'loro-repo';
-import { createWorkspaceRepoStorage } from './workspace-repo-storage';
+import {
+  createWorkspaceRepoStorage,
+  createWorkspaceIncompleteRecoveryStore,
+} from './workspace-repo-storage';
 import {
   reportWorkspaceCloseFailure,
   type WorkspaceCloseStage,
 } from './workspace-close-diagnostics';
+import {
+  createLoroStreamsWebSocketAuth,
+  isLoroStreamsWebSocketEnabled,
+  loroStreamsWebSocketAuthPoolKey,
+  loroStreamsWebSocketOptions,
+  type LoroStreamsWebSocketOptions,
+  MACHINE_PROTOCOL_CAPABILITIES,
+  machineSupportsProtocolCapability,
+} from '@lody/shared';
 import type { StreamsTransportAdapter } from 'loro-repo/transport/streams';
-import { StreamsCrdt, createLoroDocAdapter } from '@loro-dev/streams-crdt/loro';
+import { createLoroDocAdapter } from '@loro-dev/streams-crdt/loro';
+import { createStreamsCrdt } from '@lody/shared/streams-crdt-factory';
+import { recordStreamsHttpFallback } from '@lody/shared/streams-transport-diagnostics';
 import type { PlatformStreamsGateway, PlatformSyncMode } from '@lody/platform';
 import {
   createLoroStreamsJsonStreamClient,
@@ -92,6 +109,7 @@ import {
   getLoroMetaStreamId,
   getLoroStreamIdForDocId,
   getLoroStreamsBaseUrl,
+  type RoostHistorySyncState,
   getLoroStreamsPresenceBaseUrl,
   getLoroStreamsShardUrls,
   getSessionRoomId,
@@ -127,7 +145,6 @@ import {
   type MachineAcpBinaryProgressMessage,
   getServerNow,
   collectOnlineMachineIdsFromPresence,
-  previewVisualCommentDocSchema,
   base64ToBytes,
   parseLodyPresenceStates,
   LODY_PRESENCE_TTL_MS,
@@ -135,6 +152,10 @@ import {
   type SyncReason,
   ACP_CAPABILITIES_REFRESH_CLIENT_BACKSTOP_MS,
 } from '@lody/shared';
+import { getScheduleRoomId } from '@lody/shared';
+import { previewVisualCommentDocSchema } from '@lody/shared/preview-comment-schema';
+import { scheduleDocSchema } from '@lody/shared/schedule-schema';
+import { scheduleDocumentFromMirrorState } from '@lody/shared/schedule-repository';
 import { LocalLoroTransportAdapter } from '@lody/shared/local-loro-transport';
 import { clientLossEffects } from '@/lib/e2ee-client-loss-effects';
 import type { ElectronCliState, WorkspaceId } from '@lody/shared';
@@ -160,6 +181,7 @@ import {
 } from '@/atoms/runtime';
 import type { LodyControlConnectionState } from '@/atoms/control-connection';
 import { createManagedStoreCache } from './store-ref-tracker';
+import { createTodayPageStoreCache } from './today-page-store-cache';
 import { waitForRoomToSync } from './room-sync';
 import {
   computeLocalReconnectDelayMs,
@@ -167,6 +189,7 @@ import {
   type LocalReconnectLoop,
   type LocalReconnectTriggerReason,
 } from './local-reconnect-loop';
+import { createCloudRoomRecovery } from './cloud-room-recovery';
 import { resolveWorkspaceControlConnectionState } from './control-connection-state';
 import { createRoomSyncTracker, type RoomSyncTracker } from './room-sync-tracker';
 import type { RoomSyncState } from '@/lib/room-sync-state';
@@ -204,7 +227,12 @@ import { META_REMOTE_CURSOR_BYPASS_STORAGE_KEY_PREFIX } from '@/lib/clear-local-
 import { runStartupAcpCapabilitiesRefresh } from './startup-acp-capabilities-refresh';
 import { createLocalLoroDataPlaneConnection } from './local-loro-data-plane-connection';
 import { createWorkspaceMachineRpcFacade } from './workspace-machine-rpc-facade';
-import { resyncMachineFlockRows } from '@/hooks/use-machine-flock-rows';
+import {
+  applyRefreshedCapability,
+  hasActiveJoinedMachineFlockRoom,
+  resyncMachineFlockRows,
+  waitForActiveMachineFlockRoomSync,
+} from '@/hooks/use-machine-flock-rows';
 import { createCodeCollabFileIndexCache } from '@/lib/code-collab-file-index-cache';
 import {
   getIpcServices,
@@ -212,7 +240,16 @@ import {
   sendIpc,
   sendLocalSessionControl,
 } from '@/lib/electron-ipc-client';
-import { createRoostSessionDataFactoryForMachine } from '@/lib/roost-session-bridge';
+import {
+  createRoostHistoryReplica,
+  type RoostHistoryReplica,
+} from '@/lib/roost-history-replica';
+import { requireEncryptedRoostOwner } from '../lib/encrypted-roost-history';
+import {
+  createRemoteRoostSessionDataFactory,
+  createRoostSessionDataFactoryForMachine,
+  type RemoteRoostSessionBridgeOptions,
+} from '@/lib/roost-session-bridge';
 
 declare global {
   interface Window {
@@ -268,6 +305,10 @@ export type WorkspaceE2eeTransport = {
   supportsRpc?: boolean;
   /** Verified ledger file role; absent means read-only. Never an authorization. */
   codeCollabRole?: ProtectedCodeCollabRole;
+  memberRole?: {
+    get(): 'owner' | 'admin' | 'member' | 'guest' | null;
+    subscribe(listener: () => void): () => void;
+  };
   attachmentToken?: () => Promise<string>;
   createTokenProvider(signal: AbortSignal): ReturnType<typeof createLoroStreamsTokenProviderLegacy>;
   createRpcTokenProvider(
@@ -304,6 +345,8 @@ export type WorkspaceE2eeTransport = {
   ) => Promise<string[]>;
 };
 type RuntimeDeps = {
+  /** Explicit opt-in; otherwise use VITE_LORO_STREAMS_WS_ENABLED. */
+  streamsWebSocketEnabled?: boolean;
   content: WorkspaceStreamsContent;
   /** Provisional cloud runtimes may read/write locally, but cannot attach a
    * transport or send a body until their immutable mode is authenticated. */
@@ -353,6 +396,12 @@ type RuntimeDeps = {
    */
   getAuthorizedMachineIds?: () => ReadonlySet<MachineId> | null;
   eagerSyncSurface?: EagerSyncSurface;
+  /**
+   * Window-wide background work: session eager-sync and the startup ACP
+   * capability refresh. Off in a single-surface window (the Today window),
+   * which syncs only the rooms it shows; another window keeps doing it.
+   */
+  backgroundWork?: boolean;
   /**
    * The ready doc-meta projection for this runtime's repo. Startup readers use
    * it instead of rescanning the whole meta namespace; absent or not ready, they
@@ -446,8 +495,6 @@ const isTimeoutError = (error: unknown): boolean =>
 // whole sweep. It runs inside the reconnect loop's in-flight guard, so an
 // unbounded pass would wedge cloud repair permanently.
 const CLOUD_REJOIN_TIMEOUT_MS = 10_000;
-const CLOUD_REJOIN_SWEEP_CONCURRENCY = 4;
-const CLOUD_REJOIN_SWEEP_BUDGET_MS = 30_000;
 
 const withTimeout = async <TResult>(
   promise: Promise<TResult>,
@@ -503,7 +550,9 @@ const isElectronLocalDataPlaneEnabled = (): boolean => {
 // disables the fallback/probe logic.
 const resolveMachineRpcLiveTransportPin = (): LoroStreamsLiveTransport | undefined => {
   const configured = import.meta.env.VITE_LORO_STREAMS_RPC_LIVE_MODE;
-  return configured === 'sse' || configured === 'long-poll' ? configured : undefined;
+  return configured === 'ws' || configured === 'sse' || configured === 'long-poll'
+    ? configured
+    : undefined;
 };
 
 // Generic registry for keyed control request/response round-trips: dedupes
@@ -610,9 +659,6 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     return { promise, resolve, reject };
   };
 
-  // Use workspaceId for database names - ensures consistent data access even if slug changes.
-  // Open SQLite connection for metadata storage (flock-sqlite mode for better performance)
-  // Using OPFS (Origin Private File System) for persistent storage with custom database names
   // Routing is resolved lazily through the router (constructed right below);
   // until then the default all-transports route is fine because no transport
   // is registered yet.
@@ -620,10 +666,14 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     | ((room: WorkspaceTransportRoom) => WorkspaceTransportRoute)
     | null = null;
   const repoStorage = createWorkspaceRepoStorage(cacheIdentity.repoDbName);
+  const incompleteRecoveryStore = createWorkspaceIncompleteRecoveryStore(cacheIdentity.repoDbName);
   const openSessionWithSnapshot = createSessionSnapshotLoader(repoStorage);
   const repo = await LoroRepo.create({
     storageAdapter: repoStorage,
     metaDebounceCommitMs: 0,
+    // Session metadata (what lists a Session) must reach disk with its history;
+    // loro-repo's default 5 s trailing debounce let a crash drop new Sessions.
+    metaPersistDebounceMs: 0,
     resolveRoomTransports: (room) =>
       resolveRoomTransportsImpl?.(room) ?? { transportIds: ['cloud'] },
   });
@@ -707,9 +757,41 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
   let localPresenceUnsubscribe: (() => void) | null = null;
   let transportAttached = false;
   let authToken: string | null = null;
+  let authTokenResolved = deps.token === null;
+  const authTokenWaiters = new Set<() => void>();
+  const activeRoostReplicas = new Set<RoostHistoryReplica>();
+  const notifyAuthTokenWaiters = () => {
+    for (const wake of authTokenWaiters) wake();
+    authTokenWaiters.clear();
+  };
+  const waitForInitialAuthToken = (signal?: AbortSignal): Promise<void> => {
+    if (authToken || authTokenResolved || disposePromise) return Promise.resolve();
+    if (signal?.aborted) {
+      return Promise.reject(
+        signal.reason ?? new DOMException('Streams access aborted', 'AbortError')
+      );
+    }
+    return new Promise<void>((resolve, reject) => {
+      const cleanup = () => {
+        authTokenWaiters.delete(onWake);
+        signal?.removeEventListener('abort', onAbort);
+      };
+      const onWake = () => {
+        cleanup();
+        resolve();
+      };
+      const onAbort = () => {
+        cleanup();
+        reject(signal?.reason ?? new DOMException('Streams access aborted', 'AbortError'));
+      };
+      authTokenWaiters.add(onWake);
+      signal?.addEventListener('abort', onAbort, { once: true });
+    });
+  };
   let resumePendingInputs: (() => void) | null = null;
   let cloudTransportAttached = false;
   let cloudTransportAttachPromise: Promise<void> | null = null;
+  let cloudTransportDetachPromise: Promise<void> | null = null;
   let metaSub: RepoRoomSubscription | null = null;
   let cloudMetaTracker: RoomSyncTracker | null = null;
   let streamsTokenProvider: LoroStreamsTokenProviderLegacy | null = null;
@@ -719,9 +801,11 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
   // transport reports `unauthorized` without a `previousToken`. A callback
   // created per invocation always starts with an empty memory and would make
   // the provider return the rejected token unchanged.
-  let eagerSyncAuthCallback: ReturnType<
+  let streamsTokenAuthCallback: ReturnType<
     LoroStreamsTokenProviderLegacy['createAuthCallback']
   > | null = null;
+  let streamsWebSocketAuth: NonNullable<LoroStreamsWebSocketOptions['auth']> | null = null;
+  let lastStreamsToken: string | undefined;
   let jsonStreamClient: LoroStreamsJsonStreamClient | null = null;
   let machineRpcStreamsClientReady: Promise<LoroStreamsJsonStreamClient> | null = null;
   let transportStreamsBaseUrl: string | null = null;
@@ -749,8 +833,11 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
   let cloudAttachDroppedSuspectCheckpoint = false;
   const metaSyncState = (): RoomSyncState => metaTracker?.getSyncState() ?? 'idle';
 
-  // workspaceId is required and provided at initialization
   const workspaceId: WorkspaceId = deps.workspaceId;
+  const streamsWebSocketEnabled = isLoroStreamsWebSocketEnabled(
+    deps.streamsWebSocketEnabled,
+    import.meta.env.VITE_LORO_STREAMS_WS_ENABLED
+  );
 
   // Analytics is side-effect-only: never let a capture path throw into the
   // runtime control flow. The caller wires `onAnalyticsEvent` to PostHog.
@@ -806,8 +893,10 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     );
     deps.onPresenceSnapshot?.(latestPresenceStates);
   };
+  const wsAuthPoolKey = loroStreamsWebSocketAuthPoolKey(workspaceId, deps.accountId);
   const presenceTransport = new WorkspacePresenceTransport({
     workspaceId,
+    authPoolKey: wsAuthPoolKey,
     minimal: protectedContent,
     onSnapshot: (states) => {
       latestCloudPresenceStates = states;
@@ -819,10 +908,12 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
   });
   const machineMonitorTransport = new WorkspaceMachineMonitorTransport({
     workspaceId,
+    authPoolKey: wsAuthPoolKey,
     onWarning: (message, context) => console.warn(message, context),
   });
   const promptSuggestions = new WorkspacePromptSuggestions({
     workspaceId,
+    authPoolKey: wsAuthPoolKey,
     resolvePlane: (machineId) => targetRouter.getPlaneForMachine(machineId),
     onWarning: (message) => console.warn(message),
   });
@@ -835,10 +926,23 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
   // Grace period before disposing an idle session store (and leaving its room).
   // Long enough to survive session switching without reconnecting.
   const STORE_RELEASE_DELAY_MS = 600_000;
+  const TODAY_IDLE_PAGE_CAP = 12;
+  // A Today page's failed registration or join backs off to 5 minutes: many open
+  // pages retrying every 30s added up to real backend load.
+  const TODAY_RETRY_BASE_DELAY_MS = 1_000;
+  const TODAY_RETRY_MAX_DELAY_MS = 300_000;
+  const todayPageRetryDelayMs = (attempt: number) => {
+    const exponential = Math.min(
+      TODAY_RETRY_MAX_DELAY_MS,
+      TODAY_RETRY_BASE_DELAY_MS * 2 ** Math.min(attempt, 20)
+    );
+    // ±20% jitter so pages that failed together do not retry together.
+    const jittered = exponential * (0.8 + Math.random() * 0.4);
+    return Math.min(TODAY_RETRY_MAX_DELAY_MS, Math.round(jittered));
+  };
   // Short grace period before leaving an inactive session room. This avoids
   // reconnect churn during quick tab switches while keeping SSE fan-out bounded.
   const SESSION_ROOM_SYNC_RELEASE_DELAY_MS = 2_000;
-  // Slow reconcile interval for the reconnect-loop backstop tick.
   const RECONNECT_BACKSTOP_INTERVAL_MS = 60_000;
   let disposePromise: Promise<void> | null = null;
   let disposeAttempt: Promise<void> | null = null;
@@ -1093,18 +1197,14 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     !!authToken &&
     isBrowserOnline();
 
-  // Selection, not merging: every room's cloud subscription is first-class in
-  // loro-repo, so the repair loop enumerates that plane directly instead of
-  // relying on any per-room status projection. Cloud-READINESS rooms are
-  // excluded: their cloud binding is the room's own tracked status (registry
-  // covers them), so counting them here would double-trigger the loop.
+  // Inspect all cloud bindings, including cloud-readiness rooms. Registry
+  // projection must not hide a failing member of a dual-homed room.
   const listCloudTransportProblemEntries = () =>
     repo
       .transportRooms('cloud')
       .filter(
         (entry) =>
-          (entry.subscription.status === 'error' || entry.subscription.status === 'disconnected') &&
-          targetRouter.getReadinessTransportForRoom(entry.room) === 'local'
+          entry.subscription.status === 'error' || entry.subscription.status === 'disconnected'
       );
 
   const listCloudTransportProblemRooms = (): string[] =>
@@ -1897,7 +1997,16 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
                 }),
               onEvent: logTokenProviderEvent,
             });
-      eagerSyncAuthCallback = streamsTokenProvider.createAuthCallback();
+      const createdProvider = streamsTokenProvider;
+      const rawAuthCallback = createdProvider.createAuthCallback();
+      streamsTokenAuthCallback = async (context, signal) => {
+        const token = await rawAuthCallback(context, signal);
+        if (token && createdProvider === streamsTokenProvider) {
+          lastStreamsToken = token;
+        }
+        return token;
+      };
+      streamsWebSocketAuth = createLoroStreamsWebSocketAuth(streamsTokenAuthCallback);
     }
     return streamsTokenProvider;
   };
@@ -1914,7 +2023,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       throw new Error('Streams RPC client not ready: missing auth token');
     }
     const provider = ensureStreamsTokenProvider();
-    await provider.getToken();
+    lastStreamsToken = await provider.getToken();
     if (disposePromise || provider !== streamsTokenProvider) {
       throw new SupersededAttachError();
     }
@@ -1923,16 +2032,147 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     return { provider, streamsBaseUrl };
   };
 
+  const getWorkspaceStreamsGrant = async (options?: {
+    forceRefresh?: boolean;
+    previousToken?: string;
+    signal?: AbortSignal;
+    write?: boolean;
+  }): Promise<{
+    token: string;
+    gatewayBaseUrl: string;
+    bucketId?: string;
+    shardHostSuffix?: string;
+  }> => {
+    await waitForContentAdmission(options?.signal);
+    if (!cloudPlaneEnabled) {
+      throw new Error('Streams access is disabled in local-only sync mode');
+    }
+    const readGrantToken = async (provider: LoroStreamsTokenProviderLegacy): Promise<string> => {
+      if (!options?.forceRefresh) {
+        const token = await provider.getToken(options?.signal);
+        if (provider === streamsTokenProvider) lastStreamsToken = token;
+        return token;
+      }
+      const auth =
+        provider === streamsTokenProvider && streamsTokenAuthCallback
+          ? streamsTokenAuthCallback
+          : provider.createAuthCallback();
+      const priorToken =
+        options.previousToken ?? (provider === streamsTokenProvider ? lastStreamsToken : undefined);
+      const token = await auth(
+        {
+          reason: 'unauthorized',
+          ...(priorToken !== undefined ? { previousToken: priorToken } : {}),
+        },
+        options?.signal
+      );
+      if (!token) throw new Error('Loro Streams token unavailable');
+      if (provider === streamsTokenProvider) lastStreamsToken = token;
+      return token;
+    };
+    if (protectedContent) {
+      const initialBucketId = deps.e2ee?.bucketId();
+      if (initialBucketId === LORO_STREAMS_BUCKET_ID)
+        throw new Error('e2ee_content_bucket_unavailable');
+      if (options?.write && deps.e2ee?.codeCollabRole?.get() !== 'write')
+        throw new Error('e2ee_shortcuts_read_only');
+      const provider = ensureStreamsTokenProvider();
+      const token = await readGrantToken(provider);
+      const bucketId = deps.e2ee?.bucketId();
+      if (
+        disposePromise ||
+        provider !== streamsTokenProvider ||
+        (initialBucketId && bucketId !== initialBucketId)
+      )
+        throw new SupersededAttachError();
+      if (!bucketId || bucketId === LORO_STREAMS_BUCKET_ID)
+        throw new Error('e2ee_content_bucket_unavailable');
+      if (options?.write && deps.e2ee?.codeCollabRole?.get() !== 'write')
+        throw new Error('e2ee_shortcuts_read_only');
+      return {
+        token,
+        bucketId,
+        gatewayBaseUrl: getStreamsBaseUrlForProvider(provider),
+        shardHostSuffix: getStreamsShardHostSuffixForProvider(provider),
+      };
+    }
+    requirePlaintextWorkspaceStreamsContent(deps.content);
+    if (!authToken && !authTokenResolved) {
+      await waitForInitialAuthToken(options?.signal);
+    }
+    if (disposePromise) {
+      throw new SupersededAttachError();
+    }
+    if (!authToken) {
+      throw new Error('Streams access not ready: missing auth token');
+    }
+    const provider = ensureStreamsTokenProvider();
+    let token: string;
+    try {
+      token = await readGrantToken(provider);
+    } catch (error) {
+      if (disposePromise || !authToken || provider !== streamsTokenProvider) {
+        throw new SupersededAttachError();
+      }
+      throw error;
+    }
+    if (disposePromise || !authToken || provider !== streamsTokenProvider) {
+      throw new SupersededAttachError();
+    }
+    const gatewayBaseUrl = transportStreamsBaseUrl ?? getStreamsBaseUrlForProvider(provider);
+    return {
+      token,
+      gatewayBaseUrl,
+      shardHostSuffix: getStreamsShardHostSuffixForProvider(provider),
+    };
+  };
+
+  const workspaceStreamsWebSocketAuth: NonNullable<LoroStreamsWebSocketOptions['auth']> = async (
+    context
+  ) => {
+    await waitForContentAdmission();
+    if (!cloudPlaneEnabled) {
+      throw new Error('Streams access is disabled in local-only sync mode');
+    }
+    if (!protectedContent && !authToken) {
+      throw new Error('Streams access not ready: missing auth token');
+    }
+    const provider = ensureStreamsTokenProvider();
+    try {
+      return await streamsWebSocketAuth!(context);
+    } catch (error) {
+      if (
+        disposePromise ||
+        (!protectedContent && !authToken) ||
+        provider !== streamsTokenProvider
+      ) {
+        throw new SupersededAttachError();
+      }
+      throw error;
+    }
+  };
+
   const createMachineRpcJsonStreamClient = (
     provider: LoroStreamsTokenProviderLegacy,
     streamsBaseUrl: string
   ): LoroStreamsJsonStreamClient => {
     requireWorkspaceFeature({ mode: protectedContent ? 'protected' : 'plaintext' }, 'rpc');
     if (!jsonStreamClient) {
+      const authCallback =
+        provider === streamsTokenProvider && streamsTokenAuthCallback
+          ? streamsTokenAuthCallback
+          : provider.createAuthCallback();
       jsonStreamClient = createLoroStreamsJsonStreamClient({
         bucketId: LORO_STREAMS_BUCKET_ID,
         getToken: async () => await provider.getToken(),
+        auth: authCallback,
         getBaseUrl: () => getStreamsBaseUrlForProvider(provider),
+        ...loroStreamsWebSocketOptions(
+          streamsWebSocketEnabled,
+          streamsBaseUrl,
+          wsAuthPoolKey,
+          streamsWebSocketEnabled ? workspaceStreamsWebSocketAuth : undefined
+        ),
         // The live transport for the RPC response stream is chosen per read by
         // the dispatcher's `LoroStreamsLiveModePolicy`, not by this static
         // default. The client's idle watchdog (see `liveIdleTimeoutMs`) still
@@ -2024,9 +2264,6 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
   let encryptedDispatch:
     | ReturnType<typeof import('./encrypted-dispatch-legacy').createEncryptedDispatchLegacy>
     | undefined;
-  let encryptedRpcToken:
-    | ReturnType<NonNullable<typeof deps.e2ee>['createRpcTokenProvider']>
-    | undefined;
   const ensureEncryptedRpc = async () => {
     if (disposePromise) throw new Error('Runtime disposed');
     if (!encryptedDispatch) {
@@ -2035,40 +2272,47 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       const native = deps.e2ee;
       if (!native?.prepareDispatch || !native.acceptDispatchResponse)
         throw new Error('e2ee_rpc_unavailable');
-      encryptedDispatch ??= createEncryptedDispatchLegacy({
-        workspaceId,
-        prepare: native.prepareDispatch,
-        accept: native.acceptDispatchResponse,
-        prepareFeature: native.prepareFeatureRpc,
-        acceptFeature: native.acceptFeatureRpcResponse,
-        ...(native.irohReady && native.irohCall
-          ? { iroh: { ready: native.irohReady, call: native.irohCall, path: native.irohPath } }
-          : {}),
-        closeClient: async () => {
-          await encryptedRpcToken?.close();
-          encryptedRpcToken = undefined;
-        },
-        client: async (signal) => {
-          if (!native.createRpcTokenProvider) throw new Error('e2ee_rpc_unavailable');
-          const provider = (encryptedRpcToken ??= native.createRpcTokenProvider(signal));
-          await provider.getToken();
-          const streamsBaseUrl = getStreamsBaseUrlForProvider(provider);
-          const bucketId = native.bucketId();
-          if (!bucketId || bucketId === LORO_STREAMS_BUCKET_ID)
-            throw new Error('e2ee_content_configuration');
-          return createLoroStreamsJsonStreamClient({
-            bucketId,
-            baseUrl: streamsBaseUrl,
-            getBaseUrl: () => getStreamsBaseUrlForProvider(provider),
-            getToken: () => provider.getToken(),
-            fetchImpl: (url, init) =>
-              fetch(url, {
-                ...init,
-                signal: init?.signal ? AbortSignal.any([signal, init.signal]) : signal,
-              }),
-          });
-        },
-      });
+      if (!encryptedDispatch) {
+        let dispatchRpcToken:
+          | ReturnType<NonNullable<typeof deps.e2ee>['createRpcTokenProvider']>
+          | undefined;
+        encryptedDispatch = createEncryptedDispatchLegacy({
+          workspaceId,
+          prepare: native.prepareDispatch,
+          accept: native.acceptDispatchResponse,
+          prepareFeature: native.prepareFeatureRpc,
+          acceptFeature: native.acceptFeatureRpcResponse,
+          ...(native.irohReady && native.irohCall
+            ? { iroh: { ready: native.irohReady, call: native.irohCall, path: native.irohPath } }
+            : {}),
+          closeClient: async () => {
+            await dispatchRpcToken?.close();
+            dispatchRpcToken = undefined;
+          },
+          client: async (signal) => {
+            if (!native.createRpcTokenProvider) throw new Error('e2ee_rpc_unavailable');
+            const provider = (dispatchRpcToken ??= native.createRpcTokenProvider(signal));
+            const authCallback = provider.createAuthCallback();
+            await authCallback({ reason: 'request' });
+            const streamsBaseUrl = getStreamsBaseUrlForProvider(provider);
+            const bucketId = native.bucketId();
+            if (!bucketId || bucketId === LORO_STREAMS_BUCKET_ID)
+              throw new Error('e2ee_content_configuration');
+            return createLoroStreamsJsonStreamClient({
+              bucketId,
+              baseUrl: streamsBaseUrl,
+              getBaseUrl: () => getStreamsBaseUrlForProvider(provider),
+              getToken: () => provider.getToken(),
+              auth: authCallback,
+              fetchImpl: (url, init) =>
+                fetch(url, {
+                  ...init,
+                  signal: init?.signal ? AbortSignal.any([signal, init.signal]) : signal,
+                }),
+            });
+          },
+        });
+      }
     }
     return encryptedDispatch;
   };
@@ -2096,7 +2340,12 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
         workspaceId,
         machineId,
         encryptedQuery: async (method, params, timeoutMs) =>
-          (await ensureEncryptedRpc()).query(machineId, method, params, timeoutMs),
+          (await ensureEncryptedRpc()).query(machineId, method, params, timeoutMs, async () =>
+            machineSupportsProtocolCapability(
+              { protocolCapabilities: await getMachineProtocolCapabilities(machineId) },
+              MACHINE_PROTOCOL_CAPABILITIES.e2eeRemoteControl
+            )
+          ),
       });
       machineRpcClients.set(machineId, next);
       return next;
@@ -2156,6 +2405,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
 
   const {
     requestSessionAutomationControl,
+    requestSessionLiveStatus,
     requestSessionCancel,
     requestSessionSteer,
     requestSessionGoal,
@@ -2165,6 +2415,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     requestSessionEditAndResend,
     requestSessionDispatchTurn,
     requestSessionHistoryRead,
+    subscribeSessionHistory,
     requestSessionHistoryWrite,
     requestFilePreview,
     queryCodeNav,
@@ -2190,6 +2441,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     requestIosSimulatorControl,
     requestAndroidEmulatorControl,
     requestLocalProjectGitState,
+    requestLocalProjectBranches,
     requestProjectProbeLocalMember,
     requestLocalProjectControl,
     requestMachineBugReport,
@@ -2197,6 +2449,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     requestLocalMcpAuthentication,
     requestLocalSorbetCredentials,
     requestLocalSorbetProviders,
+    requestLocalSorbetHostSettings,
     requestMemoryProvider,
     requestMachinePiExtensions,
     requestMachineVoice,
@@ -2219,8 +2472,9 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     ...(protectedRpcAvailable
       ? {
           requestEncryptedFeature: async (
-            request: import('@lody/shared/local-machine-rpc').LocalMachineRpcRequest
-          ) => (await ensureEncryptedRpc()).requestFeature(request),
+            request: import('@lody/shared/local-machine-rpc').LocalMachineRpcRequest,
+            options?: { requestId: string }
+          ) => (await ensureEncryptedRpc()).requestFeature(request, options),
         }
       : {}),
   });
@@ -2593,22 +2847,27 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     }
   };
 
-  const requestMachineAcpCapabilitiesRefresh = async (
+  type AcpCapabilitiesRefreshInFlightEntry = {
+    readonly controller: AbortController;
+    readonly promise: Promise<MachineAcpCapabilitiesRefreshResponse | null>;
+    readonly consumers: Set<{
+      readonly onProgress?: (progress: MachineAcpBinaryProgressMessage) => void;
+    }>;
+  };
+  const inFlightAcpCapabilitiesRefreshes = new Map<string, AcpCapabilitiesRefreshInFlightEntry>();
+
+  const executeMachineAcpCapabilitiesRefresh = async (
     message: Extract<ClientToServer, { type: 'machine/acp-capabilities-refresh' }>,
     options: {
-      signal?: AbortSignal;
-      onProgress?: (progress: MachineAcpBinaryProgressMessage) => void;
-    } = {}
-  ): Promise<MachineAcpCapabilitiesRefreshResponse | null> => {
-    const { signal } = options;
-    if (signal?.aborted) return null;
-    const routeReady = waitForMachineRouteIfNeeded(message.machineId);
-    if (signal) {
-      await waitForPromiseOrAbort(routeReady, signal);
-    } else {
-      await routeReady;
+      signal: AbortSignal;
+      onProgress: (progress: MachineAcpBinaryProgressMessage) => void;
     }
-    if (signal?.aborted) return null;
+  ): Promise<MachineAcpCapabilitiesRefreshResponse | null> => {
+    const { signal, onProgress } = options;
+    if (signal.aborted) return null;
+    const routeReady = waitForMachineRouteIfNeeded(message.machineId);
+    await waitForPromiseOrAbort(routeReady, signal);
+    if (signal.aborted) return null;
 
     // Both planes parse this request strictly on the machine, so `force` is
     // negotiated once here rather than per transport. A daemon that did not
@@ -2620,12 +2879,12 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       ...baseMessage
     } = message;
     const protocolCapabilities = await getMachineProtocolCapabilities(message.machineId);
+    if (signal.aborted) return null;
     const negotiatedMessage = {
       ...baseMessage,
       ...negotiatedAcpCapabilitiesRefreshForce({ protocolCapabilities }, requestedForce),
       ...negotiatedAcpModelOptionsRead({ protocolCapabilities }, requestedModelOptions),
     };
-    if (signal?.aborted) return null;
 
     if (targetRouter.getPlaneForMachine(message.machineId) === 'local') {
       if (!canUseLocalSessionControl(message)) {
@@ -2641,13 +2900,11 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       }
       const localRequest = requestLocalSessionControl(negotiatedMessage, {
         onProgress: (progress) => {
-          if (!signal?.aborted) options.onProgress?.(progress);
+          if (!signal.aborted) onProgress(progress);
         },
       });
-      const localResult = signal
-        ? await waitForPromiseOrAbort(localRequest, signal)
-        : await localRequest;
-      if (!localResult || signal?.aborted) return null;
+      const localResult = await waitForPromiseOrAbort(localRequest, signal);
+      if (!localResult || signal.aborted) return null;
       if (!localResult.ok) {
         return {
           type: 'machine/acp-capabilities-refresh_response',
@@ -2662,7 +2919,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       for (const response of localResult.responses) {
         if (response.type === 'machine/acp-binary-progress') {
           handleMachineAcpBinaryProgress(response);
-          options.onProgress?.(response);
+          onProgress(response);
         }
       }
       return (
@@ -2708,7 +2965,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
             if (progress.machineId !== message.machineId)
               throw new Error('ACP progress machine mismatch');
             handleMachineAcpBinaryProgress({ ...progress, machineId: message.machineId });
-            options.onProgress?.({ ...progress, machineId: message.machineId });
+            onProgress({ ...progress, machineId: message.machineId });
           },
         });
         const response = MachineAcpCapabilitiesRefreshResponseSchema.parse(await operation.result);
@@ -2722,7 +2979,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
           configId: message.configId,
         } as MachineAcpCapabilitiesRefreshResponse;
       } catch (error) {
-        if (signal?.aborted) return null;
+        if (signal.aborted) return null;
         return {
           type: 'machine/acp-capabilities-refresh_response',
           machineId: message.machineId,
@@ -2734,8 +2991,109 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
         };
       }
     }
-    const request = performMachineAcpCapabilitiesRefreshViaRpc(negotiatedMessage, options);
-    return signal ? waitForPromiseOrAbort(request, signal) : request;
+    const request = performMachineAcpCapabilitiesRefreshViaRpc(negotiatedMessage, {
+      signal,
+      onProgress,
+    });
+    return waitForPromiseOrAbort(request, signal);
+  };
+
+  const requestMachineAcpCapabilitiesRefresh = async (
+    message: Extract<ClientToServer, { type: 'machine/acp-capabilities-refresh' }>,
+    options: {
+      signal?: AbortSignal;
+      onProgress?: (progress: MachineAcpBinaryProgressMessage) => void;
+    } = {}
+  ): Promise<MachineAcpCapabilitiesRefreshResponse | null> => {
+    const { signal, onProgress } = options;
+    if (signal?.aborted || disposePromise) return null;
+    const dedupeKey = JSON.stringify([
+      message.machineId,
+      message.configId,
+      Boolean(message.force),
+      Boolean(message.readModelOptions),
+    ]);
+    let entry = inFlightAcpCapabilitiesRefreshes.get(dedupeKey);
+    if (entry?.controller.signal.aborted) {
+      inFlightAcpCapabilitiesRefreshes.delete(dedupeKey);
+      entry = undefined;
+    }
+    if (!entry) {
+      const controller = new AbortController();
+      const consumers = new Set<{
+        readonly onProgress?: (progress: MachineAcpBinaryProgressMessage) => void;
+      }>();
+      const createdEntry: AcpCapabilitiesRefreshInFlightEntry = {
+        controller,
+        consumers,
+        promise: executeMachineAcpCapabilitiesRefresh(message, {
+          signal: controller.signal,
+          onProgress: (progress) => {
+            for (const consumer of consumers) {
+              consumer.onProgress?.(progress);
+            }
+          },
+        }).finally(() => {
+          if (inFlightAcpCapabilitiesRefreshes.get(dedupeKey) === createdEntry) {
+            inFlightAcpCapabilitiesRefreshes.delete(dedupeKey);
+          }
+        }),
+      };
+      inFlightAcpCapabilitiesRefreshes.set(dedupeKey, createdEntry);
+      entry = createdEntry;
+    }
+
+    const activeEntry = entry;
+    const consumer = { onProgress };
+    activeEntry.consumers.add(consumer);
+    const detach = () => {
+      activeEntry.consumers.delete(consumer);
+      if (activeEntry.consumers.size === 0 && !activeEntry.controller.signal.aborted) {
+        if (inFlightAcpCapabilitiesRefreshes.get(dedupeKey) === activeEntry) {
+          inFlightAcpCapabilitiesRefreshes.delete(dedupeKey);
+        }
+        activeEntry.controller.abort();
+      }
+    };
+
+    if (!signal) {
+      try {
+        return await activeEntry.promise;
+      } finally {
+        activeEntry.consumers.delete(consumer);
+      }
+    }
+    if (signal.aborted) {
+      detach();
+      return null;
+    }
+    return await new Promise<MachineAcpCapabilitiesRefreshResponse | null>((resolve, reject) => {
+      let settled = false;
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        detach();
+        resolve(null);
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      void activeEntry.promise.then(
+        (result) => {
+          if (settled) return;
+          settled = true;
+          signal.removeEventListener('abort', onAbort);
+          activeEntry.consumers.delete(consumer);
+          resolve(result);
+        },
+        (error) => {
+          if (settled) return;
+          settled = true;
+          signal.removeEventListener('abort', onAbort);
+          activeEntry.consumers.delete(consumer);
+          reject(error);
+        }
+      );
+    });
   };
 
   const dispatchEncryptedAcpAuthentication = async (
@@ -3366,10 +3724,12 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
   // latches when a whole pass survives to its end, and presence leaving 'synced'
   // aborts the pass and re-arms it, so without this set every presence reconnect
   // re-probed every agent config — a real ACP process per config, forever.
+  const STARTUP_FLOCK_ROOM_SYNC_DEADLINE_MS = 10_000;
   const startupAcpCapabilitiesRefreshedConfigKeys = new Set<string>();
   let startupAcpCapabilitiesRefreshAbortController: AbortController | null = null;
   let cancelDelayedStartupAcpCapabilitiesRefresh: (() => void) | null = null;
-  const startStartupAcpCapabilitiesRefresh = (): void => {
+  let startupAcpWindowLockPending = false;
+  const executeStartupAcpCapabilitiesPass = async (): Promise<void> => {
     if (
       startupAcpCapabilitiesRefreshCompleted ||
       startupAcpCapabilitiesRefreshAbortController ||
@@ -3382,106 +3742,171 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     const abortController = new AbortController();
     startupAcpCapabilitiesRefreshAbortController = abortController;
 
-    void runStartupAcpCapabilitiesRefresh(
-      {
-        listMachineIds: async () => {
-          const authorizedMachineIds = deps.getAuthorizedMachineIds?.() ?? null;
-          if (!authorizedMachineIds) return [];
-          const { machines } = await readSessionAndMachineMetas(repo, deps.readDocMetaCache);
-          return Object.keys(machines)
-            .map((roomId) => roomId.slice(MACHINE_DOC_PREFIX.length).trim() as MachineId)
-            .filter((machineId) => machineId.length > 0 && authorizedMachineIds.has(machineId));
-        },
-        isMachineOnline: (machineId) =>
-          !abortController.signal.aborted &&
-          presenceTransport.getSyncState() === 'synced' &&
-          collectOnlineMachineIdsFromPresence(latestPresenceStates, getServerNow()).has(machineId),
-        listAgentConfigs: async (machineId) => {
-          const handle = await repo.openFlockDoc(getMachineFlockDocId(workspaceId, machineId));
-          await handle.syncOnce().catch((error: unknown) => {
-            console.warn(
-              'createWorkspaceRuntime: startup ACP config sync failed; using local rows',
+    try {
+      const result = await runStartupAcpCapabilitiesRefresh(
+        {
+          listMachineIds: async () => {
+            const authorizedMachineIds = deps.getAuthorizedMachineIds?.() ?? null;
+            if (!authorizedMachineIds) return [];
+            const machines = await repo.listDoc({ prefix: MACHINE_DOC_PREFIX });
+            return machines
+              .filter((entry) => !isLoroRepoDocDeleted(entry))
+              .map(({ docId }) => docId.slice(MACHINE_DOC_PREFIX.length).trim() as MachineId)
+              .filter((machineId) => machineId.length > 0 && authorizedMachineIds.has(machineId));
+          },
+          isMachineOnline: (machineId) =>
+            !abortController.signal.aborted &&
+            presenceTransport.getSyncState() === 'synced' &&
+            collectOnlineMachineIdsFromPresence(latestPresenceStates, getServerNow()).has(
+              machineId
+            ),
+          listAgentConfigs: async (machineId) => {
+            const handle = await repo.openFlockDoc(getMachineFlockDocId(workspaceId, machineId));
+            const liveSynced = await waitForActiveMachineFlockRoomSync(
+              { repo, workspaceId },
+              machineId,
               {
-                workspaceId,
-                machineId,
-                error,
+                timeoutMs: STARTUP_FLOCK_ROOM_SYNC_DEADLINE_MS,
+                signal: abortController.signal,
               }
             );
-          });
-          return Object.values(
-            getMachineFlockAgentConfigs(
-              readMachineFlockRowsFromFlock(handle.flock, { families: ['agentConfig'] })
-            )
-          );
-        },
-        refreshAgentConfig: async (machineId, config, signal = abortController.signal) => {
-          if (disposePromise || signal.aborted) {
-            return;
-          }
-          const response = await requestMachineAcpCapabilitiesRefresh(
-            {
-              type: 'machine/acp-capabilities-refresh',
-              machineId,
+            if (!liveSynced && !abortController.signal.aborted) {
+              recordStreamsHttpFallback('forced-sync');
+              await handle.syncOnce().catch((error: unknown) => {
+                console.warn(
+                  'createWorkspaceRuntime: startup ACP config sync failed; using local rows',
+                  {
+                    workspaceId,
+                    machineId,
+                    error,
+                  }
+                );
+              });
+            }
+            return Object.values(
+              getMachineFlockAgentConfigs(
+                readMachineFlockRowsFromFlock(handle.flock, { families: ['agentConfig'] })
+              )
+            );
+          },
+          refreshAgentConfig: async (machineId, config, signal = abortController.signal) => {
+            if (disposePromise || signal.aborted) {
+              return;
+            }
+            const response = await requestMachineAcpCapabilitiesRefresh(
+              {
+                type: 'machine/acp-capabilities-refresh',
+                machineId,
+                workspaceId,
+                configId: config.id,
+              },
+              { signal }
+            );
+            if (signal.aborted) return;
+            if (!response?.success) {
+              if (response?.authRequired) {
+                return;
+              }
+              throw new Error(
+                response?.error ?? 'ACP capability refresh did not return a response'
+              );
+            }
+            if (signal.aborted) return;
+            if (
+              response.capability &&
+              hasActiveJoinedMachineFlockRoom({ repo, workspaceId }, machineId)
+            ) {
+              applyRefreshedCapability({ repo, workspaceId }, machineId, {
+                configId: response.configId,
+                value: response.capability,
+              });
+            } else {
+              await resyncMachineFlockRows(
+                { repo, workspaceId },
+                machineId,
+                response.capability
+                  ? {
+                      refreshedCapability: {
+                        configId: response.configId,
+                        value: response.capability,
+                      },
+                    }
+                  : undefined
+              );
+            }
+          },
+          onError: (error, context) => {
+            console.warn('createWorkspaceRuntime: startup ACP capability refresh failed', {
               workspaceId,
-              configId: config.id,
-            },
-            { signal }
-          );
-          if (signal.aborted) return;
-          if (!response?.success) {
-            throw new Error(response?.error ?? 'ACP capability refresh did not return a response');
-          }
-          if (signal.aborted) return;
-          await resyncMachineFlockRows({ repo, workspaceId }, machineId, {
-            requireRemoteSync: true,
-            refreshedCapability: response.capability
-              ? { configId: response.configId, value: response.capability }
-              : undefined,
-          });
+              ...context,
+              error,
+            });
+          },
         },
-        onError: (error, context) => {
-          console.warn('createWorkspaceRuntime: startup ACP capability refresh failed', {
-            workspaceId,
-            ...context,
-            error,
-          });
-        },
-      },
-      {
-        refreshedConfigKeys: startupAcpCapabilitiesRefreshedConfigKeys,
-        machineConcurrency: ACP_CAPABILITIES_STARTUP_MACHINE_CONCURRENCY,
-        signal: abortController.signal,
+        {
+          refreshedConfigKeys: startupAcpCapabilitiesRefreshedConfigKeys,
+          machineConcurrency: ACP_CAPABILITIES_STARTUP_MACHINE_CONCURRENCY,
+          signal: abortController.signal,
+        }
+      );
+      if (!abortController.signal.aborted && !result.hasFailures) {
+        startupAcpCapabilitiesRefreshCompleted = true;
       }
-    )
-      .then(() => {
-        if (!abortController.signal.aborted) {
-          startupAcpCapabilitiesRefreshCompleted = true;
-        }
-      })
-      .catch((error: unknown) => {
-        if (!abortController.signal.aborted) {
-          startupAcpCapabilitiesRefreshCompleted = true;
-        }
-        console.warn('createWorkspaceRuntime: startup ACP capability refresh aborted', {
-          workspaceId,
-          error,
-        });
-      })
-      .finally(() => {
-        if (startupAcpCapabilitiesRefreshAbortController === abortController) {
-          startupAcpCapabilitiesRefreshAbortController = null;
-        }
-        if (
-          abortController.signal.aborted &&
-          !disposePromise &&
-          presenceTransport.getSyncState() === 'synced'
-        ) {
-          scheduleStartupAcpCapabilitiesRefresh();
-        }
+    } catch (error: unknown) {
+      console.warn('createWorkspaceRuntime: startup ACP capability refresh aborted', {
+        workspaceId,
+        error,
       });
+    } finally {
+      if (startupAcpCapabilitiesRefreshAbortController === abortController) {
+        startupAcpCapabilitiesRefreshAbortController = null;
+      }
+      if (
+        abortController.signal.aborted &&
+        !disposePromise &&
+        presenceTransport.getSyncState() === 'synced'
+      ) {
+        scheduleStartupAcpCapabilitiesRefresh();
+      }
+    }
+  };
+  const startStartupAcpCapabilitiesRefresh = (): void => {
+    if (
+      startupAcpCapabilitiesRefreshCompleted ||
+      startupAcpCapabilitiesRefreshAbortController ||
+      startupAcpWindowLockPending ||
+      disposePromise ||
+      !workspaceMetaFirstSynced ||
+      presenceTransport.getSyncState() !== 'synced'
+    ) {
+      return;
+    }
+    if (
+      isElectronRenderer() &&
+      typeof navigator !== 'undefined' &&
+      typeof navigator.locks?.request === 'function'
+    ) {
+      startupAcpWindowLockPending = true;
+      void navigator.locks
+        .request(
+          `lody:workspace-startup-acp:${workspaceId}`,
+          { ifAvailable: true },
+          async (lock) => {
+            startupAcpWindowLockPending = false;
+            if (!lock || disposePromise) return;
+            await executeStartupAcpCapabilitiesPass();
+          }
+        )
+        .catch(() => {
+          startupAcpWindowLockPending = false;
+        });
+      return;
+    }
+    void executeStartupAcpCapabilitiesPass();
   };
   const scheduleStartupAcpCapabilitiesRefresh = (): void => {
     if (
+      deps.backgroundWork === false ||
       startupAcpCapabilitiesRefreshCompleted ||
       startupAcpCapabilitiesRefreshAbortController ||
       cancelDelayedStartupAcpCapabilitiesRefresh ||
@@ -3527,93 +3952,124 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     const stopRpcClients = options.stopRpcClients ?? true;
     const resetStreamsClient = options.resetStreamsClient ?? true;
     const invalidateTokenProvider = options.invalidateTokenProvider ?? true;
-
-    // A runtime-wide teardown owns the mux lifecycle. Let an in-flight cloud
-    // member attachment observe dispose/auth state and roll itself back before
-    // clearing the repo adapter; otherwise addMember() and mux.close() can race.
-    const pendingCloudAttach = cloudTransportAttachPromise;
-    if (pendingCloudAttach) {
-      await pendingCloudAttach.catch(() => undefined);
-    }
-
-    if (stopPresence) {
-      await presenceTransport.stop();
-      await Promise.all([machineMonitorTransport.stop(), promptSuggestions.stop()]);
-    }
-    if (stopRpcClients) {
-      for (const client of machineRpcClients.values()) {
-        client.stop();
-      }
-      machineRpcClients.clear();
-      machineRpcResponseDispatcher?.stop();
-      machineRpcResponseDispatcher = null;
-    }
-    if (resetStreamsClient) {
-      jsonStreamClient = null;
-      machineRpcStreamsClientReady = null;
-      transportStreamsBaseUrl = null;
-      durableStreamsBaseUrl = null;
-    }
+    // Claim ownership of this generation's token provider up front and close it
+    // after room leases are released so overlapping sign-in attaches neither
+    // double-close the old provider nor lose their new provider to a late teardown.
+    const providerToClose = invalidateTokenProvider ? streamsTokenProvider : null;
+    const providerAbortToClose = invalidateTokenProvider ? streamsTokenAbort : null;
+    const closeEncryptedRpc = stopRpcClients || invalidateTokenProvider;
+    const encryptedDispatchToClose = closeEncryptedRpc ? encryptedDispatch : undefined;
     if (invalidateTokenProvider) {
-      streamsTokenAbort?.abort();
-      streamsTokenAbort = null;
-      streamsTokenProvider?.invalidate();
-      await streamsTokenProvider?.close();
       streamsTokenProvider = null;
-      eagerSyncAuthCallback = null;
+      streamsTokenAbort = null;
+      streamsTokenAuthCallback = null;
+      streamsWebSocketAuth = null;
+      lastStreamsToken = undefined;
     }
-    detachMetaRoomStatusListener?.();
-    detachMetaRoomStatusListener = null;
-    metaTracker?.dispose();
-    metaTracker = null;
-    cloudMetaTracker?.dispose();
-    cloudMetaTracker = null;
-    initialMetaSyncCompleted = false;
-    initialMetaSyncFailed = false;
-    metaFirstSyncRecovery = null;
-    metaRemoteCursorInvalidated = false;
-    clearReconnectingStatusTimer();
-    reconnectingStatusVisible = false;
-    localReconnectLoop?.stop();
-    cloudReconnectLoop?.stop();
+    if (closeEncryptedRpc) {
+      encryptedDispatch = undefined;
+    }
 
-    // Unsubscribe from meta room
-    if (metaSub) {
+    try {
+      // A runtime-wide teardown owns the mux lifecycle. Let an in-flight cloud
+      // member attachment observe dispose/auth state and roll itself back before
+      // clearing the repo adapter; otherwise addMember() and mux.close() can race.
+      const pendingCloudAttach = cloudTransportAttachPromise;
+      if (pendingCloudAttach) {
+        await pendingCloudAttach.catch(() => undefined);
+      }
+      while (cloudTransportDetachPromise) {
+        await cloudTransportDetachPromise.catch(() => undefined);
+      }
+
+      if (!authToken || disposePromise !== null) {
+        await Promise.allSettled([...activeRoostReplicas].map((replica) => replica.suspendSync()));
+      }
+      if (stopPresence) {
+        await presenceTransport.stop();
+        await Promise.all([machineMonitorTransport.stop(), promptSuggestions.stop()]);
+      }
+      if (stopRpcClients) {
+        for (const client of machineRpcClients.values()) {
+          client.stop();
+        }
+        machineRpcClients.clear();
+        machineRpcResponseDispatcher?.stop();
+        machineRpcResponseDispatcher = null;
+      }
+      if (resetStreamsClient) {
+        jsonStreamClient = null;
+        machineRpcStreamsClientReady = null;
+        transportStreamsBaseUrl = null;
+        durableStreamsBaseUrl = null;
+      }
+      detachMetaRoomStatusListener?.();
+      detachMetaRoomStatusListener = null;
+      metaTracker?.dispose();
+      metaTracker = null;
+      cloudMetaTracker?.dispose();
+      cloudMetaTracker = null;
+      initialMetaSyncCompleted = false;
+      initialMetaSyncFailed = false;
+      metaFirstSyncRecovery = null;
+      metaRemoteCursorInvalidated = false;
+      clearReconnectingStatusTimer();
+      reconnectingStatusVisible = false;
+      localReconnectLoop?.stop();
+      cloudReconnectLoop?.stop();
+
+      // Unsubscribe from meta room
+      if (metaSub) {
+        try {
+          metaSub.unsubscribe();
+        } catch {
+          // ignore
+        }
+        metaSub = null;
+      }
+
+      eagerSyncWorkerClient?.cancelAll();
+      // Remove both planes' transports (loro-repo keeps room leases; their
+      // bindings report 'detached' until a later attach).
+      if (transportAttached || localLoroTransport || cloudAddWasInFlight) {
+        // An add still routing rooms is removed now, not when it resolves, so a
+        // sign-out never returns with the old credentials' transport registered.
+        if (transportAttached || localLoroTransport) {
+          await repo.removeTransport('local', { close: true }).catch(() => undefined);
+        }
+        await removeCloudTransport();
+        transportAttached = false;
+      }
+      localLoroTransport = null;
+      promptSuggestions.detachLocal();
+      localMachineMonitorTransport?.stop();
+      localMachineMonitorTransport = null;
+      cloudTransportAttached = false;
+      if (localDataPlaneConnectionDispose) {
+        localDataPlaneConnectionDispose();
+        localDataPlaneConnectionDispose = null;
+      }
+      if (localPresenceUnsubscribe) {
+        localPresenceUnsubscribe();
+        localPresenceUnsubscribe = null;
+      }
+
+      emitControlConnectionState();
+    } finally {
       try {
-        metaSub.unsubscribe();
-      } catch {
-        // ignore
+        if (encryptedDispatchToClose) {
+          await encryptedDispatchToClose.close();
+        }
+      } finally {
+        if (providerToClose) {
+          providerAbortToClose?.abort();
+          providerToClose.invalidate();
+          await providerToClose.close();
+        } else if (providerAbortToClose) {
+          providerAbortToClose.abort();
+        }
       }
-      metaSub = null;
     }
-
-    eagerSyncWorkerClient?.cancelAll();
-    // Remove both planes' transports (loro-repo keeps room leases; their
-    // bindings report 'detached' until a later attach).
-    if (transportAttached || localLoroTransport || cloudAddWasInFlight) {
-      // An add still routing rooms is removed now, not when it resolves, so a
-      // sign-out never returns with the old credentials' transport registered.
-      if (transportAttached || localLoroTransport) {
-        await repo.removeTransport('local', { close: true }).catch(() => undefined);
-      }
-      await removeCloudTransport();
-      transportAttached = false;
-    }
-    localLoroTransport = null;
-    promptSuggestions.detachLocal();
-    localMachineMonitorTransport?.stop();
-    localMachineMonitorTransport = null;
-    cloudTransportAttached = false;
-    if (localDataPlaneConnectionDispose) {
-      localDataPlaneConnectionDispose();
-      localDataPlaneConnectionDispose = null;
-    }
-    if (localPresenceUnsubscribe) {
-      localPresenceUnsubscribe();
-      localPresenceUnsubscribe = null;
-    }
-
-    emitControlConnectionState();
   };
 
   const teardownTransport = async (options: TeardownTransportOptions = {}) => {
@@ -3658,21 +4114,29 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     });
     const bucketId = protectedContent ? deps.e2ee?.bucketId() : undefined;
     if (protectedContent && !bucketId) throw new Error('e2ee_content_configuration');
+    const sharedAuth = streamsTokenAuthCallback ?? streamsTokenProvider.createAuthCallback();
+    const sharedWsAuth = streamsWebSocketEnabled ? workspaceStreamsWebSocketAuth : undefined;
     presenceTransport.start({
       ...(bucketId ? { bucketId } : {}),
+      webSocketEnabled: streamsWebSocketEnabled,
+      webSocketAuth: sharedWsAuth,
       baseUrl: durableBaseUrl,
-      auth: streamsTokenProvider.createAuthCallback(),
+      auth: sharedAuth,
       shardHostSuffix,
     });
     if (protectedContent) return;
     promptSuggestions.start({
+      webSocketEnabled: streamsWebSocketEnabled,
+      webSocketAuth: sharedWsAuth,
       baseUrl: durableBaseUrl,
-      auth: streamsTokenProvider.createAuthCallback(),
+      auth: sharedAuth,
       shardHostSuffix,
     });
     machineMonitorTransport.start({
+      webSocketEnabled: streamsWebSocketEnabled,
+      webSocketAuth: sharedWsAuth,
       baseUrl: durableBaseUrl,
-      auth: streamsTokenProvider.createAuthCallback(),
+      auth: sharedAuth,
       shardHostSuffix,
     });
   };
@@ -3762,13 +4226,21 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
   ): StreamsTransportAdapter => {
     durableStreamsBaseUrl = streamsBaseUrl;
     return createWorkspaceStreamsTransport({
+      incompleteRecoveryStore,
+      webSocketEnabled: streamsWebSocketEnabled,
+      webSocketAuth: streamsWebSocketEnabled ? workspaceStreamsWebSocketAuth : undefined,
       incompleteRecoveryScope,
+      recoverFlockCheckpointsOnTimeout: true,
       content: deps.content,
       ...(protectedContent ? { bucketId: deps.e2ee?.bucketId() ?? undefined } : {}),
       repo,
       workspaceId,
+      authPoolKey: wsAuthPoolKey,
       documentRemoteCursorStore: remoteCursorStore,
-      auth: activeStreamsTokenProvider.createAuthCallback(),
+      auth:
+        activeStreamsTokenProvider === streamsTokenProvider && streamsTokenAuthCallback
+          ? streamsTokenAuthCallback
+          : activeStreamsTokenProvider.createAuthCallback(),
       streamsBaseUrl,
       shardHostSuffix: getStreamsShardHostSuffixForProvider(activeStreamsTokenProvider),
     });
@@ -3961,6 +4433,9 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     if (!cloudPlaneEnabled) {
       return;
     }
+    while (cloudTransportDetachPromise) {
+      await cloudTransportDetachPromise.catch(() => undefined);
+    }
     if (cloudTransportAttached || !authToken || !isBrowserOnline()) {
       return;
     }
@@ -3989,6 +4464,11 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
         }
         await repo.addTransport('cloud', createStreamsDurableTransport(provider, streamsBaseUrl), {
           ephemeral: true,
+          forwardingPolicy: {
+            delayFromTransports: {
+              local: 15_000,
+            },
+          },
         });
         countCloudStream();
         if (disposePromise || !authToken || !transportAttached) {
@@ -4025,43 +4505,67 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
   };
 
   const detachCloudPlaneTransport = async (): Promise<void> => {
-    streamsTokenAbort?.abort();
-    const pendingAttach = cloudTransportAttachPromise;
-    if (pendingAttach) {
-      await pendingAttach.catch(() => undefined);
-    }
-    cloudReconnectLoop?.stop();
-    cloudMetaTracker?.dispose();
-    cloudMetaTracker = null;
-    cloudAttachDroppedSuspectCheckpoint = false;
-    await Promise.all([
-      presenceTransport.stop(),
-      machineMonitorTransport.stop(),
-      promptSuggestions.stop(),
-    ]);
-    latestCloudPresenceStates = {};
-    publishMergedPresence();
-    if (transportAttached) {
-      await removeCloudTransport();
-    }
-    cloudTransportAttached = false;
-    notifyConnectionStateInputsChanged();
-    for (const client of machineRpcClients.values()) {
-      client.stop();
-    }
-    machineRpcClients.clear();
-    machineRpcResponseDispatcher?.stop();
-    machineRpcResponseDispatcher = null;
-    jsonStreamClient = null;
-    machineRpcStreamsClientReady = null;
-    transportStreamsBaseUrl = null;
-    durableStreamsBaseUrl = null;
-    streamsTokenAbort?.abort();
-    streamsTokenAbort = null;
-    streamsTokenProvider?.invalidate();
-    await streamsTokenProvider?.close();
+    const previousDetach = cloudTransportDetachPromise;
+    const providerToClose = streamsTokenProvider;
+    const providerAbortToClose = streamsTokenAbort;
     streamsTokenProvider = null;
-    eagerSyncAuthCallback = null;
+    streamsTokenAbort = null;
+    streamsTokenAuthCallback = null;
+    streamsWebSocketAuth = null;
+    lastStreamsToken = undefined;
+    providerAbortToClose?.abort();
+    const pendingDetach = (async () => {
+      try {
+        if (previousDetach) {
+          await previousDetach.catch(() => undefined);
+        }
+        const pendingAttach = cloudTransportAttachPromise;
+        if (pendingAttach) {
+          await pendingAttach.catch(() => undefined);
+        }
+        if (!authToken || disposePromise !== null) {
+          await Promise.allSettled([...activeRoostReplicas].map((replica) => replica.suspendSync()));
+        }
+        cloudReconnectLoop?.stop();
+        cloudMetaTracker?.dispose();
+        cloudMetaTracker = null;
+        cloudAttachDroppedSuspectCheckpoint = false;
+        await Promise.all([
+          presenceTransport.stop(),
+          machineMonitorTransport.stop(),
+          promptSuggestions.stop(),
+        ]);
+        latestCloudPresenceStates = {};
+        publishMergedPresence();
+        if (transportAttached) {
+          await removeCloudTransport();
+        }
+        cloudTransportAttached = false;
+        notifyConnectionStateInputsChanged();
+        for (const client of machineRpcClients.values()) {
+          client.stop();
+        }
+        machineRpcClients.clear();
+        machineRpcResponseDispatcher?.stop();
+        machineRpcResponseDispatcher = null;
+        jsonStreamClient = null;
+        machineRpcStreamsClientReady = null;
+        transportStreamsBaseUrl = null;
+        durableStreamsBaseUrl = null;
+      } finally {
+        providerAbortToClose?.abort();
+        providerToClose?.invalidate();
+        await providerToClose?.close();
+      }
+    })();
+    cloudTransportDetachPromise = pendingDetach;
+    try {
+      await pendingDetach;
+    } finally {
+      if (cloudTransportDetachPromise === pendingDetach) {
+        cloudTransportDetachPromise = null;
+      }
+    }
   };
 
   const joinAndWatchMetaRoom = async (syncPhase: 'initial' | 'recovery') => {
@@ -4382,7 +4886,12 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     }
     const nextAuthToken = token && token !== '' ? token : null;
     const previousAuthToken = authToken;
+    authTokenResolved = true;
     if (previousAuthToken === nextAuthToken) {
+      notifyAuthTokenWaiters();
+      if (nextAuthToken === null && activeRoostReplicas.size > 0) {
+        await Promise.allSettled([...activeRoostReplicas].map((replica) => replica.suspendSync()));
+      }
       console.debug('createWorkspaceRuntime: auth token unchanged', {
         workspaceId,
         hasAuthToken: !!nextAuthToken,
@@ -4412,6 +4921,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     emitControlConnectionState();
 
     if (electronLocalDataPlane) {
+      notifyAuthTokenWaiters();
       if (authToken === null) {
         await detachCloudPlaneTransport();
         console.info('createWorkspaceRuntime: auth token cleared; cloud data plane stopped', {
@@ -4419,6 +4929,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
         });
         return;
       }
+      for (const replica of activeRoostReplicas) replica.refresh();
       if (previousAuthToken && cloudTransportAttached) {
         cloudReconnectLoop?.trigger('token-refresh');
         return;
@@ -4431,6 +4942,8 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       return;
     }
     if (previousAuthToken && nextAuthToken && transportAttached) {
+      notifyAuthTokenWaiters();
+      for (const replica of activeRoostReplicas) replica.refresh();
       console.info(
         'createWorkspaceRuntime: auth token refreshed; keeping durable transport attached',
         {
@@ -4449,6 +4962,9 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       return;
     }
 
+    if (authToken === null) {
+      notifyAuthTokenWaiters();
+    }
     try {
       await teardownTransport();
     } catch (error) {
@@ -4458,6 +4974,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       throw error;
     }
     if (disposePromise) {
+      notifyAuthTokenWaiters();
       return;
     }
 
@@ -4467,6 +4984,9 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       });
       return;
     }
+
+    notifyAuthTokenWaiters();
+    for (const replica of activeRoostReplicas) replica.refresh();
 
     deps.onControlConnectionStateChange?.('connecting');
     if (!(await attachWebDurableTransportUnlessSuperseded({ startPresence: true }))) {
@@ -4562,7 +5082,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
   localReconnectLoop = createLocalReconnectLoop({
     canRun: canRunLocalReconnect,
     hasProblem: hasReconnectableProblem,
-    reconnect: async ({ force, triggerReason }) => {
+    reconnect: async ({ force, triggerReason, verifyLive }) => {
       const startedAt = Date.now();
       // Reconcile is diff-driven: healthy connections are never torn down.
       // Durable rooms go through repo.reconnect(), which internally revives
@@ -4629,10 +5149,12 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
         if (initialMetaSyncFailed && !initialMetaSyncCompleted && !electronLocalDataPlane) {
           await restartDurableTransportForMetaSyncRecovery(reason);
         } else {
+          const shouldVerifyLive =
+            !electronLocalDataPlane && force && streamsWebSocketEnabled && Boolean(verifyLive);
           await repo.reconnect(
             electronLocalDataPlane
-              ? { transportIds: ['local'], resetBackoff: true }
-              : { resetBackoff: true }
+              ? { transportIds: ['local'], resetBackoff: force }
+              : { resetBackoff: force, ...(shouldVerifyLive ? { verifyLive: true } : {}) }
           );
           // A failed repo-level meta attach leaves no subscription for
           // repo.reconnect() to revive. Rejoin it through the same recovery
@@ -4697,10 +5219,44 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
   });
 
   if (electronLocalDataPlane && cloudPlaneEnabled) {
+    const cloudRoomRecovery = createCloudRoomRecovery({
+      listRooms: () => repo.transportRooms('cloud'),
+      reconnect: (force, verifyLive) =>
+        repo.reconnect({
+          transportIds: ['cloud'],
+          resetBackoff: force,
+          ...(verifyLive ? { verifyLive: true } : {}),
+        }),
+      isClosing: () => !!disposePromise,
+      rejoin: (entry) => {
+        // Timeout ends this wait, not SDK work. Disposal joins raw attempts.
+        const rejoin = entry.subscription.rejoin().finally(() => {
+          pendingCloudRejoins.delete(rejoin);
+        });
+        pendingCloudRejoins.add(rejoin);
+        return withTimeout(
+          rejoin,
+          CLOUD_REJOIN_TIMEOUT_MS,
+          `Timeout rejoining cloud binding (room=${entry.room.kind}:${entry.room.id})`
+        ).catch(() => undefined);
+      },
+    });
     cloudReconnectLoop = createLocalReconnectLoop({
       canRun: canRunCloudReconnect,
-      hasProblem: hasCloudReconnectableProblem,
-      reconnect: async ({ force, triggerReason }) => {
+      hasProblem: () => {
+        cloudRoomRecovery.update();
+        return hasCloudReconnectableProblem();
+      },
+      getRetryDelayMs: (defaultDelayMs) => {
+        const roomDelayMs = cloudRoomRecovery.getRetryDelayMs(defaultDelayMs);
+        return !cloudTransportAttached ||
+          presenceTransport.needsReconnect() ||
+          machineMonitorTransport.needsReconnect() ||
+          promptSuggestions.needsReconnect()
+          ? Math.min(defaultDelayMs, roomDelayMs)
+          : roomDelayMs;
+      },
+      reconnect: async ({ force, triggerReason, verifyLive }) => {
         if (!cloudTransportAttached) {
           await attachCloudPlaneTransport();
           return;
@@ -4730,38 +5286,11 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
               promptSuggestions.shouldRestartOnExternalWake()));
 
         if (force || durableProblemRooms.length > 0 || cloudMemberProblemRooms.length > 0) {
-          await repo.reconnect({ transportIds: ['cloud'], resetBackoff: true });
-          // Adapter reconnect revives adapter-level sessions but does not retry
-          // loro-repo-level FAILED ATTACHES (binding 'error'); only the per-room
-          // rejoin re-runs the attach. Bounded per rejoin, in width, and in
-          // total: rejoin awaits doc setup inside loro-repo with no deadline of
-          // its own, and this runs inside the reconnect loop's `inFlight` guard
-          // — one that never settles would kill cloud repair for the runtime's
-          // lifetime. Leftovers are picked up by the next pass.
-          const errored = listCloudTransportProblemEntries().filter(
-            (entry) => entry.subscription.status === 'error'
+          const shouldVerifyLive = force && streamsWebSocketEnabled && Boolean(verifyLive);
+          await cloudRoomRecovery.recover(
+            force,
+            shouldVerifyLive ? { verifyLive: true } : undefined
           );
-          const sweepDeadline = Date.now() + CLOUD_REJOIN_SWEEP_BUDGET_MS;
-          for (let i = 0; i < errored.length; i += CLOUD_REJOIN_SWEEP_CONCURRENCY) {
-            if (disposePromise || Date.now() >= sweepDeadline) {
-              break;
-            }
-            await Promise.all(
-              errored.slice(i, i + CLOUD_REJOIN_SWEEP_CONCURRENCY).map((entry) => {
-                // The timeout releases the retry loop, not the underlying SDK
-                // work. Retain every attempt until it actually settles.
-                const rejoin = entry.subscription.rejoin().finally(() => {
-                  pendingCloudRejoins.delete(rejoin);
-                });
-                pendingCloudRejoins.add(rejoin);
-                return withTimeout(
-                  rejoin,
-                  CLOUD_REJOIN_TIMEOUT_MS,
-                  `Timeout rejoining cloud binding (room=${entry.room.kind}:${entry.room.id})`
-                ).catch(() => undefined);
-              })
-            );
-          }
         }
         if (
           (restartPresence || restartMachineMonitor) &&
@@ -4812,18 +5341,18 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     const streamsBaseUrl = transportStreamsBaseUrl ?? getStreamsBaseUrlForProvider(provider);
 
     const attemptCreate = async (): Promise<void> => {
-      const transport = new StreamsCrdt({
+      const transport = createStreamsCrdt({
         streamUrl: createLoroStreamUrl({
           bucketId: LORO_STREAMS_BUCKET_ID,
           streamId,
           baseUrl: streamsBaseUrl,
         }),
+        webSocket: 'disabled',
         auth: provider.createAuthCallback(),
         adapter: createLoroDocAdapter(new LoroDoc()),
-        shardUrls: getLoroStreamsShardUrls(
-          streamsBaseUrl,
-          getStreamsShardHostSuffixForProvider(provider)
-        ),
+        shardUrls:
+          getLoroStreamsShardUrls(streamsBaseUrl, getStreamsShardHostSuffixForProvider(provider)) ??
+          'disabled',
         snapshotCodec: streamsSnapshotCodec,
       });
       try {
@@ -4901,8 +5430,8 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
           };
         },
         auth: async (context) => {
-          if (!cloudPlaneEnabled || !eagerSyncAuthCallback) return undefined;
-          return eagerSyncAuthCallback(context);
+          if (!cloudPlaneEnabled || !streamsTokenAuthCallback) return undefined;
+          return streamsTokenAuthCallback(context);
         },
       });
 
@@ -5082,8 +5611,11 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     }
 
     const backendKind = resolveSessionHistoryBackendKind(sessionMeta);
-    let rendererSessionDataFactory = deps.createSessionData;
+    let rendererSessionDataFactory =
+      protectedContent && backendKind === 'roost' ? undefined : deps.createSessionData;
     let disposeReaderObservation = () => {};
+    let historySync: RoostHistorySyncState | undefined;
+    const historySyncListeners = new Set<() => void>();
     let conversation: ReturnType<typeof createConversationSession>;
     try {
       if (!rendererSessionDataFactory && backendKind === 'roost') {
@@ -5091,6 +5623,10 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
         if (!machineId) {
           throw new Error(`Roost session ${sessionId} has no owning machine`);
         }
+        if (protectedContent)
+          requireEncryptedRoostOwner({
+            protocolCapabilities: await getMachineProtocolCapabilities(machineId),
+          });
         const machineRoomId = getMachineRoomId(machineId);
         let ownerMachineMeta: MachineMeta | undefined;
         const readerWakes = new Set<() => void>();
@@ -5117,24 +5653,88 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
             },
           }
         );
+        const sessionObservation = repo.observeDocs(
+          () => {
+            wakeReader();
+          },
+          {
+            query: { prefix: roomId },
+            filter: {
+              docIds: [roomId],
+              kinds: ['doc-metadata', 'doc-existence-changed'],
+            },
+          }
+        );
         ownerMachineMeta = machineObservation.snapshot.find(
           (entry) => entry.docId === machineRoomId
         )?.meta as MachineMeta | undefined;
         sessionReaderWakeListeners.add(wakeReader);
         document.addEventListener('visibilitychange', wakeReader);
         window.addEventListener('online', wakeReader);
+        window.addEventListener('offline', wakeReader);
         disposeReaderObservation = () => {
           machineObservation.unsubscribe();
+          sessionObservation.unsubscribe();
           sessionReaderWakeListeners.delete(wakeReader);
           document.removeEventListener('visibilitychange', wakeReader);
           window.removeEventListener('online', wakeReader);
+          window.removeEventListener('offline', wakeReader);
           readerWakes.clear();
         };
-        rendererSessionDataFactory = createRoostSessionDataFactoryForMachine({
+        const bridge: RemoteRoostSessionBridgeOptions = {
+          ...(cloudPlaneEnabled && !protectedContent && Boolean(deps.accountId?.trim())
+            ? {
+                onHistorySync: (next: RoostHistorySyncState) => {
+                  historySync = next;
+                  for (const listener of historySyncListeners) listener();
+                },
+                cloudHistory: (targetSessionId: SessionId) => {
+                  const replica = createRoostHistoryReplica({
+                    accountId: deps.accountId,
+                    workspaceId,
+                    sessionId: targetSessionId,
+                    webSocketEnabled: streamsWebSocketEnabled,
+                    wsAuthPoolKey,
+                    ...(streamsWebSocketEnabled
+                      ? { webSocketAuth: workspaceStreamsWebSocketAuth }
+                      : {}),
+                    isSyncAllowed: () =>
+                      !disposePromise && (Boolean(authToken) || !authTokenResolved),
+                    resolveStreamsTransport: (accessOptions) =>
+                      getWorkspaceStreamsGrant({
+                        forceRefresh: accessOptions?.forceRefresh,
+                        ...(accessOptions?.previousToken !== undefined
+                          ? { previousToken: accessOptions.previousToken }
+                          : {}),
+                        signal: accessOptions?.signal
+                          ? AbortSignal.any([accessOptions.signal, sessionReaderAbort.signal])
+                          : sessionReaderAbort.signal,
+                      }),
+                  });
+                  activeRoostReplicas.add(replica);
+                  const originalDispose = replica.dispose;
+                  return {
+                    ...replica,
+                    dispose: () => {
+                      activeRoostReplicas.delete(replica);
+                      originalDispose();
+                    },
+                  };
+                },
+              }
+            : {}),
           coherentInspection: () => machineSupportsSessionHistoryInspection(ownerMachineMeta),
+          cursorPaging: () => machineSupportsSessionHistoryProtocol(ownerMachineMeta),
           incremental: () => machineSupportsSessionHistoryIncremental(ownerMachineMeta),
           patches: () => machineSupportsSessionHistoryPatches(ownerMachineMeta),
-          watch: () => machineSupportsSessionHistoryWatch(ownerMachineMeta),
+          cacheNamespace: protectedContent
+            ? encryptedLocalInstance(deps.e2eeLocalIdentity!)
+            : undefined,
+          live: () =>
+            !protectedContent && machineSupportsSessionHistorySubscription(ownerMachineMeta),
+          ...(protectedContent
+            ? { pollIntervalMs: 5000 }
+            : { subscribeHistory: subscribeSessionHistory }),
           active: () =>
             document.visibilityState !== 'hidden' &&
             (targetRouter.getPlaneForMachine(machineId) === 'local' || isBrowserOnline()),
@@ -5147,18 +5747,6 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
           accountId: deps.accountId,
           workspaceId,
           machineId,
-          resolvePlane: async (targetMachineId) => {
-            await waitForContentAdmission();
-            const plane = await targetRouter.resolvePlaneForMachine(targetMachineId, {
-              timeoutMs: LOCAL_MACHINE_ID_READY_TIMEOUT_MS,
-            });
-            if (plane === 'local' && !getIpcServices()) {
-              throw new Error(
-                `Roost session ${sessionId} is local, but the Electron session-control bridge is unavailable`
-              );
-            }
-            return plane;
-          },
           requestHistoryRead: async (targetMachineId, targetSessionId, query) =>
             await requestSessionHistoryRead(targetMachineId, targetSessionId, query),
           requestHistoryWrite: async ({
@@ -5172,7 +5760,24 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
               operation,
               payload,
             }),
-        });
+        };
+        rendererSessionDataFactory = protectedContent
+          ? createRemoteRoostSessionDataFactory(bridge)
+          : createRoostSessionDataFactoryForMachine({
+              ...bridge,
+              resolvePlane: async (targetMachineId) => {
+                await waitForContentAdmission();
+                const plane = await targetRouter.resolvePlaneForMachine(targetMachineId, {
+                  timeoutMs: LOCAL_MACHINE_ID_READY_TIMEOUT_MS,
+                });
+                if (plane === 'local' && !getIpcServices()) {
+                  throw new Error(
+                    `Roost session ${sessionId} is local, but the Electron session-control bridge is unavailable`
+                  );
+                }
+                return plane;
+              },
+            });
       }
       conversation = createConversationSession(sessionDoc, {
         sessionId,
@@ -5196,6 +5801,10 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       if (event.by === 'import') lastRemoteImportAt = Date.now();
     });
 
+    type SyncJoinAttempt = {
+      readonly controller: AbortController;
+      readonly promise: Promise<void>;
+    };
     const syncTracker = createTrackedRoomSyncTracker(roomId);
     // Track subscription for cleanup
     let roomSub: Awaited<ReturnType<typeof persistedDoc.joinRoom>> | null = null;
@@ -5203,7 +5812,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     let disposed = false;
     let syncLeaseCount = 0;
     let syncReleaseTimer: ReturnType<typeof setTimeout> | null = null;
-    let syncJoinPromise: Promise<void> | null = null;
+    let joinAttempt: SyncJoinAttempt | null = null;
     // A join whose every attempt failed leaves no room for repo.reconnect() to
     // repair, so the store re-joins on its own backoff while a lease remains.
     let joinRetryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -5233,93 +5842,118 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       joinRetryAttempt = 0;
       cloudRepairUnsubscribe?.();
       cloudRepairUnsubscribe = null;
+      const activeAttempt = joinAttempt;
+      joinAttempt = null;
+      activeAttempt?.controller.abort();
       if (roomSub) {
         const sub = roomSub;
         roomSub = null;
         sub.unsubscribe();
-        // unsubscribe() does not emit a status change, so the tracker would keep
-        // reporting its last 'synced' state. Reset it to idle so the room-sync
-        // registry no longer treats this cached UI room as joined, which would
-        // suppress future eager sync.
-        syncTracker.markStopped();
       }
+      // unsubscribe() does not emit a status change, and aborting an in-flight
+      // join may happen before or after attach(). Reset to idle so the room-sync
+      // registry no longer treats this cached UI room as joined or connecting,
+      // which would suppress future eager sync.
+      syncTracker.markStopped();
     };
 
     const startSync = () => {
       clearSyncReleaseTimer();
-      if (disposed || roomSub || syncJoinPromise) {
+      if (disposed || roomSub || joinAttempt) {
         return;
       }
       // A new lease or sync wait is a caller asking now: it pre-empts the
       // pending backoff (keeping its attempt count) instead of waiting it out.
       clearJoinRetryTimer();
 
-      // Join only while a UI surface has an active sync lease. The persisted
-      // doc and Mirror stay in memory for fast tab switches; the SSE connection
-      // is the part we debounce and release.
-      syncJoinPromise = transportReady.promise.then(async () => {
-        if (disposed || syncLeaseCount <= 0) {
-          return;
-        }
-        try {
-          // Best-effort ownership resolution: an unknown room mounts pure cloud
-          // and gains its local member when meta resolves (refreshRoutes).
-          await targetRouter.prepareSessionTarget(sessionId).catch(() => undefined);
-          const joined = await waitForRoomToSync(() => persistedDoc.joinRoom(), {
-            roomId,
-            // Give the caller one task to populate the new doc before bootstrapping
-            // the remote room. This avoids racing brand-new session creation.
-            initialDelayMs: 0,
-            isCancelled: () => disposed || syncLeaseCount <= 0,
-            firstSynced: (sub) => readinessBindingForDocRoom(sub, roomId).firstSyncedWithRemote,
-            onSubscription: (joinedSub) => {
-              roomSub = joinedSub;
-              syncTracker.attach(readinessBindingForDocRoom(joinedSub, roomId));
-              cloudRepairUnsubscribe?.();
-              cloudRepairUnsubscribe = watchCloudBindingForRepair(joinedSub);
-            },
-          });
-          if (!joined) {
+      // Join while a sync cycle is active. Brief tab switches (<2s) keep the
+      // attempt alive until stopSyncNow() aborts its controller; completing inside
+      // that debounce window preserves the live roomSub so a fast switch-back
+      // stays synced instead of wedging on an unsubscribed handle.
+      const controller = new AbortController();
+      let currentAttempt: SyncJoinAttempt | null = null;
+      const isStaleAttempt = () =>
+        disposed || controller.signal.aborted || joinAttempt !== currentAttempt;
+      const promise = waitForPromiseOrAbort(transportReady.promise, controller.signal).then(
+        async () => {
+          if (isStaleAttempt()) {
             return;
           }
-          if (disposed || syncLeaseCount <= 0) {
-            joined.unsubscribe();
-            if (roomSub === joined) {
-              roomSub = null;
+          try {
+            // Best-effort ownership resolution: an unknown room mounts pure cloud
+            // and gains its local member when meta resolves (refreshRoutes).
+            await targetRouter.prepareSessionTarget(sessionId).catch(() => undefined);
+            if (isStaleAttempt()) {
+              return;
             }
-            return;
-          }
-          roomSub = joined;
-          joinRetryAttempt = 0;
-          syncTracker.markFirstSynced();
-          resolveFirstSynced?.();
-          resolveFirstSynced = null;
-        } catch (error) {
-          syncTracker.markFirstSyncFailed();
-          // A returned subscription keeps self-healing inside the SDK; only a
-          // join that never produced one needs a fresh attempt.
-          if (!roomSub && !disposed && syncLeaseCount > 0) {
-            const delayMs = computeLocalReconnectDelayMs(joinRetryAttempt);
-            joinRetryAttempt += 1;
-            console.warn('createWorkspaceRuntime: session room join failed; retrying', {
-              workspaceId,
+            const joined = await waitForRoomToSync(() => persistedDoc.joinRoom(), {
               roomId,
-              attempt: joinRetryAttempt,
-              delayMs,
+              // Give the caller one task to populate the new doc before bootstrapping
+              // the remote room. This avoids racing brand-new session creation.
+              initialDelayMs: 0,
+              signal: controller.signal,
+              isCancelled: isStaleAttempt,
+              firstSynced: (sub) => readinessBindingForDocRoom(sub, roomId).firstSyncedWithRemote,
+              onSubscription: (joinedSub) => {
+                if (isStaleAttempt()) {
+                  joinedSub.unsubscribe();
+                  return;
+                }
+                roomSub = joinedSub;
+                syncTracker.attach(readinessBindingForDocRoom(joinedSub, roomId));
+                cloudRepairUnsubscribe?.();
+                cloudRepairUnsubscribe = watchCloudBindingForRepair(joinedSub);
+              },
             });
-            joinRetryTimer = setTimeout(() => {
-              joinRetryTimer = null;
-              // A pending release owns the room once the last lease is gone.
-              if (syncLeaseCount > 0) startSync();
-            }, delayMs);
+            if (!joined || isStaleAttempt()) {
+              joined?.unsubscribe();
+              if (joined && roomSub === joined) {
+                roomSub = null;
+              }
+              return;
+            }
+            roomSub = joined;
+            joinRetryAttempt = 0;
+            syncTracker.markFirstSynced();
+            resolveFirstSynced?.();
+            resolveFirstSynced = null;
+          } catch (error) {
+            if (isStaleAttempt()) {
+              return;
+            }
+            syncTracker.markFirstSyncFailed();
+            // A returned subscription keeps self-healing inside the SDK; only a
+            // join that never produced one needs a fresh attempt.
+            if (!roomSub && syncLeaseCount > 0) {
+              const delayMs = computeLocalReconnectDelayMs(joinRetryAttempt);
+              joinRetryAttempt += 1;
+              console.warn('createWorkspaceRuntime: session room join failed; retrying', {
+                workspaceId,
+                roomId,
+                attempt: joinRetryAttempt,
+                delayMs,
+              });
+              joinRetryTimer = setTimeout(() => {
+                joinRetryTimer = null;
+                // A pending release owns the room once the last lease is gone.
+                if (syncLeaseCount > 0) startSync();
+              }, delayMs);
+            }
+            throw error;
           }
-          throw error;
         }
-      });
-      void syncJoinPromise
+      );
+      currentAttempt = { controller, promise };
+      joinAttempt = currentAttempt;
+      void promise
         .catch(() => {})
         .finally(() => {
-          syncJoinPromise = null;
+          if (joinAttempt === currentAttempt) {
+            joinAttempt = null;
+          }
+          if (!disposed && syncLeaseCount <= 0 && syncReleaseTimer === null && roomSub) {
+            syncReleaseTimer = setTimeout(stopSyncNow, SESSION_ROOM_SYNC_RELEASE_DELAY_MS);
+          }
         });
     };
 
@@ -5355,12 +5989,17 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       firstSynced,
       acquireSync,
       getSyncState: () =>
-        syncLeaseCount > 0 || roomSub || syncJoinPromise ? syncTracker.getSyncState() : 'idle',
+        syncLeaseCount > 0 || roomSub || joinAttempt ? syncTracker.getSyncState() : 'idle',
       subscribeSyncState: (listener) =>
         syncTracker.subscribeSyncState((state) => {
-          listener(syncLeaseCount > 0 || roomSub || syncJoinPromise ? state : 'idle');
+          listener(syncLeaseCount > 0 || roomSub || joinAttempt ? state : 'idle');
         }),
       getState: () => mirror.getState() as SessionDocState,
+      getHistorySync: () => historySync,
+      subscribeHistorySync: (listener) => {
+        historySyncListeners.add(listener);
+        return () => historySyncListeners.delete(listener);
+      },
       setState: (updater) => {
         mirror.setState(updater as never);
       },
@@ -5376,6 +6015,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
         unsubscribeImportWatch();
         disposeConversation();
         disposeReaderObservation();
+        historySyncListeners.clear();
       },
       inspectSync: async ({ uploadProbeTimeoutMs }) => {
         const binding = roomSub ? readinessBindingForDocRoom(roomSub, roomId) : null;
@@ -5398,6 +6038,9 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
           openedAt: storeOpenedAt,
           lastRemoteImportAt,
           pendingUploadProbe: probe?.status ?? null,
+          leaseCount: syncLeaseCount,
+          joinInFlight: joinAttempt !== null,
+          roomSubPresent: roomSub !== null,
         };
       },
       waitUntilSynced: async (signal?: AbortSignal) => {
@@ -5417,8 +6060,8 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
                 signal.addEventListener('abort', () => resolve(), { once: true });
               })
             : null;
-          if (syncJoinPromise) {
-            const join = syncJoinPromise.catch(() => {});
+          if (joinAttempt) {
+            const join = joinAttempt.promise.catch(() => {});
             await (aborted ? Promise.race([join, aborted]) : join);
           }
           if (signal?.aborted) {
@@ -5472,36 +6115,53 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     let roomSub: Awaited<ReturnType<typeof persistedDoc.joinRoom>> | null = null;
     let cloudRepairUnsubscribe: (() => void) | null = null;
     let disposed = false;
+    const syncAbort = new AbortController();
 
-    const firstSynced = transportReady.promise.then(async () => {
-      try {
-        await targetRouter.prepareSessionTarget(sessionId).catch(() => undefined);
-        const joined = await waitForRoomToSync(() => persistedDoc.joinRoom(), {
-          roomId,
-          initialDelayMs: 0,
-          isCancelled: () => disposed,
-          firstSynced: (sub) => readinessBindingForDocRoom(sub, roomId).firstSyncedWithRemote,
-          onSubscription: (joinedSub) => {
-            roomSub = joinedSub;
-            syncTracker.attach(readinessBindingForDocRoom(joinedSub, roomId));
-            cloudRepairUnsubscribe?.();
-            cloudRepairUnsubscribe = watchCloudBindingForRepair(joinedSub);
-          },
-        });
-        if (!joined) {
-          return;
-        }
+    const firstSynced = waitForPromiseOrAbort(transportReady.promise, syncAbort.signal).then(
+      async () => {
         if (disposed) {
-          joined.unsubscribe();
           return;
         }
-        roomSub = joined;
-        syncTracker.markFirstSynced();
-      } catch (error) {
-        syncTracker.markFirstSyncFailed();
-        throw error;
+        try {
+          await targetRouter.prepareSessionTarget(sessionId).catch(() => undefined);
+          if (disposed) {
+            return;
+          }
+          const joined = await waitForRoomToSync(() => persistedDoc.joinRoom(), {
+            roomId,
+            initialDelayMs: 0,
+            signal: syncAbort.signal,
+            isCancelled: () => disposed,
+            firstSynced: (sub) => readinessBindingForDocRoom(sub, roomId).firstSyncedWithRemote,
+            onSubscription: (joinedSub) => {
+              if (disposed) {
+                joinedSub.unsubscribe();
+                return;
+              }
+              roomSub = joinedSub;
+              syncTracker.attach(readinessBindingForDocRoom(joinedSub, roomId));
+              cloudRepairUnsubscribe?.();
+              cloudRepairUnsubscribe = watchCloudBindingForRepair(joinedSub);
+            },
+          });
+          if (!joined) {
+            return;
+          }
+          if (disposed) {
+            joined.unsubscribe();
+            return;
+          }
+          roomSub = joined;
+          syncTracker.markFirstSynced();
+        } catch (error) {
+          if (disposed) {
+            return;
+          }
+          syncTracker.markFirstSyncFailed();
+          throw error;
+        }
       }
-    });
+    );
     void firstSynced.catch(() => {});
 
     return {
@@ -5518,6 +6178,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       subscribe: (listener) => mirror.subscribe(listener),
       dispose: () => {
         disposed = true;
+        syncAbort.abort();
         cloudRepairUnsubscribe?.();
         cloudRepairUnsubscribe = null;
         syncTracker.dispose();
@@ -5559,19 +6220,29 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       let room: RepoRoomSubscription | null = null;
       let disposed = false;
       const syncAbort = new AbortController();
-      const firstSynced = transportReady.promise.then(async () => {
-        const joined = await waitForRoomToSync(() => handle.joinRoom(), {
-          roomId,
-          initialDelayMs: 0,
-          isCancelled: () => disposed,
-          firstSynced: (sub) => readinessBindingForDocRoom(sub, roomId).firstSyncedWithRemote,
-          onSubscription: (sub) => {
-            room = sub;
-          },
-        });
-        if (disposed) joined?.unsubscribe();
-        else room = joined ?? null;
-      });
+      const firstSynced = waitForPromiseOrAbort(transportReady.promise, syncAbort.signal).then(
+        async () => {
+          if (disposed) {
+            return;
+          }
+          const joined = await waitForRoomToSync(() => handle.joinRoom(), {
+            roomId,
+            initialDelayMs: 0,
+            signal: syncAbort.signal,
+            isCancelled: () => disposed,
+            firstSynced: (sub) => readinessBindingForDocRoom(sub, roomId).firstSyncedWithRemote,
+            onSubscription: (sub) => {
+              if (disposed) {
+                sub.unsubscribe();
+                return;
+              }
+              room = sub;
+            },
+          });
+          if (disposed) joined?.unsubscribe();
+          else room = joined ?? null;
+        }
+      );
       void firstSynced.catch(() => {});
       return {
         roomId,
@@ -5596,6 +6267,124 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     },
   });
 
+  // Today pages (specs/today-outline.md): opened locally, joined only once
+  // registered, so viewing a day never creates a server stream.
+  /**
+   * Resolves once `binding` has restored from the remote, waiting again on
+   * each status change after a wait that ended without it (the room healing
+   * inside the SDK). Never settles once `signal` aborts.
+   */
+  const waitUntilRoomRestored = (
+    binding: ReturnType<typeof readinessBindingForDocRoom>,
+    signal: AbortSignal
+  ): Promise<void> =>
+    new Promise((resolve) => {
+      let stopWatching: (() => void) | undefined;
+      const attempt = () => {
+        stopWatching?.();
+        stopWatching = undefined;
+        if (signal.aborted) return;
+        void binding.waitFor({ phase: 'restored', signal }).then(
+          (result) => {
+            if (result.status === 'complete') resolve();
+            else if (!signal.aborted) stopWatching = binding.onStatusChange(attempt);
+          },
+          () => {
+            if (!signal.aborted) stopWatching = binding.onStatusChange(attempt);
+          }
+        );
+      };
+      signal.addEventListener('abort', () => stopWatching?.(), { once: true });
+      attempt();
+    });
+
+  const todayPageStoreCache = createTodayPageStoreCache({
+    releaseDelayMs: STORE_RELEASE_DELAY_MS,
+    idleCap: TODAY_IDLE_PAGE_CAP,
+    retryDelayMs: todayPageRetryDelayMs,
+    setTimer: (callback, ms) => {
+      const timer = setTimeout(callback, ms);
+      return () => clearTimeout(timer);
+    },
+    onBackgroundError: (docId, stage, error) => {
+      console.warn('Today page background step failed', { docId, stage, error });
+    },
+    repo: {
+      openDoc: async (docId) => {
+        const handle = await repo.openPersistedDoc(docId);
+        return {
+          doc: handle.doc as LoroDoc,
+          joinRoom: async (signal) => {
+            // Same release contract as schedule stores: a released page stops waiting
+            // and never keeps a room it no longer owns.
+            await waitForPromiseOrAbort(transportReady.promise, signal);
+            // Assigned in a callback: widen it so control flow keeps the type.
+            let joined = null as RepoRoomSubscription | null;
+            let subscription: RepoRoomSubscription | null;
+            try {
+              subscription = await waitForRoomToSync(() => handle.joinRoom(), {
+                roomId: docId,
+                initialDelayMs: 0,
+                signal,
+                isCancelled: () => signal.aborted,
+                firstSynced: (sub) => readinessBindingForDocRoom(sub, docId).firstSyncedWithRemote,
+                onSubscription: (sub) => {
+                  if (signal.aborted) sub.unsubscribe();
+                  else joined = sub;
+                },
+              });
+            } catch (error) {
+              // As for session rooms: a subscription that exists heals inside the
+              // SDK, so the page keeps it; only a join that produced none fails.
+              if (signal.aborted) {
+                joined?.unsubscribe();
+                return null;
+              }
+              if (!joined) throw error;
+              return {
+                room: joined,
+                synced: waitUntilRoomRestored(readinessBindingForDocRoom(joined, docId), signal),
+              };
+            }
+            if (signal.aborted) {
+              (subscription ?? joined)?.unsubscribe();
+              return null;
+            }
+            return subscription ? { room: subscription, synced: Promise.resolve() } : null;
+          },
+        };
+      },
+      isRegistered: async (docId) => {
+        const entry = await repo.getDocMeta(docId);
+        return Boolean(entry && !isLoroRepoDocDeleted(entry));
+      },
+      upsertDocMeta: (docId, meta) => repo.upsertDocMeta(docId, meta),
+      unloadDoc: (docId) => repo.unloadDoc(docId),
+      observeDocs: (onEvent, query) => {
+        const observation = repo.observeDocs(
+          (event) => {
+            // A deleted page leaves the date index; metadata alone never resurrects it.
+            if (event.kind === 'doc-existence-changed') {
+              onEvent({ docId: event.docId, exists: event.to === 'active' });
+            } else if (event.kind === 'doc-metadata') {
+              onEvent({ docId: event.docId, exists: true });
+            }
+          },
+          {
+            query,
+            filter: { kinds: ['doc-existence-changed', 'doc-metadata'] },
+          }
+        );
+        return {
+          docIds: observation.snapshot
+            .filter((entry) => !isLoroRepoDocDeleted(entry))
+            .map((entry) => entry.docId),
+          unsubscribe: observation.unsubscribe,
+        };
+      },
+    },
+  });
+
   // Dual-author: every client direct-authors its own durable writes and uploads
   // them over its own cloud connection; local targets additionally converge with
   // the CLI over the local plane (specs/local-first-two-plane.md 作者规则).
@@ -5615,10 +6404,10 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       sessionStoreCache.releaseIdle(),
       previewVisualCommentStoreCache.releaseIdle(),
       scheduleStoreCache.releaseIdle(),
+      todayPageStoreCache.releaseIdle(),
     ]);
   };
 
-  // --- Background eager-sync coordinator ports -----------------------------
   // These adapters wire the pure BackgroundSyncCoordinator to runtime internals:
   // session metadata (activity), the isolated worker (one-shot prefetch),
   // and browser online/visibility (env). The coordinator itself imports none of
@@ -5717,25 +6506,22 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
   const isEagerSyncSessionVisible = (sessionId: SessionId): boolean =>
     eagerSyncVisibleSessionIds?.has(sessionId) ?? false;
 
-  const seedBackgroundSyncSnapshots = async (): Promise<void> => {
-    const { sessions } = await readSessionAndMachineMetas(repo, deps.readDocMetaCache);
-    for (const [roomId, meta] of Object.entries(sessions)) {
-      const sessionId = sessionIdFromRoomId(roomId);
-      backgroundSyncSnapshots.set(sessionId, toSessionActivitySnapshot(sessionId, meta));
-    }
-  };
-
   const beginBackgroundSyncCoordinator = () => {
     if (backgroundSyncCoordinator || backgroundSyncCoordinatorStartPromise || disposePromise) {
       return;
     }
 
+    let changedDuringSeed: Set<SessionId> | undefined = new Set();
     const watchHandle = repo.watch(
       (event) => {
-        if (event.kind !== 'doc-metadata' || !isSessionDocRoomId(event.docId)) {
+        if (
+          (event.kind !== 'doc-metadata' && event.kind !== 'doc-existence-changed') ||
+          !isSessionDocRoomId(event.docId)
+        ) {
           return;
         }
         const sessionId = sessionIdFromRoomId(event.docId);
+        changedDuringSeed?.add(sessionId);
         void repo.getDocMeta(event.docId).then((entry) => {
           if (!entry || isLoroRepoDocDeleted(entry)) {
             backgroundSyncSnapshots.delete(sessionId);
@@ -5749,7 +6535,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
           backgroundSyncActivityListener?.(snapshot);
         });
       },
-      { kinds: ['doc-metadata'] }
+      { kinds: ['doc-metadata', 'doc-existence-changed'] }
     );
     watchHandles.push(watchHandle);
 
@@ -5819,7 +6605,24 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       });
 
       const coordinator = backgroundSyncCoordinator;
-      await seedBackgroundSyncSnapshots().catch(() => {});
+      try {
+        const { sessions } = await readSessionAndMachineMetas(
+          repo,
+          deps.readDocMetaCache,
+          sessionReaderAbort.signal
+        );
+        if (!disposePromise && backgroundSyncCoordinator === coordinator) {
+          for (const [roomId, meta] of Object.entries(sessions)) {
+            const sessionId = sessionIdFromRoomId(roomId);
+            if (!changedDuringSeed?.has(sessionId)) {
+              backgroundSyncSnapshots.set(sessionId, toSessionActivitySnapshot(sessionId, meta));
+            }
+          }
+        }
+      } catch {
+        void 0;
+      }
+      changedDuringSeed = undefined;
       if (disposePromise || backgroundSyncCoordinator !== coordinator) {
         highWaterStore.close();
         if (backgroundSyncHighWaterStore === highWaterStore) {
@@ -5840,12 +6643,13 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
         backgroundSyncHighWaterStore = null;
       })
       .finally(() => {
+        changedDuringSeed = undefined;
         backgroundSyncCoordinatorStartPromise = null;
       });
   };
 
   startBackgroundSyncCoordinator = () => {
-    if (protectedContent) return;
+    if (protectedContent || deps.backgroundWork === false) return;
     if (
       backgroundSyncCoordinator ||
       backgroundSyncCoordinatorStartPromise ||
@@ -5907,8 +6711,13 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
           encryptedAcpCloseCancellation = false;
         }
         await encryptedDispatch?.close();
+        encryptedDispatch = undefined;
       });
       await closeStep('readers', () => {
+        authTokenResolved = true;
+        notifyAuthTokenWaiters();
+        for (const replica of activeRoostReplicas) replica.dispose();
+        activeRoostReplicas.clear();
         sessionReaderAbort.abort();
         windowBootstrap?.close();
         sharedWindowDocuments.clear();
@@ -5924,6 +6733,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       await closeStep('pending-input', () => pendingSends.dispose());
       // Cancel and join send I/O while its cache, transport and repo still exist.
       await closeStep('send-resources', () => sendResources.dispose());
+      clearSessionImageCache();
       await closeStep('listeners', () => {
         cancelDelayedBackgroundSyncStart?.();
         cancelDelayedBackgroundSyncStart = null;
@@ -5931,6 +6741,11 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
         cancelDelayedStartupAcpCapabilitiesRefresh = null;
         startupAcpCapabilitiesRefreshAbortController?.abort();
         startupAcpCapabilitiesRefreshAbortController = null;
+        startupAcpWindowLockPending = false;
+        for (const entry of inFlightAcpCapabilitiesRefreshes.values()) {
+          entry.controller.abort();
+        }
+        inFlightAcpCapabilitiesRefreshes.clear();
         backgroundSyncCoordinator?.stop();
         backgroundSyncCoordinator = null;
         backgroundSyncHighWaterStore?.close();
@@ -6010,9 +6825,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
         for (const handle of watchHandles) {
           try {
             handle.unsubscribe();
-          } catch {
-            // ignore
-          }
+          } catch {}
         }
         watchHandles.length = 0;
       });
@@ -6021,6 +6834,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
         await sessionStoreCache.disposeAll();
         await previewVisualCommentStoreCache.disposeAll();
         await scheduleStoreCache.disposeAll();
+        await todayPageStoreCache.disposeAll();
       });
       let codeCollabFileIndexCacheDisposeError: unknown = null;
       try {
@@ -6047,6 +6861,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
           localTransportAttachPromise,
           localStartupPromise,
           initialTokenAttachPromise,
+          cloudTransportDetachPromise,
         ]);
         await reconnectsClosed;
         // No reconnect sweep can add work after its loop has closed. Timed-out
@@ -6096,9 +6911,14 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
   // The adapter-level status may still be "connected" even when individual room sessions
   // are disconnected, so we call reconnect() unconditionally. loro-repo handles rooms
   // that were previously live as well as rooms whose initial Streams join did not complete.
-  const triggerReconnect = (reason: LocalReconnectTriggerReason) => {
+  const VISIBILITY_WAKE_VERIFY_LIVE_MIN_HIDDEN_MS = 30_000;
+  let hiddenAtMs: number | null = document.visibilityState === 'hidden' ? Date.now() : null;
+  const triggerReconnect = (
+    reason: LocalReconnectTriggerReason,
+    options?: { verifyLive?: boolean }
+  ) => {
     if (!transportAttached && disposePromise === null && webTransportAttachPending !== null) {
-      webAttachReconnectLoop?.trigger(reason);
+      webAttachReconnectLoop?.trigger(reason, options);
       return;
     }
     if (transportAttached && !disposePromise) {
@@ -6110,17 +6930,28 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
         initialMetaSyncFailed,
       });
       if (!electronLocalDataPlane || reason === 'visibility-wake') {
-        localReconnectLoop?.trigger(reason);
+        localReconnectLoop?.trigger(reason, options);
       }
       if (electronLocalDataPlane && authToken) {
-        cloudReconnectLoop?.trigger(reason);
+        cloudReconnectLoop?.trigger(reason, options);
       }
     }
   };
   const handleVisibilityChange = () => {
     notifyBackgroundSyncEnvChange();
+    if (document.visibilityState === 'hidden') {
+      hiddenAtMs ??= Date.now();
+      return;
+    }
     if (document.visibilityState === 'visible') {
-      triggerReconnect('visibility-wake');
+      const hiddenDurationMs = hiddenAtMs === null ? 0 : Math.max(0, Date.now() - hiddenAtMs);
+      hiddenAtMs = null;
+      triggerReconnect(
+        'visibility-wake',
+        hiddenDurationMs >= VISIBILITY_WAKE_VERIFY_LIVE_MIN_HIDDEN_MS
+          ? { verifyLive: true }
+          : undefined
+      );
       resumePendingInputs?.();
     }
   };
@@ -6128,7 +6959,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
   // so disconnected rooms recover without waiting for a visibility change.
   const handleOnline = () => {
     notifyBackgroundSyncEnvChange();
-    triggerReconnect('network-online');
+    triggerReconnect('network-online', { verifyLive: true });
     resumePendingInputs?.();
   };
   const handleOffline = () => {
@@ -6188,7 +7019,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     webAttachReconnectLoop?.update();
   }, RECONNECT_BACKSTOP_INTERVAL_MS);
 
-  window.repo = repo;
+  if (!deps.signal?.aborted) window.repo = repo;
   const codeCollabFileIndexCache = createCodeCollabFileIndexCache(repo);
   const sendResources = createSessionSendResources({
     acquire: sessionStoreCache.acquire,
@@ -6201,6 +7032,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       jotaiStore.set(rpcDeliveredTurnsAtom, (previous) =>
         addRpcDeliveredTurn(previous, getRpcDeliveredTurnKey(sessionId, turnId))
       ),
+    onDisposeHeld: preserveHeldSendTextDrafts,
     accountId: deps.accountId ?? `local:${workspaceId}`,
     workspaceId,
     ...(protectedContent ? { localIdentity: deps.e2eeLocalIdentity } : {}),
@@ -6279,6 +7111,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     protectedRpcAvailable,
     ...(protectedContent
       ? {
+          protectedMemberRole: deps.e2ee?.memberRole,
           protectedCodeCollabRole: deps.e2ee?.codeCollabRole ?? {
             get: () => 'read' as const,
             subscribe: () => () => undefined,
@@ -6286,6 +7119,27 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
         }
       : {}),
     attachmentToken: protectedContent ? deps.e2ee?.attachmentToken : undefined,
+    streamsContent: deps.content,
+    ...(protectedContent
+      ? {
+          localDataScope: { ...deps.e2eeLocalIdentity!, windowId: desktopWindowId() },
+          shortcutRole: deps.e2ee?.codeCollabRole ?? {
+            get: () => 'read' as const,
+            subscribe: () => () => undefined,
+          },
+        }
+      : {}),
+    cloudStreamsEnabled: cloudPlaneEnabled,
+    streamsWebSocketEnabled: isLoroStreamsWebSocketEnabled(
+      deps.streamsWebSocketEnabled,
+      import.meta.env.VITE_LORO_STREAMS_WS_ENABLED
+    ),
+    ...(cloudPlaneEnabled
+      ? {
+          getWorkspaceStreamsGrant,
+          streamsWebSocketAuth: workspaceStreamsWebSocketAuth,
+        }
+      : {}),
     ...(prepareEncryptedDispatch ? { prepareEncryptedDispatch } : {}),
     ...(protectedContent && deps.e2ee?.signScheduleDeclaration
       ? { signScheduleDeclaration: deps.e2ee.signScheduleDeclaration }
@@ -6323,6 +7177,8 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     forceMachineMonitorSample: (machineId) => targetMachineMonitor.forceSample(machineId),
     publishSessionViewing: (args: { sessionId: SessionId; userId: string } | null) =>
       presenceTransport.publishSessionViewing(args),
+    publishDesktopForeground: (userId: string | null) =>
+      presenceTransport.publishDesktopForeground(userId),
     ensureDocStream,
     // Every store access must be ref-counted so eviction cannot dispose+unload
     // a doc mid-use. releaseRef only starts the warm-release timer, so this
@@ -6376,6 +7232,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       );
     },
     acquireScheduleStore: scheduleStoreCache.acquire,
+    todayPages: todayPageStoreCache,
     releaseScheduleStoreRef: scheduleStoreCache.releaseRef,
     sendControl,
     waitForSessionCreateResponse,
@@ -6394,6 +7251,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     subscribeMachineAcpBinaryProgress,
     getMachineAcpBinaryProgress,
     requestSessionAutomationControl,
+    requestSessionLiveStatus,
     requestSessionCancel,
     requestSessionSteer,
     requestSessionGoal,
@@ -6426,6 +7284,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     requestIosSimulatorControl,
     requestAndroidEmulatorControl,
     requestLocalProjectGitState,
+    requestLocalProjectBranches,
     requestProjectProbeLocalMember,
     requestLocalProjectControl,
     requestMachineBugReport,
@@ -6433,6 +7292,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     requestLocalMcpAuthentication,
     requestLocalSorbetCredentials,
     requestLocalSorbetProviders,
+    requestLocalSorbetHostSettings,
     requestMemoryProvider,
     requestMachinePiExtensions,
     requestMachineVoice,

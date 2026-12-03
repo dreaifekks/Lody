@@ -1,5 +1,13 @@
+import { createLocalCloudPort, type CloudNotificationsPort } from '@lody/platform';
+import type { CloudPort, CloudGithubTokenManager } from '@lody/platform';
+import { StreamsClient } from '@loro-dev/streams-client';
+import { createLoroStreamsTokenProviderLegacy } from '@lody/shared';
 import * as httpTransport from '../src/utils/http-transport';
-import { CloudE2eeDeviceRevoked, isCloudE2eeMemberRemoved, isCloudE2eeDeviceRevoked } from '../src/lib/cloud-e2ee-errors';
+import {
+  CloudE2eeDeviceRevoked,
+  isCloudE2eeMemberRemoved,
+  isCloudE2eeDeviceRevoked,
+} from '../src/lib/cloud-e2ee-errors';
 import { Effect, Exit, Scope } from 'effect';
 import type { Logger } from '../src/utils/logger';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -28,6 +36,50 @@ import {
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
+});
+
+it('blocks StreamsClient HTTP on credential denial and resumes authenticated reads after rotation', async () => {
+  let credential: string | null = null;
+  const issuerCredentials: Array<string | null> = [];
+  const gatewayCredentials: Array<string | null> = [];
+  const provider = createLoroStreamsTokenProviderLegacy({
+    endpoint: 'https://fixture.convex.cloud/api/loro-streams/token',
+    workspaceId: 'workspace',
+    authToken: () => credential,
+    storage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    fetchImpl: async (_url, init) => {
+      const auth = new Headers(init?.headers).get('Authorization');
+      issuerCredentials.push(auth);
+      return auth === 'Bearer denied'
+        ? new Response(null, { status: 401 })
+        : Response.json({ token: 'valid-jwt', expiresIn: 900 });
+    },
+  });
+  const client = new StreamsClient({
+    url: 'https://streams.example.com/ds/bucket/stream',
+    auth: provider.createAuthCallback(),
+    retry: { maxAttempts: 0 },
+    fetch: async (_url, init) => {
+      gatewayCredentials.push(new Headers(init?.headers).get('Authorization'));
+      return new Response(null, {
+        headers: { 'Content-Type': 'application/octet-stream', 'Stream-Next-Offset': '0' },
+      });
+    },
+  });
+  try {
+    expect((await client.head()).ok).toBe(false);
+    expect(issuerCredentials).toEqual([]);
+    credential = 'denied';
+    expect((await client.head()).ok).toBe(false);
+    expect((await client.head()).ok).toBe(false);
+    expect(issuerCredentials).toEqual(['Bearer denied']);
+    expect(gatewayCredentials).toEqual([]);
+    credential = 'valid';
+    expect((await client.head()).ok).toBe(true);
+    expect(gatewayCredentials).toEqual(['Bearer valid-jwt']);
+  } finally {
+    await provider.close();
+  }
 });
 
 it('preserves the client retry key and separate server ID through the real HTTP result parser', async () => {
@@ -1357,7 +1409,11 @@ describe('CLI E2EE Round 2 optimizations', () => {
         const call =
           testCase.status === 560
             ? e2ee.getHistory({ workspaceId: 'ws', credential: 'cred' })
-            : e2ee.mailboxCall('status', { workspaceId: 'ws', credential: 'cred', slot: freshSlot });
+            : e2ee.mailboxCall('status', {
+                workspaceId: 'ws',
+                credential: 'cred',
+                slot: freshSlot,
+              });
         if (typeof testCase.expectedError === 'function') {
           await expect(call).rejects.toBeInstanceOf(testCase.expectedError as never);
         } else {
@@ -1385,4 +1441,351 @@ describe('CLI E2EE Round 2 optimizations', () => {
       vi.useRealTimers();
     }
   });
+});
+
+it('keeps E2EE GitHub tokens account-bound while removing hosted PR/session sinks', async () => {
+  const requests: unknown[] = [];
+  const app = {
+    token: 'fixture-app-token',
+    tokenSource: 'app' as const,
+    rateLimitScope: 'github:installation:7',
+  };
+  const manager = {
+    getAppTokenInfoForRepo: async (repo: string) => {
+      requests.push({ kind: 'app', repo });
+      return app;
+    },
+    getAppTokenForRepo: async (repo: string) => {
+      requests.push({ kind: 'app', repo });
+      return app.token;
+    },
+    getWriteTokenInfoForRepo: async (repo: string, context: { requesterUserId: string }) => {
+      if (context.requesterUserId !== 'account') throw new Error('cross-account delegation');
+      requests.push({ kind: 'operation', repo, context });
+      return app;
+    },
+    shutdown: async () => {},
+  } as unknown as CloudGithubTokenManager;
+  const port = encryptedRuntimeCloudPort(
+    {
+      ...createLocalCloudPort({ identity: { userId: 'account' }, workspaces: [] }),
+      githubTokens: { createTokenManager: () => manager },
+      prAssociation: {
+        associatePullRequest: async () => {
+          throw new Error('decrypted PR egress');
+        },
+      },
+      sessionSharing: {},
+      notifications: null,
+    } as unknown as CloudPort,
+    'account'
+  );
+  expect(port.prAssociation).toBeNull();
+  expect(port.sessionSharing).toBeNull();
+  expect(port.notifications).toBeNull();
+  const tokens = port.githubTokens!.createTokenManager('workspace');
+  await expect(
+    tokens.getWriteTokenInfoForRepo('owner/repo', {
+      requesterUserId: 'account',
+      machineId: 'machine',
+    })
+  ).resolves.toEqual(app);
+  const foreign = { requesterUserId: 'other-account', machineId: 'machine' };
+  await expect(tokens.getCredentialPolicy(foreign)).resolves.toEqual({ personalEnabled: false });
+  await expect(
+    tokens.getCredentialCandidate('owner/repo', foreign, 'personal')
+  ).resolves.toMatchObject({ available: false });
+  await expect(tokens.getWriteTokenInfoForRepo('owner/repo', foreign)).resolves.toEqual(app);
+  expect(requests).toEqual([
+    {
+      kind: 'operation',
+      repo: 'owner/repo',
+      context: { requesterUserId: 'account', machineId: 'machine' },
+    },
+    { kind: 'app', repo: 'owner/repo' },
+  ]);
+  await tokens.shutdown();
+});
+
+it('encrypted runtime notifications deliver only to their own account and keep HTTP approvals closed', async () => {
+  const delivered: Array<{ method: string; userId: string; items?: unknown }> = [];
+  const notifications: CloudNotificationsPort = {
+    notifySessionCompleted: async (input) => {
+      delivered.push({ method: 'completed', ...input });
+    },
+    notifyPermissionRequested: async (input) => {
+      delivered.push({ method: 'permission', ...input });
+    },
+    recordPermissionRequested: async (input) => {
+      delivered.push({ method: 'record', ...input });
+    },
+    resolvePermissionRequested: async (input) => {
+      delivered.push({ method: 'resolve', ...input });
+    },
+    syncLiveActivitySummary: async (input) => {
+      delivered.push({ method: 'summary', ...input });
+      return { sent: true, ended: false };
+    },
+  };
+  const port = encryptedRuntimeCloudPort({
+    ...createLocalCloudPort({ identity: { userId: 'account' }, workspaces: [] }),
+    notifications,
+  });
+  const input = {
+    userId: 'account',
+    sessionId: 'session' as SessionId,
+    occurrenceId: 'turn',
+    workspaceId: 'workspace' as WorkspaceId,
+    workspaceSlug: 'workspace',
+    requestId: 'request',
+    toolCallId: 'tool',
+  };
+  for (const userId of ['other', 'account']) {
+    const target = { ...input, userId };
+    await port.notifications!.notifySessionCompleted(target);
+    await port.notifications!.notifyPermissionRequested(target);
+    await port.notifications!.recordPermissionRequested(target);
+    await port.notifications!.resolvePermissionRequested(target);
+    const result = await port.notifications!.syncLiveActivitySummary({
+      ...target,
+      activityId: 'activity',
+      totalCount: 1,
+      updatedAt: 1,
+      statusCounts: { permission: 1, question: 0, running: 0, unread: 0 },
+      items: [
+        {
+          id: 'session',
+          title: 'Task',
+          status: 'permission',
+          statusLabel: 'Approval',
+          updatedAt: 1,
+          updatedAtLabel: 'now',
+          agentLogoKind: 'codex',
+          agentLogoText: 'Codex',
+          permissionRequestId: 'request',
+        },
+      ],
+    });
+    expect(result.sent).toBe(userId === 'account');
+  }
+  expect(delivered.map(({ method, userId }) => [method, userId])).toEqual([
+    ['completed', 'account'],
+    ['permission', 'account'],
+    ['record', 'account'],
+    ['resolve', 'account'],
+    ['summary', 'account'],
+  ]);
+  expect(delivered.at(-1)?.items).toEqual([
+    {
+      id: 'session',
+      title: 'Task',
+      status: 'permission',
+      statusLabel: 'Approval',
+      updatedAt: 1,
+      updatedAtLabel: 'now',
+      agentLogoKind: 'codex',
+      agentLogoText: 'Codex',
+    },
+  ]);
+  expect(port.streamsTokens).toBeNull();
+  expect(port.prAssociation).toBeNull();
+  expect(port.sessionSharing).toBeNull();
+  expect(port.bugReports).toBeNull();
+  await expect(port.remotePreview!.verifyControl({} as never)).rejects.toThrow('unavailable');
+});
+
+it('encryptedRuntimeCloudPort closes legacy access mutations and bugReports while preserving paired machine access and partial ports', async () => {
+  const unsubscribe = vi.fn();
+  const watchWorkspaceAccess = vi.fn(() => unsubscribe);
+  const legacyRegister = vi.fn(async () => {
+    throw new Error('Unauthorized');
+  });
+  const legacyVerify = vi.fn(async () => ({ allowed: true as const }));
+  const legacyResolve = vi.fn(async () => ({ id: 'u1', name: 'Alice' }));
+  const legacyPort = {
+    ...createLocalCloudPort({ identity: { userId: 'account' }, workspaces: [] }),
+    bugReports: { submit: vi.fn(async () => ({ ok: true as const })) },
+    access: {
+      watchWorkspaceAccess,
+      registerMachineAccess: legacyRegister,
+      verifyMachineAccess: legacyVerify,
+      resolveWorkspaceUser: legacyResolve,
+    },
+  } as unknown as CloudPort;
+  const wrapped = encryptedRuntimeCloudPort(legacyPort, 'account');
+  expect(wrapped.bugReports).toBeNull();
+  const stopWatching = wrapped.access.watchWorkspaceAccess(
+    () => {},
+    () => {}
+  );
+  expect(watchWorkspaceAccess).toHaveBeenCalledTimes(1);
+  stopWatching();
+  expect(unsubscribe).toHaveBeenCalledTimes(1);
+  await wrapped.access.registerMachineAccess({
+    workspaceId: 'ws-1' as WorkspaceId,
+    machineId: 'machine-1' as MachineId,
+  });
+  expect(legacyRegister).not.toHaveBeenCalled();
+  expect(
+    await wrapped.access.verifyMachineAccess({
+      workspaceId: 'ws-1' as WorkspaceId,
+      requesterUserId: 'account',
+    })
+  ).toEqual({ allowed: false, reason: 'not_visible' });
+  expect(legacyVerify).not.toHaveBeenCalled();
+  expect(
+    await wrapped.access.resolveWorkspaceUser({
+      workspaceId: 'ws-1' as WorkspaceId,
+      userId: 'u1',
+    })
+  ).toBeNull();
+  expect(legacyResolve).not.toHaveBeenCalled();
+
+  const pairedRegister = vi.fn(async () => {});
+  const pairedWrapped = encryptedRuntimeCloudPort({
+    ...legacyPort,
+    e2eeMachineScope: { workspaceId: 'ws-1', genesisHash: 'ab'.repeat(32) },
+    access: { ...legacyPort.access, registerMachineAccess: pairedRegister },
+  });
+  expect(pairedWrapped.bugReports).toBeNull();
+  await pairedWrapped.access.registerMachineAccess({
+    workspaceId: 'ws-1' as WorkspaceId,
+    machineId: 'machine-1' as MachineId,
+  });
+  expect(pairedRegister).toHaveBeenCalledTimes(1);
+  expect(
+    await pairedWrapped.access.resolveWorkspaceUser({
+      workspaceId: 'ws-1' as WorkspaceId,
+      userId: 'u1',
+    })
+  ).toEqual({ id: 'u1', name: 'Alice' });
+
+  const partialWrapped = encryptedRuntimeCloudPort({
+    bugReports: { submit: vi.fn(async () => ({ ok: true as const })) },
+    githubTokens: null,
+  } as unknown as CloudPort);
+  expect(partialWrapped.access).toBeUndefined();
+  expect(partialWrapped.bugReports).toBeNull();
+});
+
+it('createCloudE2eePort.createContentTokenProvider parses shardHostSuffix and never hydrates rpcOnly tokens from localStorage', async () => {
+  vi.stubEnv('LODY_HTTP_TRANSPORT', 'default');
+  const { createCloudE2eePort } = await import('../src/lib/cloud-cli-port');
+  const originalFetch = globalThis.fetch;
+  const storageMap = new Map<string, string>();
+  const hadLocalStorage = Object.prototype.hasOwnProperty.call(globalThis, 'localStorage');
+  const previousDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: {
+      getItem: (k: string) => storageMap.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        storageMap.set(k, v);
+      },
+      removeItem: (k: string) => {
+        storageMap.delete(k);
+      },
+    },
+  });
+  try {
+    const requestedScopes: Array<boolean | undefined> = [];
+    globalThis.fetch = (async (_input: unknown, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as {
+        args?: Array<{ rpcOnly?: boolean }>;
+      };
+      const rpcOnly = body.args?.[0]?.rpcOnly;
+      requestedScopes.push(rpcOnly);
+      return Response.json({
+        status: 'success',
+        value: {
+          token: rpcOnly ? 'rpc-only-jwt' : 'full-content-jwt',
+          bucketId: 'lody-ec',
+          gatewayBaseUrl: 'https://streams.example.test',
+          shardHostSuffix: 'streams.example.test',
+          expiresIn: 480,
+          expiresAt: Date.now() + 480_000,
+        },
+      });
+    }) as typeof fetch;
+
+    const e2eePort = createCloudE2eePort({
+      authBaseUrl: 'https://synthetic.convex.cloud',
+      logger: { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} } as never,
+    });
+    const result = await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const rpcProvider = yield* e2eePort.createContentTokenProvider!({
+            workspaceId: 'ws-e2ee',
+            credential: 'cred-1',
+            rpcOnly: true,
+          });
+          const rpcToken = yield* rpcProvider.getToken();
+          const contentProvider = yield* e2eePort.createContentTokenProvider!({
+            workspaceId: 'ws-e2ee',
+            credential: 'cred-1',
+          });
+          const contentToken = yield* contentProvider.getToken();
+          return {
+            rpcToken,
+            contentToken,
+            bucketId: contentProvider.getBucketId(),
+            shardHostSuffix: contentProvider.getShardHostSuffix(),
+          };
+        })
+      )
+    );
+    expect(result).toEqual({
+      rpcToken: 'rpc-only-jwt',
+      contentToken: 'full-content-jwt',
+      bucketId: 'lody-ec',
+      shardHostSuffix: 'streams.example.test',
+    });
+    expect(requestedScopes).toEqual([true, undefined]);
+    expect(storageMap.size).toBe(0);
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (hadLocalStorage && previousDescriptor) {
+      Object.defineProperty(globalThis, 'localStorage', previousDescriptor);
+    } else {
+      Reflect.deleteProperty(globalThis, 'localStorage');
+    }
+    vi.unstubAllEnvs();
+  }
+});
+
+it('createCloudRemoteMachinePairingClaim preserves HTTP status and terminal codes so 4xx never retries while 503 does', async () => {
+  vi.stubEnv('LODY_PLATFORM', 'cloud');
+  vi.stubEnv('LODY_HTTP_TRANSPORT', 'default');
+  const { createCloudRemoteMachinePairingClaim } = await import('../src/lib/cloud-cli-port');
+  const { isTransientHttpStatus } = await import('../src/lib/cloud-e2ee-errors');
+  const originalFetch = globalThis.fetch;
+  try {
+    const cases: Array<[number, string | null, string, boolean]> = [
+      [401, JSON.stringify({ code: 'http_401' }), 'http_401', false],
+      [403, JSON.stringify({ code: 'http_403' }), 'http_403', false],
+      [409, null, 'e2ee_pairing_conflict_create_new_command', false],
+      [410, null, 'e2ee_pairing_expired_create_new_command', false],
+      [503, 'unavailable', 'e2ee_pairing_unavailable_retry_same_command', true],
+    ];
+    for (const [status, body, expectedMessage, expectedTransient] of cases) {
+      globalThis.fetch = (async () =>
+        new Response(body, {
+          status,
+          headers: body?.startsWith('{') ? { 'Content-Type': 'application/json' } : undefined,
+        })) as typeof fetch;
+      const claim = createCloudRemoteMachinePairingClaim({
+        ingressUrl: 'https://ingress.invalid',
+        logger: { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} } as never,
+      });
+      const err = await claim('{}', new AbortController().signal).catch((e) => e);
+      expect(err).toBeInstanceOf(Error);
+      expect(err.message).toBe(expectedMessage);
+      expect((err as { status?: number }).status).toBe(status);
+      expect(isTransientHttpStatus((err as { status?: number }).status)).toBe(expectedTransient);
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+    vi.unstubAllEnvs();
+  }
 });

@@ -64,21 +64,22 @@ File-by-file responsibilities: [README.md](README.md).
   Non-recursive refreshes scan the filesystem. Classification stays path-only;
   never read file contents. Root init/full/turn refreshes use the worker
   `full-state` path when available to keep listing and index building off-thread.
-- Ignored paths are listed with `ignored: true`, never hidden and never walked: Git
-  scans add `git ls-files --others --ignored --directory` (a wholly ignored directory
-  is one lazy row); FS scans mark the fixed directory names; only `.git` is omitted.
-  Opening an ignored directory reads one disk level (2000 entries at most, all
-  ignored). The service remembers those directories per owner and every scan that
-  replaces the tree around them reads their level back.
-- Machine RPC is the integration boundary. Local/Electron direct transport can be
-  added below that RPC abstraction, but file operations still route to the single CLI
-  service. Local `code-collab/get-file-index` returns the fresh tree/All Changes without
-  awaiting Flock, then force-reconciles that snapshot. Flock owns remote replication
-  and subsequent renderer invalidation.
-- Non-Git All Changes bounds SQLite decompression: <= four concurrent paths
+- Ignored paths are listed with `ignored: true`, never hidden or walked: Git scans
+  add `git ls-files --others --ignored --directory` (wholly ignored dir = one lazy row);
+  FS scans mark fixed dir names; only `.git` is omitted. Opening an ignored dir reads
+  one level (<=2000 ignored entries) and remembers it across rescans.
+- Machine RPC is the integration boundary; local/Electron direct transport routes to
+  the same CLI service, and local `code-collab/get-file-index` returns the fresh snapshot
+  immediately while queuing background Flock reconciliation (see `README.md`).
+- Non-Git All Changes bounds SQLite decompression: at most four concurrent paths
   and 8 MiB of cached raw snapshots per request by default. Over-limit paths stay
   deferred for single-file loading. Never collect unbounded candidates or
   reconstruct deferred paths twice.
+- Default All Changes uses `CodeCollabAllChangesPolicy` (`{ scope: 'branch', baseBranch? }`
+  for worktree Sessions, `{ scope: 'uncommitted' }` for non-worktree Sessions and extra
+  roots) and falls back to `diff-store` outside Git or before the first commit; explicit
+  `scope: 'uncommitted'` stays strictly Git `HEAD` and reports explicit unavailability
+  (`not_a_git_worktree` / `no_commits`).
 - Git-backed current diffs must check file state against the same resolved repository and
   pinned base before declaring equal text or binary placeholders unchanged. Content
   equality does not rule out mode changes. Comparison failures stay retryable per file;
@@ -107,9 +108,10 @@ File-by-file responsibilities: [README.md](README.md).
 - Root-scoped file state shares the owner publication and physical-file save chains. Watch subscriptions include root identity; wire keys must be decoded before filesystem access.
 
 - Diff blob handlers are capability-gated reads. They do not start watches, initialize
-  a snapshot database or migrate it. Encrypted calls retain writer authority and
-  execution claims. Reauthorize each page and serve only session-issued handles;
+  a snapshot database or migrate it. Encrypted manifest/blob calls are session reads: a Guest needs a
+  current read grant for the Session, and saves stay refused; no execution claims or write-operation logs. Reauthorize each page and serve only session-issued handles;
   never resolve a caller's hash as global authority.
+  Whole-list manifests omit patches; single-file requests prepare bounded remote hunks.
   Generation rows contain no content hashes. Disk identity and non-Git base metadata
   stay daemon-local and invalidate generations even when line counts are unchanged.
   [Decision](../../../../../.agents/notes/implemented/architecture/2026-10-31-remote-diff-transport.md).

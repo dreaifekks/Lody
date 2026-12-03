@@ -7,18 +7,26 @@ type ManagedPreviewFrameEntry = {
   iframe: HTMLIFrameElement;
   viewerUrl: string;
   loaded: boolean;
-  evictionTimer: ReturnType<typeof setTimeout> | null;
+  parkedTimer?: ReturnType<typeof setTimeout>;
 };
 
 type StatePreservingParent = HTMLElement & {
   moveBefore?: (node: Node, child: Node | null) => void;
 };
 
-const MAX_MANAGED_PREVIEW_FRAMES = 5;
-const DORMANT_FRAME_TTL_MS = 30 * 60 * 1000;
+export const MAX_MANAGED_PREVIEW_FRAMES = 5;
+export const MANAGED_PREVIEW_BACKGROUND_CACHE_TTL_MS = 10 * 60 * 1000;
 const PRELOAD_FRAME_TTL_MS = 2 * 60 * 1000;
 
 const styles = stylex.create({
+  frame: {
+    display: 'block',
+    height: '100%',
+    width: '100%',
+    borderStyle: 'solid',
+    borderWidth: '0px',
+    backgroundColor: 'var(--color-white)',
+  },
   preload: {
     position: 'fixed',
     left: -10000,
@@ -76,14 +84,15 @@ export const getExecutableHtmlPreviewSupport = (): ExecutableHtmlPreviewSupport 
   return 'unsupported';
 };
 
-const cancelDormantEviction = (entry: ManagedPreviewFrameEntry): void => {
-  if (entry.evictionTimer === null) return;
-  clearTimeout(entry.evictionTimer);
-  entry.evictionTimer = null;
+const clearParkedTimer = (entry: ManagedPreviewFrameEntry): void => {
+  if (entry.parkedTimer !== undefined) {
+    clearTimeout(entry.parkedTimer);
+    entry.parkedTimer = undefined;
+  }
 };
 
 const destroyEntry = (entry: ManagedPreviewFrameEntry): void => {
-  cancelDormantEviction(entry);
+  clearParkedTimer(entry);
   entry.iframe.remove();
 };
 
@@ -94,12 +103,22 @@ const frames = new LRUCache<SessionId, ManagedPreviewFrameEntry>(MAX_MANAGED_PRE
 export const canPrepareManagedPreviewFrame = (sessionId: SessionId): boolean =>
   supportsStatePreservingMove() && !frames.has(sessionId);
 
+export const getCachedManagedPreviewFrameUrl = (sessionId: SessionId): string | null => {
+  if (!supportsStatePreservingMove()) return null;
+  const cached = frames.get(sessionId);
+  if (cached) return cached.viewerUrl;
+  if (preload?.sessionId === sessionId) return preload.entry.viewerUrl;
+  return null;
+};
+
 let parkingLot: HTMLDivElement | null = null;
 
 const getParkingLot = (): HTMLDivElement => {
   if (parkingLot?.isConnected) return parkingLot;
   parkingLot = document.createElement('div');
-  parkingLot.hidden = true;
+  parkingLot.className = stylex.props(styles.preload).className ?? '';
+  parkingLot.inert = true;
+  parkingLot.setAttribute('aria-hidden', 'true');
   parkingLot.setAttribute('data-lody-managed-preview-parking', 'true');
   document.body.appendChild(parkingLot);
   return parkingLot;
@@ -136,9 +155,8 @@ const createEntry = (
     iframe,
     viewerUrl,
     loaded: false,
-    evictionTimer: null,
   };
-  iframe.className = 'block h-full w-full border-0 bg-white';
+  iframe.className = stylex.props(styles.frame).className ?? '';
   iframe.title = title;
   iframe.setAttribute('data-lody-managed-preview-frame', 'true');
   if (documentHtml !== undefined) {
@@ -252,7 +270,7 @@ export const acquireManagedPreviewFrame = ({
   if (!entry) {
     entry = createEntry(viewerUrl, title, documentHtml);
   } else {
-    cancelDormantEviction(entry);
+    clearParkedTimer(entry);
     entry.iframe.title = title;
     if (entry.viewerUrl !== viewerUrl) {
       entry.viewerUrl = viewerUrl;
@@ -289,11 +307,13 @@ export const releaseManagedPreviewFrame = (
     return;
   }
   moveFrame(getParkingLot(), entry);
-  entry.evictionTimer = setTimeout(() => {
-    entry.evictionTimer = null;
-    frames.delete(sessionId);
-    entry.iframe.remove();
-  }, DORMANT_FRAME_TTL_MS);
+  clearParkedTimer(entry);
+  entry.parkedTimer = setTimeout(() => {
+    if (frames.get(sessionId) === entry) {
+      frames.delete(sessionId);
+      destroyEntry(entry);
+    }
+  }, MANAGED_PREVIEW_BACKGROUND_CACHE_TTL_MS);
 };
 
 export const clearManagedPreviewFrame = (sessionId: SessionId): void => {
@@ -302,4 +322,12 @@ export const clearManagedPreviewFrame = (sessionId: SessionId): void => {
   if (!entry) return;
   frames.delete(sessionId);
   destroyEntry(entry);
+};
+
+export const clearAllManagedPreviewFrames = (): void => {
+  preload?.dispose();
+  for (const entry of frames.values()) {
+    destroyEntry(entry);
+  }
+  frames.clear();
 };

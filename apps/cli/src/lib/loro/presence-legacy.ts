@@ -1,5 +1,7 @@
 import { Cause, Effect, Exit, Scope } from 'effect';
+import type { LoroStreamsWebSocketOptions } from '@lody/shared';
 import {
+  createLoroStreamsWebSocketAuth,
   getServerNow,
   createLoroStreamsTokenProviderLegacy,
   type LoroStreamsTokenProvider,
@@ -21,6 +23,15 @@ import {
   type PresenceRemoteOptions,
   type WorkspacePresence,
 } from './workspace-presence';
+
+/** Third-party WS callback bridge. Token producers remain owned by the provider Scope. */
+export const createPresenceWebSocketAuthLegacy = (
+  auth: PresenceRemoteOptions['auth']
+): NonNullable<LoroStreamsWebSocketOptions['auth']> =>
+  createLoroStreamsWebSocketAuth(
+    (context) => Effect.runPromise(auth(context)),
+    'presence_websocket_token_unavailable'
+  );
 
 /** Complete owning Cause, including every retained cleanup owner, crosses this door. */
 export class WorkspacePresenceLegacyFailure extends Error {

@@ -1,5 +1,5 @@
 import { SessionExecutionService } from '../session/session-execution-service';
-import { Cause, Effect, Exit } from 'effect';
+import { Cause, Effect, Exit, FiberMap, Semaphore } from 'effect';
 import { CoordinatorWorkflow } from './coordinator-workflow';
 import type { CoordinatorActivity } from './coordinator-activity';
 import type { CoordinatorPorts } from './coordinator-ports';
@@ -21,6 +21,7 @@ import {
   getBoardRoomId,
   getSessionRoomId,
   readBoardMaintenance,
+  LODY_MAX_CHAIN_DEPTH,
   machineFlockKeys,
   writeBoardNotes,
   type AgentConfigMeta,
@@ -57,6 +58,7 @@ const makeHarness = async (options?: {
   busy?: boolean;
   activeTurnId?: string;
   agentConfigId?: string;
+  continuationInputConfig?: Record<string, unknown>;
   configurationSyncSucceeds?: boolean;
   configurationSync?: () => Promise<boolean>;
   beforeTurnClaim?: () => Promise<void>;
@@ -75,7 +77,7 @@ const makeHarness = async (options?: {
   beforeRequesterHistoryWrite?: () => Promise<void>;
   materializeTargetOverride?: () => Promise<void>;
   confirmTargetReadable?: (docId: string, reason: string) => Promise<void>;
-  operationKind?: 'session_create' | 'session_create_many' | 'session_chat';
+  operationKind?: 'session_create' | 'session_create_many' | 'session_chat' | 'session_chat_many';
   failProgressHistoryWrites?: boolean;
   progressHistoryFailures?: number;
   failProgressFlush?: boolean;
@@ -412,7 +414,11 @@ const makeHarness = async (options?: {
     frozenContinuationConfig: {
       ...(options?.author ? { sourceTurnId: options.author.turnId } : {}),
       ...(options?.agentConfigId ? { agentConfigId: options.agentConfigId } : {}),
-      inputConfig: { cliType: 'builtin', agentType: 'codex', chainDepth: 0 },
+      inputConfig: options?.continuationInputConfig ?? {
+        cliType: 'builtin',
+        agentType: 'codex',
+        chainDepth: 0,
+      },
     },
     initiatorChainDepth: 0,
     createdAt: '2026-07-19T00:00:00.000Z',
@@ -667,6 +673,293 @@ describe('LodyOperationCoordinator', () => {
       expect(store.get(harness.requesterSessionId, 'review-round-1').author).toEqual(author);
     } finally {
       store.close();
+      await harness.coordinator.stop();
+    }
+  });
+
+  it('continues delegated results from an Automation-started Turn as ordinary system input', async () => {
+    const completed = Promise.withResolvers<void>();
+    const harness = await makeHarness({
+      afterTurnComplete: completed.resolve,
+      continuationInputConfig: {
+        cliType: 'builtin',
+        agentType: 'codex',
+        chainDepth: 0,
+        _lodyAutomation: {
+          invocationId: 'invocation-1',
+          ruleId: 'rule-1',
+          ruleRevision: 1,
+          eventRef: 'event-1',
+          authorizationUserId: 'user-1',
+          nativeSessionId: 'native-1',
+        },
+      },
+    });
+    const store = new LodyOperationStore(harness.storePath, () => TEST_NOW_MS);
+    try {
+      store.finish(harness.requesterSessionId, 'review-round-1', {
+        type: 'result',
+        value: { items: [] },
+      });
+      harness.coordinator.start();
+      await completed.promise;
+      await harness.coordinator.stop();
+
+      const [message] = harness.continueSession.mock.calls[0] ?? [];
+      const { acpSessionConfig } = message as { acpSessionConfig: Record<string, unknown> };
+      expect(acpSessionConfig).not.toHaveProperty('_lodyAutomation');
+      expect(acpSessionConfig).toMatchObject({ cliType: 'builtin', agentType: 'codex' });
+      expect(queuedResults(store, harness.coordinatorOptions.workspaceId)).toEqual([]);
+    } finally {
+      store.close();
+      await harness.coordinator.stop();
+    }
+  });
+
+  it('tells the requester once when the chain cap holds results back from the agent', async () => {
+    const harness = await makeHarness({
+      continuationInputConfig: {
+        cliType: 'builtin',
+        agentType: 'codex',
+        chainDepth: LODY_MAX_CHAIN_DEPTH,
+      },
+    });
+    const store = new LodyOperationStore(harness.storePath, () => TEST_NOW_MS);
+    const notices = () =>
+      (harness.histories.get(harness.requesterSessionId) ?? []).filter((entry) =>
+        entry.items?.some((item) => item.type === 'system_notice' && item.name === 'agent_warning')
+      );
+    try {
+      store.finish(harness.requesterSessionId, 'review-round-1', {
+        type: 'result',
+        value: { items: [] },
+      });
+      harness.coordinator.start();
+      await harness.coordinator.idle();
+      harness.triggerOperationStoreWake();
+      await harness.coordinator.idle();
+      harness.triggerOperationStoreWake();
+      await harness.coordinator.idle();
+
+      expect(harness.continueSession).not.toHaveBeenCalled();
+      const [notice] = notices();
+      expect(notices()).toHaveLength(1);
+      expect(notice).toMatchObject({
+        role: 'system',
+        items: [
+          {
+            type: 'system_notice',
+            name: 'agent_warning',
+            meta: { source: 'delegationChainResultsHeld' },
+          },
+        ],
+      });
+      const message = (notice?.items?.[0] as { meta?: { message?: string } }).meta?.message;
+      expect(message).toContain(`${LODY_MAX_CHAIN_DEPTH} hops`);
+      expect(message).toContain('1 delegated result');
+      expect(queuedResults(store, harness.coordinatorOptions.workspaceId)).toHaveLength(1);
+    } finally {
+      store.close();
+      await harness.coordinator.stop();
+    }
+  });
+
+  it('isolates slow remote catch-up so unrelated local Operations still finalize and stop cleanly', async () => {
+    let releaseSlowCatchUp: (() => void) | undefined;
+    let slowCatchUpStarted: (() => void) | undefined;
+    const slowCatchUpEntered = new Promise<void>((resolve) => {
+      slowCatchUpStarted = resolve;
+    });
+    const slowCatchUpGate = new Promise<void>((resolve) => {
+      releaseSlowCatchUp = resolve;
+    });
+    const harness = await makeHarness({
+      targetInputDurable: false,
+      confirmTargetReadable: async (docId) => {
+        if (docId === getSessionRoomId(harness.targetSessionId)) {
+          slowCatchUpStarted?.();
+          await slowCatchUpGate;
+        }
+      },
+    });
+    const localTargetId = 'local-fast-target' as SessionId;
+    harness.metas.set(localTargetId, {
+      id: localTargetId,
+      workspaceId: 'workspace-1' as WorkspaceId,
+      machineId: 'machine-1' as MachineId,
+      userId: 'user-1',
+      cliType: 'builtin',
+      agentType: 'codex',
+      latestUserMsgId: 'local-turn-1',
+    });
+    harness.histories.set(localTargetId, [
+      {
+        id: 'local-turn-1',
+        role: 'user',
+        timestamp: '2026-07-20T00:00:00.000Z',
+        items: [{ type: 'text', text: 'local work' }],
+        fileDiff: [],
+        status: 'handled',
+      },
+      {
+        id: 'assistant:local-turn-1',
+        role: 'assistant',
+        userTurnId: 'local-turn-1',
+        timestamp: '2026-07-20T00:00:00.500Z',
+        items: [{ type: 'text', text: 'fast local result' }],
+        fileDiff: [],
+        finished: true,
+      },
+    ]);
+    const seedStore = new LodyOperationStore(harness.storePath, () => TEST_NOW_MS);
+    seedStore.accept({
+      workspaceId: 'workspace-1' as WorkspaceId,
+      ownerMachineId: 'machine-1' as MachineId,
+      requesterSessionId: harness.requesterSessionId,
+      requesterUserId: 'user-1',
+      operationId: 'local-fast-op',
+      kind: 'session_chat',
+      canonicalCommand: { sessionId: localTargetId, prompt: 'local work' },
+      frozenContinuationConfig: {
+        inputConfig: { cliType: 'builtin', agentType: 'codex', chainDepth: 0 },
+      },
+      initiatorChainDepth: 0,
+      createdAt: '2026-07-19T00:00:00.000Z',
+      deadlineAt: '2026-07-21T00:00:00.000Z',
+      items: [
+        {
+          status: 'active',
+          target: { sessionId: localTargetId, userTurnId: 'local-turn-1' },
+          inputDurable: true,
+        },
+      ],
+    });
+    seedStore.close();
+
+    harness.coordinator.start();
+    try {
+      await slowCatchUpEntered;
+      await harness.coordinator.wake('check-local-op');
+      const inspectStore = new LodyOperationStore(harness.storePath, () => TEST_NOW_MS);
+      try {
+        expect(inspectStore.get(harness.requesterSessionId, 'local-fast-op')).toMatchObject({
+          state: 'finished',
+          completion: {
+            type: 'result',
+            value: { items: [{ status: 'succeeded', output: { text: 'fast local result' } }] },
+          },
+        });
+        expect(inspectStore.get(harness.requesterSessionId, 'review-round-1').state).toBe('active');
+      } finally {
+        inspectStore.close();
+      }
+    } finally {
+      releaseSlowCatchUp?.();
+      await harness.coordinator.stop();
+    }
+  });
+
+  it('bounds hanging catch-up via Effect Clock timeout and retries on bounded backoff', async () => {
+    vi.useFakeTimers({
+      toFake: ['Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'],
+    });
+    let attempts = 0;
+    let releaseHungAttempt: (() => void) | undefined;
+    const harness = await makeHarness({
+      targetInputDurable: false,
+      confirmTargetReadable: async () => {
+        attempts += 1;
+        if (attempts === 1) {
+          await new Promise<void>((resolve) => {
+            releaseHungAttempt = resolve;
+          });
+        }
+      },
+    });
+    harness.coordinator.start();
+    try {
+      await harness.coordinator.wake('startup-kick');
+      expect(attempts).toBe(1);
+      expect(harness.materializeTarget).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(8_000);
+      await harness.coordinator.idle();
+      expect(harness.materializeTarget).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(1_000);
+      await harness.coordinator.idle();
+      expect(attempts).toBe(2);
+      expect(harness.materializeTarget).toHaveBeenCalledTimes(1);
+      const store = new LodyOperationStore(harness.storePath, () => TEST_NOW_MS);
+      try {
+        expect(store.get(harness.requesterSessionId, 'review-round-1').items[0]).toMatchObject({
+          status: 'active',
+          inputDurable: true,
+        });
+      } finally {
+        store.close();
+      }
+    } finally {
+      releaseHungAttempt?.();
+      await harness.coordinator.stop();
+    }
+  });
+
+  it('passes resolved target machine to confirmTargetReadable for cold same-machine creation and does not abort post-pointer flush', async () => {
+    const seenMachineIds: Array<MachineId | undefined> = [];
+    let releasePostPointerFlush: (() => void) | undefined;
+    let pointerWritten!: () => void;
+    const pointerWrittenReady = new Promise<void>((resolve) => {
+      pointerWritten = resolve;
+    });
+    let abortedDuringFlush = false;
+    const harness = await makeHarness({
+      targetInputDurable: false,
+      operationKind: 'session_create',
+      confirmTargetReadable: async (_docId, _reason, targetMachineId) => {
+        seenMachineIds.push(targetMachineId);
+      },
+    });
+    harness.metas.delete(harness.targetSessionId);
+    harness.materializeTarget.mockImplementation(async (_op, item, _index, signal) => {
+      signal.addEventListener('abort', () => {
+        abortedDuringFlush = true;
+      });
+      harness.metas.set(item.target.sessionId, {
+        id: item.target.sessionId,
+        workspaceId: 'workspace-1' as WorkspaceId,
+        machineId: 'machine-1' as MachineId,
+        userId: 'user-1',
+        cliType: 'builtin',
+        agentType: 'codex',
+        latestUserMsgId: item.target.userTurnId,
+      });
+      harness.histories.set(item.target.sessionId, [
+        {
+          id: item.target.userTurnId,
+          role: 'user',
+          timestamp: '2026-07-20T00:00:00.000Z',
+          items: [{ type: 'text', text: 'created work' }],
+          fileDiff: [],
+          status: 'pending',
+        },
+      ]);
+      pointerWritten();
+      await new Promise<void>((resolve) => {
+        releasePostPointerFlush = resolve;
+      });
+    });
+    harness.coordinator.start();
+    try {
+      await pointerWrittenReady;
+      await harness.coordinator.wake('doc-metadata-after-pointer');
+      expect(abortedDuringFlush).toBe(false);
+      releasePostPointerFlush?.();
+      await harness.coordinator.idle();
+      expect(seenMachineIds).toEqual(['machine-1']);
+      expect(abortedDuringFlush).toBe(false);
+    } finally {
+      releasePostPointerFlush?.();
       await harness.coordinator.stop();
     }
   });
@@ -1687,6 +1980,217 @@ describe('LodyOperationCoordinator', () => {
     expect(status()).toBe('failed');
     await harness.coordinator.stop();
   });
+
+  it('publishes live session_chat progress through created, running, steer handoff, and succeeded, then settles', async () => {
+    const harness = await makeHarness({
+      operationKind: 'session_chat',
+      targetInputDurable: true,
+      acceptedInputDurable: true,
+    });
+    const targetHistory = harness.histories.get(harness.targetSessionId)!;
+    const progressItem = () =>
+      harness.histories
+        .get(harness.requesterSessionId)
+        ?.find((entry) => entry.id === 'operation-progress:requester-1:review-round-1')
+        ?.items?.find((item) => item.type === 'operation_progress');
+    const pendingProgress = () => {
+      const store = new LodyOperationStore(harness.storePath, () => TEST_NOW_MS);
+      try {
+        return store.listPendingProgress('workspace-1' as WorkspaceId, 'machine-1' as MachineId);
+      } finally {
+        store.close();
+      }
+    };
+
+    harness.coordinator.start();
+    try {
+      await harness.coordinator.idle();
+      expect(progressItem()).toEqual({
+        type: 'operation_progress',
+        operationId: 'review-round-1',
+        operationKind: 'session_chat',
+        items: [{ target: { sessionId: 'target-1', userTurnId: 'turn-1' }, status: 'created' }],
+      });
+
+      targetHistory[0] = { ...targetHistory[0]!, status: 'processing' };
+      harness.notifyTargetHistory();
+      await harness.coordinator.idle();
+      expect(progressItem()).toMatchObject({ items: [{ status: 'running' }] });
+
+      targetHistory[0] = { ...targetHistory[0]!, status: 'handled' };
+      targetHistory.push(
+        {
+          id: 'assistant:turn-1',
+          role: 'assistant',
+          userTurnId: 'turn-1',
+          timestamp: '2026-07-20T00:00:01.000Z',
+          items: [{ type: 'text', text: 'partial' }],
+          fileDiff: [],
+          finished: true,
+        },
+        {
+          id: 'turn-steer',
+          role: 'user',
+          timestamp: '2026-07-20T00:00:02.000Z',
+          items: [{ type: 'text', text: 'follow-up' }],
+          fileDiff: [],
+          status: 'processing',
+        },
+        {
+          id: 'assistant:turn-steer',
+          role: 'assistant',
+          userTurnId: 'turn-steer',
+          timestamp: '2026-07-20T00:00:03.000Z',
+          items: [{ type: 'text', text: 'working' }],
+          fileDiff: [],
+          finished: false,
+        }
+      );
+      harness.metas.set(harness.targetSessionId, {
+        ...harness.metas.get(harness.targetSessionId)!,
+        steerOperationLedger: {
+          'steer:turn-steer': {
+            operationId: 'steer:turn-steer',
+            userTurnId: 'turn-steer',
+            expectedTurnId: 'assistant:turn-1',
+            cancellationPolicy: 'promote',
+            phase: 'settled',
+            delivery: 'applied',
+            status: 'processing',
+            updatedAt: TEST_NOW_MS,
+          },
+        },
+      });
+      harness.notifyTargetHistory();
+      await harness.coordinator.idle();
+      expect(progressItem()).toMatchObject({ items: [{ status: 'running' }] });
+
+      targetHistory[targetHistory.length - 1] = {
+        ...targetHistory[targetHistory.length - 1]!,
+        items: [{ type: 'text', text: 'final reply' }],
+        finished: true,
+      };
+      harness.notifyTargetHistory();
+      await harness.coordinator.idle();
+      expect(progressItem()).toMatchObject({
+        operationKind: 'session_chat',
+        items: [{ status: 'succeeded' }],
+      });
+      expect(pendingProgress()).toEqual([]);
+    } finally {
+      await harness.coordinator.stop();
+    }
+  });
+
+  it.each(['delivery_unknown', 'user_stop'] as const)(
+    'updates and settles session_chat progress on %s, including when target metadata is absent on settlement',
+    async (outcome) => {
+      const harness = await makeHarness({
+        operationKind: 'session_chat',
+        targetInputDurable: true,
+        acceptedInputDurable: true,
+      });
+      const targetHistory = harness.histories.get(harness.targetSessionId)!;
+      const progressStatus = () =>
+        harness.histories
+          .get(harness.requesterSessionId)
+          ?.flatMap((row) => row.items ?? [])
+          .find((item) => item.type === 'operation_progress')?.items[0]?.status;
+      const pendingProgress = () => {
+        const store = new LodyOperationStore(harness.storePath, () => TEST_NOW_MS);
+        try {
+          return store.listPendingProgress('workspace-1' as WorkspaceId, 'machine-1' as MachineId);
+        } finally {
+          store.close();
+        }
+      };
+
+      targetHistory[0] = { ...targetHistory[0]!, status: 'processing' };
+      harness.coordinator.start();
+      try {
+        await harness.coordinator.idle();
+        expect(progressStatus()).toBe('running');
+
+        harness.setProgressWriteFailures(3);
+        targetHistory[0] =
+          outcome === 'delivery_unknown'
+            ? { ...targetHistory[0]!, status: 'delivery_unknown' }
+            : { ...targetHistory[0]!, status: 'canceled', cancellationReason: 'user_stop' };
+        harness.notifyTargetHistory();
+        await harness.coordinator.idle();
+        expect(progressStatus()).toBe('running');
+        expect(pendingProgress()).toHaveLength(1);
+
+        harness.metas.delete(harness.targetSessionId);
+        await harness.coordinator.wake('retry-without-target-meta');
+        await harness.coordinator.idle();
+        expect(progressStatus()).toBe(outcome === 'delivery_unknown' ? 'failed' : 'cancelled');
+        expect(pendingProgress()).toEqual([]);
+      } finally {
+        await harness.coordinator.stop();
+      }
+    }
+  );
+
+  it('settles session_chat_many with non-materialized failures cleanly without publishing empty cards', async () => {
+    const harness = await makeHarness({ operationKind: 'session_chat_many' });
+    const store = new LodyOperationStore(harness.storePath, () => TEST_NOW_MS);
+    try {
+      store.accept({
+        workspaceId: 'workspace-1' as WorkspaceId,
+        ownerMachineId: 'machine-1' as MachineId,
+        requesterSessionId: harness.requesterSessionId,
+        requesterUserId: 'user-1',
+        operationId: 'chat-batch-rejected',
+        kind: 'session_chat_many',
+        canonicalCommand: { items: ['invalid', 'reverse'] },
+        frozenContinuationConfig: { inputConfig: {} },
+        initiatorChainDepth: 0,
+        createdAt: '2026-07-20T00:00:00.000Z',
+        deadlineAt: '2026-07-21T00:00:00.000Z',
+        items: [
+          {
+            status: 'failed',
+            label: 'Bad item',
+            error: { code: 'INVALID_ITEM', message: 'Invalid item', retryable: false },
+          },
+          {
+            status: 'failed',
+            label: 'Sender loop',
+            error: {
+              code: 'REVERSE_CHAT_FORBIDDEN',
+              message: 'Reverse forbidden',
+              retryable: false,
+            },
+          },
+        ],
+      });
+    } finally {
+      store.close();
+    }
+
+    harness.coordinator.start();
+    try {
+      await harness.coordinator.idle();
+      expect(
+        harness.histories
+          .get(harness.requesterSessionId)
+          ?.find((entry) => entry.id === 'operation-progress:requester-1:chat-batch-rejected')
+      ).toBeUndefined();
+      const verifyStore = new LodyOperationStore(harness.storePath, () => TEST_NOW_MS);
+      try {
+        expect(
+          verifyStore
+            .listPendingProgress('workspace-1' as WorkspaceId, 'machine-1' as MachineId)
+            .some((op) => op.operationId === 'chat-batch-rejected')
+        ).toBe(false);
+      } finally {
+        verifyStore.close();
+      }
+    } finally {
+      await harness.coordinator.stop();
+    }
+  });
 });
 
 it('reprojects a crashed submitting batch as unknown without starting model work', async () => {
@@ -1702,6 +2206,7 @@ it('reprojects a crashed submitting batch as unknown without starting model work
   };
   store.inbox.activate(input.workspaceId, 'old');
   store.finish(h.requesterSessionId, 'review-round-1', { type: 'result', value: { items: [] } });
+  store.settleProgress(h.requesterSessionId, 'review-round-1');
   store.inbox.accept(input);
   store.inbox.begin(input, 'old-exec', 'old');
   const batch = store.inbox.prepare(input, 'old')!;
@@ -1840,6 +2345,7 @@ describe('native coordinator failure boundaries', () => {
         cancel: () => Effect.void,
         cancelWhere: () => Effect.void,
         has: () => false,
+        hasPending: () => false,
         drain: Effect.void,
       };
       const ports: CoordinatorPorts['Service'] = {
@@ -1855,8 +2361,6 @@ describe('native coordinator failure boundaries', () => {
         metadata: () => Effect.failCause(cause),
         session: () => Effect.fail(new Error('unexpected history access')),
         execution: () => ({}),
-        operation: () => Effect.succeed({ signal: { aborted: false } }),
-        cancelInactive: () => Effect.void,
         receipts: Effect.succeed([]),
         wakeInbox: Effect.void,
         confirmReadable: () => Effect.void,
@@ -1872,12 +2376,16 @@ describe('native coordinator failure boundaries', () => {
             Effect.gen(function* () {
               const repository = yield* OperationRepository;
               const scope = yield* Effect.scope;
+              const materializations = yield* FiberMap.make<string, void, never>();
+              const permits = yield* Semaphore.make(5);
               const core = new CoordinatorWorkflow(
                 { workspaceId: operation.workspaceId, machineId: operation.ownerMachineId },
                 ports,
                 repository,
                 activity,
-                scope
+                scope,
+                materializations,
+                permits
               );
               const exit = yield* Effect.exit(
                 scenario.startsWith('progress')
@@ -1915,8 +2423,8 @@ describe('native coordinator failure boundaries', () => {
 });
 
 it('keeps long completion reports and preserves their conclusion when the Inbox preview is bounded', async () => {
-  const conclusion = '结论'.repeat(4_000);
-  for (const text of ['结'.repeat(5_000), `${'过程'.repeat(20_000)}${conclusion}`]) {
+  const conclusion = '结论'.repeat(400);
+  for (const text of ['结'.repeat(2_000), `${'过程'.repeat(20_000)}${conclusion}`]) {
     const harness = await makeHarness();
     const history = harness.histories.get(harness.targetSessionId)!;
     history[0] = { ...history[0]!, status: 'handled' };
@@ -1938,11 +2446,15 @@ it('keeps long completion reports and preserves their conclusion when the Inbox 
         if (completion?.type !== 'result') throw new Error('expected result');
         const item = completion.value.items[0];
         if (item?.status !== 'succeeded' || !item.output) throw new Error('expected output');
-        if (Buffer.byteLength(text, 'utf8') < 32 * 1024) expect(item.output).toEqual({ text });
+        if (Buffer.byteLength(text, 'utf8') <= 8 * 1024) expect(item.output).toEqual({ text });
         else {
           expect(item.output.truncated).toBe(true);
           expect(item.output.text.endsWith(conclusion)).toBe(true);
-          expect(Buffer.byteLength(item.output.text, 'utf8')).toBeLessThanOrEqual(32 * 1024);
+          expect(Buffer.byteLength(item.output.text, 'utf8')).toBeLessThanOrEqual(8 * 1024);
+          expect(item.output.continue).toMatchObject({
+            sessionId: harness.targetSessionId,
+            turnId: 'assistant:turn-1',
+          });
         }
         expect(queuedResults(store, 'workspace-1' as WorkspaceId)).toHaveLength(1);
       } finally {
@@ -1966,9 +2478,10 @@ type MaintenanceTurnRequest = {
 
 const boardHarness = async ({ realDocuments = false }: { realDocuments?: boolean } = {}) => {
   const { LoroRepo } = await import('loro-repo');
-  const { createSessionMirror, normalizeBoardMeta, getWorkspaceFlockDocId, workspaceFlockKeys } =
+  const { normalizeBoardMeta, getWorkspaceFlockDocId, workspaceFlockKeys } =
     await import('@lody/shared');
   const { createLoroSessionData } = await import('@lody/shared/session-data');
+  const { createSessionMirror } = await import('@lody/shared/session-mirror');
   const repo = await LoroRepo.create({});
   const workspaceId = 'board-workspace' as WorkspaceId;
   const machineId = 'board-host' as MachineId;
@@ -2542,7 +3055,7 @@ describe('Board subscription and filtering boundaries', () => {
       await h.append('quiet', h.input('quiet-turn'));
       h.coordinator.start();
       await h.drain();
-      const { createSessionMirror } = await import('@lody/shared');
+      const { createSessionMirror } = await import('@lody/shared/session-mirror');
       remote.import(active.loro.export({ mode: 'snapshot' }));
       remoteMirror = createSessionMirror({ doc: remote, initialState: {} });
       const scan = vi.spyOn(h.repo.getMeta(), 'scan');

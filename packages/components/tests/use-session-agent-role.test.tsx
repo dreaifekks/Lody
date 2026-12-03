@@ -284,9 +284,9 @@ describe('useSessionAgentRole', () => {
     });
 
     it('does not name a Fast-off Role where Fast is only missing from what the agent reported', async () => {
-      // The Role that made this session pins Opus with Fast off. The agent last
-      // reported running Fable, whose snapshot has no `fast`; the user then put
-      // the model back on Opus. Opus has the toggle and nothing says it is off.
+      // The Role that made this session pins Opus with Fast off. The agent
+      // reported running Opus without a `fast` value: Opus has the toggle and
+      // nothing says it is off.
       catalog.roles = [
         claudeRole('reviewer', {
           modeId: 'auto',
@@ -298,10 +298,10 @@ describe('useSessionAgentRole', () => {
         provenanceRoleId: 'reviewer' as AgentRoleId,
         runtimePreferences: {
           modeId: 'auto',
-          modelId: 'claude-fable-5-1',
+          modelId: 'opus',
           configOptionValues: { effort: 'high' },
         },
-        initialEdits: { model: { value: 'opus' }, configOptions: {} },
+        initialEdits: { configOptions: {} },
       };
       await act(async () => root?.render(createElement(LiveSession)));
       // Everything else the Role pins is what runs; only Fast is unaccounted for.

@@ -1,5 +1,5 @@
 import { beforeEach } from 'vitest';
-import { SessionArchiveConfirmationDialog } from '../src/components/sessions/session-archive-confirmation';
+import { SessionSubConversationConfirmationDialog as SessionArchiveConfirmationDialog } from '../src/components/sessions/session-sub-conversation-confirmation';
 import { normalizeAgentRole } from '@lody/shared';
 // @vitest-environment jsdom
 import {

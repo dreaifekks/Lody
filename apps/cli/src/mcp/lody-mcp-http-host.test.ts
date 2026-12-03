@@ -169,33 +169,31 @@ describe('MCP HTTP host wire behavior', () => {
     });
   };
 
-  it.each(['lody_session_create', 'lody_session_create_many'])(
-    'serves complete directory and Tab guidance through lody_help for %s',
-    async (command) => {
-      const response = await callTool('2025-06-18', 'help-reader', 'lody_help', { command });
-      expect(response.status).toBe(200);
-      const payload = await response.json();
-      const help = JSON.parse(payload.result.content[0].text) as {
-        description: string;
-        inputSchema: unknown;
-      };
-      for (const rule of [
-        'workContext omitted: non-Role independent = chat',
-        'shared Tab only if parent selector also omitted; false yields chat',
-        'Tabs require same machine, forbid workContext and nesting',
-        'New worktrees do not copy uncommitted files',
-        'branch = preferred base, not new branch name',
-        'History is never copied, even for Tabs',
-        'agentRoleInstanceId',
-        'Omitted MCPs inherit the invoking turn selection',
-      ])
-        expect(help.description).toContain(rule);
-      expect(help.description).not.toContain('overrides manual machineId');
-      expect(JSON.stringify(help.inputSchema)).toContain(
-        'Do not omit: some Role creates otherwise default to a Tab'
-      );
-    }
-  );
+  it('serves complete directory and Tab guidance through lody_help for lody_session_create', async () => {
+    const response = await callTool('2025-06-18', 'help-reader', 'lody_help', {
+      command: 'lody_session_create',
+      detail: 'full',
+    });
+    expect(response.status).toBe(200);
+    const payload = await response.json();
+    const help = JSON.parse(payload.result.content[0].text) as {
+      description: string;
+      signature: string;
+    };
+    for (const rule of [
+      'workContext omitted: non-Role independent = chat',
+      'shared Tab only if parent selector also omitted; false yields chat',
+      'Tabs require same machine, forbid workContext and nesting',
+      'New worktrees do not copy uncommitted files',
+      'branch = preferred base, not new branch name',
+      'History is never copied, even for Tabs',
+      'agentRoleInstanceId',
+      'Omitted MCPs inherit the invoking turn selection',
+    ])
+      expect(help.description).toContain(rule);
+    expect(help.description).not.toContain('overrides manual machineId');
+    expect(help.signature).toContain('Do not omit: some Role creates otherwise default to a Tab');
+  });
 
   it.each([undefined, '/synthetic/explicit.sock'])(
     'accepts HTTP MCP context without daemon metadata on Windows (override=%s)',
@@ -210,7 +208,9 @@ describe('MCP HTTP host wire behavior', () => {
           ok: true,
           result: { context: __lodyMcpServerInternals.getSessionContext() },
         }));
-        const response = await callTool('2026-07-28', 'session-direct', 'lody_schedule_list', {});
+        const response = await callTool('2026-07-28', 'session-direct', 'lody_catalog', {
+          action: 'schedules',
+        });
         expect(response.status).toBe(200);
         const payload = await response.json();
         expect(payload.result.isError).not.toBe(true);
@@ -253,7 +253,13 @@ describe('MCP HTTP host wire behavior', () => {
         };
       });
       const abort = new AbortController();
-      const requestA = callTool(version, 'session-a', 'lody_schedule_list', {}, abort.signal);
+      const requestA = callTool(
+        version,
+        'session-a',
+        'lody_catalog',
+        { action: 'schedules' },
+        abort.signal
+      );
       // Observe both outcomes immediately. An early MCP error must fail here,
       // not leave an unhandled rejects assertion waiting on a start that never happened.
       const outcomeA = requestA.then(
@@ -268,7 +274,10 @@ describe('MCP HTTP host wire behavior', () => {
         if (firstA.kind === 'response')
           throw new Error(`MCP replied before daemon submission: ${await firstA.response.text()}`);
         expect(firstA).toEqual({ kind: 'started' });
-        const requestB = callTool(version, 'session-b', 'lody_schedule_list', { query: 'second' });
+        const requestB = callTool(version, 'session-b', 'lody_catalog', {
+          action: 'schedules',
+          arguments: { query: 'second' },
+        });
         expect(
           await Promise.race([
             startedB.promise.then(() => ({ kind: 'started' })),
@@ -301,11 +310,14 @@ describe('MCP HTTP host wire behavior', () => {
           before: context,
           after: context,
         });
-        const next = await callTool(version, 'session-c', 'lody_schedule_propose', {
-          requestId: 'proposal-c',
-          title: '  Trimmed title  ',
-          prompt: 'Synthetic task',
-          rule: { kind: 'manual' },
+        const next = await callTool(version, 'session-c', 'lody_schedule', {
+          action: 'propose',
+          arguments: {
+            requestId: 'proposal-c',
+            title: '  Trimmed title  ',
+            prompt: 'Synthetic task',
+            rule: { kind: 'manual' },
+          },
         });
         const nextPayload = await next.json();
         expect(nextPayload.result.isError).not.toBe(true);
@@ -315,6 +327,20 @@ describe('MCP HTTP host wire behavior', () => {
           },
           before: { sessionId: 'session-c' },
           after: { sessionId: 'session-c' },
+        });
+        const edit = await callTool(version, 'session-c', 'lody_schedule', {
+          action: 'propose_edit',
+          arguments: { scheduleId: 'schedule-c', requestId: 'edit-c', prompt: 'Revised task' },
+        });
+        expect(JSON.parse((await edit.json()).result.content[0].text)).toMatchObject({
+          request: {
+            command: {
+              action: 'propose_edit',
+              scheduleId: 'schedule-c',
+              requestId: 'edit-c',
+              patch: { prompt: 'Revised task' },
+            },
+          },
         });
       } finally {
         abort.abort();
@@ -329,17 +355,42 @@ describe('MCP HTTP host wire behavior', () => {
     'retains shared schema validation on the %s wire',
     async (version) => {
       const cases: [string, Record<string, unknown>][] = [
-        ['lody_schedule_list', { limit: 0 }],
-        ['lody_schedule_get', { scheduleId: 'bad/id' }],
-        ['lody_schedule_pause', { scheduleId: 'valid', requestId: '' }],
+        ['lody_catalog', { action: 'schedules', arguments: { limit: 0 } }],
+        ['lody_catalog', { action: 'schedules', arguments: { scheduleId: 'bad/id' } }],
+        ['lody_schedule', { action: 'pause', arguments: { scheduleId: 'valid', requestId: '' } }],
         [
-          'lody_schedule_propose',
-          { requestId: 'valid', title: '   ', prompt: 'task', rule: { kind: 'manual' } },
+          'lody_schedule',
+          {
+            action: 'propose_edit',
+            arguments: {
+              scheduleId: 'valid',
+              requestId: 'valid',
+              destination: { kind: 'own_session' },
+            },
+          },
         ],
-        ['lody_agent_config_get', { id: '  ' }],
-        ['lody_agent_role_get', { id: 'valid', unexpected: true }],
-        ['lody_session_share', { requestId: 'valid', purpose: 'share', workspaceId: 'other' }],
-        ['lody_operation_batch_get', { batchId: 'not-a-uuid' }],
+        [
+          'lody_schedule',
+          {
+            action: 'propose',
+            arguments: {
+              requestId: 'valid',
+              title: '   ',
+              prompt: 'task',
+              rule: { kind: 'manual' },
+            },
+          },
+        ],
+        ['lody_catalog', { action: 'agent_configs', arguments: { id: '  ' } }],
+        ['lody_catalog', { action: 'agent_roles', arguments: { id: 'valid', unexpected: true } }],
+        [
+          'lody_session_manage',
+          {
+            action: 'share',
+            arguments: { requestId: 'valid', purpose: 'share', workspaceId: 'other' },
+          },
+        ],
+        ['lody_operation', { action: 'batch', arguments: { batchId: 'not-a-uuid' } }],
       ];
       for (const [name, args] of cases) {
         const response = await callTool(version, 'validation-session', name, args);
@@ -568,7 +619,7 @@ describe('MCP HTTP host wire behavior', () => {
         'lody_request_review',
         'lody_show_widget',
       ]);
-      for (const tool of tools) expect(tool.description).toContain('lody_help');
+      for (const tool of tools) expect(tool.description?.trim().length ?? 0).toBeGreaterThan(0);
       const help = async (command: string) => {
         const result = await legacyCall(
           {

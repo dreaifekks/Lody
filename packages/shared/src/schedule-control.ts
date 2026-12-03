@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import {
+  ScheduleEditProposalPatchSchema,
   ScheduleProposalDestinationSchema,
   ScheduleProposalRuleSchema,
   ScheduleProposalTargetSchema,
@@ -25,8 +26,8 @@ export const ScheduleDraftSchema = ScheduleDefinitionSchema.pick({
   overlapPolicy: true,
   agent: true,
   agentRole: true,
-  mcpServerIds: true,
   project: true,
+  mcpServerIds: true,
   destination: true,
   retryPolicy: true,
 })
@@ -80,6 +81,14 @@ export const ScheduleCommandSchema = z.discriminatedUnion('action', [
       destination: ScheduleProposalDestinationSchema.optional(),
       target: ScheduleProposalTargetSchema.optional(),
       mcpServerIds: ScheduleDefinitionSchema.shape.mcpServerIds,
+    })
+    .strict(),
+  z
+    .object({
+      action: z.literal('propose_edit'),
+      scheduleId: id,
+      requestId: id,
+      patch: ScheduleEditProposalPatchSchema,
     })
     .strict(),
 ]);

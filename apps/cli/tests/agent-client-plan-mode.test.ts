@@ -289,7 +289,7 @@ describe('AgentClient plan mode permission restoration', () => {
         });
 
         // @ts-expect-error - exercising private MCP server assembler for a focused regression test
-        const agyServers = await agy.buildMcpServers('/tmp/lody-session', selector());
+        const { servers: agyServers } = await agy.buildMcpServers('/tmp/lody-session', selector());
         const agyNotion = agyServers.find((s: { name?: string }) => s.name === 'notion');
         const agyMail = agyServers.find((s: { name?: string }) => s.name === 'mail-personal');
         const agyStdio = agyServers.find((s: { name?: string }) => s.name === 'local-stdio');
@@ -304,7 +304,10 @@ describe('AgentClient plan mode permission restoration', () => {
         expect(agyStdio).not.toHaveProperty('headers');
 
         // @ts-expect-error - exercising private MCP server assembler for a focused regression test
-        const codexServers = await codex.buildMcpServers('/tmp/lody-session', selector());
+        const { servers: codexServers } = await codex.buildMcpServers(
+          '/tmp/lody-session',
+          selector()
+        );
         const codexNotion = codexServers.find((s: { name?: string }) => s.name === 'notion');
         expect(codexNotion?.headers).not.toContainEqual(
           expect.objectContaining({ name: 'x-lody-mcp-proxy' })

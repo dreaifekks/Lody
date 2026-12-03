@@ -98,12 +98,15 @@ with the full access description in its accessible name/title.
 | `scheduled-tasks-panel.tsx`                                                  | Scheduled task list reused by the schedule chip                                                      |
 | `session-usage-popover.tsx`                                                  | Context and subscription usage ([display contract](../../../../../specs/session-usage-indicator.md)) |
 | `pull-request-badge.tsx`, `pr-merge-button.tsx`, `pr-merge-method.ts`        | PR identity and merge split-button                                                                   |
-| `pr-tab-container.tsx`, `pr-tab-view.tsx`                                    | PR side-panel tab                                                                                    |
+| `pr-tab-container.tsx`, `pr-tab-view.tsx`, `pr-tab-target.ts`                | PR side-panel tab and target resolution (any GitHub PR, session-isolated)                            |
 | `create-pr-prompt.ts`, `session-pr-prompts.ts`, `session-pr-agent-action.ts` | Agent prompts behind Create PR / Fix CI / Resolve Conflicts                                          |
 | `diff-pr-analytics.ts`                                                       | Analytics for diff and PR surfaces                                                                   |
 | `use-capacity-auto-retry.ts`                                                 | Capacity-error retry behaviour                                                                       |
 
 ## File, diff, and browser surfaces
+
+Opening Changes reads the complete paged Branch list through the file provider.
+The list and composer share its totals; file diff bodies load when opened.
 
 | File                                                                                                                                      | Responsibility                                                                           |
 | ----------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
@@ -187,13 +190,14 @@ with a reason-specific next step. See the
 Binary previews share `SessionFileNoticeCard` with unavailable-file states, including
 the same card spacing, full-width actions and Copy file path callback.
 
-The [video viewer](session-file-video-preview.tsx) covers WebM, MP4/M4V, MOV,
-OGV, MKV and AVI containers; the browser decides codec support. The
-[audio viewer](session-file-media-preview.tsx) uses the same layout, native
-controls and metadata preload. Both consume authorized bytes or resource URLs,
-release the player when inactive, pause on backgrounding and preserve file
-actions on failure. File panels, chat attachments and the mobile project
-browser share these players. Chat attachments retain one filename/download card.
+The [video viewer](session-file-video-preview.tsx) uses the shared custom
+[video player](../shared/video-player.tsx) (play/pause, scrubbing, volume, rate,
+fullscreen) for browser-decodable WebM, MP4/M4V, MOV, OGV, MKV and AVI containers
+(with a compact native player fallback). The [audio viewer](session-file-media-preview.tsx)
+uses native controls and metadata preload. Both consume authorized bytes or resource
+URLs, pause and release when inactive, and preserve file actions on failure. File
+panels, chat attachments (retaining one filename/download card) and the mobile
+project browser share these players.
 
 ## Usage reset time
 

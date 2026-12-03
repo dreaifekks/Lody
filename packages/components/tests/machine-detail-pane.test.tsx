@@ -2,8 +2,21 @@
 import { act } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createRoot, type Root } from 'react-dom/client';
-import { type MachineId, type MachineViewMeta } from '@lody/shared';
-import { MachineDetailPane } from '../src/components/settings/machine-detail-pane';
+import { createStore, Provider } from 'jotai';
+import {
+  type AgentConfigId,
+  type AgentConfigMeta,
+  type MachineId,
+  type MachineViewMeta,
+  type ProviderSetupTask,
+  type WorkspaceId,
+} from '@lody/shared';
+import { currentWorkspaceIdAtom } from '../src/atoms';
+import { workspaceContentModeAtom } from '../src/atoms/workspace-content-mode';
+import {
+  MachineDetailPane,
+  MachineProvidersSection,
+} from '../src/components/settings/machine-detail-pane';
 
 import { initI18n } from '../src/i18n';
 import { Tooltip } from '@lody/ui/tooltip';
@@ -175,6 +188,177 @@ describe('MachineDetailPane revoke machine access', () => {
   });
 });
 
+describe('machine fleet filtering', () => {
+  it('counts and filters machines by preset and search query across name, os, and owner', async () => {
+    const { countMachineFleetFilters, filterMachineFleetItems } =
+      await import('../src/components/settings/machine-fleet-filter');
+    const items = [
+      {
+        machine: { ...machine, id: 'm-1' as MachineId, name: 'MacBook-Pro', os: 'macOS 15.2' },
+        isOwn: true,
+        isOnline: true,
+        sharedWithTeam: true,
+      },
+      {
+        machine: {
+          ...machine,
+          id: 'm-2' as MachineId,
+          name: 'loro-beast',
+          os: 'Ubuntu 24.04',
+          ownerUserId: 'user-2',
+        },
+        isOwn: false,
+        isOnline: true,
+        sharedWithTeam: true,
+      },
+      {
+        machine: {
+          ...machine,
+          id: 'm-3' as MachineId,
+          name: 'win-box',
+          os: 'Windows 11',
+          ownerUserId: 'user-1',
+        },
+        isOwn: true,
+        isOnline: false,
+        sharedWithTeam: false,
+      },
+    ];
+    const owners = new Map([
+      ['user-1', { id: 'user-1', name: 'Zixuan Chen' }],
+      ['user-2', { id: 'user-2', name: 'Bob Smith' }],
+    ]);
+
+    expect(countMachineFleetFilters(items)).toEqual({ all: 3, online: 2, mine: 2 });
+    expect(
+      filterMachineFleetItems(items, { preset: 'online', query: '', ownerByUserId: owners }).map(
+        (item) => item.machine.id
+      )
+    ).toEqual(['m-1', 'm-2']);
+    expect(
+      filterMachineFleetItems(items, { preset: 'mine', query: '', ownerByUserId: owners }).map(
+        (item) => item.machine.id
+      )
+    ).toEqual(['m-1', 'm-3']);
+    expect(
+      filterMachineFleetItems(items, { preset: 'all', query: 'bob', ownerByUserId: owners }).map(
+        (item) => item.machine.id
+      )
+    ).toEqual(['m-2']);
+    expect(
+      filterMachineFleetItems(items, {
+        preset: 'all',
+        query: 'windows',
+        ownerByUserId: owners,
+      }).map((item) => item.machine.id)
+    ).toEqual(['m-3']);
+  });
+});
+
+describe('nested MachineDetailPane desktop tabs', () => {
+  let root: Root | undefined;
+  let container: HTMLDivElement | undefined;
+
+  beforeEach(async () => {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    await initI18n('en');
+    Object.defineProperty(window, 'matchMedia', {
+      configurable: true,
+      writable: true,
+      value: vi.fn().mockImplementation((query: string) => ({
+        matches: false,
+        media: query,
+        onchange: null,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        dispatchEvent: vi.fn(),
+      })),
+    });
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(() => {
+    if (root) {
+      act(() => root?.unmount());
+    }
+    root = undefined;
+    container?.remove();
+    container = undefined;
+    document.body.innerHTML = '';
+    vi.restoreAllMocks();
+  });
+
+  it('renders a single scrollable detail page for owned machines and hides owner controls for teammates', async () => {
+    const onBack = vi.fn();
+    await act(async () => {
+      root?.render(
+        <Tooltip.Provider>
+          <MachineDetailPane
+            mode="devices"
+            machine={machine}
+            configs={[]}
+            isOwn
+            isLocal
+            ownerName={null}
+            sharedWithTeam={false}
+            canDelete
+            onBack={onBack}
+            onRename={vi.fn(async () => {})}
+            onDelete={vi.fn(async () => {})}
+            onSharedWithTeamChange={vi.fn(async () => {})}
+            onAddConfig={vi.fn()}
+            onEditConfig={vi.fn()}
+            onPing={vi.fn(async () => 18)}
+            canRevokeCredentials
+            onRevokeCredentials={vi.fn(async () => {})}
+            accessContent={<div>Connected Resources Slot</div>}
+          />
+        </Tooltip.Provider>
+      );
+    });
+
+    // All sections are directly visible in one continuous scroll without sub-tabs.
+    expect(document.body.querySelectorAll('[role="tab"]').length).toBe(0);
+    expect(document.body.textContent).toContain('Connected Resources Slot');
+    expect(
+      document.body.querySelector('button[aria-label="Revoke machine access"]')
+    ).not.toBeNull();
+    expect(
+      document.body.querySelector('button[aria-label="Remove from workspace"]')
+    ).not.toBeNull();
+
+    // Re-render as read-only teammate machine: Danger zone and owner controls must not render.
+    await act(async () => {
+      root?.render(
+        <Tooltip.Provider>
+          <MachineDetailPane
+            mode="devices"
+            readOnly
+            machine={machine}
+            configs={[]}
+            isOwn={false}
+            isLocal={false}
+            ownerName="Bob Smith"
+            sharedWithTeam
+            canDelete={false}
+            onBack={onBack}
+            onRename={vi.fn(async () => {})}
+            onDelete={vi.fn(async () => {})}
+            onAddConfig={vi.fn()}
+            onEditConfig={vi.fn()}
+          />
+        </Tooltip.Provider>
+      );
+    });
+    expect(document.body.querySelector('button[aria-label="Revoke machine access"]')).toBeNull();
+    expect(document.body.querySelector('button[aria-label="Remove from workspace"]')).toBeNull();
+  });
+});
+
 describe('advanced daemon identity restore', () => {
   let root: Root;
   let container: HTMLDivElement;
@@ -229,4 +413,134 @@ describe('advanced daemon identity restore', () => {
       expect(submit?.disabled).toBe(true);
     }
   );
+});
+
+describe('provider setup rows beside published configs', () => {
+  let root: Root;
+  let container: HTMLDivElement;
+  beforeEach(async () => {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    await initI18n('en');
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+  });
+  afterEach(async () => {
+    await act(async () => root.unmount());
+    container.remove();
+  });
+
+  const config = (id: string, name: string): AgentConfigMeta => ({
+    id: id as AgentConfigId,
+    name,
+    cliType: 'builtin',
+    agentType: 'devin',
+    machineId: machine.id,
+    env: {},
+    prompt: '',
+  });
+  // A setup publishes its config under the setup's own id.
+  const setup: ProviderSetupTask = {
+    v: 1,
+    id: 'devin-setup' as AgentConfigId,
+    machineId: machine.id,
+    config: config('devin-setup', 'Devin'),
+    status: 'queued',
+    attempt: 1,
+    createdAt: 1,
+    updatedAt: 1,
+  };
+  const setupRowCount = () =>
+    (container.textContent ?? '').split('to finish this provider setup.').length - 1;
+
+  it.each(['list', 'card', 'mobile-list'] as const)(
+    'removes a setup row that briefly coexisted with its published config (%s)',
+    async (view) => {
+      const render = (configs: AgentConfigMeta[], setups: ProviderSetupTask[]) =>
+        act(async () =>
+          root.render(
+            <Tooltip.Provider>
+              <MachineProvidersSection
+                machine={machine}
+                configs={configs}
+                setups={setups}
+                bare={view === 'card'}
+                variant={view === 'mobile-list' ? 'mobile-list' : 'default'}
+                onAddConfig={vi.fn()}
+                onEditConfig={vi.fn()}
+              />
+            </Tooltip.Provider>
+          )
+        );
+      const published = config('devin-setup', 'Devin');
+      await render([config('a', 'A'), published, config('z', 'Zed')], [setup]);
+      expect(setupRowCount()).toBe(1);
+
+      await render([config('a', 'A'), published], []);
+      expect(setupRowCount()).toBe(0);
+      expect(container.querySelectorAll('[data-agent-config-id="devin-setup"]')).toHaveLength(1);
+    }
+  );
+});
+
+describe('E2EE remote machine detail fallback', () => {
+  let root: Root;
+  let container: HTMLDivElement;
+  beforeEach(async () => {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    await initI18n('en');
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+  });
+  afterEach(async () => {
+    await act(async () => root.unmount());
+    container.remove();
+  });
+
+  it('preserves onBack and renders accessContent when rpc is unavailable on a remote E2EE machine', async () => {
+    const store = createStore();
+    store.set(currentWorkspaceIdAtom, 'ws-e2ee' as WorkspaceId);
+    store.set(workspaceContentModeAtom, {
+      accountId: 'user-1',
+      workspaceId: 'ws-e2ee',
+      workspaceSlug: 'e2ee',
+      descriptor: {
+        workspaceId: 'ws-e2ee',
+        contentMode: 'e2ee',
+        activation: 'control-only',
+        contentModeVersion: 1,
+        genesisHash: 'ef'.repeat(32),
+        cryptoOrgId: 'ef'.repeat(32),
+      },
+    });
+    const onBack = vi.fn();
+    await act(async () => {
+      root.render(
+        <Provider store={store}>
+          <Tooltip.Provider>
+            <MachineDetailPane
+              machine={machine}
+              mode="devices"
+              isLocal={false}
+              isOwn
+              isOnline={false}
+              configs={[]}
+              onAddConfig={vi.fn()}
+              onEditConfig={vi.fn()}
+              onBack={onBack}
+              accessContent={<div data-testid="e2ee-machine-sharing-slot">E2EE sharing</div>}
+            />
+          </Tooltip.Provider>
+        </Provider>
+      );
+    });
+    expect(container.querySelector('[data-testid="e2ee-machine-sharing-slot"]')).not.toBeNull();
+    const backButton = Array.from(container.querySelectorAll('button')).find((button) =>
+      button.textContent?.includes('Machines')
+    );
+    expect(backButton).toBeDefined();
+    await click(backButton!);
+    expect(onBack).toHaveBeenCalledTimes(1);
+  });
 });

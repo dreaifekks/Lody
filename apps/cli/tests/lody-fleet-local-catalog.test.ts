@@ -1434,6 +1434,7 @@ it.each([false, true])(
         },
         getAutomationSessionAuthority: () => ({
           author: (id: string) => (id === sessionId ? options.userId : undefined),
+          canEdit: async () => 'yes' as const,
           setAdmission: () => {},
           setObservations: () => {},
           setPendingWork: () => {},

@@ -2,7 +2,7 @@ import { getAgentRoleTargets } from '@lody/shared';
 import { prepareAgentRoleInstanceForSave } from '@/lib/agent-role-form';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useAtomValue } from 'jotai';
-import { usePostHog } from '@posthog/react';
+import { usePostHog } from '@/lib/posthog-context';
 import { useTranslation } from 'react-i18next';
 import {
   buildAgentRoleFormValue,
@@ -42,7 +42,7 @@ import { Dialog } from '@/ui/dialog';
 import { AgentRoleForm } from './agent-role-form';
 import { RoleMemoryPicker } from './memory-setting';
 import { useSettingsPane } from './settings-page-header';
-import { SETTINGS_EDITOR_DIALOG_LAYOUT, SETTINGS_EDITOR_DIALOG_WIDTH } from './surface';
+import { settingsEditorDialogStyles, SETTINGS_EDITOR_DIALOG_WIDTH } from './surface';
 
 /**
  * A `create` carries its id from the moment the form opens.
@@ -342,7 +342,7 @@ export function AgentRoleEditorDialog({
       <Dialog.Content
         width={SETTINGS_EDITOR_DIALOG_WIDTH}
         centerOn={settingsPane}
-        className={SETTINGS_EDITOR_DIALOG_LAYOUT}
+        xstyle={settingsEditorDialogStyles.panel}
         style={{ height: 'min(680px, 88dvh)' }}
       >
         <Dialog.Header>
@@ -435,3 +435,4 @@ export function AgentRoleEditorDialog({
     </Dialog.Root>
   );
 }
+

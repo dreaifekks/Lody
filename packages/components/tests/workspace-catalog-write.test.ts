@@ -22,11 +22,20 @@ import {
   restoreWorkspaceBoard,
   uploadWorkspaceCatalog,
   ProjectMcpDefaultWriteError,
+  deleteWorkspaceMemberGitIdentity,
+  deleteWorkspacePinSection,
   putProjectMcpDefault,
   writeWorkspaceAgentRole,
+  writeWorkspaceMemberGitIdentity,
+  writeWorkspacePinSection,
   type WorkspaceCatalogWriteDeps,
 } from '../src/lib/workspace-catalog-write';
 import { singleMachineRole } from './agent-role-fixture';
+import {
+  acquireWorkspaceCatalog,
+  EMPTY_WORKSPACE_CATALOG,
+} from '../src/lib/workspace-catalog-room';
+import type { WorkspaceRuntime } from '../src/atoms/runtime';
 
 const workspaceId = 'workspace-1' as WorkspaceCatalogWriteDeps['workspaceId'];
 const entry: WorkspaceMcpServerMeta = {
@@ -196,6 +205,57 @@ it('creates a board before its coordinator, compensates rejected acceptance, and
   expect(rows.get(JSON.stringify(['board', 'bd_1']))?.value).not.toHaveProperty('archivedAtMs');
 });
 
+describe('pin section writes', () => {
+  const settle = async () => {
+    for (let tick = 0; tick < 20; tick += 1) await Promise.resolve();
+  };
+
+  it('publishes created, renamed and deleted sections to the shared catalog snapshot', async () => {
+    const flock = new Flock('catalog-pin-sections');
+    const repo = {
+      openFlockDoc: async () => ({
+        flock,
+        syncOnce: async () => {},
+        joinRoom: async () => ({
+          unsubscribe: () => {},
+          firstSyncedWithRemote: new Promise(() => {}),
+        }),
+      }),
+    };
+    const deps = {
+      workspaceId,
+      repo,
+      writer: createDirectWorkspaceWriter({ repo } as never),
+    } as unknown as WorkspaceCatalogWriteDeps;
+    const runtime = { workspaceId, repo } as unknown as WorkspaceRuntime;
+    let latest = EMPTY_WORKSPACE_CATALOG;
+    const watched = acquireWorkspaceCatalog(runtime, (snapshot) => {
+      latest = snapshot;
+    });
+    await settle();
+    expect(latest.pinSections).toEqual([]);
+
+    await writeWorkspacePinSection(deps, { id: 'later', name: 'Later', orderKey: '81' });
+    await writeWorkspacePinSection(deps, { id: 'ops', name: 'Ops', orderKey: '80' });
+    await settle();
+    expect(latest.pinSections.map((section) => section.id)).toEqual(['ops', 'later']);
+
+    await writeWorkspacePinSection(deps, { id: 'ops', name: 'Maintenance', orderKey: '82' });
+    await deleteWorkspacePinSection(deps, 'later');
+    await settle();
+    expect(latest.pinSections).toEqual([{ id: 'ops', name: 'Maintenance', orderKey: '82' }]);
+
+    watched.release();
+  });
+
+  it('refuses a section the shared catalog would drop', async () => {
+    const { deps } = createDeps();
+    await expect(
+      writeWorkspacePinSection(deps, { id: 'blank', name: '  ', orderKey: '80' })
+    ).rejects.toThrow();
+  });
+});
+
 describe('project default MCP writes', () => {
   const settle = async () => {
     for (let tick = 0; tick < 10; tick += 1) await Promise.resolve();
@@ -281,5 +341,43 @@ describe('project default MCP writes', () => {
       putProjectMcpDefault(deps, localTarget, owner, [' '] as McpServerId[])
     ).rejects.toMatchObject({ code: 'invalid_selection' });
     expect(deps.writer.flockRowPut).not.toHaveBeenCalled();
+  });
+
+  it('writes and deletes per-member git identity rows in compact Flock wire format', async () => {
+    const flock = new Flock('catalog-write-git-id');
+    const repo = { openFlockDoc: async () => ({ flock, syncOnce: async () => {} }) };
+    const deps = {
+      workspaceId,
+      repo,
+      writer: createDirectWorkspaceWriter({ repo } as never),
+    } as unknown as WorkspaceCatalogWriteDeps;
+
+    await writeWorkspaceMemberGitIdentity(deps, 'user-alice', {
+      mode: 'custom',
+      overrideMyMachine: true,
+      customName: 'Alice Work',
+      customEmail: 'alice@corp.example',
+      updatedAt: 100,
+    });
+    expect(flock.get(workspaceFlockKeys.gitId('user-alice'))).toEqual({
+      m: 'c',
+      o: true,
+      n: 'Alice Work',
+      e: 'alice@corp.example',
+      u: 100,
+    });
+
+    await expect(
+      writeWorkspaceMemberGitIdentity(deps, 'user-alice', {
+        mode: 'custom',
+        overrideMyMachine: false,
+        customName: 'Alice',
+        customEmail: 'not-an-email',
+        updatedAt: 200,
+      })
+    ).rejects.toThrow('Invalid Git commit identity preference');
+
+    await deleteWorkspaceMemberGitIdentity(deps, 'user-alice');
+    expect(flock.get(workspaceFlockKeys.gitId('user-alice'))).toBeUndefined();
   });
 });

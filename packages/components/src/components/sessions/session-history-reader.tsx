@@ -25,8 +25,10 @@ import {
   getSessionRoomId,
   resolveProjectGitHubRepo,
   resolveSessionHistoryBackendKind,
+  type RoostHistorySyncState,
   type SessionId,
   type SessionMeta,
+  type WorkspaceId,
 } from '@lody/shared';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { childSessionsAtomFamily, sessionMetaAtomFamily } from '@/atoms/doc-meta';
@@ -41,9 +43,14 @@ import SessionChatStream from '../ai-gui';
 import { WorkspaceUserImageBlock, WorkspaceSessionFileGroup } from '../ai-gui/view';
 import { SessionReadonlyContext } from '../ai-gui/session-readonly-context';
 import { isMacOSElectronRenderer, useElectronFullscreen } from '@/lib/electron';
-import { cn } from '@/lib/utils';
-import { WINDOW_DRAG_EXEMPT_CLASS, useWindowDragRegionClass } from '@/ui/window-drag-region';
+import {
+  WINDOW_DRAG_EXEMPT_CLASS,
+  useWindowDragRegionStyle,
+  useWindowsCaptionPadStyle,
+} from '@/ui/window-drag-region';
 import { isNativeAppShell } from '@/lib/native-platform';
+import { copyTextToClipboard } from '@/lib/clipboard';
+import { RoostHistorySyncIndicator } from './session-syncing-indicator';
 
 const styles = stylex.create({
   page: {
@@ -128,6 +135,8 @@ const attachments = {
 /** Existing document/attachment readers only; no composer, machine catalogs or RPC hooks. */
 export function SessionHistoryView({
   sessionId,
+  workspaceId,
+  showSenderIdentity = false,
   title,
   history,
   ready,
@@ -138,6 +147,8 @@ export function SessionHistoryView({
   nativeApp = false,
   reserveMacTrafficLightInset = false,
   requiresMachine = false,
+  historyOpenFailed = false,
+  historySync,
   machineName,
   onReference,
   onTogglePin,
@@ -146,6 +157,8 @@ export function SessionHistoryView({
   sharing,
 }: {
   sessionId: SessionId;
+  workspaceId?: WorkspaceId | null;
+  showSenderIdentity?: boolean;
   title: string;
   history: ComponentProps<typeof SessionChatStream>['view'];
   ready: boolean;
@@ -156,6 +169,8 @@ export function SessionHistoryView({
   nativeApp?: boolean;
   reserveMacTrafficLightInset?: boolean;
   requiresMachine?: boolean;
+  historyOpenFailed?: boolean;
+  historySync?: RoostHistorySyncState;
   machineName?: string;
   onReference?: () => void;
   onTogglePin?: () => void;
@@ -164,17 +179,17 @@ export function SessionHistoryView({
   sharing?: SessionSharingState;
 }) {
   const { t } = useTranslation();
-  const windowDragClass = useWindowDragRegionClass();
+  const windowDragStyle = useWindowDragRegionStyle();
+  const windowsCaptionPadStyle = useWindowsCaptionPadStyle();
   return (
     <section {...stylex.props(styles.page)}>
       <header
-        className={cn(
-          stylex.props(
-            styles.header,
-            nativeApp && styles.nativeHeader,
-            reserveMacTrafficLightInset && styles.trafficLightInset
-          ).className,
-          windowDragClass
+        {...stylex.props(
+          styles.header,
+          nativeApp && styles.nativeHeader,
+          reserveMacTrafficLightInset && styles.trafficLightInset,
+          windowDragStyle,
+          !nativeApp && windowsCaptionPadStyle
         )}
       >
         {onBack && (
@@ -235,6 +250,7 @@ export function SessionHistoryView({
           </Menu.Content>
         </Menu.Root>
       </header>
+      {historySync && <RoostHistorySyncIndicator state={historySync} />}
       {ready && (
         <span
           hidden
@@ -242,15 +258,19 @@ export function SessionHistoryView({
           data-window-requires-stream={history?.turnCount ? 'true' : undefined}
         />
       )}
-      {requiresMachine ? (
+      {requiresMachine || historyOpenFailed ? (
         <p role="status" {...stylex.props(styles.notice)}>
-          {t('sessions.historyRequiresMachine')}
+          {historyOpenFailed
+            ? t('sessions.historySync.openFailed')
+            : t('sessions.historyRequiresMachine')}
         </p>
       ) : (
         <SessionReadonlyContext.Provider value={attachments}>
           <SessionChatStream
             key={sessionId}
             sessionId={sessionId}
+            workspaceId={workspaceId}
+            showSenderIdentity={showSenderIdentity}
             view={history}
             className={stylex.props(styles.stream).className}
             emptyState={
@@ -293,8 +313,19 @@ export function SessionHistoryReader({
   const { t } = useTranslation();
   const store = useStore();
   const sessionAccess = useSessionAccess();
-  const { members, isLoading: membersLoading, error: membersError, retry: retryMembers } = useWorkspaceMembers();
-  const sharingResolver = useSessionSharing({ members, membersLoading, membersError, retryMembers });
+  const {
+    members,
+    isMultiMember,
+    isLoading: membersLoading,
+    error: membersError,
+    retry: retryMembers,
+  } = useWorkspaceMembers();
+  const sharingResolver = useSessionSharing({
+    members,
+    membersLoading,
+    membersError,
+    retryMembers,
+  });
   const accountId = useWorkspaceLocalAccountId();
   const router = useRouter();
   const fullscreen = useElectronFullscreen();
@@ -305,8 +336,13 @@ export function SessionHistoryReader({
   const children = useAtomValue(childSessionsAtomFamily(rootSessionId));
   const backend = meta ? resolveSessionHistoryBackendKind(meta) : null;
   const onlineStatus = useMachineOnlineStatus(meta?.machineId);
-  const machineUnavailable = backend === 'roost' && onlineStatus === 'offline';
-  const { history, ready, synced, loadError } = useSessionDoc(sessionId, {
+  const canReadThroughStreams =
+    backend === 'roost' &&
+    runtime?.cloudStreamsEnabled &&
+    runtime.contentMode === 'plaintext';
+  const machineUnavailable =
+    backend === 'roost' && onlineStatus === 'offline' && !canReadThroughStreams;
+  const { history, historySync, ready, synced, loadError } = useSessionDoc(sessionId, {
     enabled: !!backend && !machineUnavailable,
   });
   const ownedHistory = runtime?.peekSessionStore?.(sessionId)?.history === history ? history : null;
@@ -344,7 +380,7 @@ export function SessionHistoryReader({
       });
       await admitOutput();
       assertCurrent();
-      await navigator.clipboard.writeText(markdown);
+      await copyTextToClipboard(markdown);
       assertCurrent();
       toast.success(describeCopiedConversation(stats, t));
     }).catch(() => toast.error(t('sessions.copyConversationHistoryFailed')));
@@ -452,6 +488,8 @@ export function SessionHistoryReader({
     <>
       <SessionHistoryView
         sessionId={sessionId}
+        workspaceId={runtime?.workspaceId}
+        showSenderIdentity={isMultiMember}
         sharing={sharing}
         pinned={rootMeta?.isPinned ?? false}
         machineName={sharing.machineName ?? undefined}
@@ -474,9 +512,11 @@ export function SessionHistoryReader({
         }
         title={meta?.title || t('sessions.untitled')}
         history={ownedHistory}
+        historySync={ownedHistory ? historySync : undefined}
         ready={historyReady}
         onCopy={exportAllowed && historyReady && ownedHistory?.turnCount ? copy : undefined}
-        requiresMachine={machineUnavailable || !!loadError}
+        requiresMachine={machineUnavailable || (!!loadError && !canReadThroughStreams)}
+        historyOpenFailed={!!loadError && !!canReadThroughStreams}
         onBack={onMobileBack}
         nativeApp={nativeApp}
         reserveMacTrafficLightInset={!nativeApp && isMacOSElectronRenderer() && !fullscreen}

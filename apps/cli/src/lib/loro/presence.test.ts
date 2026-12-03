@@ -21,12 +21,24 @@ import {
 
 import type { Logger } from '@/utils/logger';
 import { PresenceReplica } from './presence-replica';
-import { presencePlatformLayer } from '@/platform/presence';
+import { presencePlatformLayer, resolveCliLoroStreamsWebSocketEnabled } from '@/platform/presence';
 import {
   makeLoroStreamsTokenProvider,
   makeLoroStreamsTokenWebPorts,
   LoroStreamsTokenPorts,
 } from '@lody/shared';
+
+const sdkPresenceOptions = vi.hoisted(() => [] as unknown[]);
+vi.mock('@loro-dev/streams-crdt/effect', async (importOriginal) => {
+  const sdk = await importOriginal<typeof import('@loro-dev/streams-crdt/effect')>();
+  return {
+    ...sdk,
+    makeEphemeralStream: (options: Parameters<typeof sdk.makeEphemeralStream>[0]) => {
+      sdkPresenceOptions.push(options);
+      return sdk.makeEphemeralStream(options);
+    },
+  };
+});
 
 const SESSION_ID = '01020304-1111-4222-8333-010203040501' as SessionId;
 const MACHINE_ID = '01020304-1111-4222-8333-010203040502' as MachineId;
@@ -54,20 +66,26 @@ const controlledTransport = (autoAck = false) => {
   const arrivals = new Map<number, ReturnType<typeof Promise.withResolvers<void>>>();
   const fetch = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
     if (init?.method !== 'POST') {
+      let open = true;
+      let endThisRead = () => {};
       return new Response(
         new ReadableStream<Uint8Array>({
           start(controller) {
             sse = controller;
-            let open = true;
-            endRead = () => {
+            endThisRead = () => {
               if (open) {
                 open = false;
+                init?.signal?.removeEventListener('abort', endThisRead);
                 controller.close();
               }
             };
-            const endThisRead = endRead;
+            endRead = endThisRead;
             controller.enqueue(toEvent('bootstrap', bootstrap));
             init?.signal?.addEventListener('abort', endThisRead, { once: true });
+          },
+          cancel() {
+            open = false;
+            init?.signal?.removeEventListener('abort', endThisRead);
           },
         }),
         { headers: { 'Content-Type': 'text/event-stream', 'Stream-SSE-Data-Encoding': 'base64' } }
@@ -278,6 +296,7 @@ import {
   PresenceHost,
   PresenceTransport,
   PresenceReleaseFailed,
+  PresenceUnavailable,
   makeWorkspacePresence,
   type PresenceStream,
   type PresenceStats,
@@ -592,6 +611,7 @@ describe('native workspace presence ownership', () => {
 
 import { makeApplicationRuntime } from '@lody/shared/node/application-runtime';
 import {
+  createPresenceWebSocketAuthLegacy,
   bindWorkspacePresenceApplicationLegacy,
   createCliPresenceRuntimeLegacy,
   WorkspacePresenceLegacyFailure,
@@ -842,5 +862,169 @@ describe('presence HTTP response ownership', () => {
       received: [[1], [2]],
       cancelled: 1,
     });
+  });
+});
+
+describe('presence WebSocket token bridge', () => {
+  it.each(['connect', 'initial', 'renew', 'reauth'] as const)(
+    'maps %s with the rejected token retained',
+    async (reason) => {
+      const bridge = createPresenceWebSocketAuthLegacy((context) =>
+        Effect.succeed(JSON.stringify(context))
+      );
+      expect(JSON.parse(await bridge({ reason, previousToken: 'synthetic-rejected' }))).toEqual({
+        reason: reason === 'reauth' ? 'unauthorized' : 'request',
+        previousToken: 'synthetic-rejected',
+      });
+    }
+  );
+  it('forces an unauthorized refresh on renew when the cached token matches previousToken', async () => {
+    const calls: Array<{ reason: 'request' | 'unauthorized'; previousToken?: string }> = [];
+    const bridge = createPresenceWebSocketAuthLegacy((context) => {
+      calls.push(context);
+      return Effect.succeed(context.reason === 'unauthorized' ? 'fresh-jwt' : 'cached-jwt');
+    });
+    expect(await bridge({ reason: 'connect' })).toBe('cached-jwt');
+    expect(await bridge({ reason: 'renew', previousToken: 'cached-jwt' })).toBe('fresh-jwt');
+    expect(calls).toEqual([
+      { reason: 'request' },
+      { reason: 'request', previousToken: 'cached-jwt' },
+      { reason: 'unauthorized', previousToken: 'cached-jwt' },
+    ]);
+  });
+  it('preserves provider failures and rejects absent tokens', async () => {
+    const failure = new Error('synthetic provider failure');
+    await expect(
+      createPresenceWebSocketAuthLegacy(() => Effect.fail(failure))({ reason: 'reauth' })
+    ).rejects.toBe(failure);
+    await expect(
+      createPresenceWebSocketAuthLegacy(() => Effect.succeed(undefined))({ reason: 'initial' })
+    ).rejects.toThrow('presence_websocket_token_unavailable');
+  });
+});
+
+describe('CLI presence WebSocket opt-in composition', () => {
+  it.each([undefined, false, true])(
+    'uses the main WS gateway and preserves HTTP shards (%s)',
+    async (enabled) => {
+      vi.stubEnv('LODY_LORO_STREAMS_WS_ENABLED', 'false');
+      const store = new EphemeralStore(LODY_PRESENCE_TTL_MS);
+      try {
+        await Effect.runPromise(
+          Effect.scoped(
+            Effect.gen(function* () {
+              const transport = yield* PresenceTransport;
+              const stream = yield* transport.create(
+                'ws-workspace' as WorkspaceId,
+                store,
+                {
+                  streamsBaseUrl: 'https://api.streams.test',
+                  shardHostSuffix: 'streams.test',
+                  webSocketEnabled: enabled,
+                  auth: (context) => Effect.succeed(JSON.stringify(context)),
+                },
+                1
+              );
+              const options = sdkPresenceOptions.at(-1);
+              expect(options).toMatchObject({
+                streamUrl: expect.stringContaining('https://presence.streams.test/'),
+              });
+              if (enabled)
+                expect(options).toMatchObject({
+                  webSocket: {
+                    enabled: true,
+                    url: 'https://api.streams.test',
+                    authPoolKey: 'ws-workspace',
+                    auth: expect.any(Function),
+                  },
+                });
+              else expect(options).not.toHaveProperty('webSocket');
+              yield* stream.close;
+            }).pipe(Effect.provide(presencePlatformLayer(diagnosticLogger().logger)))
+          )
+        );
+      } finally {
+        store.destroy();
+        vi.unstubAllEnvs();
+      }
+    }
+  );
+
+  it('fails closed when requireExplicitBucketId is set and bucketId is absent or plaintext', async () => {
+    const store = new EphemeralStore(LODY_PRESENCE_TTL_MS);
+    try {
+      for (const bucketId of [undefined, 'lody', 'default']) {
+        const exit = await Effect.runPromiseExit(
+          Effect.scoped(
+            Effect.gen(function* () {
+              const transport = yield* PresenceTransport;
+              return yield* transport.create(
+                'e2ee-ws' as WorkspaceId,
+                store,
+                {
+                  streamsBaseUrl: 'https://api.streams.test',
+                  bucketId,
+                  requireExplicitBucketId: true,
+                  auth: () => Effect.succeed('e2ee-token'),
+                },
+                1
+              );
+            }).pipe(Effect.provide(presencePlatformLayer(diagnosticLogger().logger)))
+          )
+        );
+        expect(Exit.isFailure(exit)).toBe(true);
+        if (Exit.isFailure(exit)) {
+          const failure = exit.cause.reasons[0];
+          expect(failure && Cause.isFailReason(failure) && failure.error).toBeInstanceOf(
+            PresenceUnavailable
+          );
+        }
+      }
+    } finally {
+      store.destroy();
+    }
+  });
+
+  it('forwards an explicit shared webSocketAuth callback verbatim to makeEphemeralStream', async () => {
+    const store = new EphemeralStore(LODY_PRESENCE_TTL_MS);
+    const sharedWsAuth = vi.fn(async () => 'shared-token');
+    try {
+      await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const transport = yield* PresenceTransport;
+            const stream = yield* transport.create(
+              'ws-shared' as WorkspaceId,
+              store,
+              {
+                streamsBaseUrl: 'https://api.streams.test',
+                webSocketEnabled: true,
+                webSocketAuth: sharedWsAuth,
+                auth: () => Effect.succeed('fallback'),
+              },
+              1
+            );
+            expect(sdkPresenceOptions.at(-1)?.webSocket).toMatchObject({
+              enabled: true,
+              authPoolKey: 'ws-shared',
+              auth: sharedWsAuth,
+            });
+            yield* stream.close;
+          }).pipe(Effect.provide(presencePlatformLayer(diagnosticLogger().logger)))
+        )
+      );
+    } finally {
+      store.destroy();
+    }
+  });
+
+  it('falls back to the compiled cloud default when runtime env is unset and lets runtime env override it', () => {
+    expect(resolveCliLoroStreamsWebSocketEnabled(undefined, undefined, false)).toBe(false);
+    expect(resolveCliLoroStreamsWebSocketEnabled(undefined, undefined, true)).toBe(true);
+    expect(resolveCliLoroStreamsWebSocketEnabled(undefined, '0', true)).toBe(false);
+    expect(resolveCliLoroStreamsWebSocketEnabled(undefined, 'false', true)).toBe(false);
+    expect(resolveCliLoroStreamsWebSocketEnabled(undefined, '1', false)).toBe(true);
+    expect(resolveCliLoroStreamsWebSocketEnabled(false, '1', true)).toBe(false);
+    expect(resolveCliLoroStreamsWebSocketEnabled(true, '0', false)).toBe(true);
   });
 });

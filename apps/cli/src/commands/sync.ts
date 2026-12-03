@@ -338,7 +338,10 @@ export async function syncWorkspaceReplica(
     concurrency: input.concurrency,
     outputMode: input.outputMode,
     syncOne: async (id) => {
-      await manager.syncDocOrThrow(id, { reason: `sync:${workspaceId}:doc:${id}` });
+      await manager.syncDocOrThrow(id, {
+        reason: `sync:${workspaceId}:doc:${id}`,
+        retainLoadedDocs: false,
+      });
     },
   });
   await syncItems({
@@ -348,7 +351,10 @@ export async function syncWorkspaceReplica(
     concurrency: input.concurrency,
     outputMode: input.outputMode,
     syncOne: async (id) => {
-      await manager.syncFlockDocOrThrow(id, { reason: `sync:${workspaceId}:flock:${id}` });
+      await manager.syncFlockDocOrThrow(id, {
+        reason: `sync:${workspaceId}:flock:${id}`,
+        retainLoadedDocs: false,
+      });
     },
   });
 

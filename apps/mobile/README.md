@@ -43,18 +43,27 @@ desktop’s local-only composition.
 
 ## Credits and origins
 
-The iOS client is based on **[Innei’s lody-ios](https://github.com/Innei/lody-ios)**,
-and Android reuses its cloud protocol runtime. Thank you to
-[Innei](https://github.com/Innei) and the upstream contributors for the native app,
-chat experience, and shared runtime. Original licenses and copyright notices are
-preserved; [ChatKit](https://github.com/Innei/ChatKit) remains a pinned submodule.
+The iOS client is **[lody-ios](https://github.com/LodyAI/lody-ios)**, created by
+[Innei](https://github.com/Innei) and contributors, and Android reuses its cloud
+protocol runtime. Thank you to Innei and the upstream contributors for the native
+app, chat experience, and shared runtime. It was first imported here as a copy;
+that copy and its history have since moved back into lody-ios, which this
+repository now pins as the `ios/` submodule. Original licenses and copyright
+notices are preserved; [ChatKit](https://github.com/Innei/ChatKit) is a pinned
+submodule inside lody-ios.
+
+Android's glass material, glass menus and tab-bar lens follow the model and
+measured parameters of the Android liquid glass in
+[afk-surf/comma](https://github.com/afk-surf/comma), which fitted them against the
+iOS system glass; the Compose implementation is lody-android's own. See the
+[lody-android README](https://github.com/LodyAI/lody-android#appearance).
 
 ## Repository layout
 
 | Directory                     | Purpose                                                                          |
 | ----------------------------- | -------------------------------------------------------------------------------- |
-| [ios/](ios/README.md)         | Swift/UIKit and SwiftUI client; XcodeGen, SwiftPM, and a separate pnpm workspace |
-| [android/](android/README.md) | Kotlin/Jetpack Compose client; Gradle and an npm-built protocol runtime          |
+| [ios/](ios/README.md)         | Submodule: Swift/UIKit and SwiftUI client; XcodeGen, SwiftPM, own pnpm workspace |
+| [android/](android/README.md) | Submodule: Kotlin/Jetpack Compose client, Gradle and npm-built protocol runtime  |
 | `shared/markdown-repair/`     | Markdown repair entry used by both clients                                       |
 
 Appearance code and icons are owned by each platform. iOS uses system fonts,
@@ -65,14 +74,36 @@ appearance sources and resources under `android/app/src/main`.
 
 ## Development
 
-Run these commands from the Lody repository root to initialize the native chat dependency:
+Run this from the Lody repository root to check out both native clients and the iOS chat dependency:
 
 ```sh
-git submodule update --init --recursive apps/mobile/ios/packages/chat-kit
+git submodule update --init --recursive apps/mobile/ios apps/mobile/android
+```
+
+Commit native changes in [lody-ios](https://github.com/LodyAI/lody-ios) or
+[lody-android](https://github.com/LodyAI/lody-android) first, then update the corresponding
+pointer here to a commit reachable from the native repository’s default branch.
+Build Android inside this checkout so Gradle and npm can read the shared mobile inputs.
+If ignored Gradle or npm files remain in `apps/mobile/android` after upgrading an
+existing checkout, move the directory aside before initializing the submodule.
+
+A checkout from before the switch still holds ignored files (`node_modules`, the
+generated Xcode project, ChatKit's old checkout) in `apps/mobile/ios`, which blocks
+the submodule. After pulling, move that directory aside, then initialize:
+
+```sh
+mv apps/mobile/ios /tmp/lody-ios-before-submodule
+git submodule update --init --recursive apps/mobile/ios
 ```
 
 Mobile has independent dependency locks and toolchains. The root `pnpm install`,
 `pnpm check`, and desktop build do not install or validate the native clients.
+Send-time reference catalog readiness across newly created sessions and incremental
+stream catch-up is documented in the [mention catch-up readiness decision](../../.agents/notes/implemented/bug-fix/2026-11-26-mobile-mention-catchup-readiness.md),
+and composer Agent Role display caching and readiness recovery are documented in the
+[Role selector recovery decision](../../.agents/notes/implemented/bug-fix/2026-11-28-mobile-role-selector-recovery.md).
+Bounded automatic Outbox and queued-message send reconciliation across transient interruptions and app restarts is documented in the
+[Outbox auto-reconciliation decision](../../.agents/notes/implemented/bug-fix/2026-11-29-mobile-outbox-auto-reconciliation.md).
 
 ### Backend configuration
 
@@ -92,6 +123,13 @@ Process environment variables take precedence over the file. Configure all three
 for a fully local stack: Convex RPC, Convex HTTP Actions/auth, and CF Worker are
 separate interfaces. Do not copy server-internal HTTP addresses or secrets into
 this file. Files are parsed as data, not sourced as shell scripts.
+
+`LODY_LORO_STREAMS_WS_ENABLED=1` (or `true`, the same rule as desktop and CLI)
+builds both runtimes with the Streams WebSocket: caught-up catalog and Loro session
+reads, Machine RPC replies, presence and appends use one pooled socket per
+workspace, falling back to HTTP when it is unavailable. It is off by default and
+does not change the storage namespace. On Android every socket frame must be
+permitted exactly as its HTTP request would be.
 
 Use your local stack's public TLS endpoints and configure device trust for its
 CA; certificate verification is not bypassed. The host must be reachable from
@@ -167,6 +205,10 @@ with the verified account bearer, no redirects and a bounded body;
 Share hand a cache copy out through the `${applicationId}.images` FileProvider;
 Save writes to MediaStore `Pictures/Lody` without a storage permission and is
 offered on Android 10 and later.
+
+Selected conversation turns can also be exported or copied as a styled card PNG
+from the session More menu in verified plaintext workspaces (`conversationShareMessages`);
+see the [native share-image decision](../../.agents/notes/implemented/feature/2026-11-26-native-mobile-chat-share-image.md).
 
 ## Push notifications
 

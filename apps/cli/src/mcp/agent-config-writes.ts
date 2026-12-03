@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import type { CallToolResult } from '@modelcontextprotocol/server';
+import { ScheduleRepository } from '@lody/shared/schedule-repository';
 import {
   getAgentRoleTargets,
   agentConfigNoticeId,
@@ -12,7 +13,6 @@ import {
   getWorkspaceFlockDocId,
   listWorkspaceAgentRoles,
   readWorkspaceFlockRowsFromFlock,
-  ScheduleRepository,
   type AgentRole,
   type AgentRoleId,
   type AgentRoleInstanceId,

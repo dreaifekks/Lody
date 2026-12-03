@@ -1761,7 +1761,7 @@ describe('SessionChatStreamView streaming thought preview integration', () => {
     );
     expect(container.querySelector('[aria-label="Copy response"]')).not.toBeNull();
     expect(container.querySelector('[aria-label="Fork session"]')).not.toBeNull();
-    expect(container.querySelectorAll('span.tabular-nums').length).toBeGreaterThan(0);
+    expect(container.querySelectorAll('[data-turn-finished-meta]').length).toBeGreaterThan(0);
     expect(container.querySelector('[data-background-task-status-row="waiting"]')).not.toBeNull();
 
     // Stage 1.5: presence flips to wakeup BEFORE late thoughts/tools land in history —
@@ -1776,7 +1776,7 @@ describe('SessionChatStreamView streaming thought preview integration', () => {
     );
     expect(container.querySelector('[aria-label="Copy response"]')).toBeNull();
     expect(container.querySelector('[aria-label="Fork session"]')).toBeNull();
-    expect(container.querySelectorAll('span.tabular-nums')).toHaveLength(0);
+    expect(container.querySelectorAll('[data-turn-finished-meta]')).toHaveLength(0);
     expect(container.querySelector('[data-background-task-status-row="wakeup"]')).not.toBeNull();
 
     // Stage 2: background wakeup appends late thought/tools into the ALREADY finished turn.
@@ -1812,7 +1812,7 @@ describe('SessionChatStreamView streaming thought preview integration', () => {
     // Premature finished metadata (Copy response / Fork / endedAt) is suppressed during active wakeup work.
     expect(container.querySelector('[aria-label="Copy response"]')).toBeNull();
     expect(container.querySelector('[aria-label="Fork session"]')).toBeNull();
-    expect(container.querySelectorAll('span.tabular-nums')).toHaveLength(0);
+    expect(container.querySelectorAll('[data-turn-finished-meta]')).toHaveLength(0);
 
     // Stage 2b: wakeup launches another background command and returns to silent waiting — still folded!
     await rerenderHistory(
@@ -1856,7 +1856,7 @@ describe('SessionChatStreamView streaming thought preview integration', () => {
     expect(container.textContent).toContain('v0.2.0 release and cleanup are fully complete.');
     expect(container.querySelector('[aria-label="Copy response"]')).not.toBeNull();
     expect(container.querySelector('[aria-label="Fork session"]')).not.toBeNull();
-    expect(container.querySelectorAll('span.tabular-nums').length).toBeGreaterThan(0);
+    expect(container.querySelectorAll('[data-turn-finished-meta]').length).toBeGreaterThan(0);
   });
 
   it('suppresses finished footer on prose-only turns during background wakeup', async () => {
@@ -1876,7 +1876,7 @@ describe('SessionChatStreamView streaming thought preview integration', () => {
 
     expect(container.querySelector('[aria-label="Copy response"]')).toBeNull();
     expect(container.querySelector('[aria-label="Fork session"]')).toBeNull();
-    expect(container.querySelectorAll('span.tabular-nums')).toHaveLength(0);
+    expect(container.querySelectorAll('[data-turn-finished-meta]')).toHaveLength(0);
     expect(container.querySelector('[data-background-task-status-row="wakeup"]')).not.toBeNull();
 
     await rerenderHistory(
@@ -1889,7 +1889,7 @@ describe('SessionChatStreamView streaming thought preview integration', () => {
     );
     expect(container.querySelector('[aria-label="Copy response"]')).not.toBeNull();
     expect(container.querySelector('[aria-label="Fork session"]')).not.toBeNull();
-    expect(container.querySelectorAll('span.tabular-nums').length).toBeGreaterThan(0);
+    expect(container.querySelectorAll('[data-turn-finished-meta]').length).toBeGreaterThan(0);
 
     // [prose, lateWork] (single work run after prose, no backgroundTaskId yet) stays folded
     // when transitioning from wakeup to waiting rather than exploding flat.

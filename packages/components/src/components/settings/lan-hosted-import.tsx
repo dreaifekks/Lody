@@ -22,9 +22,9 @@ import { CompactRow, CompactSection, SettingsEmptyList } from './compact-layout'
 import { FormMessage } from './form-primitives';
 import { useSettingsPane } from './settings-page-header';
 import {
-  SETTINGS_EDITOR_DIALOG_LAYOUT,
   SETTINGS_EDITOR_DIALOG_WIDTH,
   settingsCatalog as catalog,
+  settingsEditorDialogStyles,
 } from './surface';
 
 const styles = stylex.create({
@@ -95,7 +95,7 @@ export function LanHostedImport({
       <Dialog.Content
         width={SETTINGS_EDITOR_DIALOG_WIDTH}
         centerOn={settingsPane}
-        className={SETTINGS_EDITOR_DIALOG_LAYOUT}
+        xstyle={settingsEditorDialogStyles.panel}
       >
         <Dialog.Header>
           <Dialog.Title>{t('settings.hostedImport.title', { name })}</Dialog.Title>

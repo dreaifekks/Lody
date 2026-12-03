@@ -23,6 +23,7 @@ import { Route as RecoveryRouteImport } from './routes/recovery';
 import { Route as ResetPasswordRouteImport } from './routes/reset-password';
 import { Route as WorkspaceNameIndexRouteImport } from './routes/$workspaceName/index';
 import { Route as WorkspaceNameAuthRouteImport } from './routes/$workspaceName/_auth';
+import { Route as WorkspaceNameTodayWindowRouteImport } from './routes/$workspaceName/today-window';
 import { Route as DesktopCheckoutReturnRouteImport } from './routes/desktop/checkout-return';
 import { Route as DesktopGithubInstallRouteImport } from './routes/desktop/github-install';
 import { Route as InviteInvitationIdRouteImport } from './routes/invite/$invitationId';
@@ -34,6 +35,7 @@ import { Route as WorkspaceNameAuthBoardsRouteImport } from './routes/$workspace
 import { Route as WorkspaceNameAuthChatRouteImport } from './routes/$workspaceName/_auth/chat';
 import { Route as WorkspaceNameAuthSessionsRouteImport } from './routes/$workspaceName/_auth/sessions';
 import { Route as WorkspaceNameAuthSettingsRouteImport } from './routes/$workspaceName/_auth/settings';
+import { Route as WorkspaceNameAuthTodayRouteImport } from './routes/$workspaceName/_auth/today';
 import { Route as WorkspaceE2eeWorkspaceIdRouteImport } from './routes/workspace/e2ee/$workspaceId';
 import { Route as WorkspaceNameAuthBoardsIndexRouteImport } from './routes/$workspaceName/_auth/boards/index';
 import { Route as WorkspaceNameAuthBoardsBoardIdRouteImport } from './routes/$workspaceName/_auth/boards/$boardId';
@@ -72,6 +74,9 @@ const WorkspaceNameAuthSettingsAppearanceLazyRouteImport = createFileRoute(
 )();
 const WorkspaceNameAuthSettingsBillingLazyRouteImport = createFileRoute(
   '/$workspaceName/_auth/settings/billing'
+)();
+const WorkspaceNameAuthSettingsDataLazyRouteImport = createFileRoute(
+  '/$workspaceName/_auth/settings/data'
 )();
 const WorkspaceNameAuthSettingsGeneralLazyRouteImport = createFileRoute(
   '/$workspaceName/_auth/settings/general'
@@ -179,6 +184,11 @@ const WorkspaceNameAuthRoute = WorkspaceNameAuthRouteImport.update({
   id: '/_auth',
   getParentRoute: () => WorkspaceNameRoute,
 } as any);
+const WorkspaceNameTodayWindowRoute = WorkspaceNameTodayWindowRouteImport.update({
+  id: '/today-window',
+  path: '/today-window',
+  getParentRoute: () => WorkspaceNameRoute,
+} as any);
 const DesktopCheckoutReturnRoute = DesktopCheckoutReturnRouteImport.update({
   id: '/desktop/checkout-return',
   path: '/desktop/checkout-return',
@@ -237,6 +247,11 @@ const WorkspaceNameAuthSessionsRoute = WorkspaceNameAuthSessionsRouteImport.upda
 const WorkspaceNameAuthSettingsRoute = WorkspaceNameAuthSettingsRouteImport.update({
   id: '/settings',
   path: '/settings',
+  getParentRoute: () => WorkspaceNameAuthRoute,
+} as any);
+const WorkspaceNameAuthTodayRoute = WorkspaceNameAuthTodayRouteImport.update({
+  id: '/today',
+  path: '/today',
   getParentRoute: () => WorkspaceNameAuthRoute,
 } as any);
 const WorkspaceE2eeWorkspaceIdRoute = WorkspaceE2eeWorkspaceIdRouteImport.update({
@@ -335,6 +350,13 @@ const WorkspaceNameAuthSettingsBillingLazyRoute =
   } as any).lazy(() =>
     import('./routes/$workspaceName/_auth/settings/billing.lazy').then((d) => d.Route)
   );
+const WorkspaceNameAuthSettingsDataLazyRoute = WorkspaceNameAuthSettingsDataLazyRouteImport.update({
+  id: '/data',
+  path: '/data',
+  getParentRoute: () => WorkspaceNameAuthSettingsRoute,
+} as any).lazy(() =>
+  import('./routes/$workspaceName/_auth/settings/data.lazy').then((d) => d.Route)
+);
 const WorkspaceNameAuthSettingsDevicesRoute = WorkspaceNameAuthSettingsDevicesRouteImport.update({
   id: '/devices',
   path: '/devices',
@@ -476,6 +498,7 @@ export interface FileRoutesByFullPath {
   '/reset-password': typeof ResetPasswordRoute;
   '/device': typeof DeviceLazyRoute;
   '/email-verified': typeof EmailVerifiedLazyRoute;
+  '/$workspaceName/today-window': typeof WorkspaceNameTodayWindowRoute;
   '/desktop/checkout-return': typeof DesktopCheckoutReturnRoute;
   '/desktop/github-install': typeof DesktopGithubInstallRoute;
   '/invite/$invitationId': typeof InviteInvitationIdRoute;
@@ -488,6 +511,7 @@ export interface FileRoutesByFullPath {
   '/$workspaceName/chat': typeof WorkspaceNameAuthChatRoute;
   '/$workspaceName/sessions': typeof WorkspaceNameAuthSessionsRouteWithChildren;
   '/$workspaceName/settings': typeof WorkspaceNameAuthSettingsRouteWithChildren;
+  '/$workspaceName/today': typeof WorkspaceNameAuthTodayRoute;
   '/workspace/e2ee/$workspaceId': typeof WorkspaceE2eeWorkspaceIdRoute;
   '/$workspaceName/schedules': typeof WorkspaceNameAuthSchedulesLazyRouteWithChildren;
   '/$workspaceName/boards/$boardId': typeof WorkspaceNameAuthBoardsBoardIdRoute;
@@ -506,6 +530,7 @@ export interface FileRoutesByFullPath {
   '/$workspaceName/settings/ai-usage': typeof WorkspaceNameAuthSettingsAiUsageLazyRoute;
   '/$workspaceName/settings/appearance': typeof WorkspaceNameAuthSettingsAppearanceLazyRoute;
   '/$workspaceName/settings/billing': typeof WorkspaceNameAuthSettingsBillingLazyRoute;
+  '/$workspaceName/settings/data': typeof WorkspaceNameAuthSettingsDataLazyRoute;
   '/$workspaceName/settings/general': typeof WorkspaceNameAuthSettingsGeneralLazyRoute;
   '/$workspaceName/settings/github': typeof WorkspaceNameAuthSettingsGithubLazyRoute;
   '/$workspaceName/settings/keyboard-shortcuts': typeof WorkspaceNameAuthSettingsKeyboardShortcutsLazyRoute;
@@ -536,6 +561,7 @@ export interface FileRoutesByTo {
   '/device': typeof DeviceLazyRoute;
   '/email-verified': typeof EmailVerifiedLazyRoute;
   '/$workspaceName': typeof WorkspaceNameIndexRoute;
+  '/$workspaceName/today-window': typeof WorkspaceNameTodayWindowRoute;
   '/desktop/checkout-return': typeof DesktopCheckoutReturnRoute;
   '/desktop/github-install': typeof DesktopGithubInstallRoute;
   '/invite/$invitationId': typeof InviteInvitationIdRoute;
@@ -545,6 +571,7 @@ export interface FileRoutesByTo {
   '/$workspaceName/archive': typeof WorkspaceNameAuthArchiveRoute;
   '/$workspaceName/chat': typeof WorkspaceNameAuthChatRoute;
   '/$workspaceName/sessions': typeof WorkspaceNameAuthSessionsRouteWithChildren;
+  '/$workspaceName/today': typeof WorkspaceNameAuthTodayRoute;
   '/workspace/e2ee/$workspaceId': typeof WorkspaceE2eeWorkspaceIdRoute;
   '/$workspaceName/boards/$boardId': typeof WorkspaceNameAuthBoardsBoardIdRoute;
   '/$workspaceName/schedules/$scheduleId': typeof WorkspaceNameAuthSchedulesScheduleIdRoute;
@@ -562,6 +589,7 @@ export interface FileRoutesByTo {
   '/$workspaceName/settings/ai-usage': typeof WorkspaceNameAuthSettingsAiUsageLazyRoute;
   '/$workspaceName/settings/appearance': typeof WorkspaceNameAuthSettingsAppearanceLazyRoute;
   '/$workspaceName/settings/billing': typeof WorkspaceNameAuthSettingsBillingLazyRoute;
+  '/$workspaceName/settings/data': typeof WorkspaceNameAuthSettingsDataLazyRoute;
   '/$workspaceName/settings/general': typeof WorkspaceNameAuthSettingsGeneralLazyRoute;
   '/$workspaceName/settings/github': typeof WorkspaceNameAuthSettingsGithubLazyRoute;
   '/$workspaceName/settings/keyboard-shortcuts': typeof WorkspaceNameAuthSettingsKeyboardShortcutsLazyRoute;
@@ -594,6 +622,7 @@ export interface FileRoutesById {
   '/device': typeof DeviceLazyRoute;
   '/email-verified': typeof EmailVerifiedLazyRoute;
   '/$workspaceName/_auth': typeof WorkspaceNameAuthRouteWithChildren;
+  '/$workspaceName/today-window': typeof WorkspaceNameTodayWindowRoute;
   '/desktop/checkout-return': typeof DesktopCheckoutReturnRoute;
   '/desktop/github-install': typeof DesktopGithubInstallRoute;
   '/invite/$invitationId': typeof InviteInvitationIdRoute;
@@ -606,6 +635,7 @@ export interface FileRoutesById {
   '/$workspaceName/_auth/chat': typeof WorkspaceNameAuthChatRoute;
   '/$workspaceName/_auth/sessions': typeof WorkspaceNameAuthSessionsRouteWithChildren;
   '/$workspaceName/_auth/settings': typeof WorkspaceNameAuthSettingsRouteWithChildren;
+  '/$workspaceName/_auth/today': typeof WorkspaceNameAuthTodayRoute;
   '/workspace/e2ee/$workspaceId': typeof WorkspaceE2eeWorkspaceIdRoute;
   '/$workspaceName/_auth/schedules': typeof WorkspaceNameAuthSchedulesLazyRouteWithChildren;
   '/$workspaceName/_auth/boards/$boardId': typeof WorkspaceNameAuthBoardsBoardIdRoute;
@@ -624,6 +654,7 @@ export interface FileRoutesById {
   '/$workspaceName/_auth/settings/ai-usage': typeof WorkspaceNameAuthSettingsAiUsageLazyRoute;
   '/$workspaceName/_auth/settings/appearance': typeof WorkspaceNameAuthSettingsAppearanceLazyRoute;
   '/$workspaceName/_auth/settings/billing': typeof WorkspaceNameAuthSettingsBillingLazyRoute;
+  '/$workspaceName/_auth/settings/data': typeof WorkspaceNameAuthSettingsDataLazyRoute;
   '/$workspaceName/_auth/settings/general': typeof WorkspaceNameAuthSettingsGeneralLazyRoute;
   '/$workspaceName/_auth/settings/github': typeof WorkspaceNameAuthSettingsGithubLazyRoute;
   '/$workspaceName/_auth/settings/keyboard-shortcuts': typeof WorkspaceNameAuthSettingsKeyboardShortcutsLazyRoute;
@@ -656,6 +687,7 @@ export interface FileRouteTypes {
     | '/reset-password'
     | '/device'
     | '/email-verified'
+    | '/$workspaceName/today-window'
     | '/desktop/checkout-return'
     | '/desktop/github-install'
     | '/invite/$invitationId'
@@ -668,6 +700,7 @@ export interface FileRouteTypes {
     | '/$workspaceName/chat'
     | '/$workspaceName/sessions'
     | '/$workspaceName/settings'
+    | '/$workspaceName/today'
     | '/workspace/e2ee/$workspaceId'
     | '/$workspaceName/schedules'
     | '/$workspaceName/boards/$boardId'
@@ -686,6 +719,7 @@ export interface FileRouteTypes {
     | '/$workspaceName/settings/ai-usage'
     | '/$workspaceName/settings/appearance'
     | '/$workspaceName/settings/billing'
+    | '/$workspaceName/settings/data'
     | '/$workspaceName/settings/general'
     | '/$workspaceName/settings/github'
     | '/$workspaceName/settings/keyboard-shortcuts'
@@ -716,6 +750,7 @@ export interface FileRouteTypes {
     | '/device'
     | '/email-verified'
     | '/$workspaceName'
+    | '/$workspaceName/today-window'
     | '/desktop/checkout-return'
     | '/desktop/github-install'
     | '/invite/$invitationId'
@@ -725,6 +760,7 @@ export interface FileRouteTypes {
     | '/$workspaceName/archive'
     | '/$workspaceName/chat'
     | '/$workspaceName/sessions'
+    | '/$workspaceName/today'
     | '/workspace/e2ee/$workspaceId'
     | '/$workspaceName/boards/$boardId'
     | '/$workspaceName/schedules/$scheduleId'
@@ -742,6 +778,7 @@ export interface FileRouteTypes {
     | '/$workspaceName/settings/ai-usage'
     | '/$workspaceName/settings/appearance'
     | '/$workspaceName/settings/billing'
+    | '/$workspaceName/settings/data'
     | '/$workspaceName/settings/general'
     | '/$workspaceName/settings/github'
     | '/$workspaceName/settings/keyboard-shortcuts'
@@ -773,6 +810,7 @@ export interface FileRouteTypes {
     | '/device'
     | '/email-verified'
     | '/$workspaceName/_auth'
+    | '/$workspaceName/today-window'
     | '/desktop/checkout-return'
     | '/desktop/github-install'
     | '/invite/$invitationId'
@@ -785,6 +823,7 @@ export interface FileRouteTypes {
     | '/$workspaceName/_auth/chat'
     | '/$workspaceName/_auth/sessions'
     | '/$workspaceName/_auth/settings'
+    | '/$workspaceName/_auth/today'
     | '/workspace/e2ee/$workspaceId'
     | '/$workspaceName/_auth/schedules'
     | '/$workspaceName/_auth/boards/$boardId'
@@ -803,6 +842,7 @@ export interface FileRouteTypes {
     | '/$workspaceName/_auth/settings/ai-usage'
     | '/$workspaceName/_auth/settings/appearance'
     | '/$workspaceName/_auth/settings/billing'
+    | '/$workspaceName/_auth/settings/data'
     | '/$workspaceName/_auth/settings/general'
     | '/$workspaceName/_auth/settings/github'
     | '/$workspaceName/_auth/settings/keyboard-shortcuts'
@@ -943,6 +983,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof WorkspaceNameAuthRouteImport;
       parentRoute: typeof WorkspaceNameRoute;
     };
+    '/$workspaceName/today-window': {
+      id: '/$workspaceName/today-window';
+      path: '/today-window';
+      fullPath: '/$workspaceName/today-window';
+      preLoaderRoute: typeof WorkspaceNameTodayWindowRouteImport;
+      parentRoute: typeof WorkspaceNameRoute;
+    };
     '/desktop/checkout-return': {
       id: '/desktop/checkout-return';
       path: '/desktop/checkout-return';
@@ -1025,6 +1072,13 @@ declare module '@tanstack/react-router' {
       path: '/settings';
       fullPath: '/$workspaceName/settings';
       preLoaderRoute: typeof WorkspaceNameAuthSettingsRouteImport;
+      parentRoute: typeof WorkspaceNameAuthRoute;
+    };
+    '/$workspaceName/_auth/today': {
+      id: '/$workspaceName/_auth/today';
+      path: '/today';
+      fullPath: '/$workspaceName/today';
+      preLoaderRoute: typeof WorkspaceNameAuthTodayRouteImport;
       parentRoute: typeof WorkspaceNameAuthRoute;
     };
     '/workspace/e2ee/$workspaceId': {
@@ -1130,6 +1184,13 @@ declare module '@tanstack/react-router' {
       path: '/billing';
       fullPath: '/$workspaceName/settings/billing';
       preLoaderRoute: typeof WorkspaceNameAuthSettingsBillingLazyRouteImport;
+      parentRoute: typeof WorkspaceNameAuthSettingsRoute;
+    };
+    '/$workspaceName/_auth/settings/data': {
+      id: '/$workspaceName/_auth/settings/data';
+      path: '/data';
+      fullPath: '/$workspaceName/settings/data';
+      preLoaderRoute: typeof WorkspaceNameAuthSettingsDataLazyRouteImport;
       parentRoute: typeof WorkspaceNameAuthSettingsRoute;
     };
     '/$workspaceName/_auth/settings/devices': {
@@ -1301,6 +1362,7 @@ interface WorkspaceNameAuthSettingsRouteChildren {
   WorkspaceNameAuthSettingsAiUsageLazyRoute: typeof WorkspaceNameAuthSettingsAiUsageLazyRoute;
   WorkspaceNameAuthSettingsAppearanceLazyRoute: typeof WorkspaceNameAuthSettingsAppearanceLazyRoute;
   WorkspaceNameAuthSettingsBillingLazyRoute: typeof WorkspaceNameAuthSettingsBillingLazyRoute;
+  WorkspaceNameAuthSettingsDataLazyRoute: typeof WorkspaceNameAuthSettingsDataLazyRoute;
   WorkspaceNameAuthSettingsGeneralLazyRoute: typeof WorkspaceNameAuthSettingsGeneralLazyRoute;
   WorkspaceNameAuthSettingsGithubLazyRoute: typeof WorkspaceNameAuthSettingsGithubLazyRoute;
   WorkspaceNameAuthSettingsKeyboardShortcutsLazyRoute: typeof WorkspaceNameAuthSettingsKeyboardShortcutsLazyRoute;
@@ -1330,6 +1392,7 @@ const WorkspaceNameAuthSettingsRouteChildren: WorkspaceNameAuthSettingsRouteChil
   WorkspaceNameAuthSettingsAiUsageLazyRoute: WorkspaceNameAuthSettingsAiUsageLazyRoute,
   WorkspaceNameAuthSettingsAppearanceLazyRoute: WorkspaceNameAuthSettingsAppearanceLazyRoute,
   WorkspaceNameAuthSettingsBillingLazyRoute: WorkspaceNameAuthSettingsBillingLazyRoute,
+  WorkspaceNameAuthSettingsDataLazyRoute: WorkspaceNameAuthSettingsDataLazyRoute,
   WorkspaceNameAuthSettingsGeneralLazyRoute: WorkspaceNameAuthSettingsGeneralLazyRoute,
   WorkspaceNameAuthSettingsGithubLazyRoute: WorkspaceNameAuthSettingsGithubLazyRoute,
   WorkspaceNameAuthSettingsKeyboardShortcutsLazyRoute:
@@ -1370,6 +1433,7 @@ interface WorkspaceNameAuthRouteChildren {
   WorkspaceNameAuthChatRoute: typeof WorkspaceNameAuthChatRoute;
   WorkspaceNameAuthSessionsRoute: typeof WorkspaceNameAuthSessionsRouteWithChildren;
   WorkspaceNameAuthSettingsRoute: typeof WorkspaceNameAuthSettingsRouteWithChildren;
+  WorkspaceNameAuthTodayRoute: typeof WorkspaceNameAuthTodayRoute;
   WorkspaceNameAuthSchedulesLazyRoute: typeof WorkspaceNameAuthSchedulesLazyRouteWithChildren;
   WorkspaceNameAuthLocalMachineIdLocalProjectIdRoute: typeof WorkspaceNameAuthLocalMachineIdLocalProjectIdRoute;
 }
@@ -1380,6 +1444,7 @@ const WorkspaceNameAuthRouteChildren: WorkspaceNameAuthRouteChildren = {
   WorkspaceNameAuthChatRoute: WorkspaceNameAuthChatRoute,
   WorkspaceNameAuthSessionsRoute: WorkspaceNameAuthSessionsRouteWithChildren,
   WorkspaceNameAuthSettingsRoute: WorkspaceNameAuthSettingsRouteWithChildren,
+  WorkspaceNameAuthTodayRoute: WorkspaceNameAuthTodayRoute,
   WorkspaceNameAuthSchedulesLazyRoute: WorkspaceNameAuthSchedulesLazyRouteWithChildren,
   WorkspaceNameAuthLocalMachineIdLocalProjectIdRoute:
     WorkspaceNameAuthLocalMachineIdLocalProjectIdRoute,
@@ -1391,11 +1456,13 @@ const WorkspaceNameAuthRouteWithChildren = WorkspaceNameAuthRoute._addFileChildr
 
 interface WorkspaceNameRouteChildren {
   WorkspaceNameAuthRoute: typeof WorkspaceNameAuthRouteWithChildren;
+  WorkspaceNameTodayWindowRoute: typeof WorkspaceNameTodayWindowRoute;
   WorkspaceNameIndexRoute: typeof WorkspaceNameIndexRoute;
 }
 
 const WorkspaceNameRouteChildren: WorkspaceNameRouteChildren = {
   WorkspaceNameAuthRoute: WorkspaceNameAuthRouteWithChildren,
+  WorkspaceNameTodayWindowRoute: WorkspaceNameTodayWindowRoute,
   WorkspaceNameIndexRoute: WorkspaceNameIndexRoute,
 };
 

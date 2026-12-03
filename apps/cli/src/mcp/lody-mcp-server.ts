@@ -6,17 +6,24 @@ import { LODY_MCP_BOARD_ID_ENV } from './lody-mcp-http-protocol';
 import {
   boardDeliveryConfig,
   composeAgentRolePrompt,
-  snapshotAgentRole,
-  readMessageAuthor,
   normalizeMcpServerIdSelection,
-  type AgentMessageAuthor,
   type McpServerId,
 } from '@lody/shared';
 import { canReadSessionForCliRequester } from '@/lib/cloud-cli-port';
 import { LODY_AUTH_URL } from '@/utils/const';
-import { isContainedSession } from '@lody/shared';
-import { createToolHelpServer, LODY_HELP_INSTRUCTIONS } from './tool-help';
-import { registerAndroidEmulatorPreviewTool } from './android-emulator-tool';
+import { isContainedSession, type ScheduleCommand } from '@lody/shared';
+import {
+  createSessionPullRequestLinks,
+  type SessionPullRequestLinkResult,
+} from '@/lib/session-pr-links';
+import {
+  actionToolInputSchema,
+  createToolHelpServer,
+  defineToolAction,
+  LODY_HELP_INSTRUCTIONS,
+  runToolAction,
+} from './tool-help';
+import { CATALOG_COLLAPSE_KEY, HELP_SECTION_KEY } from './tool-signature';
 import { resolveSessionPullRequests } from '@lody/shared';
 import { turnNotificationAudience } from '@/lib/notifications/turn-notification-audience';
 import { registerAgentRoleTools } from './agent-role-tools';
@@ -37,12 +44,21 @@ import {
 } from '@lody/shared';
 import { prepareSessionInputAttachments } from '@/lib/session-input-attachments';
 import { createCommandAttachmentTransfer } from '@/lib/cloud-cli-port';
-import { resolveSessionMessageAuthor } from '@/session/message-author';
+import {
+  enrichAgentMessageAuthorModel,
+  snapshotAgentRole,
+  readMessageAuthor,
+  type AgentMessageAuthor,
+} from '@lody/shared';
+import {
+  resolveSessionMessageAuthor,
+  resolveSessionModelDisplayName,
+} from '@/session/message-author';
 import { resolveSessionLinkId } from '@lody/shared/session-link';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomUUID } from 'node:crypto';
 import path from 'path';
-import { McpServer } from '@modelcontextprotocol/server';
+import { McpServer, type CallToolResult } from '@modelcontextprotocol/server';
 import { Effect } from 'effect';
 import { z } from 'zod';
 import { requestSessionShare } from '@/lib/session-share-delivery';
@@ -148,6 +164,7 @@ import {
   readSessionLiveStatusesMany,
   readSessionMachineAccess,
   selectDefaultAgentConfigForCreate,
+  selectLocalProjectsBySelector,
   resolveTurnDispatchConfig,
   readSessionMcpIdsForAuthoring,
   sendSessionChatResult,
@@ -161,6 +178,7 @@ import {
   type DelegatedSessionRequester,
   assertSessionManagementAccess,
   SessionManagementAccessDeniedError,
+  AgentConfigAmbiguousError,
 } from '@/commands/session';
 import { classifyMachinePresence, type MachinePresence } from '@/commands/session-machine-presence';
 import type {
@@ -180,14 +198,22 @@ import {
   runWithOperationStoreBusyRetry,
   OperationListQuerySchema,
 } from '@/orchestration/operation-store';
-import { registerScheduleTools } from './schedule-tools';
+import {
+  registerScheduleTool,
+  registerScheduleWriteTools,
+  scheduleCatalogAction,
+} from './schedule-tools';
 import { registerAgentRoleWriteTools } from './agent-role-tools';
 import { createAgentConfigWrites } from './agent-config-writes';
 import { registerAutomationTools } from './automation-tools';
 import { LODY_SKILL_INSTRUCTIONS, registerLodySkills } from './skills/server';
 import { truncateSessionHistoryText as truncateUtf8HeadTail } from '@/mcp/session-history-page';
-import { buildSessionHistoryForReader } from '@/mcp/session-history-handler';
+import {
+  buildSessionHistoryForReader,
+  readSessionHistoryTurn,
+} from '@/mcp/session-history-handler';
 import type { SessionWithdrawInputResponse } from '@lody/shared/local-machine-rpc';
+import { buildChainDepthNotice } from '@/orchestration/coordinator-model';
 import { createSessionBackend } from '@/session/session-backend';
 import { version as cliVersion } from '@/pkg';
 import {
@@ -197,9 +223,24 @@ import {
 } from '@/mcp/workspace-mcp-configure';
 import { captureSessionCommandEvent } from '@/commands/analytics-events';
 import { captureCli, initCliAnalytics } from '@/lib/analytics/posthog';
-import { registerDiscoveryTools } from './discovery-tools';
+import { discoveryCatalogActions } from './discovery-tools';
+import {
+  createMcpSessionResolver,
+  createSessionTurnMentionLookup,
+  formatDidYouMeanSuffix,
+  normalizeMcpSessionReference,
+  resolveMcpAgentRoleSelection,
+  resolveMcpMachineSelection,
+  resolveMcpServerIdsSelection,
+  type TurnMentionLookup,
+} from './entity-selector';
 import { createResourceDiscovery } from '@/lib/resource-discovery-runtime';
 import { getCliPlatformKind } from '@/lib/cli-platform';
+import {
+  listWorkspaceMcpCatalog,
+  syncMcpCatalog,
+  waitForMcpCatalogBaseline,
+} from '@/lib/workspace-mcp-store';
 import {
   agentConfigQuotaResetAt,
   summarizeDiscoveryAgent as summarizeAgentConfig,
@@ -213,18 +254,17 @@ import {
 import {
   runWithSessionHistoryRequester,
   getDaemonWorkspace,
-  readBoundDaemonOwnerAccess,
+  resolveDaemonTarget,
   getSessionCommandEnvironment,
 } from '@/lib/session-command-environment';
 import { createSessionToolRegistrar, type SessionToolHandlers } from './session-tool-router';
 
-import { registerIosSimulatorPreviewTool } from './ios-simulator-tool';
+import { registerSimulatorPreviewTool } from './simulator-preview-tool';
 import { registerAgentSurfaceTools } from './agent-surface-tools';
 import { LODY_MCP_AGENT_TOOLS_ENV, LODY_MCP_COMPACT_TOOLS_ENV } from './lody-mcp-http-protocol';
 
 const PREVIEW_TOOL_NAME = 'lody_report_preview_candidate';
-const IMAGE_UPLOAD_TOOL_NAME = 'lody_upload_images';
-const FILE_UPLOAD_TOOL_NAME = 'lody_upload_files';
+const UPLOAD_TOOL_NAME = 'lody_upload';
 const FEEDBACK_TOOL_NAME = 'lody_feedback';
 const MCP_CONFIGURE_TOOL_NAME = 'lody_mcp_configure';
 const SessionShareToolInputSchema = z
@@ -244,12 +284,9 @@ const SESSION_CANCEL_TOOL_NAME = 'lody_session_cancel';
 const SESSION_LIST_TOOL_NAME = 'lody_session_list';
 const SESSION_STATUS_MANY_TOOL_NAME = 'lody_session_status_many';
 const SESSION_HISTORY_TOOL_NAME = 'lody_session_history';
-const SESSION_CREATE_MANY_TOOL_NAME = 'lody_session_create_many';
-const SESSION_CHAT_MANY_TOOL_NAME = 'lody_session_chat_many';
-const SESSION_ARCHIVE_TOOL_NAME = 'lody_session_archive';
-const SESSION_RENAME_TOOL_NAME = 'lody_session_rename';
-const SESSION_RENAME_MANY_TOOL_NAME = 'lody_session_rename_many';
-const OPERATION_GET_TOOL_NAME = 'lody_operation_get';
+const OPERATION_TOOL_NAME = 'lody_operation';
+const CATALOG_TOOL_NAME = 'lody_catalog';
+const SESSION_MANAGE_TOOL_NAME = 'lody_session_manage';
 const OPERATION_CANCEL_TOOL_NAME = 'lody_operation_cancel';
 const SESSION_FILE_MAX_SIZE_MB = Math.floor(SESSION_FILE_MAX_SIZE_BYTES / (1024 * 1024));
 const SESSION_CONTROL_TIMEOUT_MS = 30_000;
@@ -350,6 +387,31 @@ const FileUploadToolInputSchema = z
   })
   .strict();
 
+/** One upload tool; each kind keeps its own path bounds and delivery. */
+const UploadToolInputSchema = z
+  .object({
+    kind: z
+      .enum(['images', 'files'])
+      .describe('images: shown inline. files: downloadable attachments.'),
+    paths: z
+      .array(z.string().trim().min(1))
+      .min(1)
+      .max(Math.max(SESSION_IMAGE_MAX_COUNT, SESSION_FILE_MAX_COUNT))
+      .describe(
+        `Absolute or session-workspace-relative paths; images max ${SESSION_IMAGE_MAX_COUNT}, files max ${SESSION_FILE_MAX_COUNT}.`
+      ),
+  })
+  .strict()
+  .superRefine((value, ctx) => {
+    const { kind, ...rest } = value;
+    const parsed = (
+      kind === 'images' ? ImageUploadToolInputSchema : FileUploadToolInputSchema
+    ).safeParse(rest);
+    if (!parsed.success)
+      for (const issue of parsed.error.issues)
+        ctx.addIssue({ code: 'custom', path: issue.path, message: issue.message });
+  });
+
 const FeedbackToolInputSchema = z
   .object({
     feedback: z
@@ -378,47 +440,55 @@ const SESSION_CREATE_EFFECTS_GUIDANCE = [
   'History is never copied, even for Tabs; the target sees only prompt and attachments. Agent-origin input names source Session for authorized lody_session_history reads. Single attachments transfer selected caller-workspace files, not mount/sync.',
 ].join('\n\n');
 
-const SessionWorkContextInputSchema = z.discriminatedUnion('kind', [
-  z
-    .object({
-      kind: z.literal('chat').describe('Separate chat directory.'),
-    })
-    .strict(),
-  z
-    .object({
-      kind: z.literal('github'),
-      repo: z.string().trim().min(1).describe('GitHub repo full name, such as owner/repo.'),
-      branch: z
-        .string()
-        .trim()
-        .min(1)
-        .optional()
-        .describe('Preferred GitHub base; fallback rules above.'),
-    })
-    .strict(),
-  z
-    .object({
-      kind: z.literal('local'),
-      projectId: z
-        .string()
-        .trim()
-        .min(1)
-        .describe('Registered target-machine project id from lody_session_create_options.'),
-      branch: z
-        .string()
-        .trim()
-        .min(1)
-        .optional()
-        .describe('Local worktree base/original-directory checkout; omission rules above.'),
-      worktree: z
-        .boolean()
-        .optional()
-        .describe(
-          'true: new worktree. false/omitted: original directory. See sharing/base rules above.'
-        ),
-    })
-    .strict(),
-]);
+const SessionWorkContextInputSchema = z
+  .discriminatedUnion('kind', [
+    z
+      .object({
+        kind: z.literal('chat').describe('Separate chat directory.'),
+      })
+      .strict(),
+    z
+      .object({
+        kind: z.literal('github'),
+        repo: z.string().trim().min(1).describe('GitHub repo full name, such as owner/repo.'),
+        branch: z
+          .string()
+          .trim()
+          .min(1)
+          .optional()
+          .describe('Preferred GitHub base; fallback rules above.'),
+      })
+      .strict(),
+    z
+      .object({
+        kind: z.literal('local'),
+        projectId: z
+          .string()
+          .trim()
+          .min(1)
+          .describe('Registered target-machine project id from lody_session_create_options.'),
+        branch: z
+          .string()
+          .trim()
+          .min(1)
+          .optional()
+          .describe('Local worktree base/original-directory checkout; omission rules above.'),
+        worktree: z
+          .boolean()
+          .optional()
+          .describe(
+            'true: new worktree. false/omitted: original directory. See sharing/base rules above.'
+          ),
+      })
+      .strict(),
+  ])
+  .meta({ title: 'WorkContext' });
+
+/** Help serves these fields only through `lody_help({command, section: "legacy"})`. */
+const LEGACY_FIELD = { [HELP_SECTION_KEY]: 'legacy' } as const;
+
+const CONFIG_OPTION_VALUES_DESCRIPTION =
+  'runConfig.configOptions ids/choices (string or boolean values), including uncategorized permissions. Semantic model/reasoning/Fast/Plan controls keep precedence. Broader permissions must fit existing user authorization.';
 
 /**
  * Single and batch creates share semantic controls and explicit ACP selectors.
@@ -437,9 +507,7 @@ const SessionRunConfigInputShape = {
   configOptionValues: z
     .record(z.string().min(1), z.union([z.string(), z.boolean()]))
     .optional()
-    .describe(
-      'runConfig.configOptions ids/choices, including uncategorized permissions. Semantic model/reasoning/Fast/Plan controls keep precedence. Broader permissions must fit existing user authorization.'
-    ),
+    .describe(CONFIG_OPTION_VALUES_DESCRIPTION),
   modelId: z.string().trim().min(1).optional().describe('runConfig.models id.'),
   reasoningEffort: z
     .string()
@@ -448,8 +516,17 @@ const SessionRunConfigInputShape = {
     .optional()
     .describe('runConfig.reasoningEffortValues choice.'),
   fastMode: z.boolean().optional().describe('Fast on/off; requires runConfig.fastMode support.'),
+  speedTier: z
+    .enum(['normal', 'fast', 'ultrafast'])
+    .optional()
+    .describe('Speed tier choice; requires runConfig.speedTiers support.'),
   planMode: z.boolean().optional().describe('Plan on/off; requires runConfig.planMode support.'),
 };
+
+const PublishedConfigOptionValuesSchema = z
+  .record(z.string().min(1), z.unknown())
+  .optional()
+  .describe(CONFIG_OPTION_VALUES_DESCRIPTION);
 
 const SessionCreateOptionsToolInputSchema = z
   .object({
@@ -518,13 +595,20 @@ const SessionCreateCommandInputShape = {
     .trim()
     .default('')
     .describe('Self-contained task/context; optional with attachments.'),
+  title: z
+    .string()
+    .trim()
+    .min(1)
+    .max(MAX_MCP_SESSION_TITLE_CHARS)
+    .optional()
+    .describe('Session title; like a rename, generated titles never replace it.'),
   agentRoleId: z
     .string()
     .trim()
     .min(1)
     .optional()
     .describe(
-      'Agent Role id from the workspace catalog. When set, one instance of the Role (an agent config with its run config on one machine) runs the session.'
+      'Workspace Role ID, @mention/alias, unique name, or ID prefix; overrides target/run config as described above.'
     ),
   agentRoleAlias: z
     .string()
@@ -539,22 +623,33 @@ const SessionCreateCommandInputShape = {
     .trim()
     .min(1)
     .optional()
-    .describe('Machine of the Role target; must agree with machineId and any pinned target.'),
+    .describe(
+      'Role target machine ID, unique name, alias, or ID prefix: required for multi-machine Roles unless implied by a target @mention/alias; must agree with machineId and any pinned target.'
+    ),
   agentRoleInstanceId: z
     .string()
     .trim()
     .min(1)
     .optional()
     .describe(
-      'With agentRoleId: run this instance of the Role (ids from lody_agent_role_list/get). Without it the instance is chosen by machine.'
+      'With agentRoleId: run this instance of the Role (ids from lody_catalog action agent_roles). Without it the instance is chosen by machine.'
     ),
   machineId: z
     .string()
     .trim()
     .min(1)
     .optional()
-    .describe('Target machine id. With agentRoleId it must hold an instance of the Role.'),
-  agentConfigId: z.string().trim().min(1).optional().describe('Target agent config id.'),
+    .describe(
+      'Execution machine ID, unique name, or ID prefix; defaults to caller. With agentRoleId it must hold an instance of the Role; no file transfer.'
+    ),
+  agentConfigId: z
+    .string()
+    .trim()
+    .min(1)
+    .optional()
+    .describe(
+      'Target agent config ID, unique name, or ID prefix; required if ambiguous, ignored with agentRoleId. Defaults above.'
+    ),
   ...SessionRunConfigInputShape,
 };
 
@@ -650,6 +745,7 @@ const SessionCreateRuntimeInputSchema = z.xor([
 const SessionCreateToolInputSchema = z
   .object({
     ...SessionCreateCommandInputShape,
+    configOptionValues: PublishedConfigOptionValuesSchema,
     // Preserve absence for resume: the runtime command branches apply the default.
     prompt: z
       .string()
@@ -664,16 +760,18 @@ const SessionCreateToolInputSchema = z
       .optional()
       .describe('Set to true to resume an accepted Operation without resending its input.'),
     wait: z
-      .literal(true)
+      .boolean()
       .optional()
-      .describe('Wait for the assistant reply using the temporary legacy adapter.'),
+      .describe('Wait for the assistant reply using the temporary legacy adapter.')
+      .meta(LEGACY_FIELD),
     timeoutSeconds: z
       .number()
       .int()
       .positive()
       .max(MAX_MCP_SESSION_WAIT_TIMEOUT_SECONDS)
       .optional()
-      .describe('Legacy wait timeout in seconds, up to one hour.'),
+      .describe('Legacy wait timeout in seconds, up to one hour.')
+      .meta(LEGACY_FIELD),
     useCurrentSessionAsParent: z
       .boolean()
       .optional()
@@ -739,14 +837,19 @@ const SessionChatToolInputSchema = z
         'Messages to quote verbatim, e.g. the human instruction you are relaying. Lody appends each original text with its recorded author; sessionId defaults to the current Session. An unreadable message is marked unverified instead of failing the chat.'
       ),
     attachments: InputAttachmentPathsSchema,
-    wait: z.boolean().optional().describe('Wait for the assistant reply and return it.'),
+    wait: z
+      .boolean()
+      .optional()
+      .describe('Wait for the assistant reply and return it.')
+      .meta(LEGACY_FIELD),
     timeoutSeconds: z
       .number()
       .int()
       .positive()
       .max(MAX_MCP_SESSION_WAIT_TIMEOUT_SECONDS)
       .optional()
-      .describe('Wait timeout in seconds, up to one hour.'),
+      .describe('Wait timeout in seconds, up to one hour.')
+      .meta(LEGACY_FIELD),
   })
   .strict()
   .superRefine((value, ctx) => {
@@ -786,34 +889,13 @@ const SessionCreateBatchItemShape = {
     .min(1)
     .optional()
     .describe('Self-contained task/context; required after defaults merge.'),
-  agentRoleId: z
-    .string()
-    .trim()
-    .min(1)
-    .optional()
-    .describe('Agent Role id from the workspace catalog.'),
-  agentRoleAlias: z
-    .string()
-    .trim()
-    .min(1)
-    .optional()
-    .describe(
-      'Alias of the target on the chosen machine; a stable agentRoleInstanceId is preferable for saved references.'
-    ),
-  agentRoleMachineId: z
-    .string()
-    .trim()
-    .min(1)
-    .optional()
-    .describe('Machine of the Role target; must agree with machineId and any pinned target.'),
-  agentRoleInstanceId: z
-    .string()
-    .trim()
-    .min(1)
-    .optional()
-    .describe('One instance of that Agent Role.'),
-  machineId: z.string().trim().min(1).optional(),
-  agentConfigId: z.string().trim().min(1).optional(),
+  title: SessionCreateCommandInputShape.title,
+  agentRoleId: SessionCreateCommandInputShape.agentRoleId,
+  agentRoleAlias: SessionCreateCommandInputShape.agentRoleAlias,
+  agentRoleMachineId: SessionCreateCommandInputShape.agentRoleMachineId,
+  agentRoleInstanceId: SessionCreateCommandInputShape.agentRoleInstanceId,
+  machineId: SessionCreateCommandInputShape.machineId,
+  agentConfigId: SessionCreateCommandInputShape.agentConfigId,
   ...SessionRunConfigInputShape,
   label: z
     .string()
@@ -890,7 +972,7 @@ const SessionCreateManyRuntimeInputSchema = z.xor([
     .object({
       ...BatchCommandEnvelopeSchema,
       defaults: z.never().optional(),
-      items: z.array(SessionCreateBatchItemSchema).max(1_000),
+      items: z.array(SessionCreateBatchItemSchema).max(MAX_MCP_COMMAND_BATCH_SIZE),
     })
     .strict(),
   z
@@ -903,7 +985,9 @@ const SessionCreateManyRuntimeInputSchema = z.xor([
           workContext: z.never().optional(),
         })
         .strict(),
-      items: z.array(SessionCreateBatchItemWithInheritedParentSchema).max(1_000),
+      items: z
+        .array(SessionCreateBatchItemWithInheritedParentSchema)
+        .max(MAX_MCP_COMMAND_BATCH_SIZE),
     })
     .strict(),
   z
@@ -916,7 +1000,7 @@ const SessionCreateManyRuntimeInputSchema = z.xor([
           workContext: z.never().optional(),
         })
         .strict(),
-      items: z.array(SessionCreateBatchItemSchema).max(1_000),
+      items: z.array(SessionCreateBatchItemSchema).max(MAX_MCP_COMMAND_BATCH_SIZE),
     })
     .strict(),
   z
@@ -929,7 +1013,9 @@ const SessionCreateManyRuntimeInputSchema = z.xor([
           workContext: SessionWorkContextInputSchema,
         })
         .strict(),
-      items: z.array(SessionCreateBatchItemWithInheritedWorkContextSchema).max(1_000),
+      items: z
+        .array(SessionCreateBatchItemWithInheritedWorkContextSchema)
+        .max(MAX_MCP_COMMAND_BATCH_SIZE),
     })
     .strict(),
 ]);
@@ -937,6 +1023,7 @@ const SessionCreateManyRuntimeInputSchema = z.xor([
 const SessionCreateBatchPublishedItemSchema = z
   .object({
     ...SessionCreateBatchItemShape,
+    configOptionValues: PublishedConfigOptionValuesSchema,
     useCurrentSessionAsParent: z
       .boolean()
       .optional()
@@ -945,7 +1032,8 @@ const SessionCreateBatchPublishedItemSchema = z
       SESSION_CREATE_WORK_CONTEXT_DESCRIPTION
     ),
   })
-  .strict();
+  .strict()
+  .meta({ title: 'CreateItem' });
 
 // As with the single-create tool, the MCP SDK requires an outer Zod object to
 // publish the schema. Runtime validation below preserves the defaults/items
@@ -959,7 +1047,7 @@ const SessionCreateManyToolInputSchema = z
     ),
     items: z
       .array(SessionCreateBatchPublishedItemSchema)
-      .max(1_000)
+      .max(MAX_MCP_COMMAND_BATCH_SIZE)
       .describe(
         '1-20 creates merged over defaults. Keep per-item prompts concise; for long custom prompts, call lody_session_create individually or in small batches.'
       ),
@@ -979,12 +1067,101 @@ const SessionChatManyToolInputSchema = z
     defaults: SessionChatBatchItemSchema.optional(),
     items: z
       .array(SessionChatBatchItemSchema)
-      .max(1_000)
+      .max(MAX_MCP_COMMAND_BATCH_SIZE)
       .describe(
         '1-20 chats merged over defaults. Keep per-item prompts concise; for long custom prompts, call lody_session_chat individually or in small batches.'
       ),
   })
   .strict();
+
+/** Copy a mode schema's issues onto the combined tool schema without re-wrapping paths. */
+const delegateModeValidation =
+  (select: (value: Record<string, unknown>) => z.ZodType) =>
+  (value: Record<string, unknown>, ctx: z.RefinementCtx) => {
+    const result = select(value).safeParse(value);
+    if (result.success) return;
+    for (const issue of result.error.issues) {
+      ctx.addIssue({ code: 'custom', path: issue.path, message: issue.message });
+    }
+  };
+
+const isBatchModeInput = (value: object) => 'items' in value || 'defaults' in value;
+
+const BATCH_FIELD = { [HELP_SECTION_KEY]: 'batch' } as const;
+/**
+ * Batch creates are about 5% of creates, yet their item fields repeat the single-mode
+ * fields twice in every eager catalog; the catalog names them and help serves them.
+ */
+const CREATE_BATCH_FIELD = {
+  ...BATCH_FIELD,
+  [CATALOG_COLLAPSE_KEY]:
+    'Item fields: the single-mode fields except operationId, attachments, resume and deadlineSeconds, plus label.',
+} as const;
+
+const BATCH_MODE_PROMPT_HINT =
+  'Keep per-item prompts concise; send long custom prompts one call each or in small batches.';
+
+/**
+ * One create tool, two contracts: without `items`/`defaults` it is the single create
+ * (attachments, resume, legacy wait); with them it is exactly the former batch tool,
+ * whose schema rejects every single-only field.
+ */
+/** `label` names batch results only; a single create names its Session with `title`. */
+const singleCreateLabelHint = (issue: { code?: string; keys?: readonly string[] }) =>
+  issue.code === 'unrecognized_keys' && issue.keys?.includes('label')
+    ? 'label is a batch-mode result label; name a single Session with title.'
+    : undefined;
+
+const SessionCreateCombinedToolInputSchema = z
+  .object(
+    {
+      ...SessionCreateToolInputSchema.shape,
+      defaults: SessionCreateManyToolInputSchema.shape.defaults
+        .describe('Batch mode: item defaults; items override fields shallowly.')
+        .meta(CREATE_BATCH_FIELD),
+      items: SessionCreateManyToolInputSchema.shape.items
+        .optional()
+        .describe(
+          `Batch mode: 1-20 creates in one Operation; only operationId, deadlineSeconds and defaults may accompany it. ${BATCH_MODE_PROMPT_HINT}`
+        )
+        .meta(CREATE_BATCH_FIELD),
+    },
+    { error: singleCreateLabelHint }
+  )
+  .strict()
+  .superRefine(
+    delegateModeValidation((value) =>
+      isBatchModeInput(value) ? SessionCreateManyToolInputSchema : SessionCreateToolInputSchema
+    )
+  );
+
+const SessionChatCombinedToolInputSchema = z
+  .object({
+    ...SessionChatToolInputSchema.shape,
+    // Absence must survive to batch validation, which rejects a top-level prompt.
+    prompt: z.string().trim().optional().describe('User prompt; optional with attachments.'),
+    sessionId: z
+      .string()
+      .trim()
+      .min(1)
+      .optional()
+      .describe('Target session ID, @mention, lody:// link, or ID prefix (single mode).'),
+    defaults: SessionChatManyToolInputSchema.shape.defaults
+      .describe('Batch mode: item defaults; items override fields shallowly.')
+      .meta(BATCH_FIELD),
+    items: SessionChatManyToolInputSchema.shape.items
+      .optional()
+      .describe(
+        `Batch mode: 1-20 chats in one Operation; only operationId, deadlineSeconds and defaults may accompany it. ${BATCH_MODE_PROMPT_HINT}`
+      )
+      .meta(BATCH_FIELD),
+  })
+  .strict()
+  .superRefine(
+    delegateModeValidation((value) =>
+      isBatchModeInput(value) ? SessionChatManyToolInputSchema : SessionChatToolInputSchema
+    )
+  );
 
 const SessionQueueToolInputSchema = z
   .object({
@@ -1012,6 +1189,26 @@ const OperationBatchGetToolInputSchema = z
     limit: z.number().int().min(1).max(50).default(20),
   })
   .strict();
+
+/** One read tool: operationId, batchId, or neither (list); each mode keeps its own bounds. */
+const OperationToolInputSchema = z
+  .object({
+    operationId: LodyOperationIdSchema.optional().describe('Read one Operation snapshot.'),
+    batchId: z.string().uuid().optional().describe('Read an announced completion batch.'),
+    state: OperationListQuerySchema.shape.state.describe('List mode filter.'),
+    cursor: z.string().max(2048).optional().describe('nextCursor from the same query.'),
+    limit: z.number().int().min(1).max(100).optional().describe('List max 100; batch max 50.'),
+  })
+  .strict()
+  .superRefine(
+    delegateModeValidation((value) =>
+      value.operationId !== undefined
+        ? OperationGetToolInputSchema
+        : value.batchId !== undefined
+          ? OperationBatchGetToolInputSchema
+          : OperationListQuerySchema
+    )
+  );
 
 const SessionArchiveToolInputSchema = z
   .object({
@@ -1068,6 +1265,25 @@ const SessionRenameManyToolInputSchema = z
   })
   .strict();
 
+const SessionRenameCombinedToolInputSchema = z
+  .object({
+    sessionId: SessionRenameToolInputSchema.shape.sessionId,
+    title: SessionTitleToolInputSchema.optional(),
+    items: SessionRenameManyToolInputSchema.shape.items
+      .optional()
+      .describe('Batch mode: 1-20 unique {sessionId,title}; replaces sessionId/title.'),
+  })
+  .strict()
+  .superRefine(
+    delegateModeValidation((value) =>
+      'items' in value ? SessionRenameManyToolInputSchema : SessionRenameToolInputSchema
+    )
+  );
+
+const SessionPullRequestLinkInputSchema = z
+  .object({ url: z.string().trim().min(1).max(2048).describe('Pull request URL.') })
+  .strict();
+
 const SessionStatusManyToolInputSchema = z
   .object({
     sessionIds: z
@@ -1082,6 +1298,18 @@ const SessionCancelToolInputSchema = z
     sessionId: z.string().trim().min(1).describe('Target session id.'),
   })
   .strict();
+
+/**
+ * Some Agent runtimes send every declared field, so a first-page read arrives as
+ * null or blank text instead of an omitted cursor; all three mean the first page.
+ */
+const OptionalPageCursorSchema = z
+  .string()
+  .trim()
+  .nullable()
+  .optional()
+  .transform((cursor) => cursor || undefined)
+  .describe('Opaque nextCursor from the previous page. Omit, null or empty reads the first page.');
 
 const SessionListToolInputSchema = z
   .object({
@@ -1127,7 +1355,7 @@ const SessionListToolInputSchema = z
       .max(MAX_MCP_SESSION_LIST_LIMIT)
       .optional()
       .describe(`Maximum sessions to return. Defaults to ${DEFAULT_MCP_SESSION_LIST_LIMIT}.`),
-    cursor: z.string().trim().min(1).optional(),
+    cursor: OptionalPageCursorSchema,
   })
   .strict();
 
@@ -1139,9 +1367,9 @@ const SessionHistoryToolInputSchema = z
       .min(1)
       .optional()
       .describe(
-        'Target session id, or current. Defaults to current. Accepts a full lody://session/<sessionId>?workspace=<workspaceId> link (workspace must match this tool context), or a legacy session:// URI.'
+        'Target session ID, @mention, ID prefix, or current. Defaults to current. Also accepts a full lody://session/<sessionId>?workspace=<workspaceId> link (workspace must match this tool context), or a legacy session:// URI.'
       ),
-    cursor: z.string().trim().min(1).optional(),
+    cursor: OptionalPageCursorSchema,
     limit: z
       .number()
       .int()
@@ -1166,10 +1394,39 @@ const SessionHistoryToolInputSchema = z
       .max(100_000)
       .optional()
       .describe(
-        'Truncate each entry text to this many characters; cut entries carry truncated and originalChars.'
+        'Truncate each entry text to this many characters; cut entries carry truncated and originalChars. With turnId: characters to read (default 8000).'
       ),
+    turnId: z
+      .string()
+      .trim()
+      .min(1)
+      .optional()
+      .describe(
+        "Read one entry by id (an item id, or a completion's assistantTurnId) instead of a page."
+      ),
+    offset: z
+      .number()
+      .int()
+      .nonnegative()
+      .optional()
+      .describe('With turnId: character offset to read from, such as output.continue.offset.'),
+    verbose: z.boolean().optional().describe('Return complete author records.'),
   })
-  .strict();
+  .strict()
+  .superRefine((value, ctx) => {
+    if (value.turnId === undefined) {
+      if (value.offset !== undefined)
+        ctx.addIssue({ code: 'custom', path: ['offset'], message: 'offset requires turnId' });
+      return;
+    }
+    for (const key of ['cursor', 'limit', 'direction', 'role', 'since'] as const)
+      if (value[key] !== undefined && value[key] !== null)
+        ctx.addIssue({
+          code: 'custom',
+          path: [key],
+          message: `${key} pages a transcript; turnId reads one entry`,
+        });
+  });
 
 type PreviewToolInput = z.infer<typeof PreviewToolInputSchema>;
 type ImageUploadToolInput = z.infer<typeof ImageUploadToolInputSchema>;
@@ -1220,6 +1477,10 @@ const readRequiredEnv = (...names: string[]): string => {
 export interface McpSessionContext {
   /** Daemon-local readiness check; never serialized or supplied by callers. */
   assertOperationInboxAvailable?: () => void;
+  frozenInvocation?: {
+    requesterUserId: string;
+    sourceTurnId: string;
+  };
   machineId: string;
   workspaceId: string;
   sessionId: SessionId;
@@ -1331,6 +1592,9 @@ const normalizeMcpError = (error: unknown) => {
     error instanceof MachineOfflineError
   ) {
     return error.toLodyError();
+  }
+  if (error instanceof AgentConfigAmbiguousError) {
+    return makeLodyError('AGENT_CONFIG_AMBIGUOUS', formatAgentConfigAmbiguity(error), false);
   }
   const machineAccessError = toMachineAccessMcpError(error);
   if (machineAccessError) {
@@ -1462,14 +1726,14 @@ const resolveUploadPath = (filePath: string, workdir: string): string => {
 const resolveMcpSessionId = (
   sessionId: string | undefined,
   ctx: ReturnType<typeof getSessionContext>
-) => {
-  const normalized = normalizeCliValue(sessionId);
-  if (!normalized || normalized === 'current') {
-    return requireCurrentSessionId(ctx);
-  }
-  // Preserve the explicit workspace boundary when dereferencing copied links.
-  return resolveSessionLinkId(normalized, ctx.workspaceId);
-};
+) =>
+  normalizeMcpSessionReference(
+    sessionId,
+    ctx.workspaceId,
+    sessionId === undefined || sessionId.trim().toLowerCase() === 'current'
+      ? requireCurrentSessionId(ctx)
+      : ctx.sessionId
+  );
 
 const getMcpWorkspaceId = (ctx: ReturnType<typeof getSessionContext>) =>
   ctx.workspaceId as WorkspaceId;
@@ -1506,12 +1770,14 @@ const buildMcpTurnDispatchConfig = (input: {
   modelId?: string;
   reasoningEffort?: string;
   fastMode?: boolean;
+  speedTier?: 'normal' | 'fast' | 'ultrafast';
   planMode?: boolean;
 }): ResolvedTurnDispatchConfig => {
   const runConfig: AgentRunConfigSelection = {
     ...(input.modelId !== undefined ? { modelId: input.modelId } : {}),
     ...(input.reasoningEffort !== undefined ? { reasoningEffort: input.reasoningEffort } : {}),
     ...(input.fastMode !== undefined ? { fastMode: input.fastMode } : {}),
+    ...(input.speedTier !== undefined ? { speedTier: input.speedTier } : {}),
     ...(input.planMode !== undefined ? { planMode: input.planMode } : {}),
   };
   return {
@@ -1534,6 +1800,7 @@ const buildMcpRunConfigCanonicalCommand = (input: {
   modelId?: string;
   reasoningEffort?: string;
   fastMode?: boolean;
+  speedTier?: 'normal' | 'fast' | 'ultrafast';
   planMode?: boolean;
 }): Record<string, string | boolean | Record<string, string | boolean>> => ({
   ...(input.modeId !== undefined ? { modeId: input.modeId } : {}),
@@ -1543,6 +1810,7 @@ const buildMcpRunConfigCanonicalCommand = (input: {
   ...(input.modelId !== undefined ? { modelId: input.modelId } : {}),
   ...(input.reasoningEffort !== undefined ? { reasoningEffort: input.reasoningEffort } : {}),
   ...(input.fastMode !== undefined ? { fastMode: input.fastMode } : {}),
+  ...(input.speedTier !== undefined ? { speedTier: input.speedTier } : {}),
   ...(input.planMode !== undefined ? { planMode: input.planMode } : {}),
 });
 
@@ -1607,9 +1875,14 @@ const selectMcpAgentRoleTarget = async (args: {
   let workContextMachineId: MachineId | undefined;
   if (input.useCurrentSessionAsParent === true) workContextMachineId = args.requester.machineId;
   else if (input.workContext?.kind === 'local') {
+    const targetProject = input.workContext.projectId;
     workContextMachineId = await discovery.localProjectMachineId(
-      input.workContext.projectId,
-      roleMachineIds
+      targetProject,
+      roleMachineIds,
+      (project) =>
+        project.id === targetProject ||
+        (typeof project.name === 'string' &&
+          selectLocalProjectsBySelector([project], targetProject).length > 0)
     );
     if (!workContextMachineId)
       throw new LodyOperationStoreError(
@@ -1813,6 +2086,7 @@ const buildResolvedMcpCreateCanonicalCommand = (
   deadlineSeconds?: number
 ): Record<string, unknown> => ({
   prompt: resolved.prompt,
+  ...(resolved.input.title ? { title: resolved.input.title } : {}),
   ...(resolved.input.mcpServerIds !== undefined
     ? { mcpServerIds: resolved.input.mcpServerIds }
     : {}),
@@ -1863,6 +2137,9 @@ const buildMcpCreateOptions = (
   }
   if (input.agentConfigId !== undefined) {
     options.agentConfig = input.agentConfigId;
+  }
+  if (input.title !== undefined) {
+    options.title = input.title;
   }
   if (input.useCurrentSessionAsParent !== undefined) {
     options.useCurrentSessionAsParent = input.useCurrentSessionAsParent;
@@ -1931,8 +2208,37 @@ const addCompletedTurnToResponse = async (
   };
 };
 
+const AMBIGUOUS_AGENT_CONFIG_CANDIDATES = 5;
+
+/** MCP wording: the field to pass, and the candidates most recently run on that machine. */
+const formatAgentConfigAmbiguity = (error: AgentConfigAmbiguousError): string => {
+  const shown = error.candidates.slice(0, AMBIGUOUS_AGENT_CONFIG_CANDIDATES).map((candidate) => {
+    const details = [
+      candidate.description,
+      candidate.brand && `brand ${candidate.brand}`,
+      candidate.model && `model ${candidate.model}`,
+      candidate.lastRanAt ? `last ran here ${candidate.lastRanAt}` : 'not run here yet',
+    ].filter(Boolean);
+    return `${candidate.id} "${candidate.name}" (${details.join('; ')})`;
+  });
+  const rest = error.candidates.length - shown.length;
+  return [
+    `Multiple agent configs are available on machine ${error.machineId}; pass agentConfigId (an ID, unique name or ID prefix).`,
+    `Candidates, most recently run first: ${shown.join(', ')}.`,
+    ...(rest > 0
+      ? [
+          `${rest} more: lody_catalog({action:"agent_configs", arguments:{machineId:"${error.machineId}"}}).`,
+        ]
+      : []),
+  ].join(' ');
+};
+
 const formatMcpErrorMessage = (error: unknown): string =>
-  error instanceof Error ? error.message : String(error);
+  error instanceof AgentConfigAmbiguousError
+    ? formatAgentConfigAmbiguity(error)
+    : error instanceof Error
+      ? error.message
+      : String(error);
 
 const buildWaitErrorResponse = (
   base: Record<string, unknown>,
@@ -2080,7 +2386,12 @@ const readLastTurnFailure = async (
     let assistantTurnId: string | undefined;
     const end = Math.min(directory.length, index + FAILURE_NOTICE_SCAN_ROWS);
     for (let next = index; next < end; next += 1) {
-      const read = await backend.history.readAt(directory[next]!.position);
+      const targetRow = directory[next]!;
+      const read = targetRow.turnId
+        ? await backend.history.readTurn(targetRow.turnId)
+        : targetRow.position !== undefined
+          ? await backend.history.readAt(targetRow.position)
+          : { state: 'missing' as const };
       if (read.state !== 'ready') continue;
       if (next > index && read.turn.role === 'user') break;
       if (read.turn.role === 'assistant' && read.turn.userTurnId === scalars.id)
@@ -2121,7 +2432,9 @@ const readSessionExecutionSnapshot = async (
     async (sessionDoc) => {
       const backend = await createSessionBackend(sessionDoc, session);
       const [directory, queue] = await Promise.all([
-        backend.readHistoryDirectory(0, Number.MAX_SAFE_INTEGER),
+        backend.history.readLatestDirectoryPage
+          ? backend.history.readLatestDirectoryPage(MAX_QUEUE_LIST_ROWS).then((page) => page.rows)
+          : backend.readHistoryDirectory(0, Number.MAX_SAFE_INTEGER),
         backend.getMessageQueue(),
       ]);
       const activeTurnId = resolveActiveAssistantTurnId(directory.map((row) => row.scalars));
@@ -2367,6 +2680,7 @@ const buildSessionList = async (input: SessionListToolInput): Promise<unknown> =
   const ctx = getSessionContext();
   const auth = getCliAuthContextOrThrow('mcp');
   const workspace = await resolveWorkspaceOrThrow(auth, getMcpWorkspaceId(ctx));
+  const requester = await resolveMcpToolRequesterIdentity(ctx, auth);
   return await withWorkspaceManager(auth, workspace, 'mcp', async (manager) => {
     if (input.boardId === 'current') {
       const current = await resolveSessionMetaOrThrow(manager, requireCurrentSessionId(ctx));
@@ -2375,12 +2689,20 @@ const buildSessionList = async (input: SessionListToolInput): Promise<unknown> =
     }
     const fingerprint = sessionListFingerprint(input, ctx);
     const cursor = parseSessionListCursor(input.cursor, fingerprint);
+    const sessionResolver = createMcpBoundSessionResolver(manager, ctx, auth, requester);
+    let resolvedInput = input;
+    if (input.openedBy && input.openedBy !== 'current') {
+      resolvedInput = { ...resolvedInput, openedBy: await sessionResolver.resolve(input.openedBy) };
+    }
+    if (input.parent && input.parent !== 'current') {
+      resolvedInput = { ...resolvedInput, parent: await sessionResolver.resolve(input.parent) };
+    }
     const presence = manager.getPresenceStates() ?? {};
     const nowMs = getServerNow();
     const viewed = collectViewedSessionIdsFromPresence(presence, nowMs);
     const candidates = (await listAliveSessionMetas(manager))
       .map((row) => row.meta)
-      .filter((session) => matchesSessionListFilters(session, input, ctx, auth.userId))
+      .filter((session) => matchesSessionListFilters(session, resolvedInput, ctx, auth.userId))
       .sort((left, right) => {
         const byActivity =
           Date.parse(isoTimestamp(right.lastMessageAt ?? right.createdAt)) -
@@ -2503,12 +2825,14 @@ const buildSessionStatusMany = async (input: SessionStatusManyToolInput): Promis
   const ctx = getSessionContext();
   const auth = getCliAuthContextOrThrow('mcp');
   const workspace = await resolveWorkspaceOrThrow(auth, getMcpWorkspaceId(ctx));
+  const requester = await resolveMcpToolRequesterIdentity(ctx, auth);
   return await withWorkspaceManager(auth, workspace, 'mcp', async (manager) => {
+    const sessionResolver = createMcpBoundSessionResolver(manager, ctx, auth, requester);
     const targets = await readMcpSessionStatusTargets(
       input.sessionIds,
       ctx,
       (id) => readCurrentSessionMeta(manager, id),
-      createSessionIdResolver(manager)
+      (id) => sessionResolver.resolve(id)
     );
     const liveStatuses = await readSessionLiveStatusesMany({
       auth,
@@ -2530,7 +2854,7 @@ const buildSessionStatusMany = async (input: SessionStatusManyToolInput): Promis
           return {
             sessionId,
             ok: false as const,
-            error: makeLodyError('SESSION_NOT_FOUND', `Session not found: ${sessionId}`, false),
+            error: (await sessionResolver.buildNotFoundError(sessionId)).toLodyError(),
           };
         }
         const live = liveStatuses.get(sessionId);
@@ -2617,20 +2941,20 @@ const buildSessionHistory = async (input: SessionHistoryToolInput): Promise<unkn
   const requester = { userId: identity.userId, machineId: auth.machineId };
   return await runWithSessionHistoryRequester(requester, () =>
     withWorkspaceManager(auth, workspace, 'mcp', async (manager) => {
-      const sessionId = (await createSessionIdResolver(manager)(requestedSessionId)) as SessionId;
+      const sessionResolver = createMcpBoundSessionResolver(manager, ctx, auth, {
+        userId: identity.userId,
+        sourceTurnId: identity.sourceTurnId,
+      });
+      const sessionId = await sessionResolver.resolve(requestedSessionId);
       const session = await readCurrentSessionMeta(manager, sessionId);
       if (!session) {
-        throw new LodyOperationStoreError(
-          'SESSION_NOT_FOUND',
-          `Session not found: ${sessionId}`,
-          false
-        );
+        throw await sessionResolver.buildNotFoundError(input.sessionId ?? requestedSessionId);
       }
       const parent = session.parentSessionId
         ? await readCurrentSessionMeta(manager, session.parentSessionId as SessionId)
         : undefined;
       const root = isContainedSession(session, parent) ? parent! : session;
-      const nativeOwner = await readBoundDaemonOwnerAccess({
+      const { nativeOwnerAccess: nativeOwner } = await resolveDaemonTarget({
         auth,
         manager,
         workspaceId: workspace.id as WorkspaceId,
@@ -2682,6 +3006,16 @@ const buildSessionHistory = async (input: SessionHistoryToolInput): Promise<unkn
         auth.machineId,
         async (sessionDoc) => {
           const backend = await createSessionBackend(sessionDoc, session);
+          if (input.turnId !== undefined)
+            return await readSessionHistoryTurn({
+              sessionId,
+              history: backend.history,
+              turnId: input.turnId,
+              offset: input.offset,
+              maxChars: input.maxChars,
+              maxBytes: MAX_MCP_SESSION_HISTORY_BYTES,
+              verbose: input.verbose,
+            });
           // Bounded business paging: `limit` counts displayable turns, the cursor is a
           // raw position, and entries removed by the 128 KiB byte cap stay reachable.
           return await buildSessionHistoryForReader({
@@ -2694,6 +3028,7 @@ const buildSessionHistory = async (input: SessionHistoryToolInput): Promise<unkn
             since: input.since,
             maxChars: input.maxChars,
             maxBytes: MAX_MCP_SESSION_HISTORY_BYTES,
+            verbose: input.verbose,
           });
         },
         REMOTE_SESSION_HISTORY_SYNC_WAIT_MS
@@ -2707,10 +3042,9 @@ const selectMachineMetasForOptions = (
   machineId: string | undefined
 ): MachineMeta[] => {
   const normalizedMachineId = normalizeCliValue(machineId);
-  if (!normalizedMachineId) {
-    return machines;
-  }
-  return machines.filter((machine) => machine.id === normalizedMachineId);
+  if (!normalizedMachineId) return machines;
+  const resolved = resolveMcpMachineSelection(normalizedMachineId, machines);
+  return resolved ? [resolved] : [];
 };
 
 const selectMachineForOptions = (
@@ -2726,11 +3060,14 @@ const selectMachineForOptions = (
     }
     return fallback;
   }
-  const idMatch = machines.find((machine) => machine.id === normalizedMachineId);
-  if (idMatch) {
-    return idMatch;
-  }
-  throw new Error(`Machine not found: ${normalizedMachineId}`);
+  const matched = resolveMcpMachineSelection(normalizedMachineId, machines);
+  if (matched) return matched;
+  throw new Error(
+    `Machine not found: ${normalizedMachineId}.${formatDidYouMeanSuffix(
+      normalizedMachineId,
+      machines.map((m) => ({ id: m.id, name: m.name }))
+    )}`
+  );
 };
 
 const canUseMachineForOptions = async (args: {
@@ -2822,35 +3159,165 @@ const readCurrentSessionMeta = async (
   return record.meta as SessionMeta;
 };
 
-const MAX_AMBIGUOUS_SESSION_CANDIDATES = 8;
+const resolveMcpToolRequesterIdentity = async (
+  ctx: ReturnType<typeof getSessionContext>,
+  auth: AuthContext
+): Promise<{ userId: string; sourceTurnId?: string }> => {
+  if (ctx.frozenInvocation) {
+    return {
+      userId: ctx.frozenInvocation.requesterUserId,
+      sourceTurnId: ctx.frozenInvocation.sourceTurnId,
+    };
+  }
+  if (getDaemonWorkspace() !== undefined || ctx.localControlSocketPath !== undefined) {
+    const identity = buildInvocationIdentity(await resolveInvokingTurnSource());
+    return { userId: identity.userId, sourceTurnId: identity.sourceTurnId };
+  }
+  return { userId: auth.userId };
+};
 
-/** Session ids are UUIDs; anything shorter may be a copied prefix. */
-const FULL_SESSION_ID_LENGTH = 36;
+const createMcpBoundSessionResolver = (
+  manager: LoroDocumentManager,
+  ctx: ReturnType<typeof getSessionContext>,
+  auth?: Pick<AuthContext, 'userId' | 'machineId'>,
+  requester?: { userId?: string; sourceTurnId?: string }
+) => {
+  const effectiveUserId = requester?.userId ?? auth?.userId;
+  const turnMentions =
+    typeof (manager as { getOrCreateSessionDoc?: unknown }).getOrCreateSessionDoc === 'function'
+      ? createSessionTurnMentionLookup(manager, ctx.sessionId, requester?.sourceTurnId)
+      : undefined;
+  return createMcpSessionResolver({
+    workspaceId: ctx.workspaceId,
+    currentSessionId: ctx.sessionId,
+    readSessionMeta: (id) => readCurrentSessionMeta(manager, id),
+    listAliveSessions: () =>
+      listAliveSessionMetas(manager)
+        .then((rows) => rows.map((r) => r.meta))
+        .catch(() => []),
+    turnMentions,
+    ...(effectiveUserId || auth?.machineId
+      ? {
+          canSuggestSession: (session, mentionedIds) =>
+            mentionedIds.has(session.id) ||
+            (effectiveUserId !== undefined && session.userId === effectiveUserId) ||
+            (auth?.machineId !== undefined &&
+              session.machineId === auth.machineId &&
+              session.project?.kind !== 'local'),
+        }
+      : {}),
+  });
+};
 
-/**
- * One resolver per request: the workspace Session list is read at most once and
- * only when a short id misses. An exact or unknown id is returned unchanged so the
- * caller keeps its own not-found handling; only a prefix shared by several
- * Sessions fails, listing candidates to choose from.
- */
-const createSessionIdResolver = (manager: LoroDocumentManager) => {
-  let alive: Promise<SessionMeta[]> | undefined;
-  return async (sessionId: string): Promise<string> => {
-    if (sessionId.length >= FULL_SESSION_ID_LENGTH) return sessionId;
-    if (await readCurrentSessionMeta(manager, sessionId as SessionId)) return sessionId;
-    alive ??= listAliveSessionMetas(manager).then((rows) => rows.map((row) => row.meta));
-    const matches = (await alive).filter((meta) => meta.id.startsWith(sessionId));
-    if (matches.length === 1) return matches[0]!.id;
-    if (matches.length === 0) return sessionId;
-    const candidates = matches
-      .slice(0, MAX_AMBIGUOUS_SESSION_CANDIDATES)
-      .map((meta) => ({ id: meta.id, ...(meta.title ? { title: meta.title } : {}) }));
-    throw new LodyOperationStoreError(
-      'SESSION_ID_AMBIGUOUS',
-      `Session id prefix ${sessionId} matches ${matches.length} Sessions: ${JSON.stringify(candidates)}`,
-      false
-    );
+const canonicalizeExplicitMcpServerIds = async (
+  manager: LoroDocumentManager,
+  workspaceId: WorkspaceId,
+  mcpServerIds: readonly string[] | undefined
+): Promise<string[] | undefined> => {
+  if (mcpServerIds === undefined) return undefined;
+  if (mcpServerIds.length === 0) return [];
+  if (typeof (manager.repo as { openFlockDoc?: unknown }).openFlockDoc !== 'function') {
+    return [...mcpServerIds];
+  }
+  let servers = await listWorkspaceMcpCatalog(manager.repo, workspaceId);
+  if (mcpServerIds.every((id) => servers.some((s) => s.id === id))) {
+    return [...new Set(mcpServerIds)];
+  }
+  if (
+    (getDaemonWorkspace()?.manager === manager || manager.hasWorkspaceCatalogReader?.()) &&
+    typeof (manager as { catalogBaselineReady?: unknown }).catalogBaselineReady === 'function'
+  ) {
+    await waitForMcpCatalogBaseline(manager, workspaceId);
+    servers = await listWorkspaceMcpCatalog(manager.repo, workspaceId);
+  } else if (!getDaemonWorkspace() && !getSessionCommandEnvironment()) {
+    await syncMcpCatalog(manager, workspaceId);
+    servers = await listWorkspaceMcpCatalog(manager.repo, workspaceId);
+  }
+  return resolveMcpServerIdsSelection(mcpServerIds, servers);
+};
+
+const makeTurnMentions = (
+  manager: LoroDocumentManager,
+  sessionId: SessionId,
+  sourceTurnId?: string
+): TurnMentionLookup | undefined =>
+  typeof (manager as { getOrCreateSessionDoc?: unknown }).getOrCreateSessionDoc === 'function'
+    ? createSessionTurnMentionLookup(manager, sessionId, sourceTurnId)
+    : undefined;
+
+const canonicalizeMcpCreateInput = async (
+  input: SessionCreateCommandInput,
+  manager: LoroDocumentManager,
+  auth: AuthContext,
+  workspaceId: WorkspaceId,
+  identity: InvocationIdentity,
+  roleCatalog?: ReadonlyMap<string, AgentRole>,
+  machines?: readonly MachineMeta[],
+  turnMentions?: TurnMentionLookup
+): Promise<{ input: SessionCreateCommandInput; catalogRole?: AgentRole }> => {
+  let next = input;
+  if (next.mcpServerIds !== undefined) {
+    const mcpIds = await canonicalizeExplicitMcpServerIds(manager, workspaceId, next.mcpServerIds);
+    if (mcpIds) next = { ...next, mcpServerIds: mcpIds };
+  }
+  if (!next.agentRoleId) return { input: next };
+  const delegatedRequester = toDelegatedSessionRequester(identity);
+  const sel = await resolveMcpAgentRoleSelection({
+    agentRoleSelector: next.agentRoleId,
+    ...(next.agentRoleMachineId ? { agentRoleMachineSelector: next.agentRoleMachineId } : {}),
+    roleCatalog: roleCatalog ?? new Map(),
+    requesterUserId: identity.userId,
+    machines,
+    canAccessMachine: (mId) =>
+      (delegatedRequester.userId === auth.userId && mId === auth.machineId) ||
+      canUseMachineForOptions({ auth, workspaceId, machineId: mId, delegatedRequester }),
+    turnMentions,
+  });
+  return {
+    input: {
+      ...next,
+      agentRoleId: sel.role.id,
+      ...(sel.explicitOrImpliedMachineId
+        ? { agentRoleMachineId: sel.explicitOrImpliedMachineId }
+        : {}),
+    },
+    catalogRole: sel.role,
   };
+};
+
+const applyValidatedCreateTargets = (
+  resolved: ResolvedMcpSessionCreate,
+  targets: { machineId: MachineId; agentConfigId: string; localProjectId?: string },
+  options?: CreateOptions
+): boolean => {
+  let changed = false;
+  let updated = resolved.input;
+  if (!resolved.role) {
+    if (updated.machineId && updated.machineId !== targets.machineId) {
+      updated = { ...updated, machineId: targets.machineId };
+      if (options) options.machine = targets.machineId;
+      changed = true;
+    }
+    if (updated.agentConfigId && updated.agentConfigId !== targets.agentConfigId) {
+      updated = { ...updated, agentConfigId: targets.agentConfigId };
+      if (options) options.agentConfig = targets.agentConfigId;
+      changed = true;
+    }
+  }
+  if (
+    updated.workContext?.kind === 'local' &&
+    targets.localProjectId &&
+    updated.workContext.projectId !== targets.localProjectId
+  ) {
+    updated = {
+      ...updated,
+      workContext: { ...updated.workContext, projectId: targets.localProjectId },
+    } as SessionCreateCommandInput;
+    if (options) options.localProject = targets.localProjectId;
+    changed = true;
+  }
+  if (changed) resolved.input = updated;
+  return changed;
 };
 
 const bindMcpCreateContext = (
@@ -2970,29 +3437,71 @@ const freezeInvokingAuthor = async (
   session: SessionMeta,
   invoking: InvokingTurnContext
 ): Promise<void> => {
+  const workspaceId = getMcpWorkspaceId(getSessionContext()) as WorkspaceId;
   const doc = await manager.getOrCreateSessionDoc(session.id);
   const backend = await createSessionBackend(doc);
   const turn = await backend.history.readTurn(`assistant:${invoking.identity.sourceTurnId}`);
   const storedAuthor = turn.state === 'ready' ? readMessageAuthor(turn.turn.author) : undefined;
-  const author =
+  const turnModelInfo = turn.state === 'ready' ? turn.turn.modelInfo : undefined;
+  let author =
     storedAuthor?.kind === 'agent' &&
     storedAuthor.sessionId === session.id &&
     storedAuthor.turnId === invoking.identity.sourceTurnId
-      ? storedAuthor
+      ? enrichAgentMessageAuthorModel(storedAuthor, turnModelInfo)
       : await resolveSessionMessageAuthor(
           manager,
           session,
           invoking.identity.sourceTurnId,
           invoking.frozenInputConfig,
-          undefined,
-          getMcpWorkspaceId(getSessionContext()) as WorkspaceId
+          turnModelInfo,
+          workspaceId
         );
+  if (author.model && (!author.model.name || author.model.name === author.model.id)) {
+    const modelName = await resolveSessionModelDisplayName(
+      manager,
+      session,
+      author.model.id,
+      workspaceId
+    );
+    author = enrichAgentMessageAuthorModel(author, undefined, modelName);
+  }
   invoking.identity.author = author;
+};
+
+/**
+ * The agent receives CHAIN_DEPTH_EXCEEDED; this notice is what the human sees. One row per
+ * capped Turn, so retries replace it. Best effort: a failed write never changes the reply.
+ */
+const recordChainDepthRejection = async (
+  manager: LoroDocumentManager,
+  session: SessionMeta,
+  sourceTurnId: string
+): Promise<void> => {
+  try {
+    const backend = await createSessionBackend(
+      await manager.getOrCreateSessionDoc(session.id),
+      session
+    );
+    await backend.applyHistoryAction({
+      kind: 'upsert-turn',
+      turn: buildChainDepthNotice({
+        id: `chain-depth-limit:${session.id}:${sourceTurnId}`,
+        source: 'delegationChainDispatchRejected',
+        timestamp: new Date(getServerNow()).toISOString(),
+        message: `This turn reached the delegation chain limit of ${LODY_MAX_CHAIN_DEPTH} hops, so the agent could not create Sessions or send chats from it. A new message from you starts a fresh chain.`,
+      }),
+    });
+  } catch (error) {
+    getLogger('mcp').debug(
+      `[mcp] Chain-limit notice for ${session.id} not written: ${formatMcpErrorMessage(error)}`
+    );
+  }
 };
 
 const resolveInvokingTurnContext = async (
   session: SessionMeta,
-  manager: LoroDocumentManager
+  manager: LoroDocumentManager,
+  purpose: 'dispatch' | 'inspect'
 ): Promise<InvokingTurnContext> => {
   const source = await resolveInvokingTurnSource();
   const notificationOriginTurnIds = [...source.notificationOriginTurnIds];
@@ -3020,9 +3529,10 @@ const resolveInvokingTurnContext = async (
   }
   const chainDepth = source.inputConfig.chainDepth ?? 0;
   if (chainDepth >= LODY_MAX_CHAIN_DEPTH) {
+    if (purpose === 'dispatch') await recordChainDepthRejection(manager, session, source.id);
     throw new LodyOperationStoreError(
       'CHAIN_DEPTH_EXCEEDED',
-      `Asynchronous Command rejected at chain depth ${chainDepth}; V1 maximum is ${LODY_MAX_CHAIN_DEPTH}.`,
+      `Delegation chain limit reached: this Turn is at hop ${chainDepth} of ${LODY_MAX_CHAIN_DEPTH}, so it cannot create Sessions or send chats.`,
       false
     );
   }
@@ -3320,13 +3830,21 @@ const buildSessionCreateOptions = async (
       );
       throw new Error(`Session not found: ${ctx.sessionId}`);
     }
-    const invoking = await resolveInvokingTurnContext(currentSession, manager);
+    const invoking = await resolveInvokingTurnContext(currentSession, manager, 'inspect');
     const requesterUserId = invoking.identity.userId;
     const delegatedRequester = toDelegatedSessionRequester(invoking.identity);
     const machineEntries = await listAliveDocMetas<MachineMeta>(manager, isMachineDocRoomId);
+    const allMachines = machineEntries.map((entry) => entry.meta);
     const requestedMachineId = normalizeCliValue(input.machineId);
     const machineIdToResolve = (requestedMachineId ?? currentSession.machineId) as MachineId;
-    if (!machineEntries.some((entry) => entry.meta.id === machineIdToResolve)) {
+    const knownInLocalReplica = (() => {
+      try {
+        return resolveMcpMachineSelection(machineIdToResolve, allMachines) !== undefined;
+      } catch {
+        return true;
+      }
+    })();
+    if (!knownInLocalReplica) {
       assertMachineFlockCacheSufficient(
         metaFreshness,
         `Machine is absent from the local replica: ${machineIdToResolve}.`
@@ -3338,20 +3856,17 @@ const buildSessionCreateOptions = async (
     const presence = await manager.getMachinePresenceView();
     const machineLivenessOf = (machineId: MachineId): MachinePresence =>
       machineId === auth.machineId ? 'online' : classifyMachinePresence(presence, machineId);
-    const machineCandidates = selectMachineMetasForOptions(
-      machineEntries.map((entry) => entry.meta),
-      input.machineId
-    ).filter(
-      (machine) => input.machineId !== undefined || machineLivenessOf(machine.id) !== 'offline'
-    );
-    const machines = await filterAuthorizedMachinesForOptions(
+    const authorizedMachines = await filterAuthorizedMachinesForOptions(
       auth,
       workspaceId,
-      machineCandidates,
+      input.machineId !== undefined
+        ? allMachines
+        : allMachines.filter((machine) => machineLivenessOf(machine.id) !== 'offline'),
       delegatedRequester
     );
+    const machines = selectMachineMetasForOptions(authorizedMachines, input.machineId);
     const selectedMachine = selectMachineForOptions(
-      machines,
+      authorizedMachines,
       input.machineId,
       currentSession.machineId
     );
@@ -3359,9 +3874,9 @@ const buildSessionCreateOptions = async (
       manager,
       getMachineFlockDocId(workspaceId, selectedMachine.id)
     );
-    const allAgentConfigs = await listMergedAgentConfigs(manager.repo, workspaceId, [
-      selectedMachine.id,
-    ]);
+    const allAgentConfigs = (
+      await listMergedAgentConfigs(manager.repo, workspaceId, [selectedMachine.id])
+    ).filter((config) => config.machineId === selectedMachine.id);
     const agentConfigQuery = normalizeCliValue(input.agentConfigQuery)?.toLowerCase();
     if (allAgentConfigs.length === 0) {
       assertMachineFlockCacheSufficient(flockFreshness, 'Agent config catalog is unavailable.', {
@@ -3521,6 +4036,95 @@ const snapshotAcceptedCreate = async (
   };
 };
 
+const readRequesterSessionMetaForMcpOperation = async (
+  auth: Pick<AuthContext, 'userId' | 'machineId'>,
+  manager: LoroDocumentManager,
+  workspaceId: WorkspaceId,
+  requesterSessionId: SessionId,
+  reason: string
+): Promise<{ session: SessionMeta; synced: boolean }> => {
+  const daemonTarget = await resolveDaemonTarget({
+    auth,
+    manager,
+    workspaceId,
+    machineId: auth.machineId,
+  });
+  if (daemonTarget.sameReplica) {
+    const localSession = await readCurrentSessionMeta(manager, requesterSessionId);
+    if (localSession && localSession.machineId === auth.machineId) {
+      return { session: localSession, synced: false };
+    }
+  }
+  await syncWorkspaceMetaForRead(manager, reason);
+  const currentSession = await readCurrentSessionMeta(manager, requesterSessionId);
+  if (!currentSession) {
+    throw new LodyOperationStoreError(
+      'SESSION_NOT_FOUND',
+      `Requester Session not found: ${requesterSessionId}`,
+      false
+    );
+  }
+  return { session: currentSession, synced: true };
+};
+
+const ensureWorkspaceMetaSyncedForTargets = async (args: {
+  metaSynced: boolean;
+  auth: Pick<AuthContext, 'userId' | 'machineId'>;
+  manager: LoroDocumentManager;
+  workspaceId: WorkspaceId;
+  requesterUserId: string;
+  targetMachineIds: ReadonlyArray<MachineId | undefined>;
+  reason: string;
+}): Promise<boolean> => {
+  if (args.metaSynced) return true;
+  for (const machineId of args.targetMachineIds) {
+    if (!machineId) {
+      await syncWorkspaceMetaForRead(args.manager, args.reason);
+      return true;
+    }
+    const { authority } = await resolveDaemonTarget({
+      auth: args.auth,
+      manager: args.manager,
+      workspaceId: args.workspaceId,
+      machineId,
+      requesterUserId: args.requesterUserId,
+    });
+    if (authority === 'remote-or-unverified') {
+      await syncWorkspaceMetaForRead(args.manager, args.reason);
+      return true;
+    }
+  }
+  return false;
+};
+
+const isCleanPreDispatchHandoffError = (error: unknown): boolean =>
+  error instanceof WorkspaceSyncUnavailableError ||
+  error instanceof MachineOfflineError ||
+  error instanceof LocalDaemonAvailabilityError;
+
+const handoffAcceptedItemForReplay = async (args: {
+  requesterSessionId: SessionId;
+  operationId: string;
+  itemIndex: number;
+  claimToken: string;
+  error: unknown;
+}): Promise<void> => {
+  if (!isCleanPreDispatchHandoffError(args.error)) return;
+  try {
+    await withOperationStore((store) =>
+      store.releaseItemMaterializationClaim?.(
+        args.requesterSessionId,
+        args.operationId,
+        args.itemIndex,
+        args.claimToken
+      )
+    );
+  } catch {
+    // Claim expiry remains the fallback handoff if the store is momentarily busy.
+  }
+  getDaemonWorkspace()?.wakeOperations?.();
+};
+
 const startSessionCreateOperation = async (args: SessionCreateCommandInput): Promise<unknown> => {
   if (!args.operationId) {
     throw new Error('operationId is required');
@@ -3529,19 +4133,35 @@ const startSessionCreateOperation = async (args: SessionCreateCommandInput): Pro
   const auth = getCliAuthContextOrThrow('mcp');
   const workspace = await resolveWorkspaceOrThrow(auth, getMcpWorkspaceId(ctx));
   return await withWorkspaceManager(auth, workspace, 'mcp', async (manager) => {
-    await syncWorkspaceMetaForRead(manager, `mcp.session_create:${ctx.sessionId}:operation`);
-    const currentSession = await readCurrentSessionMeta(manager, ctx.sessionId as SessionId);
-    if (!currentSession) {
-      throw new LodyOperationStoreError(
-        'SESSION_NOT_FOUND',
-        `Requester Session not found: ${ctx.sessionId}`,
-        false
+    const { session: currentSession, synced: metaSynced } =
+      await readRequesterSessionMetaForMcpOperation(
+        auth,
+        manager,
+        workspace.id as WorkspaceId,
+        ctx.sessionId as SessionId,
+        `mcp.session_create:${ctx.sessionId}:operation`
       );
-    }
-    const invoking = await resolveInvokingTurnContext(currentSession, manager);
+    const invoking = await resolveInvokingTurnContext(currentSession, manager, 'dispatch');
+    const machines = await listAliveDocMetas<MachineMeta>(manager, isMachineDocRoomId)
+      .then((rows) => rows.map((r) => r.meta))
+      .catch(() => []);
     const roleCatalog = args.agentRoleId
       ? await loadWorkspaceAgentRoleCatalog(manager, workspace.id as WorkspaceId)
       : undefined;
+    const canonicalized = await canonicalizeMcpCreateInput(
+      args,
+      manager,
+      auth,
+      workspace.id as WorkspaceId,
+      invoking.identity,
+      roleCatalog,
+      machines,
+      makeTurnMentions(manager, ctx.sessionId, invoking.identity.sourceTurnId)
+    );
+    args = canonicalized.input;
+    const catalogRole =
+      canonicalized.catalogRole ??
+      (args.agentRoleId ? roleCatalog?.get(args.agentRoleId) : undefined);
     const roleTarget = await selectMcpAgentRoleTarget({
       discovery: () =>
         createResourceDiscovery({
@@ -3552,7 +4172,7 @@ const startSessionCreateOperation = async (args: SessionCreateCommandInput): Pro
         }),
       input: args,
       requester: currentSession,
-      role: args.agentRoleId ? roleCatalog?.get(args.agentRoleId) : undefined,
+      role: catalogRole,
     });
     const resolved = resolveMcpSessionCreate(
       args,
@@ -3567,31 +4187,55 @@ const startSessionCreateOperation = async (args: SessionCreateCommandInput): Pro
         roleTarget !== undefined && roleTarget.instance.machineId !== currentSession.machineId
       )
     );
-    const canonicalCommand = buildResolvedMcpCreateCanonicalCommand(resolved, args.deadlineSeconds);
-    const retry = await withOperationStore((store) =>
-      store.findMatchingRetry(
-        ctx.sessionId as SessionId,
-        args.operationId!,
-        'session_create',
-        canonicalCommand,
-        invoking.identity.userId,
-        invoking.identity.sourceTurnId
-      )
-    );
-    if (retry) {
-      return {
-        ...(await snapshotAcceptedCreate(retry, args.operationId!)),
-        ...describeAgentRoleTarget(roleTarget),
-        ...(currentSession.boardId ? { boardId: currentSession.boardId } : {}),
-      };
+    let canonicalCommand = buildResolvedMcpCreateCanonicalCommand(resolved, args.deadlineSeconds);
+    let deferredRetryMismatch = false;
+    try {
+      const retry = await withOperationStore((store) =>
+        store.findMatchingRetry(
+          ctx.sessionId as SessionId,
+          args.operationId!,
+          'session_create',
+          canonicalCommand,
+          invoking.identity.userId,
+          invoking.identity.sourceTurnId
+        )
+      );
+      if (retry) {
+        return {
+          ...(await snapshotAcceptedCreate(retry, args.operationId!)),
+          ...describeAgentRoleTarget(roleTarget),
+          ...(currentSession.boardId ? { boardId: currentSession.boardId } : {}),
+        };
+      }
+    } catch (error) {
+      if (
+        ((!resolved.role && (resolved.input.machineId || resolved.input.agentConfigId)) ||
+          resolved.input.workContext?.kind === 'local') &&
+        error instanceof LodyOperationStoreError &&
+        error.code === 'OPERATION_ID_REUSED'
+      ) {
+        deferredRetryMismatch = true;
+      } else {
+        throw error;
+      }
     }
-    const targetMachineId = (resolved.input.machineId ?? currentSession.machineId) as MachineId;
+    let targetMachineId = (resolved.input.machineId ?? currentSession.machineId) as MachineId;
+    await ensureWorkspaceMetaSyncedForTargets({
+      metaSynced,
+      auth,
+      manager,
+      workspaceId: workspace.id as WorkspaceId,
+      requesterUserId: invoking.identity.userId,
+      targetMachineIds: [targetMachineId],
+      reason: `mcp.session_create:${ctx.sessionId}:operation`,
+    });
     await assertMachineNotOfflineForSingleCommand(manager, targetMachineId, ctx);
     const createOptions = buildMcpCreateOptions(resolved.input, ctx);
     bindMcpCreateContext(createOptions, invoking.identity, currentSession);
     bindAgentRoleCreateOptions(createOptions, resolved);
     createOptions.workspaceMetaPrewriteSatisfied = true;
     let effectiveDispatchConfig: ResolvedTurnDispatchConfig;
+    let targetsChanged = false;
     try {
       effectiveDispatchConfig = await validateSessionCreateOptions({
         auth,
@@ -3605,6 +4249,10 @@ const startSessionCreateOperation = async (args: SessionCreateCommandInput): Pro
             (await resolveCreateMcpSelection(manager, currentSession, invoking)),
         },
         skipMachineAvailabilityCheck: true,
+        onResolvedTargets: (targets) => {
+          targetsChanged = applyValidatedCreateTargets(resolved, targets, createOptions);
+          targetMachineId = targets.machineId;
+        },
       });
     } catch (error) {
       if (
@@ -3625,7 +4273,17 @@ const startSessionCreateOperation = async (args: SessionCreateCommandInput): Pro
       if (error instanceof BoardProjectOutOfScopeError) {
         throw new LodyOperationStoreError(error.code, error.message, false);
       }
+      if (deferredRetryMismatch) {
+        throw new LodyOperationStoreError(
+          'OPERATION_ID_REUSED',
+          `Operation id ${args.operationId} is already bound to different input.`,
+          false
+        );
+      }
       throw new LodyOperationStoreError('COMMAND_REJECTED', formatMcpErrorMessage(error), false);
+    }
+    if (targetsChanged) {
+      canonicalCommand = buildResolvedMcpCreateCanonicalCommand(resolved, args.deadlineSeconds);
     }
     const preallocatedSessionId = randomUUID() as SessionId;
     const preallocatedUserTurnId = randomUUID();
@@ -3726,6 +4384,13 @@ const startSessionCreateOperation = async (args: SessionCreateCommandInput): Pro
         // The durable Operation already owns fixed target ids. A transport
         // failure is ambiguous, so leave it active for level-checked replay
         // instead of making the caller resend the prompt.
+        await handoffAcceptedItemForReplay({
+          requesterSessionId: ctx.sessionId as SessionId,
+          operationId: args.operationId!,
+          itemIndex: 0,
+          claimToken: materializationClaimToken,
+          error,
+        });
         getLogger('mcp').warn(
           `[mcp] Create ${args.operationId} left active for replay: ${formatMcpErrorMessage(error)}`
         );
@@ -3849,48 +4514,96 @@ const startSessionChatOperation = async (args: SessionChatToolInput): Promise<un
   const auth = getCliAuthContextOrThrow('mcp');
   const workspace = await resolveWorkspaceOrThrow(auth, getMcpWorkspaceId(ctx));
   return await withWorkspaceManager(auth, workspace, 'mcp', async (manager) => {
-    await syncWorkspaceMetaForRead(manager, `mcp.session_chat:${ctx.sessionId}:operation`);
-    args = { ...args, sessionId: await createSessionIdResolver(manager)(args.sessionId) };
-    const currentSession = await readCurrentSessionMeta(manager, ctx.sessionId as SessionId);
-    if (!currentSession) {
-      throw new LodyOperationStoreError(
-        'SESSION_NOT_FOUND',
-        `Requester Session not found: ${ctx.sessionId}`,
-        false
-      );
-    }
-    const invoking = await resolveInvokingTurnContext(currentSession, manager);
-    let canonicalCommand = {
-      sessionId: args.sessionId,
-      prompt: args.prompt,
-      ...(args.mcpServerIds !== undefined
-        ? { mcpServerIds: normalizeMcpServerIdSelection(args.mcpServerIds) }
-        : {}),
-      ...(args.attachments?.length ? { attachments: args.attachments } : {}),
-      ...(args.deadlineSeconds !== undefined ? { deadlineSeconds: args.deadlineSeconds } : {}),
-    };
-    // Quotes are identified by reference, so a retry matches even after the quoted
-    // text or Session title changes; the expansion is read once, on first acceptance.
-    const quoteRefs = args.quotes?.map((quote) => ({
-      sessionId: quote.sessionId ?? ctx.sessionId,
-      messageId: quote.messageId,
-    }));
-    const fingerprintCommand = quoteRefs?.length
-      ? { ...canonicalCommand, quotes: quoteRefs }
-      : undefined;
-    const retry = await withOperationStore((store) =>
-      store.findMatchingRetry(
-        ctx.sessionId as SessionId,
-        args.operationId!,
-        'session_chat',
-        fingerprintCommand ?? canonicalCommand,
-        invoking.identity.userId,
-        invoking.identity.sourceTurnId
-      )
+    const syncReason = `mcp.session_chat:${ctx.sessionId}:operation`;
+    const initial = await readRequesterSessionMetaForMcpOperation(
+      auth,
+      manager,
+      workspace.id as WorkspaceId,
+      ctx.sessionId as SessionId,
+      syncReason
     );
-    if (retry) {
-      return await withOperationStore((store) => store.snapshot(retry));
+    const currentSession = initial.session;
+    let metaSynced = initial.synced;
+    const invoking = await resolveInvokingTurnContext(currentSession, manager, 'dispatch');
+    const rawRequestedSessionId = args.sessionId;
+    if (args.mcpServerIds !== undefined) {
+      args = {
+        ...args,
+        mcpServerIds: await canonicalizeExplicitMcpServerIds(
+          manager,
+          workspace.id as WorkspaceId,
+          args.mcpServerIds
+        ),
+      };
     }
+    const makeResolver = () =>
+      createMcpBoundSessionResolver(manager, ctx, auth, {
+        userId: invoking.identity.userId,
+        sourceTurnId: invoking.identity.sourceTurnId,
+      });
+    let sessionResolver = makeResolver();
+    let resolvedSessionId = await sessionResolver.resolve(rawRequestedSessionId);
+    let targetSession = await readCurrentSessionMeta(manager, resolvedSessionId);
+    if (args.quotes?.length) {
+      args = {
+        ...args,
+        quotes: await Promise.all(
+          args.quotes.map(async (q) => ({
+            ...q,
+            ...(q.sessionId ? { sessionId: await sessionResolver.resolve(q.sessionId) } : {}),
+          }))
+        ),
+      };
+    }
+    const buildRetryLookupCommand = (sessionId: string) => {
+      const canonical = {
+        sessionId,
+        prompt: args.prompt,
+        ...(args.mcpServerIds !== undefined ? { mcpServerIds: args.mcpServerIds } : {}),
+        ...(args.attachments?.length ? { attachments: args.attachments } : {}),
+        ...(args.deadlineSeconds !== undefined ? { deadlineSeconds: args.deadlineSeconds } : {}),
+      };
+      const quoteRefs = args.quotes?.map((quote) => ({
+        sessionId: quote.sessionId ?? ctx.sessionId,
+        messageId: quote.messageId,
+      }));
+      return {
+        canonical,
+        fingerprint: quoteRefs?.length ? { ...canonical, quotes: quoteRefs } : undefined,
+      };
+    };
+    const findRetry = (sessionId: string) => {
+      const lookup = buildRetryLookupCommand(sessionId);
+      return withOperationStore((store) =>
+        store.findMatchingRetry(
+          ctx.sessionId as SessionId,
+          args.operationId!,
+          'session_chat',
+          lookup.fingerprint ?? lookup.canonical,
+          invoking.identity.userId,
+          invoking.identity.sourceTurnId
+        )
+      );
+    };
+    const initialRetry = await findRetry(resolvedSessionId);
+    if (initialRetry) {
+      return await withOperationStore((store) => store.snapshot(initialRetry));
+    }
+    if (!targetSession && !metaSynced) {
+      await syncWorkspaceMetaForRead(manager, syncReason);
+      metaSynced = true;
+      sessionResolver = makeResolver();
+      resolvedSessionId = await sessionResolver.resolve(rawRequestedSessionId);
+      targetSession = await readCurrentSessionMeta(manager, resolvedSessionId);
+      const retryAfterSync = await findRetry(resolvedSessionId);
+      if (retryAfterSync) {
+        return await withOperationStore((store) => store.snapshot(retryAfterSync));
+      }
+    }
+    args = { ...args, sessionId: resolvedSessionId };
+    const { canonical: baseCanonical, fingerprint: fingerprintCommand } =
+      buildRetryLookupCommand(resolvedSessionId);
+    let canonicalCommand = baseCanonical;
     if (args.quotes?.length) {
       args = {
         ...args,
@@ -3902,27 +4615,26 @@ const startSessionChatOperation = async (args: SessionChatToolInput): Promise<un
           auth.machineId
         ),
       };
-      // Stored for replay: recovery reads the frozen expanded prompt.
       canonicalCommand = { ...canonicalCommand, prompt: args.prompt };
     }
     const senderSessionId = await readInvokingChatSender(manager, currentSession, invoking);
     if (args.sessionId === senderSessionId) throw reverseChatError();
-    const targetSession = await readCurrentSessionMeta(manager, args.sessionId as SessionId);
     if (!targetSession) {
-      throw new LodyOperationStoreError(
-        'SESSION_NOT_FOUND',
-        `Target Session not found: ${args.sessionId}`,
-        false
+      throw await sessionResolver.buildNotFoundError(
+        rawRequestedSessionId,
+        'Target Session not found'
       );
     }
     assertDifferentMcpSession(currentSession, targetSession);
+    let validatedTarget: SessionMeta | undefined;
     try {
-      await validateSessionChatTarget({
+      validatedTarget = await validateSessionChatTarget({
         auth,
         workspace,
         manager,
         sessionId: targetSession.id,
         delegatedRequester: toDelegatedSessionRequester(invoking.identity),
+        workspaceMetaPrewriteSatisfied: metaSynced,
       });
     } catch (error) {
       if (error instanceof WorkspaceSyncUnavailableError || error instanceof MachineOfflineError) {
@@ -3943,7 +4655,13 @@ const startSessionChatOperation = async (args: SessionChatToolInput): Promise<un
         manager,
         targetSession.id,
         args.mcpServerIds,
-        workspace.id as WorkspaceId
+        workspace.id as WorkspaceId,
+        {
+          auth,
+          workspaceId: workspace.id as WorkspaceId,
+          machineId: validatedTarget?.machineId ?? targetSession.machineId,
+          requesterUserId: invoking.identity.userId,
+        }
       ),
     };
     const preallocatedUserTurnId = randomUUID();
@@ -4032,14 +4750,28 @@ const startSessionChatOperation = async (args: SessionChatToolInput): Promise<un
             userTurnId: pendingItem.target.userTurnId,
             chainDepth: invoking.chainDepth + 1,
             steerActiveTurn: true,
+            workspaceMetaPrewriteSatisfied: true,
+            prevalidatedTarget: validatedTarget ?? targetSession,
           },
           toDelegatedSessionRequester(invoking.identity),
           { attachments: accepted.operation.targetInputAttachments?.[0] }
         );
       } catch (error) {
-        if (!(error instanceof MachineOfflineError)) throw error;
+        if (
+          !(error instanceof MachineOfflineError) &&
+          !(error instanceof WorkspaceSyncUnavailableError)
+        ) {
+          throw error;
+        }
         // Like create: the accepted Operation owns the fixed target, so a
-        // Machine that went offline after acceptance is left for daemon replay.
+        // pre-dispatch availability/sync failure hands off cleanly for daemon replay.
+        await handoffAcceptedItemForReplay({
+          requesterSessionId: ctx.sessionId as SessionId,
+          operationId: args.operationId!,
+          itemIndex: 0,
+          claimToken: materializationClaimToken,
+          error,
+        });
         getLogger('mcp').warn(
           `[mcp] Chat ${args.operationId} left active for replay: ${error.message}`
         );
@@ -4154,7 +4886,7 @@ const renameSessionItems = async (
   input: SessionRenameManyToolInput
 ): Promise<Awaited<ReturnType<typeof applySessionRenameItems>>> => {
   const ctx = getSessionContext();
-  const resolved = resolveSessionRenameItems(input.items, ctx);
+  const initialResolved = resolveSessionRenameItems(input.items, ctx);
   const auth = getCliAuthContextOrThrow('mcp');
   const workspace = await resolveWorkspaceOrThrow(auth, getMcpWorkspaceId(ctx));
   return await withWorkspaceManager(auth, workspace, 'mcp', async (manager) => {
@@ -4162,6 +4894,20 @@ const renameSessionItems = async (
     await syncWorkspaceMetaForRead(manager, reason);
     const identity = buildInvocationIdentity(await resolveInvokingTurnSource());
     const delegatedRequester = toDelegatedSessionRequester(identity);
+    const sessionResolver = createMcpBoundSessionResolver(manager, ctx, auth, identity);
+    const resolved = await Promise.all(
+      initialResolved.map(async (item) => ({
+        sessionId: await sessionResolver.resolve(item.sessionId),
+        title: item.title,
+      }))
+    );
+    if (new Set(resolved.map((item) => item.sessionId)).size !== resolved.length) {
+      throw new LodyOperationStoreError(
+        'DUPLICATE_SESSION',
+        'A session may appear only once in a rename batch.',
+        false
+      );
+    }
     return await persistSessionRenameItems(manager, resolved, reason, (sessionId) =>
       assertSessionManagementAccess({ auth, workspace, manager, sessionId, delegatedRequester })
     );
@@ -4186,8 +4932,12 @@ const listQueuedSessionInputs = async (
     machineId as MachineId,
     async (sessionDoc) => {
       const history = (await createSessionBackend(sessionDoc, session)).history;
-      const total = await history.count();
-      const rows = await history.readDirectory(Math.max(0, total - MAX_QUEUE_LIST_ROWS), total);
+      const rows = history.readLatestDirectoryPage
+        ? (await history.readLatestDirectoryPage(MAX_QUEUE_LIST_ROWS)).rows
+        : await (async () => {
+            const total = await history.count();
+            return history.readDirectory(Math.max(0, total - MAX_QUEUE_LIST_ROWS), total);
+          })();
       const queued = rows
         .map((row) => row.scalars)
         .filter(
@@ -4272,15 +5022,15 @@ const runSessionQueueTool = async (args: SessionQueueToolInput): Promise<unknown
   const ctx = getSessionContext();
   const auth = getCliAuthContextOrThrow('mcp');
   const workspace = await resolveWorkspaceOrThrow(auth, getMcpWorkspaceId(ctx));
-  const sessionId = resolveMcpSessionId(args.sessionId, ctx) as SessionId;
+  const requestedSessionId = resolveMcpSessionId(args.sessionId, ctx);
+  const requesterIdentity = await resolveMcpToolRequesterIdentity(ctx, auth);
+  let sessionId = requestedSessionId as SessionId;
   const result = await withWorkspaceManager(auth, workspace, 'mcp', async (manager) => {
+    const sessionResolver = createMcpBoundSessionResolver(manager, ctx, auth, requesterIdentity);
+    sessionId = await sessionResolver.resolve(requestedSessionId);
     const session = await readCurrentSessionMeta(manager, sessionId);
     if (!session)
-      throw new LodyOperationStoreError(
-        'SESSION_NOT_FOUND',
-        `Session not found: ${sessionId}`,
-        false
-      );
+      throw await sessionResolver.buildNotFoundError(args.sessionId ?? requestedSessionId);
     if (args.action === 'list')
       return await listQueuedSessionInputs(manager, session, ctx.sessionId, auth.machineId);
     // Act as the invoking Turn's user, never the daemon owner: a collaborator without
@@ -4292,7 +5042,7 @@ const runSessionQueueTool = async (args: SessionQueueToolInput): Promise<unknown
         `Requester Session not found: ${ctx.sessionId}`,
         false
       );
-    const invoking = await resolveInvokingTurnContext(currentSession, manager);
+    const invoking = await resolveInvokingTurnContext(currentSession, manager, 'inspect');
     const requester = toDelegatedSessionRequester(invoking.identity);
     await validateSessionChatTarget({
       auth,
@@ -4375,57 +5125,76 @@ const startSessionCreateManyOperation = async (
   const auth = getCliAuthContextOrThrow('mcp');
   const workspace = await resolveWorkspaceOrThrow(auth, getMcpWorkspaceId(ctx));
   return await withWorkspaceManager(auth, workspace, 'mcp', async (manager) => {
-    await syncWorkspaceMetaForRead(manager, `mcp.session_create_many:${ctx.sessionId}`);
-    const requester = await readCurrentSessionMeta(manager, ctx.sessionId as SessionId);
-    if (!requester) {
-      throw new LodyOperationStoreError(
-        'SESSION_NOT_FOUND',
-        `Requester Session not found: ${ctx.sessionId}`,
-        false
+    const { session: requester, synced: metaSynced } =
+      await readRequesterSessionMetaForMcpOperation(
+        auth,
+        manager,
+        workspace.id as WorkspaceId,
+        ctx.sessionId as SessionId,
+        `mcp.session_create_many:${ctx.sessionId}`
       );
-    }
     const expanded = args.items.map((item) => ({ ...(args.defaults ?? {}), ...item }));
-    const invoking = await resolveInvokingTurnContext(requester, manager);
+    const invoking = await resolveInvokingTurnContext(requester, manager, 'dispatch');
+    const machines = await listAliveDocMetas<MachineMeta>(manager, isMachineDocRoomId)
+      .then((rows) => rows.map((r) => r.meta))
+      .catch(() => []);
+    const turnMentions = makeTurnMentions(manager, ctx.sessionId, invoking.identity.sourceTurnId);
     const roleCatalog = expanded.some((item) => Boolean(item.agentRoleId))
       ? await loadWorkspaceAgentRoleCatalog(manager, workspace.id as WorkspaceId)
       : undefined;
+    const canonicalizedItems = await Promise.all(
+      expanded.map(async (item) => {
+        if (!item.prompt) return { input: undefined, catalogRole: undefined, error: undefined };
+        try {
+          const single = {
+            operationId: args.operationId,
+            ...item,
+            ...buildMcpRunConfigCanonicalCommand(item),
+          } as SessionCreateCommandInput;
+          const c = await canonicalizeMcpCreateInput(
+            single,
+            manager,
+            auth,
+            workspace.id as WorkspaceId,
+            invoking.identity,
+            roleCatalog,
+            machines,
+            turnMentions
+          );
+          return { input: c.input, catalogRole: c.catalogRole, error: undefined };
+        } catch (error) {
+          if (
+            error instanceof WorkspaceSyncUnavailableError ||
+            error instanceof FlockSyncUnavailableError
+          )
+            throw error;
+          return { input: undefined, catalogRole: undefined, error };
+        }
+      })
+    );
     const cloneableRepo = await resolveRoleCloneableRepo(
       auth,
       workspace.id as WorkspaceId,
       requester,
       invoking.identity.userId,
-      expanded.some((item) =>
-        roleRunsElsewhere(
-          item.agentRoleId ? roleCatalog?.get(item.agentRoleId) : undefined,
-          requester.machineId
-        )
-      )
+      canonicalizedItems.some((entry) => roleRunsElsewhere(entry.catalogRole, requester.machineId))
     );
     const roleTargets: Array<McpAgentRoleTarget | undefined> = [];
     const resolvedItems: Array<{ resolved?: ResolvedMcpSessionCreate; error?: unknown }> = [];
-    for (const item of expanded) {
+    for (let index = 0; index < expanded.length; index += 1) {
+      const item = expanded[index]!;
       if (!item.prompt) {
         roleTargets.push(undefined);
         resolvedItems.push({});
         continue;
       }
+      const pre = canonicalizedItems[index];
+      if (pre?.error || !pre?.input) {
+        roleTargets.push(undefined);
+        resolvedItems.push({ error: pre?.error });
+        continue;
+      }
       try {
-        const single = {
-          operationId: args.operationId,
-          prompt: item.prompt,
-          ...(item.mcpServerIds !== undefined ? { mcpServerIds: item.mcpServerIds } : {}),
-          ...(item.agentRoleId ? { agentRoleId: item.agentRoleId } : {}),
-          ...(item.agentRoleInstanceId ? { agentRoleInstanceId: item.agentRoleInstanceId } : {}),
-          ...(item.agentRoleMachineId ? { agentRoleMachineId: item.agentRoleMachineId } : {}),
-          ...(item.agentRoleAlias ? { agentRoleAlias: item.agentRoleAlias } : {}),
-          ...(item.machineId ? { machineId: item.machineId } : {}),
-          ...(item.agentConfigId ? { agentConfigId: item.agentConfigId } : {}),
-          ...buildMcpRunConfigCanonicalCommand(item),
-          ...(item.useCurrentSessionAsParent !== undefined
-            ? { useCurrentSessionAsParent: item.useCurrentSessionAsParent }
-            : {}),
-          ...(item.workContext ? { workContext: item.workContext } : {}),
-        } as SessionCreateCommandInput;
         const roleTarget = await selectMcpAgentRoleTarget({
           discovery: () =>
             createResourceDiscovery({
@@ -4434,13 +5203,21 @@ const startSessionCreateManyOperation = async (
               workspaceId: workspace.id as WorkspaceId,
               delegatedRequester: { userId: invoking.identity.userId },
             }),
-          input: single,
+          input: pre.input,
           requester,
-          role: item.agentRoleId ? roleCatalog?.get(item.agentRoleId) : undefined,
+          role:
+            pre.catalogRole ??
+            (pre.input.agentRoleId ? roleCatalog?.get(pre.input.agentRoleId) : undefined),
         });
         roleTargets.push(roleTarget);
         resolvedItems.push({
-          resolved: resolveMcpSessionCreate(single, invoking, requester, roleTarget, cloneableRepo),
+          resolved: resolveMcpSessionCreate(
+            pre.input,
+            invoking,
+            requester,
+            roleTarget,
+            cloneableRepo
+          ),
         });
       } catch (error) {
         roleTargets.push(undefined);
@@ -4454,7 +5231,7 @@ const startSessionCreateManyOperation = async (
           ),
         }
       : {};
-    const canonicalCommand = {
+    const buildBatchCanonical = () => ({
       items: expanded.map((item, index) => {
         const resolved = resolvedItems[index]?.resolved;
         return resolved
@@ -4465,24 +5242,42 @@ const startSessionCreateManyOperation = async (
           : item;
       }),
       ...(args.deadlineSeconds !== undefined ? { deadlineSeconds: args.deadlineSeconds } : {}),
-    };
-    const retry = await withOperationStore((store) =>
-      store.findMatchingRetry(
-        ctx.sessionId as SessionId,
-        args.operationId,
-        'session_create_many',
-        canonicalCommand,
-        invoking.identity.userId,
-        invoking.identity.sourceTurnId
-      )
-    );
-    if (retry) {
-      return {
-        ...(await withOperationStore((store) => store.snapshot(retry))),
-        ...roleTargetSummary,
-        ...(requester.boardId ? { boardId: requester.boardId } : {}),
-      };
+    });
+    let canonicalCommand = buildBatchCanonical();
+    try {
+      const retry = await withOperationStore((store) =>
+        store.findMatchingRetry(
+          ctx.sessionId as SessionId,
+          args.operationId,
+          'session_create_many',
+          canonicalCommand,
+          invoking.identity.userId,
+          invoking.identity.sourceTurnId
+        )
+      );
+      if (retry) {
+        return {
+          ...(await withOperationStore((store) => store.snapshot(retry))),
+          ...roleTargetSummary,
+          ...(requester.boardId ? { boardId: requester.boardId } : {}),
+        };
+      }
+    } catch (error) {
+      if (!(error instanceof LodyOperationStoreError && error.code === 'OPERATION_ID_REUSED')) {
+        throw error;
+      }
     }
+    await ensureWorkspaceMetaSyncedForTargets({
+      metaSynced,
+      auth,
+      manager,
+      workspaceId: workspace.id as WorkspaceId,
+      requesterUserId: invoking.identity.userId,
+      targetMachineIds: resolvedItems.flatMap((entry) =>
+        entry.resolved ? [(entry.resolved.input.machineId ?? requester.machineId) as MachineId] : []
+      ),
+      reason: `mcp.session_create_many:${ctx.sessionId}`,
+    });
     const machineLiveness = makeMachineLivenessLookupForMcp(manager, ctx);
     // One selection for every item: they share the driving Turn and catalog.
     let mcpSelection: Promise<McpServerId[] | undefined> | undefined;
@@ -4565,6 +5360,9 @@ const startSessionCreateManyOperation = async (
               mcpServerIds: resolved.dispatchConfig.mcpServerIds ?? (await mcpSelection),
             },
             skipMachineAvailabilityCheck: true,
+            onResolvedTargets: (targets) => {
+              applyValidatedCreateTargets(resolved, targets, options);
+            },
           });
           return {
             operationItem: activeOperationItem(randomUUID() as SessionId, randomUUID(), label),
@@ -4619,6 +5417,7 @@ const startSessionCreateManyOperation = async (
         }
       }
     );
+    canonicalCommand = buildBatchCanonical();
     const initialItems = validatedItems.map((item) => item.operationItem);
     const targetDispatchConfigs = validatedItems.map((item) => item.dispatchConfig);
     await freezeInvokingAuthor(manager, requester, invoking);
@@ -4717,11 +5516,18 @@ const startSessionCreateManyOperation = async (
             { distinctId: auth.machineId }
           );
           return markOperationItemInputDurable(storedItem);
-        } catch {
+        } catch (error) {
           // Acceptance already committed the fixed target ids. A write failure
           // here is ambiguous (the remote Loro write may have won) and an
           // offline transition after acceptance must not become an item error.
           // Keep the item active so the lease owner level-checks/replays it.
+          await handoffAcceptedItemForReplay({
+            requesterSessionId: ctx.sessionId as SessionId,
+            operationId: args.operationId,
+            itemIndex: index,
+            claimToken: materializationClaimToken,
+            error,
+          });
           return storedItem;
         }
       }
@@ -4745,48 +5551,97 @@ const startSessionChatManyOperation = async (args: SessionChatManyToolInput): Pr
   const auth = getCliAuthContextOrThrow('mcp');
   const workspace = await resolveWorkspaceOrThrow(auth, getMcpWorkspaceId(ctx));
   return await withWorkspaceManager(auth, workspace, 'mcp', async (manager) => {
-    await syncWorkspaceMetaForRead(manager, `mcp.session_chat_many:${ctx.sessionId}`);
-    const requester = await readCurrentSessionMeta(manager, ctx.sessionId as SessionId);
-    if (!requester) {
-      throw new LodyOperationStoreError(
-        'SESSION_NOT_FOUND',
-        `Requester Session not found: ${ctx.sessionId}`,
-        false
-      );
-    }
-    // A unique prefix expands; an ambiguous or unknown one stays as given so the
-    // item fails on its own instead of rejecting its siblings.
-    const resolveSessionId = createSessionIdResolver(manager);
-    const expanded = await Promise.all(
-      args.items.map(async (item) => {
-        const merged = { ...(args.defaults ?? {}), ...item };
-        if (!merged.sessionId) return merged;
-        const sessionId = await resolveSessionId(merged.sessionId).catch(() => merged.sessionId!);
-        return { ...merged, sessionId };
-      })
+    const syncReason = `mcp.session_chat_many:${ctx.sessionId}`;
+    const initial = await readRequesterSessionMetaForMcpOperation(
+      auth,
+      manager,
+      workspace.id as WorkspaceId,
+      ctx.sessionId as SessionId,
+      syncReason
     );
-    const invoking = await resolveInvokingTurnContext(requester, manager);
-    const canonicalCommand = {
+    const requester = initial.session;
+    let metaSynced = initial.synced;
+    const invoking = await resolveInvokingTurnContext(requester, manager, 'dispatch');
+    const resolveExpandedItems = async () => {
+      const sessionResolver = createMcpBoundSessionResolver(manager, ctx, auth, invoking.identity);
+      return await Promise.all(
+        args.items.map(async (item) => {
+          let merged = { ...(args.defaults ?? {}), ...item };
+          if (merged.mcpServerIds !== undefined) {
+            merged = {
+              ...merged,
+              mcpServerIds: await canonicalizeExplicitMcpServerIds(
+                manager,
+                workspace.id as WorkspaceId,
+                merged.mcpServerIds
+              ),
+            };
+          }
+          if (!merged.sessionId) return merged;
+          const sessionId = await sessionResolver
+            .resolve(merged.sessionId)
+            .catch(() => merged.sessionId!);
+          return { ...merged, sessionId };
+        })
+      );
+    };
+    let expanded = await resolveExpandedItems();
+    let canonicalCommand = {
       items: expanded,
       ...(args.deadlineSeconds !== undefined ? { deadlineSeconds: args.deadlineSeconds } : {}),
     };
-    const retry = await withOperationStore((store) =>
-      store.findMatchingRetry(
-        ctx.sessionId as SessionId,
-        args.operationId,
-        'session_chat_many',
-        canonicalCommand,
-        invoking.identity.userId,
-        invoking.identity.sourceTurnId
-      )
-    );
+    const findBatchRetry = (command: typeof canonicalCommand) =>
+      withOperationStore((store) =>
+        store.findMatchingRetry(
+          ctx.sessionId as SessionId,
+          args.operationId,
+          'session_chat_many',
+          command,
+          invoking.identity.userId,
+          invoking.identity.sourceTurnId
+        )
+      );
+    const retry = await findBatchRetry(canonicalCommand);
     if (retry) {
       return await withOperationStore((store) => store.snapshot(retry));
+    }
+    if (!metaSynced) {
+      const targetMachineIds = await Promise.all(
+        expanded
+          .filter((item): item is typeof item & { sessionId: string } => Boolean(item.sessionId))
+          .map(
+            async (item) =>
+              (await readCurrentSessionMeta(manager, item.sessionId as SessionId))?.machineId
+          )
+      );
+      if (
+        await ensureWorkspaceMetaSyncedForTargets({
+          metaSynced,
+          auth,
+          manager,
+          workspaceId: workspace.id as WorkspaceId,
+          requesterUserId: invoking.identity.userId,
+          targetMachineIds,
+          reason: syncReason,
+        })
+      ) {
+        metaSynced = true;
+        expanded = await resolveExpandedItems();
+        canonicalCommand = {
+          items: expanded,
+          ...(args.deadlineSeconds !== undefined ? { deadlineSeconds: args.deadlineSeconds } : {}),
+        };
+        const retryAfterSync = await findBatchRetry(canonicalCommand);
+        if (retryAfterSync) {
+          return await withOperationStore((store) => store.snapshot(retryAfterSync));
+        }
+      }
     }
     const senderSessionId = await readInvokingChatSender(manager, requester, invoking);
     if (senderSessionId && expanded.every((item) => item.sessionId === senderSessionId)) {
       throw reverseChatError();
     }
+    const validatedTargets: Array<SessionMeta | undefined> = new Array(expanded.length);
     const initialItems = await mapWithConcurrency(
       expanded,
       5,
@@ -4821,13 +5676,15 @@ const startSessionChatManyOperation = async (args: SessionChatManyToolInput): Pr
           );
         }
         try {
-          await validateSessionChatTarget({
-            auth,
-            workspace,
-            manager,
-            sessionId: target.id,
-            delegatedRequester: toDelegatedSessionRequester(invoking.identity),
-          });
+          validatedTargets[index] =
+            (await validateSessionChatTarget({
+              auth,
+              workspace,
+              manager,
+              sessionId: target.id,
+              delegatedRequester: toDelegatedSessionRequester(invoking.identity),
+              workspaceMetaPrewriteSatisfied: metaSynced,
+            })) ?? target;
         } catch (error) {
           if (error instanceof WorkspaceSyncUnavailableError) {
             throw error;
@@ -4858,7 +5715,15 @@ const startSessionChatManyOperation = async (args: SessionChatManyToolInput): Pr
                 manager,
                 item.target.sessionId,
                 expanded[index]?.mcpServerIds,
-                workspace.id as WorkspaceId
+                workspace.id as WorkspaceId,
+                validatedTargets[index]
+                  ? {
+                      auth,
+                      workspaceId: workspace.id as WorkspaceId,
+                      machineId: validatedTargets[index].machineId,
+                      requesterUserId: invoking.identity.userId,
+                    }
+                  : undefined
               ),
             }
           : null
@@ -4933,6 +5798,8 @@ const startSessionChatManyOperation = async (args: SessionChatManyToolInput): Pr
               chainDepth: invoking.chainDepth + 1,
               bypassSessionQuota: shouldBypassSessionQuota('session_chat_many'),
               steerActiveTurn: true,
+              workspaceMetaPrewriteSatisfied: true,
+              ...(validatedTargets[index] ? { prevalidatedTarget: validatedTargets[index] } : {}),
             },
             toDelegatedSessionRequester(invoking.identity)
           );
@@ -4946,9 +5813,16 @@ const startSessionChatManyOperation = async (args: SessionChatManyToolInput): Pr
           );
           deliveryByIndex[index] = sent.delivery;
           return markOperationItemInputDurable(storedItem);
-        } catch {
+        } catch (error) {
           // See create_many above: post-acceptance transport failure is
           // recoverable intent, not a trustworthy terminal item outcome.
+          await handoffAcceptedItemForReplay({
+            requesterSessionId: ctx.sessionId as SessionId,
+            operationId: args.operationId,
+            itemIndex: index,
+            claimToken: materializationClaimToken,
+            error,
+          });
           return storedItem;
         }
       }
@@ -4971,18 +5845,23 @@ export const __lodyMcpServerInternals = {
   FeedbackToolInputSchema,
   FileUploadToolInputSchema,
   ImageUploadToolInputSchema,
+  UploadToolInputSchema,
   PreviewToolInputSchema,
   SessionCreateOptionsToolInputSchema,
   SessionCreateToolInputSchema,
   SessionCreateManyToolInputSchema,
+  SessionCreateCombinedToolInputSchema,
   SessionChatToolInputSchema,
   SessionChatManyToolInputSchema,
+  SessionChatCombinedToolInputSchema,
   SessionHistoryToolInputSchema,
   SessionListToolInputSchema,
   matchesSessionListFilters,
   sessionListFingerprint,
   SessionRenameToolInputSchema,
   SessionRenameManyToolInputSchema,
+  SessionRenameCombinedToolInputSchema,
+  OperationToolInputSchema,
   SessionStatusManyToolInputSchema,
   SessionCancelToolInputSchema,
   mcpErrorResult,
@@ -5037,11 +5916,26 @@ const SESSION_CHAT_EFFECTS_GUIDANCE = [
   'Lifecycle: the returned Operation snapshot acknowledges durable orchestration, not agent completion. Reuse operationId and identical input on retry. Do not resubmit accepted work under a new id. Results return automatically after a normal turn release or with a later user input; do not poll. Steered work completes with the running turn final reply. STEER_DELIVERY_UNKNOWN means the message may have been applied: inspect the target before deciding whether duplicate work is acceptable, rather than blindly retrying. Use lody_session_queue to inspect or withdraw your own not-yet-started input; withdrawal cannot undo a steer already applied. Use session_cancel for the target active turn or operation_cancel for one of your Operations.',
 ].join('\n\n');
 
+const SESSION_LEGACY_WAIT_GUIDANCE =
+  'wait is legacy-only: wait=true without operationId blocks until the assistant reply through a temporary adapter, bounded by timeoutSeconds (up to one hour).';
+const SESSION_CREATE_BATCH_MODE_GUIDANCE =
+  'Batch mode: pass items (and optional defaults) instead of single-create fields to create 1-20 sessions in one durable asynchronous Operation; operationId is required and only deadlineSeconds may accompany it. Best for short prompts or shared defaults.prompt; when items carry long custom prompts, create individually or in small batches (2-3) to avoid oversized tool-call streaming timeouts. Reuse operationId on retry. Items override defaults shallowly; nested workContext/configOptionValues replace wholesale. Set defaults.useCurrentSessionAsParent=false or choose per item. Each merged item follows the rules below; ordered failures are isolated. Attachments, resume and wait require single mode.';
+
+const SESSION_CHAT_BATCH_MODE_GUIDANCE =
+  'Batch mode: pass items (and optional defaults) instead of sessionId/prompt to send 1-20 chats in one durable asynchronous Operation; operationId is required and only deadlineSeconds may accompany it. Best for short prompts or shared defaults.prompt; when items carry long custom prompts, chat individually or in small batches (2-3) to avoid oversized tool-call streaming timeouts. Items override defaults shallowly; nested objects replace wholesale. Ordered failures are isolated: successful siblings remain sent, so do not retry them under new ids. deliveries contains {index, delivery} only for items sent by this call; absent entries are uncertain or retries.';
+
 const OPERATION_SNAPSHOT_GUIDANCE = [
   'Interpretation: state=active carries items and, for multiple items, progress.totalItems/terminalItems. inputDurable=true means an input was stored for the target, not that it ran or finished. state=finished carries completion: type=result has per-item statuses succeeded/failed/cancelled; type=error is an orchestration failure; type=cancelled may include partial items captured at cancellation. finished alone never means every task succeeded. A succeeded item records a completed agent turn, not independent verification of its claims.',
-  'Output: target.sessionId/userTurnId identify the work; succeeded items also have assistantTurnId and may have an output preview. output.truncated or completion.truncation marks omitted text. Read lody_session_history for additional available target output; batch_get retrieves notification members omitted from the inline batch, not text already truncated inside a stored completion. TARGET_TIMEOUT means the target was not terminal or readable at the deadline, not proof that it never ran or has stopped.',
+  'Output: target.sessionId/userTurnId identify the work; succeeded items also have assistantTurnId and may have an output preview of the start and end of the reply. A truncated preview lists totalChars, the omitted character range and continue {sessionId,turnId,offset}: lody_session_history with those arguments returns the missing text from offset: pass maxChars=omitted.to-omitted.from (at most 100000 per read) and continue with nextOffset until it reaches omitted.to. completion.truncation marks text omitted to bound the whole completion. batch_get retrieves notification members omitted from the inline batch, not text already truncated inside a stored completion. TARGET_TIMEOUT means the target was not terminal or readable at the deadline, not proof that it never ran or has stopped.',
   'Delivery: completion is stored before being injected into the requester conversation at a permitted input boundary. A finished snapshot does not prove the agent has already received that notification. Take an occasional diagnostic snapshot when necessary; let automatic delivery handle normal waiting. Do not poll or recreate work to recover a missing notification.',
 ].join('\n\n');
+
+/**
+ * Deferring clients search server instructions to decide when to load tools, so the
+ * first sentences name what the tools cover; the rules after it stay verbatim.
+ */
+const LODY_MCP_COVERAGE =
+  'Lody tools coordinate work across Lody conversations (Sessions) in this workspace: delegate to new Sessions on any machine and directory, chat with or steer existing ones, read their history and status, track asynchronous Operations and their results; propose Schedules and Agent Roles; run and watch long commands with automations; discover machines, projects, agent configurations and MCP servers; report web or native simulator previews; upload images and files into this chat; send product feedback.';
 
 /**
  * `agentTools` are the experimental tools to list and `compactTools` lists them
@@ -5071,10 +5965,11 @@ export function buildSessionToolServer(
     },
     {
       instructions: [
+        LODY_MCP_COVERAGE,
         'Session mentions use [@Title](lody://session/<sessionId>?workspace=<workspaceId>); old transcripts may use session://<sessionId>.',
-        'To read that conversation, pass the full URI as sessionId to lody_session_history. The workspace must match this tool context. Bare session IDs are also accepted; use the exact child session ID to read a child conversation.',
+        'To read or address a conversation, pass its URI, @mention token, bare session ID, or unique ID prefix; explicit workspaces must match this tool context, and child conversations require the child reference directly.',
         'Paginate with nextCursor when you need older turns.',
-        'Agent Role mentions are references: [Agent Role: <name> (agentRoleId: <id>)] or [Agent Role: <name> · <target> (agentRoleId: <id>, agentRoleInstanceId: <instance-id>)]. A pinned target carries agentRoleInstanceId, which lody_session_create accepts unchanged. The user’s words determine what to do with the reference.',
+        'Agent Role mentions use [Agent Role: <name> (agentRoleId: <id>)] or [Agent Role: <name> · <target> (agentRoleId: <id>, agentRoleInstanceId: <instance-id>)], plus agentRoleMachineId for a Role on several machines; lody_session_create accepts the @mention token, unique Role/target name, ID prefix, exact IDs, or a pinned agentRoleInstanceId unchanged. The user’s words determine what to do with the reference.',
         LODY_HELP_INSTRUCTIONS,
         SESSION_COLLABORATION_GUIDANCE,
         LODY_SKILL_INSTRUCTIONS,
@@ -5085,13 +5980,38 @@ export function buildSessionToolServer(
     compact: surface?.compactTools ?? readOptionalEnv(LODY_MCP_COMPACT_TOOLS_ENV) === '1',
   });
   registerLodySkills(server);
+  const scheduleDeps = {
+    execute: async (command: ScheduleCommand) => {
+      const ctx = getSessionContext();
+      const { sendDaemonScheduleCommand } = await import('@/lib/schedules/schedule-command-client');
+      return sendDaemonScheduleCommand(command, {
+        machineId: ctx.machineId,
+        workspaceId: getMcpWorkspaceId(ctx),
+        requesterSessionId: ctx.sessionId as SessionId,
+        socketPath: ctx.localControlSocketPath,
+      });
+    },
+  };
+  registerScheduleTool(toolServer, scheduleDeps);
   registerAutomationTools(toolServer, async (command) => {
     const ctx = getSessionContext();
     const { sendDaemonAutomationCommand } = await import('@/automations/control/client');
+    const source =
+      command.type === 'register' || command.type === 'run'
+        ? await (async () => {
+            const invoking = await resolveInvokingTurnSource();
+            return {
+              sessionId: ctx.sessionId,
+              turnId: invoking.id,
+              depth: invoking.inputConfig.chainDepth ?? 0,
+            };
+          })()
+        : undefined;
     return sendDaemonAutomationCommand(command, {
       machineId: ctx.machineId,
       workspaceId: ctx.workspaceId,
       requesterSessionId: ctx.sessionId,
+      source,
       socketPath: ctx.localControlSocketPath,
     });
   });
@@ -5195,19 +6115,9 @@ export function buildSessionToolServer(
   });
   if (handlers || surface?.boardId || readOptionalEnv(LODY_MCP_BOARD_ID_ENV))
     registerBoardTools(registerSessionTool, getSessionContext);
-  registerScheduleTools(toolServer, registerSessionTool, {
-    execute: async (command) => {
-      const ctx = getSessionContext();
-      const { sendDaemonScheduleCommand } = await import('@/lib/schedules/schedule-command-client');
-      return sendDaemonScheduleCommand(command, {
-        machineId: ctx.machineId,
-        workspaceId: getMcpWorkspaceId(ctx),
-        requesterSessionId: ctx.sessionId,
-        socketPath: ctx.localControlSocketPath,
-      });
-    },
-    write: (request) => agentConfigWrites.schedule(getMcpWorkspaceId(getSessionContext()), request),
-  });
+  registerScheduleWriteTools(registerSessionTool, (request) =>
+    agentConfigWrites.schedule(getMcpWorkspaceId(getSessionContext()), request)
+  );
   registerAgentRoleWriteTools(registerSessionTool, (request) =>
     agentConfigWrites.role(getMcpWorkspaceId(getSessionContext()), request)
   );
@@ -5230,9 +6140,8 @@ export function buildSessionToolServer(
     },
   });
 
-  registerDiscoveryTools(
-    registerSessionTool,
-    async (read) => {
+  const catalogActions = {
+    ...discoveryCatalogActions(async (read) => {
       const ctx = getSessionContext();
       const source = await resolveInvokingTurnSource();
       const auth = getCliAuthContextOrThrow('mcp');
@@ -5245,11 +6154,28 @@ export function buildSessionToolServer(
             workspaceId: workspace.id as WorkspaceId,
             delegatedRequester: { userId: source.userId },
             selectedMcpServerIds: source.inputConfig.mcpServerIds,
+            turnMentions: createSessionTurnMentionLookup(manager, ctx.sessionId, source.id),
           })
         )
       );
+    }, mcpErrorResult),
+    // Schedule reads use the schedule command client from this process, as before.
+    schedules: scheduleCatalogAction(scheduleDeps),
+  };
+  registerSessionTool(
+    CATALOG_TOOL_NAME,
+    {
+      summary:
+        'Read-only workspace listings: machines, projects, MCP servers, agent configs, agent Roles and Schedules.',
+      title: 'Read the Lody workspace catalog',
+      description:
+        'Read-only listings of workspace resources, each an action: machines, projects, mcp_servers, agent_configs, agent_roles and schedules. agent_configs, agent_roles and schedules also read one item by id. Every list pages with nextCursor (schedules use offset). Nothing is changed.',
+      inputSchema: actionToolInputSchema(catalogActions, ['machines']),
+      actions: catalogActions,
+      annotations: { readOnlyHint: true },
+      executeLocally: (input) => input.action === 'schedules',
     },
-    mcpErrorResult
+    (input) => runToolAction(catalogActions, input)
   );
 
   toolServer.registerTool(
@@ -5279,17 +6205,13 @@ export function buildSessionToolServer(
     }
   );
 
-  toolServer.registerTool(
-    'lody_session_share',
-    {
-      summary:
-        'Request user-approved static conversation sharing; returns a bearer link after consent.',
-      title: 'Request a conversation share',
-      description:
-        'Request a static share only when the user asks to share. Supply a short purpose for the consent card. The user approves once in Lody; the client then automatically publishes and returns the complete bearer URL to you. The card explicitly discloses this. Supply a stable requestId; repeat this call with the same requestId, purpose and targets while pending or confirmed to receive the result, including after a timeout. shareRequestId is a server record ID, never a retry key. The current conversation is always included. Do not retry cancelled or expired requests with a new ID without a new user request. This tool cannot approve, upload, reset or revoke shares.',
-      inputSchema: SessionShareToolInputSchema,
-    },
-    async (args, extra) => {
+  const shareAction = defineToolAction({
+    summary:
+      'Request user-approved static conversation sharing; returns a bearer link after consent.',
+    description:
+      'Request a static share only when the user asks to share. Supply a short purpose for the consent card. The user approves once in Lody; the client then automatically publishes and returns the complete bearer URL to you. The card explicitly discloses this. Supply a stable requestId; repeat this call with the same requestId, purpose and targets while pending or confirmed to receive the result, including after a timeout. shareRequestId is a server record ID, never a retry key. The current conversation is always included. Do not retry cancelled or expired requests with a new ID without a new user request. This tool cannot approve, upload, reset or revoke shares.',
+    inputSchema: SessionShareToolInputSchema,
+    run: async (args, extra) => {
       try {
         const port = getCommandSessionSharingPort();
         if (!port) throw new Error('Sharing is unavailable on this platform');
@@ -5309,14 +6231,14 @@ export function buildSessionToolServer(
               sessionIds: [...new Set([ctx.sessionId, ...(args.sessionIds ?? [])])],
             },
             getCliAuthContextOrThrow('mcp').userId,
-            extra.mcpReq.signal
+            extra?.mcpReq.signal
           )
         );
       } catch (error) {
         return mcpErrorResult(error);
       }
-    }
-  );
+    },
+  });
 
   // A catalog write: the local platform makes it on the daemon's replica, as
   // the other Session tools do, instead of asking a hosted account.
@@ -5367,37 +6289,39 @@ export function buildSessionToolServer(
     }
   );
 
-  registerIosSimulatorPreviewTool(toolServer, async (command) => {
-    const ctx = getSessionContext();
-    const response = await Effect.runPromise(
-      makeLocalControlClientAuto({ socketPath: ctx.localControlSocketPath }).machineRpc(
-        {
-          method: 'ios-simulator/agent-control',
-          machineId: ctx.machineId,
-          workspaceId: ctx.workspaceId,
-          params: { sessionId: ctx.sessionId, command },
-        },
-        { timeoutMs: SESSION_CONTROL_TIMEOUT_MS }
-      )
-    );
-    if (!response.ok) throw new Error('Simulator control unavailable.');
-    return response.result;
-  });
-  registerAndroidEmulatorPreviewTool(toolServer, async (command) => {
-    const ctx = getSessionContext();
-    const response = await Effect.runPromise(
-      makeLocalControlClientAuto({ socketPath: ctx.localControlSocketPath }).machineRpc(
-        {
-          method: 'android-emulator/agent-control',
-          machineId: ctx.machineId,
-          workspaceId: ctx.workspaceId,
-          params: { sessionId: ctx.sessionId, command },
-        },
-        { timeoutMs: SESSION_CONTROL_TIMEOUT_MS }
-      )
-    );
-    if (!response.ok) throw new Error('Simulator control unavailable.');
-    return response.result;
+  registerSimulatorPreviewTool(toolServer, {
+    ios: async (command) => {
+      const ctx = getSessionContext();
+      const response = await Effect.runPromise(
+        makeLocalControlClientAuto({ socketPath: ctx.localControlSocketPath }).machineRpc(
+          {
+            method: 'ios-simulator/agent-control',
+            machineId: ctx.machineId,
+            workspaceId: ctx.workspaceId,
+            params: { sessionId: ctx.sessionId, command },
+          },
+          { timeoutMs: SESSION_CONTROL_TIMEOUT_MS }
+        )
+      );
+      if (!response.ok) throw new Error('Simulator control unavailable.');
+      return response.result;
+    },
+    android: async (command) => {
+      const ctx = getSessionContext();
+      const response = await Effect.runPromise(
+        makeLocalControlClientAuto({ socketPath: ctx.localControlSocketPath }).machineRpc(
+          {
+            method: 'android-emulator/agent-control',
+            machineId: ctx.machineId,
+            workspaceId: ctx.workspaceId,
+            params: { sessionId: ctx.sessionId, command },
+          },
+          { timeoutMs: SESSION_CONTROL_TIMEOUT_MS }
+        )
+      );
+      if (!response.ok) throw new Error('Simulator control unavailable.');
+      return response.result;
+    },
   });
 
   toolServer.registerTool(
@@ -5406,7 +6330,7 @@ export function buildSessionToolServer(
       summary: 'Report the current web dev server so Lody can prepare its Browser preview.',
       title: 'Report frontend dev server preview',
       description:
-        "Use this immediately after starting or discovering a frontend/web dev server for the current Lody session. Report the loopback host and port before telling the user the server is ready. On remote-preview-enabled machines, a validated report from the session owner's active agent starts preparing the authenticated remote tunnel in the background. Reporting does not wait for tunnel readiness. Tell the user to click the Browser button in the bar directly above the message input to open the preview. For native iOS apps running in an iOS Simulator, use lody_ios_simulator_preview.",
+        "Use this immediately after starting or discovering a frontend/web dev server for the current Lody session. Report the loopback host and port before telling the user the server is ready. On remote-preview-enabled machines, a validated report from the session owner's active agent starts preparing the authenticated remote tunnel in the background. Reporting does not wait for tunnel readiness. Tell the user to click the Browser button in the bar directly above the message input to open the preview. For native iOS or Android apps running in a simulator, use lody_simulator_preview.",
       // Pass the full ZodObject (not `.shape`) so `.strict()` carries through to SDK
       // validation; the MCP SDK runs `safeParseAsync` against this before invoking the
       // handler, so no second `.parse(args)` is needed below.
@@ -5467,56 +6391,47 @@ export function buildSessionToolServer(
   );
 
   toolServer.registerTool(
-    IMAGE_UPLOAD_TOOL_NAME,
-    {
-      summary: 'Publish local images inline in this chat when the user asks to see or share them.',
-      title: 'Upload images to Lody conversation',
-      description: `Use this when the user explicitly asks you to send, attach, share, or show an image, screenshot, generated visual, or other image artifact in the current Lody chat. Upload 1-${SESSION_IMAGE_MAX_COUNT} local images (PNG, JPG, JPEG, WEBP, or GIF; max 5 MB each) so they appear inline for the user. Do not use this merely to inspect an image yourself; reading an image only helps you, while this tool publishes it to the conversation. Images are added to this conversation only; no reusable URL or attachment ID is returned, and nothing is written to the workspace file area. Paths may be absolute or relative to the current session workspace, which can differ from shell cwd; resize or compress files over 5 MB before uploading. Missing, unreadable, unsupported, or oversized files are rejected with an error.`,
-      inputSchema: ImageUploadToolInputSchema,
-    },
-    async (args: ImageUploadToolInput) => {
-      try {
-        const ctx = getSessionContext();
-        const request: SessionImageUploadRequestPayload = {
-          type: 'session/image-upload',
-          machineId: ctx.machineId,
-          workspaceId: ctx.workspaceId,
-          sessionId: ctx.sessionId,
-          paths: args.paths.map((filePath) => resolveUploadPath(filePath, ctx.workdir)),
-        };
-
-        const result = await postImageUpload(request, ctx.localControlSocketPath);
-        if (!result.success) {
-          return textResult(
-            `Image upload failed: ${result.error ?? 'unknown_error'}${result.message !== undefined && result.message.length > 0 ? ` - ${result.message}` : ''}`,
-            true
-          );
-        }
-
-        // Without a relay store the images are kept as files of this machine.
-        const uploadedCount = result.images?.length ?? result.files?.length ?? 0;
-        const suffix =
-          result.message !== undefined && result.message.length > 0 ? ` ${result.message}` : '';
-        return textResult(
-          `Uploaded ${uploadedCount} image${uploadedCount === 1 ? '' : 's'} to the current Lody conversation.${suffix}`
-        );
-      } catch (error) {
-        return textResult(`Failed to upload images: ${String(error)}`, true);
-      }
-    }
-  );
-
-  toolServer.registerTool(
-    FILE_UPLOAD_TOOL_NAME,
+    UPLOAD_TOOL_NAME,
     {
       summary:
-        'Attach local files to this chat for user download when the user asks to share them.',
-      title: 'Upload files to Lody conversation',
-      description: `Use this when the user explicitly asks you to send, attach, share, or provide a downloadable file artifact in the current Lody chat (logs, reports, data, archives, binaries, documents, etc.). Do not use this merely because a file exists in the workspace: Lody can show ordinary workspace files through its file browser, so give a workspace-relative path when the user only needs to inspect one. Upload 1-${SESSION_FILE_MAX_COUNT} local files of any type (max ${SESSION_FILE_MAX_SIZE_MB} MB each). Each file is attached to this conversation as a downloadable attachment; the user can download it and, for plain-text files, preview it inline. No reusable URL is returned and nothing is written to the workspace file area. Paths may be absolute or relative to the current session workspace (which can differ from shell cwd) but must point inside the session workspace; files elsewhere on the host are rejected. Missing, unreadable, oversized (> ${SESSION_FILE_MAX_SIZE_MB} MB), or empty files are rejected with an error identifying which path failed and why.`,
-      inputSchema: FileUploadToolInputSchema,
+        'Publish local images inline or attach local files for download in this chat, when the user asks to see or share them.',
+      title: 'Upload images or files to Lody conversation',
+      description: `kind=images: Use this when the user explicitly asks you to send, attach, share, or show an image, screenshot, generated visual, or other image artifact in the current Lody chat. Upload 1-${SESSION_IMAGE_MAX_COUNT} local images (PNG, JPG, JPEG, WEBP, or GIF; max 5 MB each) so they appear inline for the user. Do not use this merely to inspect an image yourself; reading an image only helps you, while this tool publishes it to the conversation. Images are added to this conversation only; no reusable URL or attachment ID is returned, and nothing is written to the workspace file area. Paths may be absolute or relative to the current session workspace, which can differ from shell cwd; resize or compress files over 5 MB before uploading. Missing, unreadable, unsupported, or oversized files are rejected with an error.\n\nkind=files: Use this when the user explicitly asks you to send, attach, share, or provide a downloadable file artifact in the current Lody chat (logs, reports, data, archives, binaries, documents, etc.). Do not use this merely because a file exists in the workspace: Lody can show ordinary workspace files through its file browser, so give a workspace-relative path when the user only needs to inspect one. Upload 1-${SESSION_FILE_MAX_COUNT} local files of any type (max ${SESSION_FILE_MAX_SIZE_MB} MB each). Each file is attached to this conversation as a downloadable attachment; the user can download it and, for plain-text files, preview it inline. No reusable URL is returned and nothing is written to the workspace file area. Paths may be absolute or relative to the current session workspace (which can differ from shell cwd) but must point inside the session workspace; files elsewhere on the host are rejected. Missing, unreadable, oversized (> ${SESSION_FILE_MAX_SIZE_MB} MB), or empty files are rejected with an error identifying which path failed and why.`,
+      inputSchema: UploadToolInputSchema,
     },
-    async (args: FileUploadToolInput) => {
+    async (input) => {
+      const kind = input.kind;
       try {
+        if (kind === 'images') {
+          const args: ImageUploadToolInput = ImageUploadToolInputSchema.parse({
+            paths: input.paths,
+          });
+          const ctx = getSessionContext();
+          const request: SessionImageUploadRequestPayload = {
+            type: 'session/image-upload',
+            machineId: ctx.machineId,
+            workspaceId: ctx.workspaceId,
+            sessionId: ctx.sessionId,
+            paths: args.paths.map((filePath) => resolveUploadPath(filePath, ctx.workdir)),
+          };
+
+          const result = await postImageUpload(request, ctx.localControlSocketPath);
+          if (!result.success) {
+            return textResult(
+              `Image upload failed: ${result.error ?? 'unknown_error'}${result.message !== undefined && result.message.length > 0 ? ` - ${result.message}` : ''}`,
+              true
+            );
+          }
+
+          // Without a relay store the images are kept as files of this machine.
+          const uploadedCount = result.images?.length ?? result.files?.length ?? 0;
+          const suffix =
+            result.message !== undefined && result.message.length > 0 ? ` ${result.message}` : '';
+          return textResult(
+            `Uploaded ${uploadedCount} image${uploadedCount === 1 ? '' : 's'} to the current Lody conversation.${suffix}`
+          );
+        }
+        const args: FileUploadToolInput = FileUploadToolInputSchema.parse({ paths: input.paths });
         const ctx = getSessionContext();
         const request: SessionFileUploadRequestPayload = {
           type: 'session/file-upload',
@@ -5544,7 +6459,10 @@ export function buildSessionToolServer(
           `Uploaded ${uploaded.length} file${uploaded.length === 1 ? '' : 's'} to the current Lody conversation.${lines.length > 0 ? `\n${lines.join('\n')}` : ''}${suffix}`
         );
       } catch (error) {
-        return textResult(`Failed to upload files: ${String(error)}`, true);
+        return textResult(
+          `Failed to upload ${kind === 'images' ? 'images' : 'files'}: ${String(error)}`,
+          true
+        );
       }
     }
   );
@@ -5556,7 +6474,7 @@ export function buildSessionToolServer(
         'Discover this Session/worktree mode and available machine, project and agent configuration choices.',
       title: 'List session create options',
       description:
-        'Discover current Session and sparse create candidates: online machines, current/default agent config with accepted runConfig, current local project; repos require repoQuery. current.workContext: local worktree:true marks project/session worktree mode; absent means neither marks it. github uses a worktree; chat has no project. local rootPath is the original directory; current.git.branchName is the recorded session branch. Searches cap at 20; use lody_machine_list, lody_project_list, lody_agent_config_list and lody_agent_role_list for paging.',
+        'Discover current Session and sparse create candidates: online machines, current/default agent config with accepted runConfig, current local project; repos require repoQuery. current.workContext: local worktree:true marks project/session worktree mode; absent means neither marks it. github uses a worktree; chat has no project. local rootPath is the original directory; current.git.branchName is the recorded session branch. Searches cap at 20; use lody_catalog actions machines, projects, agent_configs and agent_roles for paging.',
       inputSchema: SessionCreateOptionsToolInputSchema,
     },
     async (args: SessionCreateOptionsToolInput) => {
@@ -5575,16 +6493,21 @@ export function buildSessionToolServer(
         'Delegate work to a new conversation with a chosen machine and shared or isolated code directory.',
       title: 'Create a Lody session',
       description:
-        'Start durable asynchronous work that creates a Lody session. Default to useCurrentSessionAsParent=false; true is only for a user-requested Tab. Retry failures with the same operationId. Supply operationId; results are queued and batched after a normal turn release or with the next user input, so do not poll operation_get. To use an Agent Role, pass agentRoleId. Each Role target runs one Agent config with its own model, reasoning and permission mode on one machine; a machine may hold several targets. Pass agentRoleInstanceId to run one instance (a machineId beside it must be its machine). Without a pinned target, pass agentRoleMachineId or machineId for a Role on several machines. Multiple targets on that machine require agentRoleInstanceId. Work context must agree; nothing chooses by availability, ordering or caller machine. A pinned instance or machine that cannot run fails the create with the usable instances listed, never a silent switch; the agentRole field of the reply names the instance, machine and rule. Manual agent config and run-config fields are ignored for a Role. To recover an already accepted create without resending its prompt, send only operationId with resume=true. useCurrentSessionAsParent=true and workContext are mutually exclusive schema branches. Machine/config ids and runConfig values for non-Role creates come from lody_session_create_options. The wait field is temporary legacy compatibility only.' +
-        '\n\n' +
+        'Create a durable asynchronous Lody session. Supply operationId; reuse it on retry to avoid duplicates. Recover an accepted create with only operationId + resume:true. Results arrive after turn release or with next user input; do not poll lody_operation. To use an Agent Role, pass agentRoleId (and agentRoleInstanceId to pin a specific target on a machine with several targets; the agentRole field of the reply names the chosen instance, machine and rule).\n\n' +
         SESSION_CREATE_EFFECTS_GUIDANCE +
         '\n\n' +
         SESSION_COLLABORATION_GUIDANCE +
         MACHINE_CATALOG_RETRY_GUIDANCE,
-      inputSchema: SessionCreateToolInputSchema,
+      inputSchema: SessionCreateCombinedToolInputSchema,
+      sections: { batch: SESSION_CREATE_BATCH_MODE_GUIDANCE, legacy: SESSION_LEGACY_WAIT_GUIDANCE },
     },
     async (input) => {
       try {
+        if (isBatchModeInput(input)) {
+          const batch: SessionCreateManyToolInput =
+            SessionCreateManyRuntimeInputSchema.parse(input);
+          return jsonTextResult(await startSessionCreateManyOperation(batch));
+        }
         const args: SessionCreateToolInput = SessionCreateRuntimeInputSchema.parse(input);
         if (args.resume === true) {
           const ctx = getSessionContext();
@@ -5604,7 +6527,7 @@ export function buildSessionToolServer(
           if (!currentSession) {
             throw new Error(`Session not found: ${ctx.sessionId}`);
           }
-          const invoking = await resolveInvokingTurnContext(currentSession, manager);
+          const invoking = await resolveInvokingTurnContext(currentSession, manager, 'dispatch');
           const roleCatalog = args.agentRoleId
             ? await loadWorkspaceAgentRoleCatalog(manager, workspace.id as WorkspaceId)
             : undefined;
@@ -5702,16 +6625,22 @@ export function buildSessionToolServer(
         'Send work to an existing conversation; may steer its active task or queue a new turn.',
       title: 'Send a prompt to a Lody session',
       description:
-        'Send actionable work to another authorized Lody Session. Supply operationId; returns immediately. wait is legacy-only.\n\n' +
+        'Send actionable work to another authorized Lody Session. Supply operationId; returns immediately.\n\n' +
         SESSION_CHAT_EFFECTS_GUIDANCE +
         '\n\n' +
         SESSION_COLLABORATION_GUIDANCE +
         ' For retryable Machine catalog SYNC_UNAVAILABLE errors:' +
         MACHINE_CATALOG_RETRY_GUIDANCE,
-      inputSchema: SessionChatToolInputSchema,
+      inputSchema: SessionChatCombinedToolInputSchema,
+      sections: { batch: SESSION_CHAT_BATCH_MODE_GUIDANCE, legacy: SESSION_LEGACY_WAIT_GUIDANCE },
     },
-    async (args: SessionChatToolInput) => {
+    async (input) => {
       try {
+        if (isBatchModeInput(input)) {
+          const batch: SessionChatManyToolInput = SessionChatManyToolInputSchema.parse(input);
+          return jsonTextResult(await startSessionChatManyOperation(batch));
+        }
+        const args: SessionChatToolInput = SessionChatToolInputSchema.parse(input);
         if (args.operationId) {
           return jsonTextResult(await startSessionChatOperation(args));
         }
@@ -5730,7 +6659,7 @@ export function buildSessionToolServer(
             throw new Error(`Session not found: ${sessionId}`);
           }
           assertDifferentMcpSession(currentSession, targetSession);
-          const invoking = await resolveInvokingTurnContext(currentSession, manager);
+          const invoking = await resolveInvokingTurnContext(currentSession, manager, 'dispatch');
           if (sessionId === (await readInvokingChatSender(manager, currentSession, invoking))) {
             throw reverseChatError();
           }
@@ -5765,54 +6694,6 @@ export function buildSessionToolServer(
           }
           return jsonTextResult(response);
         });
-      } catch (error) {
-        return mcpErrorResult(error);
-      }
-    }
-  );
-
-  registerSessionTool(
-    SESSION_CREATE_MANY_TOOL_NAME,
-    {
-      summary:
-        'Delegate multiple concise tasks to new conversations, choosing each execution environment.',
-      title: 'Create multiple Lody sessions',
-      description:
-        'Create 1-20 sessions in one durable asynchronous Operation. Best for short prompts or shared defaults.prompt; when items carry long custom prompts, call lody_session_create individually or in small batches (2-3) to avoid oversized tool-call streaming timeouts. Reuse operationId on retry. Items override defaults shallowly; nested workContext/configOptionValues replace wholesale. Set defaults.useCurrentSessionAsParent=false or choose per item. agentRoleInstanceId pins the stable Role target. Each merged item follows the rules below; ordered failures are isolated. Attachments require single create. Results arrive after turn release or with next user input; do not poll operation_get.\n\n' +
-        SESSION_CREATE_EFFECTS_GUIDANCE +
-        '\n\n' +
-        SESSION_COLLABORATION_GUIDANCE +
-        MACHINE_CATALOG_RETRY_GUIDANCE,
-      inputSchema: SessionCreateManyToolInputSchema,
-    },
-    async (input) => {
-      try {
-        const args: SessionCreateManyToolInput = SessionCreateManyRuntimeInputSchema.parse(input);
-        return jsonTextResult(await startSessionCreateManyOperation(args));
-      } catch (error) {
-        return mcpErrorResult(error);
-      }
-    }
-  );
-
-  registerSessionTool(
-    SESSION_CHAT_MANY_TOOL_NAME,
-    {
-      summary:
-        'Send concise work to multiple existing conversations; busy targets may be steered and item failures are isolated.',
-      title: 'Chat multiple Lody sessions',
-      description:
-        'Send 1-20 chats in one durable asynchronous Operation. Best for short prompts or shared defaults.prompt; when items carry long custom prompts, call lody_session_chat individually or in small batches (2-3) to avoid oversized tool-call streaming timeouts. Items override defaults shallowly; nested objects replace wholesale. Ordered failures are isolated: successful siblings remain sent, so do not retry them under new ids. deliveries contains {index, delivery} only for items sent by this call; absent entries are uncertain or retries.\n\n' +
-        SESSION_CHAT_EFFECTS_GUIDANCE +
-        '\n\n' +
-        SESSION_COLLABORATION_GUIDANCE +
-        ' For retryable Machine catalog SYNC_UNAVAILABLE errors:' +
-        MACHINE_CATALOG_RETRY_GUIDANCE,
-      inputSchema: SessionChatManyToolInputSchema,
-    },
-    async (args: SessionChatManyToolInput) => {
-      try {
-        return jsonTextResult(await startSessionChatManyOperation(args));
       } catch (error) {
         return mcpErrorResult(error);
       }
@@ -5856,12 +6737,19 @@ export function buildSessionToolServer(
       try {
         const ctx = getSessionContext();
         const auth = getCliAuthContextOrThrow('mcp');
-        await resolveWorkspaceOrThrow(auth, getMcpWorkspaceId(ctx));
-        const sessionId = resolveMcpSessionId(args.sessionId, ctx) as SessionId;
+        const workspace = await resolveWorkspaceOrThrow(auth, getMcpWorkspaceId(ctx));
+        const rawSessionId = resolveMcpSessionId(args.sessionId, ctx);
+        const requester = await resolveMcpToolRequesterIdentity(ctx, auth);
         const environment = getSessionCommandEnvironment();
         if (environment) {
           // A session another machine started may not be in this replica yet.
-          await syncWorkspaceMetaForRead(environment.manager, `session.cancel:${sessionId}`);
+          await syncWorkspaceMetaForRead(environment.manager, `session.cancel:${rawSessionId}`);
+          const sessionId = await createMcpBoundSessionResolver(
+            environment.manager,
+            ctx,
+            auth,
+            requester
+          ).resolve(rawSessionId);
           const session = await readCurrentSessionMeta(environment.manager, sessionId);
           // Another machine of a LAN runs its own sessions; its agent service cancels them.
           const reachable =
@@ -5877,67 +6765,42 @@ export function buildSessionToolServer(
           if (!reachable) throw new Error('Session not found on this machine');
           return jsonTextResult(await environment.host.cancelSession(sessionId));
         }
-        return jsonTextResult(await cancelSessionTurnForMcp(sessionId));
+        return await withWorkspaceManager(auth, workspace, 'mcp', async (manager) => {
+          const sessionId = await createMcpBoundSessionResolver(
+            manager,
+            ctx,
+            auth,
+            requester
+          ).resolve(rawSessionId);
+          return jsonTextResult(
+            await cancelSessionTurn({
+              auth,
+              workspaceId: workspace.id as WorkspaceId,
+              manager,
+              sessionId,
+              operationCancel: true,
+            })
+          );
+        });
       } catch (error) {
         return mcpErrorResult(error);
       }
     }
   );
 
-  registerSessionTool(
-    'lody_operation_list',
-    {
-      summary:
-        'Find asynchronous requests started by this conversation and user, including active and completed ones.',
-      description: [
-        'List durable Operation summaries, including board_report events, owned by the current Session and invoking user on this machine. Use it to find operationIds or inspect recovery state, not to discover every Session task in the workspace. Optional state filter and opaque keyset pagination; keep filters unchanged when following nextCursor.',
-        'This is a summary directory. Use lody_operation_get for one Operation completion and lody_operation_batch_get for an announced completion batch. Finished is an orchestration state, not a success flag; inspect completion and per-item outcomes. An empty page in this requester scope does not prove another Session never started work.',
-        'Results are saved before automatic delivery at the next permitted input boundary. Do not poll this list or recreate work merely because a notification has not arrived.',
-      ].join('\n\n'),
-      inputSchema: OperationListQuerySchema,
-      annotations: { readOnlyHint: true },
-    },
-    async (args) => {
-      try {
-        const ctx = getSessionContext();
-        const source = await resolveInvokingTurnSource();
+  const readOperations = async (
+    input: z.output<typeof OperationToolInputSchema>
+  ): Promise<CallToolResult> => {
+    try {
+      const ctx = getSessionContext();
+      if (input.operationId !== undefined) {
+        const args = OperationGetToolInputSchema.parse(input);
         return jsonTextResult(
-          await withOperationStore((store) =>
-            store.listForRequester(
-              {
-                workspaceId: getMcpWorkspaceId(ctx) as WorkspaceId,
-                requesterSessionId: ctx.sessionId as SessionId,
-                requesterUserId: source.userId,
-              },
-              args
-            )
-          )
+          await snapshotOperation(ctx.sessionId as SessionId, args.operationId)
         );
-      } catch (error) {
-        return mcpErrorResult(error);
       }
-    }
-  );
-
-  registerSessionTool(
-    'lody_operation_batch_get',
-    {
-      summary:
-        'Read omitted results and large-result fragments from an announced completion batch.',
-      title: 'Read completed work batch',
-      description: [
-        'Read a fixed completion batch announced to the invoking Session/user. Use its batchId from the completion notification, not an operationId or Session id. This recovers members omitted from an inline batch preview; it starts no task and does not acknowledge or consume the batch.',
-        'Reply: {batchId,total,state,items,hasMore,nextCursor?}. total counts batch members, not pages/fragments. state is the batch delivery lifecycle, not task success. Each complete member carries sequence, operationId and completion; inspect completion.type and each result item status. Membership is fixed: work completed later belongs to another batch.',
-        'Pagination: keep batchId and use the returned opaque nextCursor while hasMore=true. A page can hold fewer than limit members because replies are bounded to 128 KiB. Do not restart completed work to retrieve omitted results.',
-        'Large members: encoding=member-json returns sequence, operationId, offset, totalChars and jsonChunk. Group fragments by batchId/sequence, concatenate in offset order, verify all totalChars arrived, then JSON.parse once. offset/totalChars count JavaScript UTF-16 code units, not bytes. A later page can continue the same member; a fragment is not a standalone completion. Already-truncated text inside the reconstructed completion is not restored by paging; read target Session history if needed.',
-        'Failure: BATCH_NOT_FOUND means this batch is unavailable in the current requester scope. Invalid or cross-batch cursors must be replaced by starting this same batch without cursor, not by creating another task.',
-      ].join('\n\n'),
-      annotations: { readOnlyHint: true },
-      inputSchema: OperationBatchGetToolInputSchema,
-    },
-    async (args) => {
-      try {
-        const ctx = getSessionContext();
+      if (input.batchId !== undefined) {
+        const args = OperationBatchGetToolInputSchema.parse(input);
         const invoking = await resolveInvokingTurnSource();
         return jsonTextResult(
           await withOperationStore((store) => {
@@ -5975,33 +6838,70 @@ export function buildSessionToolServer(
             };
           })
         );
-      } catch (error) {
-        return mcpErrorResult(error);
       }
+      const args = OperationListQuerySchema.parse(input);
+      const source = await resolveInvokingTurnSource();
+      return jsonTextResult(
+        await withOperationStore((store) =>
+          store.listForRequester(
+            {
+              workspaceId: getMcpWorkspaceId(ctx) as WorkspaceId,
+              requesterSessionId: ctx.sessionId as SessionId,
+              requesterUserId: source.userId,
+            },
+            args
+          )
+        )
+      );
+    } catch (error) {
+      return mcpErrorResult(error);
     }
-  );
-
-  registerSessionTool(
-    OPERATION_GET_TOOL_NAME,
-    {
-      summary:
-        'Inspect progress or completion of one asynchronous request; takes a snapshot instead of waiting.',
-      title: 'Get a Lody Operation snapshot',
+  };
+  const operationActions = {
+    get: defineToolAction({
+      summary: 'One asynchronous request snapshot by operationId; a snapshot, not a wait.',
       description:
         'Read one durable Operation snapshot, including board_report events, owned by the current Session. Use the operationId returned by create/chat, including an adopted existing id. This reads state; it does not resume, resend or wait for work. OPERATION_NOT_FOUND requires checking the id and requester Session, not automatically starting duplicate work.\n\n' +
         OPERATION_SNAPSHOT_GUIDANCE,
       inputSchema: OperationGetToolInputSchema,
+      run: (args) => readOperations(args),
+    }),
+    batch: defineToolAction({
+      summary: 'A page of an announced completion batch by batchId (limit up to 50).',
+      description: [
+        'Read a fixed completion batch announced to the invoking Session/user. Use its batchId from the completion notification, not an operationId or Session id. This recovers members omitted from an inline batch preview; it starts no task and does not acknowledge or consume the batch.',
+        'Reply: {batchId,total,state,items,hasMore,nextCursor?}. total counts batch members, not pages/fragments. state is the batch delivery lifecycle, not task success. Each complete member carries sequence, operationId and completion; inspect completion.type and each result item status. Membership is fixed: work completed later belongs to another batch.',
+        'Pagination: keep batchId and use the returned opaque nextCursor while hasMore=true. A page can hold fewer than limit members because replies are bounded to 128 KiB. Do not restart completed work to retrieve omitted results.',
+        'Large members: encoding=member-json returns sequence, operationId, offset, totalChars and jsonChunk. Group fragments by batchId/sequence, concatenate in offset order, verify all totalChars arrived, then JSON.parse once. offset/totalChars count JavaScript UTF-16 code units, not bytes. A later page can continue the same member; a fragment is not a standalone completion. Already-truncated text inside the reconstructed completion is not restored by paging; read target Session history if needed.',
+        'Failure: BATCH_NOT_FOUND means this batch is unavailable in the current requester scope. Invalid or cross-batch cursors must be replaced by starting this same batch without cursor, not by creating another task.',
+      ].join('\n\n'),
+      inputSchema: OperationBatchGetToolInputSchema,
+      run: (args) => readOperations(args),
+    }),
+    list: defineToolAction({
+      summary: 'Summaries of requests this conversation and user started, active or finished.',
+      description: [
+        'Durable Operation summaries owned by the current Session and invoking user on this machine. Use it to find operationIds or inspect recovery state, not to discover every Session task in the workspace. Optional state filter and opaque keyset pagination; keep filters unchanged when following nextCursor.',
+        'This is a summary directory. Use action get for one Operation completion and action batch for an announced completion batch. Finished is an orchestration state, not a success flag; inspect completion and per-item outcomes. An empty page in this requester scope does not prove another Session never started work.',
+        'Results are saved before automatic delivery at the next permitted input boundary. Do not poll this list or recreate work merely because a notification has not arrived.',
+      ].join('\n\n'),
+      inputSchema: OperationListQuerySchema,
+      run: (args) => readOperations(args),
+    }),
+  };
+  registerSessionTool(
+    OPERATION_TOOL_NAME,
+    {
+      summary:
+        'Inspect your asynchronous requests: one snapshot, an announced completion batch, or a list.',
+      title: 'Read Lody Operations',
+      description:
+        'Read-only actions: get (one Operation snapshot by operationId), batch (a page of an announced completion batch by batchId) and list (Operation summaries). None of them waits, resumes or resends work. Cancel with lody_operation_cancel.',
+      annotations: { readOnlyHint: true },
+      inputSchema: actionToolInputSchema(operationActions, ['get']),
+      actions: operationActions,
     },
-    async (args: OperationGetToolInput) => {
-      try {
-        const ctx = getSessionContext();
-        return jsonTextResult(
-          await snapshotOperation(ctx.sessionId as SessionId, args.operationId)
-        );
-      } catch (error) {
-        return mcpErrorResult(error);
-      }
-    }
+    (input) => runToolAction(operationActions, input)
   );
 
   registerSessionTool(
@@ -6056,17 +6956,18 @@ export function buildSessionToolServer(
     }
   );
 
-  registerSessionTool(
-    SESSION_RENAME_TOOL_NAME,
-    {
-      summary: 'Set the title of one Session.',
-      title: 'Rename a Lody session',
-      description:
-        'Set the title of one Session. Omit sessionId (or pass current) to rename the current Session. The durable rename is treated as a user-directed title and is not replaced by later automatic title generation.',
-      inputSchema: SessionRenameToolInputSchema,
-    },
-    async (args: SessionRenameToolInput) => {
+  const renameAction = defineToolAction({
+    summary: 'Set the title of one Session, or of several with isolated per-item failures.',
+    description:
+      'Set the title of one Session. Omit sessionId (or pass current) to rename the current Session. The durable rename is treated as a user-directed title and is not replaced by later automatic title generation.\n\nBatch mode: pass items instead of sessionId/title to set titles for 1-20 Sessions. Session ids must be unique. The reply is {items}; results preserve input order and failures are isolated per item; successful renames remain applied when another item fails.',
+    inputSchema: SessionRenameCombinedToolInputSchema,
+    run: async (input) => {
       try {
+        if ('items' in input) {
+          const batch: SessionRenameManyToolInput = SessionRenameManyToolInputSchema.parse(input);
+          return jsonTextResult({ items: await renameSessionItems(batch) });
+        }
+        const args: SessionRenameToolInput = SessionRenameToolInputSchema.parse(input);
         const [item] = await renameSessionItems({
           items: [{ sessionId: args.sessionId ?? 'current', title: args.title }],
         });
@@ -6077,48 +6978,26 @@ export function buildSessionToolServer(
       } catch (error) {
         return mcpErrorResult(error);
       }
-    }
-  );
-
-  registerSessionTool(
-    SESSION_RENAME_MANY_TOOL_NAME,
-    {
-      summary: 'Rename multiple Sessions with isolated per-item failures.',
-      title: 'Rename multiple Lody sessions',
-      description:
-        'Set titles for 1-20 Sessions. Session ids must be unique. Results preserve input order and failures are isolated per item; successful renames remain applied when another item fails.',
-      inputSchema: SessionRenameManyToolInputSchema,
     },
-    async (args: SessionRenameManyToolInput) => {
-      try {
-        return jsonTextResult({ items: await renameSessionItems(args) });
-      } catch (error) {
-        return mcpErrorResult(error);
-      }
-    }
-  );
+  });
 
-  registerSessionTool(
-    SESSION_ARCHIVE_TOOL_NAME,
-    {
-      summary:
-        'Archive selected conversations and contained Tabs; independently opened conversations are excluded.',
-      title: 'Archive Lody sessions',
-      description:
-        'Idempotently archive one Session with sessionId, or 1-20 Sessions with sessionIds; provide exactly one field. Batch ids must be unique. Batch results preserve input order and failures are isolated per item; successful archives remain applied. Each target includes its contained child Tabs. Independently opened Sessions (openedBySessionId) are not archived. Pending Operation Deliveries remain pending until a human restores the Session.',
-      inputSchema: SessionArchiveToolInputSchema,
-    },
-    async (args: SessionArchiveToolInput) => {
+  const archiveAction = defineToolAction({
+    summary:
+      'Archive selected conversations and contained Tabs; independently opened conversations are excluded.',
+    description:
+      'Idempotently archive one Session with sessionId, or 1-20 Sessions with sessionIds; provide exactly one field. Batch ids must be unique. Batch results preserve input order and failures are isolated per item; successful archives remain applied. Each target includes its contained child Tabs. Independently opened Sessions (openedBySessionId) are not archived. Pending Operation Deliveries remain pending until a human restores the Session.',
+    inputSchema: SessionArchiveToolInputSchema,
+    run: async (args: SessionArchiveToolInput) => {
       try {
         const ctx = getSessionContext();
         const auth = getCliAuthContextOrThrow('mcp');
         const workspace = await resolveWorkspaceOrThrow(auth, getMcpWorkspaceId(ctx));
         return await withWorkspaceManager(auth, workspace, 'mcp', async (manager) => {
-          const delegatedRequester = toDelegatedSessionRequester(
-            buildInvocationIdentity(await resolveInvokingTurnSource())
-          );
+          const identity = buildInvocationIdentity(await resolveInvokingTurnSource());
+          const delegatedRequester = toDelegatedSessionRequester(identity);
+          const sessionResolver = createMcpBoundSessionResolver(manager, ctx, auth, identity);
           const archive = async (rawSessionId: string) => {
-            const sessionId = resolveMcpSessionId(rawSessionId, ctx);
+            const sessionId = await sessionResolver.resolve(rawSessionId);
             try {
               const archivedChildSessionIds = await runSessionOperationWithSyncedMetadata(
                 manager,
@@ -6156,7 +7035,88 @@ export function buildSessionToolServer(
       } catch (error) {
         return mcpErrorResult(error);
       }
-    }
+    },
+  });
+
+  // PR links act only on the calling Session, resolved from the MCP session context and
+  // never from an argument, through the daemon link operations with source `agent`.
+  const sessionPullRequestLinks = () => {
+    const daemon = getDaemonWorkspace();
+    if (!daemon) throw new Error('Session pull request links require the Lody daemon');
+    return createSessionPullRequestLinks({
+      store: daemon.manager.repo,
+      machineId: daemon.machineId,
+    });
+  };
+  const linkResult = (result: SessionPullRequestLinkResult) =>
+    jsonTextResult(result, 'reason' in result);
+  const PR_LINK_FACTS =
+    'Acts only on the calling Session (a child Tab resolves to its owner Session). A link is intent: the PR reconciler shows the PR after its provider confirms it. Only github.com pull request URLs are supported today; other URLs return reason unsupported. Other refusals: session_archived, not_this_machine, session_not_found, limit (32 links per Session).';
+  const prLinkAction = defineToolAction({
+    summary: 'Link a pull request (PR) this Session opened to it.',
+    description: `Link a pull request URL to the calling Session. Use it for a PR this Session opened that is not linked yet: gh pr create links automatically only in Sessions running Lody's managed GitHub credentials, and a PR opened through a web page, an API or another tool is never linked automatically. ${PR_LINK_FACTS} Linking an already linked URL is a no-op success.`,
+    inputSchema: SessionPullRequestLinkInputSchema,
+    run: async ({ url }) => {
+      try {
+        return linkResult(
+          await sessionPullRequestLinks().link(getSessionContext().sessionId, url, 'agent')
+        );
+      } catch (error) {
+        return mcpErrorResult(error);
+      }
+    },
+  });
+  const prUnlinkAction = defineToolAction({
+    summary: 'Unlink a pull request (PR) from this Session.',
+    description: `Unlink a pull request URL from the calling Session, so Lody stops showing it for this Session. A later link of the same URL wins. ${PR_LINK_FACTS}`,
+    inputSchema: SessionPullRequestLinkInputSchema,
+    run: async ({ url }) => {
+      try {
+        return linkResult(
+          await sessionPullRequestLinks().unlink(getSessionContext().sessionId, url, 'agent')
+        );
+      } catch (error) {
+        return mcpErrorResult(error);
+      }
+    },
+  });
+  const prListAction = defineToolAction({
+    summary: 'List the pull requests (PRs) linked to or found for this Session.',
+    description:
+      'List every pull request the calling Session holds, the primary first. A linked PR the provider has not confirmed yet is listed as pending with a reason. Acts only on the calling Session; returns an empty list for an archived or unknown Session.',
+    inputSchema: z.object({}).strict(),
+    run: async () => {
+      try {
+        return jsonTextResult({
+          items: await sessionPullRequestLinks().list(getSessionContext().sessionId),
+        });
+      } catch (error) {
+        return mcpErrorResult(error);
+      }
+    },
+  });
+  const sessionManageActions = {
+    rename: renameAction,
+    archive: archiveAction,
+    share: shareAction,
+    pr_link: prLinkAction,
+    pr_unlink: prUnlinkAction,
+    pr_list: prListAction,
+  };
+  registerSessionTool(
+    SESSION_MANAGE_TOOL_NAME,
+    {
+      summary:
+        'Manage Sessions: rename, archive, request a share link, and link, unlink or list pull requests (PR) of this Session.',
+      title: 'Manage Lody sessions',
+      description:
+        'Actions: rename (one Session or a batch), archive (one or a batch), share (a user-approved static share link), and pr_link, pr_unlink and pr_list, which link, unlink or list the pull requests (PRs, merge requests) of the calling Session only.',
+      inputSchema: actionToolInputSchema(sessionManageActions, ['archive']),
+      actions: sessionManageActions,
+      // Sharing needs this request's abort signal and the CLI account, as before.
+      executeLocally: (input) => input.action === 'share',
+    },
+    (input, extra) => runToolAction(sessionManageActions, input, extra)
   );
 
   registerSessionTool(
@@ -6210,10 +7170,12 @@ export function buildSessionToolServer(
       summary: 'Read messages from one conversation for task context or evidence, with pagination.',
       title: 'Read Lody session history',
       description: [
-        'Read authorized visible conversation context from an exact Session or Tab, including the source Session named in agent-origin messages. Directory sharing does not copy conversation history. Accepts bare ids, full lody://session/<id>?workspace=<id> mentions and legacy session:// URIs; an explicit workspace must match this tool context. Reading a root does not substitute for reading a particular child Tab.',
+        'Read authorized visible conversation context from an exact Session or Tab, including the source Session named in agent-origin messages. Directory sharing does not copy conversation history. Accepts bare IDs, unique ID prefixes, @mention tokens, full lody://session/<id>?workspace=<id> mentions and legacy session:// URIs; an explicit workspace must match this tool context. Reading a root does not substitute for reading a particular child Tab.',
         `Reply: {sessionId,items,nextCursor?}. Each page is oldest-to-newest; default limit ${DEFAULT_MCP_SESSION_HISTORY_LIMIT}, maximum ${MAX_MCP_SESSION_HISTORY_LIMIT}, whole response at most 128 KiB. With default backward direction, omitted cursor selects the newest page and nextCursor reads older entries. With direction=forward, omitted cursor starts at the oldest entries. Keep Session, direction and filters consistent when continuing; cursors are opaque and direction/Session-bound.`,
         'Forward reads return a resume cursor even at the current end. Cursor presence alone does not mean another page has entries; avoid polling an empty, non-advancing cursor. Retain it for a later intentional incremental read. role and since filter visible turns; limit counts displayed entries, not every underlying row.',
-        'Text limits: maxChars caps each entry, not the whole transcript. truncated/originalChars or omittedBytes indicate missing text; an oversized single entry may still be truncated by the hard byte cap. Increase maxChars within its allowed bounds or narrow the read, and report any remaining limit rather than treating a preview as complete. Paging retrieves omitted entries, not missing text within a truncated entry.',
+        'Text limits: maxChars caps each entry, not the whole transcript. truncated/originalChars or omittedBytes indicate missing text; an oversized single entry may still be truncated by the hard byte cap. Paging retrieves omitted entries, not missing text within a truncated entry; read that text with turnId.',
+        'One entry: turnId reads a single entry instead of a page, from offset (default 0) for maxChars characters (default 8000). Reply: {sessionId,item:{id,role,author?,timestamp,totalChars,offset,nextOffset?,text}}; continue with offset=nextOffset until it is absent. An assistant entry reads all of its visible text, the text an Operation output preview was cut from, so output.continue is exactly the read that returns output.omitted. Offsets and maxChars count Unicode code points. TURN_NOT_FOUND means no visible entry has that id in this Session.',
+        'Authors are compact by default: kind, name, Role, model, and the source Session/Turn of an agent-origin input. verbose=true returns the complete author record.',
         'Failure interpretation: item.isError/errorReason describes a failed target turn, not necessarily a failed history request. A successful read is not evidence the task succeeded. Missing access, unavailable sync or invalid cursors can fail the tool call; an unavailable read is not an empty transcript. Use the documented retry classification instead of searching provider-local databases or widening filesystem permissions to recover conversation context.',
       ].join('\n\n'),
       inputSchema: SessionHistoryToolInputSchema,

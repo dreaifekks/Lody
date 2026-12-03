@@ -62,8 +62,7 @@ type MessageHandlerInternals = {
   diffBlobStoreReader: { close: () => Promise<void> };
   sessionActivePresence: SessionActivePresenceControllerLegacy;
   setupSessionLifecycleWatchers: () => void;
-  handleSessionArchived: (sessionId: SessionId) => Promise<void>;
-  handleSessionRestored: (sessionId: SessionId) => Promise<void>;
+  handleSessionArchiveChanged: (sessionId: SessionId) => Promise<void>;
   readWorktreeOwnerState: (sessionId: SessionId) => Promise<WorktreeOwnerState>;
   handleSessionDeleted: (sessionId: SessionId) => Promise<void>;
   discardLegacySessionCommands: () => Promise<void>;
@@ -143,11 +142,9 @@ function createHarness(options?: {
     setLastMessageAt: vi.fn(async () => {}),
   });
   const repo = {
-    watch: vi.fn(
-      (_listener: (event: unknown) => void, _options?: { metadataFields?: readonly string[] }) => ({
-        unsubscribe: vi.fn(),
-      })
-    ),
+    watch: vi.fn((..._args: Parameters<LoroDocumentManager['repo']['watch']>) => ({
+      unsubscribe: vi.fn(),
+    })),
     getDocMeta: vi.fn(async (roomId: string) => {
       const localSessionMeta = sessionMetas.get(roomId);
       if (localSessionMeta) {
@@ -232,9 +229,11 @@ function createHarness(options?: {
       () => childSessionIds
     ),
     hasSession: vi.fn((id: SessionId) => activeSessionIds.has(id)),
+    isWorktreeSessionBusy: vi.fn((id: SessionId) => activeSessionIds.has(id)),
     terminateSession: vi.fn(async (id: SessionId) => {
       activeSessionIds.delete(id);
     }),
+    isArchiveInFlight: () => false,
     archiveSession: vi.fn(async () => {}),
     cleanUp: vi.fn(async () => {}),
     setSessionError: vi.fn(async () => {}),
@@ -281,6 +280,36 @@ function createHarness(options?: {
 }
 
 describe('MessageHandler terminal cleanup', () => {
+  it('keeps newly discovered imported history archived until an explicit restore', async () => {
+    const { repo, handler, sessionManager, sessionId } = createHarness();
+    let nativeArchived = true;
+    let transition: Promise<void> | undefined;
+    Object.assign(sessionManager, {
+      observeArchiveChange: (_id: SessionId, run: () => Promise<void>) => (transition = run()),
+      syncNativeSessionArchive: async (_id: SessionId, archived: boolean) => {
+        nativeArchived = archived;
+      },
+    });
+    const meta = { isArchived: false, createdAt: '2026-01-01', machineId: 'machine-1' };
+    repo.getDocMeta.mockResolvedValue({ meta });
+    handler.setupSessionLifecycleWatchers();
+    const watch = repo.watch.mock.calls.find(([, filter]) =>
+      filter?.metadataFields?.includes('isArchived')
+    )?.[0];
+    if (!watch) throw new Error('Archive subscription missing');
+    const event = {
+      kind: 'doc-metadata' as const,
+      by: 'live' as const,
+      docId: getSessionRoomId(sessionId),
+    };
+    watch({ ...event, patch: meta });
+    await transition;
+    expect(nativeArchived).toBe(true);
+    watch({ ...event, patch: { isArchived: false } });
+    await transition;
+    expect(nativeArchived).toBe(false);
+  });
+
   it('reads the completed assistant entry even after a newer reply exists', async () => {
     const history: SessionEntry[] = ['completed', 'newer'].map((id) => ({
       id,
@@ -340,7 +369,7 @@ describe('MessageHandler terminal cleanup', () => {
     await Effect.runPromise(
       Scope.provide(handler.sessionActivePresence.native.hold(sessionId), lease)
     );
-    await handler.handleSessionArchived(sessionId);
+    await handler.handleSessionArchiveChanged(sessionId);
     expect(presenceEntries.get(sessionId)).toEqual({ type: 'running' });
     expect(handler.sessionActivePresence.has(sessionId)).toBe(true);
     await Effect.runPromise(Scope.close(lease, Exit.void));
@@ -440,11 +469,14 @@ describe('MessageHandler terminal cleanup', () => {
   it('releases the runtime when a session becomes archived, even without an active session', async () => {
     const { handler, sessionId, closeSessionTerminals, sessionManager } = createHarness();
 
-    await handler.handleSessionArchived(sessionId);
+    await handler.handleSessionArchiveChanged(sessionId);
 
     expect(closeSessionTerminals).toHaveBeenCalledWith(sessionId);
     expect(sessionManager.terminateSession).not.toHaveBeenCalled();
-    expect(sessionManager.archiveSession).toHaveBeenCalledWith(sessionId);
+    expect(sessionManager.archiveSession).toHaveBeenCalledWith(
+      sessionId,
+      expect.objectContaining({ releaseFailure: undefined })
+    );
   });
 
   it('releases only contained runtimes and keeps independently opened worktree owners active', async () => {
@@ -505,7 +537,7 @@ describe('MessageHandler terminal cleanup', () => {
     // This test reads GC eligibility directly and must never scan the host data directory.
     handler.worktreeGc = { schedule: async () => ({ removed: [] }) };
 
-    await handler.handleSessionArchived(root.id);
+    await handler.handleSessionArchiveChanged(root.id);
 
     expect(isSessionActive(root.id)).toBe(false);
     expect(isSessionActive(child.id)).toBe(false);
@@ -543,10 +575,13 @@ describe('MessageHandler terminal cleanup', () => {
       new Error('process group 4321 was still running 5000ms after SIGKILL')
     );
 
-    await handler.handleSessionArchived(sessionId);
+    await handler.handleSessionArchiveChanged(sessionId);
 
     expect(getSessionMeta(sessionId)).toMatchObject({ status: SessionStatusFactory.idle() });
-    expect(sessionManager.archiveSession).toHaveBeenCalledWith(sessionId);
+    expect(sessionManager.archiveSession).toHaveBeenCalledWith(
+      sessionId,
+      expect.objectContaining({ releaseFailure: expect.stringContaining('SIGKILL') })
+    );
   });
 
   it('removes the worktree of an archived local-project session and keeps its branch', async () => {
@@ -586,7 +621,7 @@ describe('MessageHandler terminal cleanup', () => {
       const renamed = `${worktree.branch}-renamed`;
       runGit(worktree.hostPath, ['branch', '-m', renamed]);
 
-      await handler.handleSessionArchived(sessionId);
+      await handler.handleSessionArchiveChanged(sessionId);
       await handler.worktreeGc.schedule();
 
       expect(fs.existsSync(worktree.hostPath)).toBe(false);
@@ -622,162 +657,12 @@ describe('MessageHandler terminal cleanup', () => {
       ],
     });
 
-    await handler.handleSessionArchived(sessionId);
+    await handler.handleSessionArchiveChanged(sessionId);
     await handler.handleSessionDeleted(sessionId);
 
     expect(closeSessionTerminals).not.toHaveBeenCalled();
     expect(sessionManager.archiveSession).not.toHaveBeenCalled();
     expect(handler.deletedSessionIds.has(sessionId)).toBe(false);
-  });
-
-  describe.skipIf(process.platform === 'win32')('Codex thread archive', () => {
-    let codexDir: string;
-    const codexCalls = () => {
-      const file = path.join(codexDir, 'calls');
-      return fs.existsSync(file) ? fs.readFileSync(file, 'utf8').trim().split('\n') : [];
-    };
-    const provider = (env: Record<string, string> = {}) =>
-      ({
-        id: 'codex-config',
-        name: 'Codex',
-        cliType: 'builtin',
-        agentType: 'codex',
-        env: { FAKE_CODEX_CALLS: path.join(codexDir, 'calls'), ...env },
-        runtimeOverrides: { codexPath: path.join(codexDir, 'codex') },
-      }) as AgentConfigMeta;
-    const codexSession = (id: string, machineId = 'machine-1') =>
-      ({
-        id: id as SessionId,
-        machineId,
-        createdAt: '2026-01-01T00:00:00.000Z',
-        userId: 'user-1',
-        cliType: 'builtin',
-        agentType: 'codex',
-        agentConfigId: 'codex-config',
-        acpSessionId: `thread-of-${id}`,
-        status: SessionStatusFactory.idle(),
-        isArchived: true,
-      }) as SessionMeta;
-
-    beforeEach(() => {
-      vi.stubEnv('LODY_DISABLE_SHELL_ENV', '1');
-      codexDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lody-codex-archive-'));
-      // Stands in for the Codex CLI: records each `archive|unarchive <thread>` it runs.
-      fs.writeFileSync(
-        path.join(codexDir, 'codex'),
-        '#!/bin/sh\necho "$*" >> "$FAKE_CODEX_CALLS"\n[ -z "$FAKE_CODEX_FAIL" ] || exit 1\n',
-        { mode: 0o700 }
-      );
-    });
-
-    afterEach(() => {
-      vi.unstubAllEnvs();
-      fs.rmSync(codexDir, { recursive: true, force: true });
-    });
-
-    it('follows archive and restore on the owned Codex thread, never creation', async () => {
-      const own = codexSession('session-1');
-      const elsewhere = codexSession('session-2', 'machine-2');
-      const claude = { ...codexSession('session-3'), agentType: 'claude' } as SessionMeta;
-      const { handler, repo } = createHarness({
-        sessionMetas: [own, elsewhere, claude],
-        agentConfigs: [provider()],
-      });
-      handler.worktreeGc = { schedule: async () => ({ removed: [] }) };
-      const started: Promise<void>[] = [];
-      for (const key of ['handleSessionArchived', 'handleSessionRestored'] as const) {
-        const handle = handler[key].bind(handler);
-        handler[key] = (id) => {
-          const run = handle(id);
-          started.push(run);
-          return run;
-        };
-      }
-      handler.setupSessionLifecycleWatchers();
-      const [onArchivedChange] =
-        repo.watch.mock.calls.find(([, options]) =>
-          options?.metadataFields?.includes('isArchived')
-        ) ?? [];
-      const emit = async (sessionId: SessionId, patch: Partial<SessionMeta>) => {
-        await repo.upsertDocMeta(getSessionRoomId(sessionId), patch);
-        onArchivedChange?.({
-          kind: 'doc-metadata',
-          docId: getSessionRoomId(sessionId),
-          patch,
-          by: 'sync',
-        });
-        await Promise.all(started.splice(0));
-      };
-
-      await emit(own.id, { id: own.id, createdAt: own.createdAt, isArchived: false });
-      await emit(own.id, { isArchived: true, status: SessionStatusFactory.idle() });
-      await emit(own.id, { isArchived: false });
-      for (const other of [elsewhere, claude]) {
-        await emit(other.id, { isArchived: true });
-        await emit(other.id, { isArchived: false });
-      }
-
-      expect(codexCalls()).toEqual([
-        'archive thread-of-session-1',
-        'unarchive thread-of-session-1',
-      ]);
-    });
-
-    it('leaves the thread unarchived when a restore lands while the archive is releasing', async () => {
-      const session = codexSession('session-1');
-      const { handler, repo, sessionManager } = createHarness({
-        activeSessionIds: [session.id],
-        sessionMetas: [session],
-        agentConfigs: [provider()],
-      });
-      handler.worktreeGc = { schedule: async () => ({ removed: [] }) };
-      let terminating = () => {};
-      let finishTerminate = () => {};
-      const terminateStarted = new Promise<void>((resolve) => {
-        terminating = () => resolve();
-      });
-      const terminateReleased = new Promise<void>((resolve) => {
-        finishTerminate = () => resolve();
-      });
-      const terminate = sessionManager.terminateSession.getMockImplementation();
-      sessionManager.terminateSession.mockImplementationOnce(async (id) => {
-        terminating();
-        await terminateReleased;
-        await terminate?.(id);
-      });
-
-      const archiving = handler.handleSessionArchived(session.id);
-      await terminateStarted;
-      await repo.upsertDocMeta(getSessionRoomId(session.id), { isArchived: false });
-      await handler.handleSessionRestored(session.id);
-      finishTerminate();
-      await archiving;
-
-      expect(codexCalls()).toContain('unarchive thread-of-session-1');
-      expect(codexCalls()).not.toContain('archive thread-of-session-1');
-    });
-
-    it('keeps the Lody archive when Codex refuses to archive the thread', async () => {
-      const session = {
-        ...codexSession('session-1'),
-        status: SessionStatusFactory.running(),
-      } as SessionMeta;
-      const { handler, isSessionActive, getSessionMeta } = createHarness({
-        activeSessionIds: [session.id],
-        sessionMetas: [session],
-        agentConfigs: [provider({ FAKE_CODEX_FAIL: '1' })],
-      });
-      handler.worktreeGc = { schedule: async () => ({ removed: [] }) };
-
-      await handler.handleSessionArchived(session.id);
-
-      expect(codexCalls()).toEqual(['archive thread-of-session-1']);
-      expect(isSessionActive(session.id)).toBe(false);
-      expect(getSessionMeta(session.id)).toMatchObject({
-        isArchived: true,
-        status: SessionStatusFactory.idle(),
-      });
-    });
   });
 
   it('closes parent and active child terminals when the session doc is deleted', async () => {

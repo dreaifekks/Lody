@@ -1,8 +1,12 @@
 import { isElectronRenderer } from '../lib/electron';
 import { resolveAttachmentRoute } from '../lib/session-attachment-routing';
 import { assertProtectedAttachmentReferences } from '../lib/encrypted-session-attachment';
+import { requireEncryptedRoostOwner } from '../lib/encrypted-roost-history';
 import {
+  getMachineRoomId,
+  getServerNow,
   normalizeSessionInputBlocks,
+  type MachineMeta,
   type MachineId,
   type SessionId,
 } from '@lody/shared';
@@ -17,6 +21,20 @@ import {
   type SessionSendRuntime,
 } from '../lib/session-send-delivery';
 import { throwIfSendAborted } from '../lib/session-send-resources';
+import { QUEUED_EDIT_RENEW_INTERVAL_MS } from '../lib/queued-edit-lease';
+
+/** Refresh a held edit's row lease every interval until stopped. */
+function holdQueuedEditLease(runtime: SessionSendRuntime, sessionId: SessionId, cid: string) {
+  const renew = () => {
+    void runtime.writer
+      .updateSessionMessage(sessionId, cid, { isEditing: true, editingStartedAt: getServerNow() })
+      .catch((error: unknown) => {
+        console.warn('Failed to renew a queued edit lease', { sessionId, cid, error });
+      });
+  };
+  const timer = setInterval(renew, QUEUED_EDIT_RENEW_INTERVAL_MS);
+  return () => clearInterval(timer);
+}
 
 /** One workspace projection over held attachments and locally accepted ready input. */
 export function createWorkspacePendingSends(args: {
@@ -30,8 +48,13 @@ export function createWorkspacePendingSends(args: {
   /** Whether the agent service of this machine hands files to the workspace's other machines. */
   handsOffToMembers?(): boolean;
   onDelivered?(sessionId: SessionId, turnId: string): void;
+  /** Called before held in-memory sends are discarded on runtime disposal. */
+  onDisposeHeld?(sends: readonly PendingSessionSend[]): void;
 }) {
   const { runtime } = args;
+  const content = {
+    mode: runtime.contentMode === 'e2ee' ? 'protected' : 'plaintext',
+  } as const;
   const inputOwner = createWorkspaceAcceptedInputs({
     ...args,
     visible: (send, signal) =>
@@ -48,19 +71,37 @@ export function createWorkspacePendingSends(args: {
   const barriers = new Map<string, Promise<readonly string[]>>();
   const admissionOrder = new Map<string, number>();
   let nextAdmission = 0;
+  const checkRoostOwner = async (send: PendingSessionSend) => {
+    if (runtime.contentMode !== 'e2ee' || send.historyBackend !== 'roost') return;
+    const machine = send.targetMachineId
+      ? await runtime.repo.getDocMeta(getMachineRoomId(send.targetMachineId))
+      : undefined;
+    requireEncryptedRoostOwner(machine?.meta as MachineMeta | undefined);
+  };
   const held = createPendingSessionSends({
-    prepare: (send, signal, update) =>
-      prepareDraftAttachments({
-        content: { mode: runtime.contentMode === 'e2ee' ? 'protected' : 'plaintext' },
-        record: send,
-        signal,
-        resources: runtime.sendResources,
-        token: args.token,
-        attachmentToken: runtime.attachmentToken,
-        localMachineId: args.localMachineId,
-        handsOffToMembers: args.handsOffToMembers,
-        update,
-      }),
+    prepare: async (send, signal, update) => {
+      await checkRoostOwner(send);
+      // An edit holds its row while it prepares: keep the CLI's editing lease
+      // fresh until the replacement lands (or the edit is canceled).
+      const stopLease = send.queueReplace
+        ? holdQueuedEditLease(runtime, send.sessionId, send.queueReplace.cid)
+        : undefined;
+      try {
+        return await prepareDraftAttachments({
+          content,
+          record: send,
+          signal,
+          resources: runtime.sendResources,
+          token: args.token,
+          attachmentToken: runtime.attachmentToken,
+          localMachineId: args.localMachineId,
+          handsOffToMembers: args.handsOffToMembers,
+          update,
+        });
+      } finally {
+        stopLease?.();
+      }
+    },
     write: (send, signal) =>
       runtime.sendResources.run(async (owned) => {
         if (runtime.contentMode === 'e2ee')
@@ -81,9 +122,10 @@ export function createWorkspacePendingSends(args: {
             async () => {}
           );
         }
-        return inputOwner.afterInputs(send.sessionId, predecessors, owned, () =>
-          writeUserTurn(runtime, send, owned)
-        );
+        return inputOwner.afterInputs(send.sessionId, predecessors, owned, async () => {
+          await checkRoostOwner(send);
+          await writeUserTurn(runtime, send, owned);
+        });
       }, signal),
     deliver: (send) =>
       send.historyBackend === 'roost' && !send.queue
@@ -119,6 +161,7 @@ export function createWorkspacePendingSends(args: {
   return {
     canPrepareAttachmentsLocally: (machineId: MachineId) =>
       resolveAttachmentRoute({
+        content,
         native: isElectronRenderer(),
         localMachineId: args.localMachineId(),
         targetMachineId: machineId,
@@ -138,7 +181,6 @@ export function createWorkspacePendingSends(args: {
     enqueue(send: Parameters<typeof held.enqueue>[0]) {
       if (send.workspaceId !== args.workspaceId) throw new Error('attachment_workspace_mismatch');
       if (runtime.contentMode === 'e2ee') {
-        if (send.historyBackend === 'roost') throw new Error('e2ee_feature_unavailable');
         assertProtectedAttachmentReferences([
           ...normalizeSessionInputBlocks(send.entry.inputConfig?.inputBlocks, ''),
           ...send.attachments.flatMap((item) => (item.ready ? [item.ready] : [])),
@@ -178,6 +220,14 @@ export function createWorkspacePendingSends(args: {
     acknowledgeLanded: inputOwner.acknowledgeLanded,
     resume: inputOwner.resume,
     async dispose() {
+      const remainingHeld = held.getSnapshot();
+      if (remainingHeld.length > 0) {
+        try {
+          args.onDisposeHeld?.(remainingHeld);
+        } catch (error) {
+          console.warn('Preserving held send drafts failed', error);
+        }
+      }
       held.dispose();
       for (const release of unsubscribe) release();
       listeners.clear();

@@ -105,10 +105,9 @@ describe('AgentRoleDetailPane', () => {
     expect(rowValue(view, 'Reasoning')).toBeUndefined();
     expect(rowValue(view, 'Permission')).toBeUndefined();
   });
-
   it('names the machine the instance runs on after its agent', async () => {
     const view = await render({ machineName: 'devnuc' });
-    expect(view.querySelector('header')?.textContent).toContain('Codex ・ devnuc');
+    expect(view.querySelector('header')?.textContent).toContain('Codex · devnuc');
   });
 
   it('says which pinned setting the agent cannot run, and nothing when all can', async () => {
@@ -139,9 +138,9 @@ describe('AgentRoleDetailPane', () => {
     const retired = await render({
       availability: { kind: 'unavailable', reason: 'model_unavailable' },
     });
-    expect(retired.querySelector('dd')?.className).toContain('text-status-warning');
+    expect(retired.querySelector('dd')?.getAttribute('data-tone')).toBe('warning');
     const fine = await render({ availability: { kind: 'available' } });
-    expect(fine.querySelector('dd')?.className).not.toContain('text-status-warning');
+    expect(fine.querySelector('dd')?.getAttribute('data-tone')).toBeNull();
   });
 
   it('shows registry Antigravity YOLO Roles cleanly with resolved labels and no false warning', async () => {

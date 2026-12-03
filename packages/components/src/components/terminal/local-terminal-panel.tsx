@@ -1,5 +1,6 @@
+import { cn } from '@/lib/utils';
 import { FitAddon } from '@xterm/addon-fit';
-import { Terminal } from '@xterm/xterm';
+import { Terminal, type ILink } from '@xterm/xterm';
 import { useAtomValue } from 'jotai';
 import { useEffect, useRef, useState, type MouseEvent } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -15,7 +16,7 @@ import {
 import { formatKeyBinding } from '@/lib/commands';
 import { openExternalUrl } from '@/lib/native-browser';
 import { observeResizeOnAnimationFrame } from '@/lib/resize-observer';
-import { cn } from '@/lib/utils';
+import * as stylex from '@stylexjs/stylex';
 import { ContextMenu } from '@lody/ui/context-menu';
 import { useActiveVSCodeThemeId, useResolvedTheme } from '../../theme-provider';
 import {
@@ -36,7 +37,10 @@ import {
 } from './terminal-keyboard-selection';
 import {
   findTerminalLineLinks,
+  isHttpUrl,
+  isLinkOpenModifierPressed,
   isSidePanelLinkModifier,
+  readTerminalUrlLinks,
   resolveTerminalLinkAction,
   type TerminalLinkKind,
 } from './terminal-links';
@@ -45,6 +49,10 @@ import {
   buildTerminalTheme,
   resolveTerminalFontFamily,
 } from './terminal-theme';
+
+const styles = stylex.create({
+  root: { height: '100%', width: '100%', overflow: 'hidden' },
+});
 
 // A single interactive terminal: one xterm.js instance bound to one PTY via the
 // channel. Pure/presentational — all I/O goes through the injected `TerminalChannel`,
@@ -146,19 +154,21 @@ export function LocalTerminalPanel({
     let offTitle: (() => void) | undefined;
     let offExit: (() => void) | undefined;
     const disposers: Array<() => void> = [];
+    let modifierDown = false;
+    let hoveredLink: ILink | undefined;
 
-    const activateLink = (
-      event: globalThis.MouseEvent,
-      link: { kind: TerminalLinkKind; text: string }
-    ) => {
-      const action = resolveTerminalLinkAction(link, {
-        sidePanelModifier: isSidePanelLinkModifier(event),
-        sessionIsRemote: sessionIsRemoteRef.current,
-        canOpenUrlInSidePanel: Boolean(onOpenUrlInSidePanelRef.current),
-      });
-      if (action?.target === 'system-browser') void openExternalUrl(action.url);
-      if (action?.target === 'side-browser') onOpenUrlInSidePanelRef.current?.(action.url);
-      if (action?.target === 'side-file') onOpenFileInSidePanelRef.current?.(action.path);
+    const syncLinkDecorations = () => {
+      if (!hoveredLink?.decorations) return;
+      hoveredLink.decorations.underline = modifierDown;
+      hoveredLink.decorations.pointerCursor = modifierDown;
+    };
+    const syncLinkModifier = (event: KeyboardEvent | globalThis.MouseEvent) => {
+      modifierDown = isLinkOpenModifierPressed(event);
+      syncLinkDecorations();
+    };
+    const clearLinkModifier = () => {
+      modifierDown = false;
+      syncLinkDecorations();
     };
 
     const start = () => {
@@ -173,13 +183,101 @@ export function LocalTerminalPanel({
         allowProposedApi: true,
         scrollback: 5000,
         // OSC 8 hyperlinks; xterm only hands over http(s) ones.
-        linkHandler: { activate: (event, text) => activateLink(event, { kind: 'url', text }) },
+        linkHandler: { activate: (event, url) => activateTerminalLink(event, { kind: 'url', text: url }) },
       });
+      const activateTerminalLink = (
+        event: globalThis.MouseEvent,
+        link: { kind: TerminalLinkKind; text: string }
+      ) => {
+        if (event.button !== 0 || !isLinkOpenModifierPressed(event) || t.hasSelection()) {
+          return;
+        }
+        if (link.kind === 'url' && !isHttpUrl(link.text)) {
+          return;
+        }
+        const action = resolveTerminalLinkAction(link, {
+          sidePanelModifier: isSidePanelLinkModifier(event),
+          sessionIsRemote: sessionIsRemoteRef.current,
+          canOpenUrlInSidePanel: Boolean(onOpenUrlInSidePanelRef.current),
+        });
+        if (action?.target === 'system-browser') void openExternalUrl(action.url);
+        if (action?.target === 'side-browser') onOpenUrlInSidePanelRef.current?.(action.url);
+        if (action?.target === 'side-file') onOpenFileInSidePanelRef.current?.(action.path);
+      };
       termRef.current = t;
       const fitAddon = new FitAddon();
       fitAddonRef.current = fitAddon;
       t.loadAddon(fitAddon);
       t.open(host);
+      window.addEventListener('keydown', syncLinkModifier, true);
+      window.addEventListener('keyup', syncLinkModifier, true);
+      window.addEventListener('blur', clearLinkModifier);
+      host.addEventListener('mousemove', syncLinkModifier, true);
+      disposers.push(
+        () => window.removeEventListener('keydown', syncLinkModifier, true),
+        () => window.removeEventListener('keyup', syncLinkModifier, true),
+        () => window.removeEventListener('blur', clearLinkModifier),
+        () => host.removeEventListener('mousemove', syncLinkModifier, true)
+      );
+      const buildInteractiveLink = (
+        text: string,
+        range: ILink['range'],
+        kind: TerminalLinkKind
+      ): ILink => {
+        const link: ILink = {
+          text,
+          range,
+          decorations: {
+            get pointerCursor() {
+              return modifierDown;
+            },
+            set pointerCursor(_value: boolean) {},
+            get underline() {
+              return modifierDown;
+            },
+            set underline(_value: boolean) {},
+          },
+          activate: (event, activatedText) =>
+            activateTerminalLink(event, { kind, text: activatedText }),
+          hover: () => {
+            hoveredLink = link;
+            syncLinkDecorations();
+          },
+          leave: () => {
+            if (hoveredLink === link) hoveredLink = undefined;
+          },
+        };
+        return link;
+      };
+      disposers.push(
+        t.registerLinkProvider({
+          provideLinks: (lineNumber, callback) => {
+            const urlLinks = readTerminalUrlLinks(t.buffer.active, lineNumber).map(
+              ({ text, range }) => buildInteractiveLink(text, range, 'url')
+            );
+            const pathLinks: ILink[] = [];
+            if (onOpenFileInSidePanelRef.current) {
+              const line = t.buffer.active.getLine(lineNumber - 1);
+              if (line) {
+                for (const found of findTerminalLineLinks(line, { paths: true })) {
+                  if (found.kind !== 'path') continue;
+                  pathLinks.push(
+                    buildInteractiveLink(
+                      found.text,
+                      {
+                        start: { x: found.startX, y: lineNumber },
+                        end: { x: found.endX, y: lineNumber },
+                      },
+                      'path'
+                    )
+                  );
+                }
+              }
+            }
+            callback([...urlLinks, ...pathLinks]);
+          },
+        }).dispose
+      );
       let selectionAnchor: CellPos | null = null;
       let selectionHead: CellPos | null = null;
       const syncKeyboardSelectionCache = () => {
@@ -268,28 +366,6 @@ export function LocalTerminalPanel({
       );
       disposers.push(t.onTitleChange((title) => onTitleChangeRef.current?.(title)).dispose);
       disposers.push(t.onSelectionChange(syncKeyboardSelectionCache).dispose);
-      disposers.push(
-        t.registerLinkProvider({
-          provideLinks: (bufferLineNumber, callback) => {
-            const line = t.buffer.active.getLine(bufferLineNumber - 1);
-            const links = line
-              ? findTerminalLineLinks(line, { paths: Boolean(onOpenFileInSidePanelRef.current) })
-              : [];
-            callback(
-              links.length === 0
-                ? undefined
-                : links.map((link) => ({
-                    range: {
-                      start: { x: link.startX, y: bufferLineNumber },
-                      end: { x: link.endX, y: bufferLineNumber },
-                    },
-                    text: link.text,
-                    activate: (event) => activateLink(event, link),
-                  }))
-            );
-          },
-        }).dispose
-      );
 
       offData = channel.onData((event) => {
         if (event.terminalId !== terminalId) return;
@@ -346,6 +422,8 @@ export function LocalTerminalPanel({
       offTitle?.();
       offExit?.();
       for (const dispose of disposers) dispose();
+      hoveredLink = undefined;
+      modifierDown = false;
       termRef.current?.dispose();
       termRef.current = null;
       fitAddonRef.current = null;
@@ -425,7 +503,7 @@ export function LocalTerminalPanel({
   const host = (
     <div
       ref={hostRef}
-      className={cn('lody-terminal-panel h-full w-full overflow-hidden', className)}
+      className={cn('lody-terminal-panel', stylex.props(styles.root).className, className)}
       onContextMenu={windowsRightClick ? handleWindowsRightClick : undefined}
     />
   );
@@ -439,7 +517,7 @@ export function LocalTerminalPanel({
       }}
     >
       <ContextMenu.Trigger>{host}</ContextMenu.Trigger>
-      <ContextMenu.Content className="min-w-40">
+      <ContextMenu.Content minWidth="calc(var(--spacing) * 40)">
         <ContextMenu.Item
           disabled={!hasSelection}
           onClick={copySelection}

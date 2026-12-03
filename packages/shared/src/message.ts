@@ -30,6 +30,7 @@ import type {
   WorkspaceId,
   ProjectRef,
   LocalProjectId,
+  LocalProjectBranchListResult,
   LocalProjectGitState,
   LocalProjectHistoryCatalogItem,
   LocalProjectHistoryProvider,
@@ -81,15 +82,10 @@ export type {
   SessionPreviewStatusResponse,
 } from './preview';
 
-// ============================================
-// CONTROL PROTOCOL MESSAGES
-// ============================================
-
 export type SessionStartMeta = {
   fromFeedbackPostId?: string;
 };
 
-// Session Create Messages
 export interface SessionCreateRequest {
   type: 'session/create';
   sessionId: SessionId;
@@ -118,7 +114,6 @@ export type SessionCreateResponse = {
   error?: string;
 };
 
-// Session Create Ack - sent immediately when local control accepts the request
 export type SessionCreateAck = {
   type: 'session/create_ack';
   sessionId: SessionId;
@@ -154,7 +149,6 @@ export interface SessionChatResponse {
   error?: string;
 }
 
-// Session Chat Ack - sent immediately when local control accepts the request
 export type SessionChatAck = {
   type: 'session/chat_ack';
   sessionId: SessionId;
@@ -241,7 +235,6 @@ export interface SessionGoalResponse {
   error?: string;
 }
 
-// Permission Messages
 export interface PermissionRequestMessage {
   type: 'session/permission_request';
   sessionId: SessionId;
@@ -256,11 +249,6 @@ export interface PermissionResponseMessage {
   outcome: PermissionOutcome;
 }
 
-// ============================================
-// MACHINE STATUS AND CONTROL MESSAGES
-// ============================================
-
-// Machine resource information
 export interface MachineResourceInfo {
   totalMemoryGB: number;
   usedMemoryGB: number;
@@ -269,7 +257,6 @@ export interface MachineResourceInfo {
   cpuUsagePercent: number;
 }
 
-// Machine Status Request (Client -> Server -> Machine)
 export interface MachineStatusRequest {
   type: 'machine/status';
   machineId: MachineId;
@@ -290,7 +277,6 @@ export interface MachineLifecycleCapability {
   reason?: MachineLifecycleUnsupportedReason;
 }
 
-// Machine Status Response (Machine -> Server -> Client)
 export interface MachineStatusResponse {
   type: 'machine/status_response';
   machineId: MachineId;
@@ -901,17 +887,15 @@ export interface SessionHistoryReadRequest {
 /** Bounded logical reads over the owner session's active history branch. */
 export type SessionHistoryReadQuery =
   | SessionHistoryInspectionQuery
-  | {
-      readonly kind: 'watchChanges';
-      readonly checkpoint: string;
-      readonly includeBodiesFrom?: number;
-      readonly withPatches?: true;
-      readonly waitMs: number;
-    }
   | { readonly kind: 'inputAcceptance'; readonly entry: unknown }
   | { readonly kind: 'count'; readonly withCheckpoint?: true }
   | { readonly kind: 'readAt'; readonly position: number }
   | { readonly kind: 'readTurn'; readonly turnId: string; readonly atCheckpoint?: string }
+  | {
+      readonly kind: 'readTurns';
+      readonly turnIds: readonly string[];
+      readonly atCheckpoint?: string;
+    }
   | {
       readonly kind: 'readRange';
       readonly from: number;
@@ -931,9 +915,22 @@ export type SessionHistoryReadQuery =
       readonly transcriptVisibility?: boolean;
       readonly atCheckpoint?: string;
     }
-  | { readonly kind: 'readLatestPage'; readonly limit: number; readonly withCheckpoint?: boolean }
+  | {
+      readonly kind: 'readLatestPage';
+      readonly limit: number;
+      readonly withCheckpoint?: boolean;
+      readonly cursorAddressed?: true;
+    }
   | {
       readonly kind: 'readOlderPage';
+      readonly cursor: string;
+      readonly limit: number;
+      readonly withCheckpoint?: boolean;
+      readonly cursorAddressed?: true;
+    }
+  | { readonly kind: 'readOldestPage'; readonly limit: number; readonly withCheckpoint?: boolean }
+  | {
+      readonly kind: 'readNewerPage';
       readonly cursor: string;
       readonly limit: number;
       readonly withCheckpoint?: boolean;
@@ -942,6 +939,8 @@ export type SessionHistoryReadQuery =
       readonly kind: 'readChanges';
       readonly checkpoint: string;
       readonly includeBodiesFrom?: number;
+      readonly includeBodies?: boolean;
+      readonly latestLimit?: number;
       readonly withPatches?: true;
     }
   | { readonly kind: 'readAll' }
@@ -972,7 +971,9 @@ export type SessionHistoryChanges =
       readonly state: 'ready';
       readonly checkpoint: string;
       readonly from?: number;
+      readonly structure?: true;
       readonly ids: readonly string[];
+      readonly removedIds?: readonly string[];
       readonly patches?: {
         readonly baseCheckpoint: string;
         readonly turns: readonly {
@@ -983,7 +984,9 @@ export type SessionHistoryChanges =
       readonly bodies?: {
         readonly changed: readonly SessionHistoryInput[];
         readonly from?: number;
-        readonly suffix: readonly SessionHistoryInput[];
+        readonly suffix?: readonly SessionHistoryInput[];
+        readonly latestPage?: import('./session-data/types').SessionHistoryDirectoryPage;
+        readonly latestTurns?: readonly SessionHistoryInput[];
       };
     }
   | { readonly state: 'reset'; readonly checkpoint: string };
@@ -1001,6 +1004,50 @@ export interface SessionHistoryReadResponse {
   pageTurns?: readonly SessionHistoryInput[];
   error?: string;
 }
+
+export type SessionHistorySubscription = {
+  readonly id: string;
+} & (
+  | {
+      readonly action: 'open';
+      readonly checkpoint?: string;
+      readonly includeBodiesFrom?: number;
+      readonly includeBodies?: boolean;
+      readonly latestLimit?: number;
+      readonly withPatches?: true;
+    }
+  | { readonly action: 'close' }
+);
+
+export interface SessionHistoryPublication {
+  readonly checkpoint: string;
+  readonly revision: number;
+  readonly delta?: {
+    readonly baseCheckpoint: string;
+    readonly includeBodiesFrom?: number;
+    readonly includeBodies?: boolean;
+    readonly latestLimit?: number;
+    readonly withPatches?: true;
+    readonly response: SessionHistoryReadResponse;
+  };
+}
+
+export interface SessionHistorySubscriptionRequest {
+  readonly type: 'session/history-subscription';
+  readonly workspaceId: WorkspaceId;
+  readonly machineId: MachineId;
+  readonly sessionId: SessionId;
+  readonly subscription: SessionHistorySubscription;
+}
+
+export type SessionHistorySubscriptionResponse = {
+  readonly type: 'session/history-subscription_response';
+  readonly sessionId: SessionId;
+  readonly subscriptionId: string;
+} & (
+  | { readonly event: 'publication'; readonly publication: SessionHistoryPublication }
+  | { readonly event: 'closed'; readonly error?: string }
+);
 
 export type SessionHistoryWriteOperation =
   | 'accept_input'
@@ -1034,7 +1081,6 @@ export interface SessionHistoryWriteResponse {
   error?: string;
 }
 
-// Local CLI control (Electron -> local CLI) message subsets
 export type DshProvidersRequest = { type: 'machine/dsh-providers'; machineId: MachineId };
 export type DshProvidersResponse = {
   type: 'machine/dsh-providers_response';
@@ -1064,6 +1110,7 @@ export type LocalSessionControlRequest =
   | SessionImageResolveLocalRequest
   | SessionAttachmentPrepareRequest
   | SessionHistoryReadRequest
+  | SessionHistorySubscriptionRequest
   | SessionHistoryWriteRequest
   | PreviewCandidateReportRequest
   | SessionPreviewCreateRequest
@@ -1098,6 +1145,7 @@ export type LocalSessionControlResponse =
   | SessionImageResolveLocalResponse
   | SessionAttachmentPrepareResponse
   | SessionHistoryReadResponse
+  | SessionHistorySubscriptionResponse
   | SessionHistoryWriteResponse
   | PreviewCandidateReportResponse
   | SessionPreviewCreateResponse
@@ -1106,6 +1154,13 @@ export type LocalSessionControlResponse =
 
 export type LocalProjectFileListResult = {
   paths: string[];
+  truncated: boolean;
+};
+
+export type LocalProjectFileSearchResult = {
+  /** Best matches first, at most the requested limit. */
+  paths: string[];
+  /** The host's file index hit its size cap, so a match may be missing. */
   truncated: boolean;
 };
 
@@ -1356,11 +1411,36 @@ export type LocalProjectControlRequest =
       localProjectId: LocalProjectId;
     }
   | {
+      type: 'local-project/list-branches';
+      machineId: MachineId;
+      workspaceId: WorkspaceId;
+      localProjectId: LocalProjectId;
+      query?: string;
+      limit?: number;
+      cursor?: string;
+      requestedByUserId?: string;
+    }
+  | {
       type: 'local-project/list-files';
       machineId: MachineId;
       workspaceId: WorkspaceId;
       localProjectId: LocalProjectId;
       maxFiles?: number;
+      requestedByUserId?: string;
+    }
+  | {
+      /**
+       * Host-side path search: the machine matches `query` against its own
+       * file list and returns only the best `limit` paths, so a client never
+       * pulls the full list to filter it. Older daemons reject this type; the
+       * client then falls back to `local-project/list-files`.
+       */
+      type: 'local-project/search-files';
+      machineId: MachineId;
+      workspaceId: WorkspaceId;
+      localProjectId: LocalProjectId;
+      query: string;
+      limit?: number;
       requestedByUserId?: string;
     }
   | {
@@ -1378,12 +1458,15 @@ export type LocalProjectControlRequest =
       workspaceId: WorkspaceId;
       localProjectId: LocalProjectId;
       skillDirs: string[];
+      knownFingerprint?: string;
       requestedByUserId?: string;
     }
   | {
       type: 'local-project/list-global-skills';
+      magpieGatewayUrl?: string;
       machineId: MachineId;
       workspaceId: WorkspaceId;
+      knownFingerprint?: string;
       requestedByUserId?: string;
     }
   | {
@@ -1631,7 +1714,9 @@ export type LocalProjectControlResponse =
       { workspaces: LocalProjectWorkspaceSummary[] }
     >
   | LocalProjectControlOkResponse<'local-project/git-state', LocalProjectGitState>
+  | LocalProjectControlOkResponse<'local-project/list-branches', LocalProjectBranchListResult>
   | LocalProjectControlOkResponse<'local-project/list-files', LocalProjectFileListResult>
+  | LocalProjectControlOkResponse<'local-project/search-files', LocalProjectFileSearchResult>
   | LocalProjectControlOkResponse<'local-project/list-dir', LocalProjectDirectoryListResult>
   | LocalProjectControlOkResponse<'local-project/list-skills', ProjectSkillsResult>
   | LocalProjectControlOkResponse<'local-project/list-global-skills', ProjectSkillsResult>
@@ -1670,11 +1755,6 @@ export type LocalProjectControlResponse =
   | LocalProjectControlOkResponse<'lan/github-token', LanGitHubTokenResult>
   | LocalProjectControlErrorResponse;
 
-// ============================================
-// MESSAGE TYPE UNIONS
-// ============================================
-
-// Client to Server Messages
 export type ClientToServer =
   | SessionCreateRequest
   | SessionChatRequest
@@ -1690,7 +1770,6 @@ export type ClientToServer =
   | MachineAcpBinaryStatusRequest
   | MachineAcpBinaryInstallRequest;
 
-// Server to Client Messages
 export type ServerToClient =
   | SessionCreateResponse
   | SessionCreateAck
@@ -1710,7 +1789,6 @@ export type ServerToClient =
   | MachineAcpBinaryInstallResponse
   | MachineAcpBinaryProgressMessage;
 
-// Machine to Server Messages
 export type MachineToServer =
   | PermissionRequestMessage
   | SessionCreateResponse
@@ -1728,7 +1806,6 @@ export type MachineToServer =
   | MachineAcpBinaryInstallResponse
   | MachineAcpBinaryProgressMessage;
 
-// Server to Machine Messages
 export type ServerToMachine =
   | SessionCreateRequest
   | SessionChatRequest
@@ -1744,9 +1821,7 @@ export type ServerToMachine =
   | MachineAcpBinaryStatusRequest
   | MachineAcpBinaryInstallRequest;
 
-// Combined message types
 export type ServerReceiveMessage = ClientToServer | MachineToServer;
 export type ServerSendMessage = ServerToClient | ServerToMachine;
 
-// WebSocket message type for general use
 export type WebSocketMessage = ServerReceiveMessage | ServerSendMessage;

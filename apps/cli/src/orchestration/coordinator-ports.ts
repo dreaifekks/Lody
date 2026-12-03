@@ -1,6 +1,7 @@
 import type { BoardDrivingState, BoardId, BoardMeta } from '@lody/shared';
 import type {
   LodyOperationItemResult,
+  MachineId,
   SessionHistoryInput,
   SessionId,
   SessionMeta,
@@ -12,9 +13,21 @@ import type {
   SessionDirectoryScalars,
   SessionTurnRead,
 } from '@lody/shared/session-data';
-import { Context, Effect } from 'effect';
+import { Context, Data, Effect } from 'effect';
 import type { BoardLineStore } from '@/lib/board-line-store';
-import type { InboxBatch } from './inbox/model';
+import type { DepthLimitedIntent, InboxBatch } from './inbox/model';
+
+export const TARGET_CATCH_UP_TIMEOUT_MS = 8_000;
+
+export class TargetCatchUpTimeoutError extends Data.TaggedError('TargetCatchUpTimeoutError')<{
+  readonly sessionId: SessionId;
+  readonly reason: string;
+  readonly timeoutMs: number;
+}> {
+  override get message(): string {
+    return `Target document catch-up timed out after ${this.timeoutMs}ms (${this.sessionId}, ${this.reason})`;
+  }
+}
 
 export type CoordinatorBoardCatalog = {
   read(): BoardMeta[];
@@ -79,15 +92,19 @@ export class CoordinatorPorts extends Context.Service<
     ): Effect.Effect<Effect.Effect<void>, unknown>;
     metadata(id: SessionId): Effect.Effect<{ meta: SessionMeta } | undefined, unknown>;
     execution(id: SessionId): { activeTurnId?: string };
-    operation(key: string): Effect.Effect<{ signal: { readonly aborted: boolean } }, unknown>;
-    cancelInactive(keys: Set<string>): Effect.Effect<void>;
     receipts: Effect.Effect<InboxBatch[], unknown>;
+    depthLimited: Effect.Effect<DepthLimitedIntent[], unknown>;
+    acknowledgeDepthLimited(intentId: string): Effect.Effect<void, unknown>;
     wakeInbox: Effect.Effect<void, unknown>;
     active(): boolean;
     now(): number;
     claimToken: string;
     session(id: SessionId): Effect.Effect<CoordinatorHistory, unknown>;
-    confirmReadable(id: SessionId, reason: string): Effect.Effect<void, unknown>;
+    confirmReadable(
+      id: SessionId,
+      reason: string,
+      targetMachineId?: MachineId
+    ): Effect.Effect<void, unknown>;
     materialize(
       operation: StoredLodyOperation,
       item: Extract<LodyOperationItemResult, { status: 'active' }>,

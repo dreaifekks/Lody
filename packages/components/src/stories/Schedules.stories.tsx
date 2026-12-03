@@ -1,6 +1,5 @@
 import * as stylex from '@stylexjs/stylex';
 import { BoardPanelView } from '../components/boards/board-panel-view';
-import { AttachmentAddMenu } from '../components/chat/attachment-add-menu';
 import type { Meta, StoryObj } from '@storybook/react-vite';
 import {
   ScheduleForm,
@@ -21,6 +20,11 @@ import { matchingScheduleRuntime } from '../components/schedules/schedule-list';
 import { MessageSquare, Play, Trash2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { ScheduleDestinationRows } from '../components/schedules/schedule-destination-rows';
+import {
+  buildScheduleMcpMenu,
+  getMissingScheduleMcpIds,
+} from '../components/schedules/schedule-mcp-menu';
+import { AttachmentAddMenu } from '../components/chat/attachment-add-menu';
 import { FieldIssueMark } from '../components/schedules/schedule-field-issue-mark';
 import type { ScheduleSaveIssue } from '../components/schedules/schedule-save-blockers';
 import { DesktopMachineMenu } from '../components/sessions/desktop-run-config-menu';
@@ -29,16 +33,17 @@ import type { AgentRunRef } from '../components/shared/agent-run-ref';
 import { WorktreeCheckboxPill } from '../components/shared/workdir-mode-selector';
 import {
   normalizeAgentRole,
-  type McpServerId,
   type AgentConfigId,
   type AgentConfigMeta,
   type AgentRoleInstanceId,
   type MachineId,
   type MachineMeta,
+  type McpServerId,
   type ProjectRef,
   type ScheduleDestination,
   type ScheduleRegistryRow,
   type ScheduleRuntimeRow,
+  type WorkspaceMcpServerMeta,
 } from '@lody/shared';
 import { useLayoutEffect, useState, type ReactNode } from 'react';
 import {
@@ -49,6 +54,87 @@ import { createStore, Provider } from 'jotai';
 import { createLocalPlatformProvider, createStaticStore } from '@lody/platform';
 import { PlatformContext } from '@lody/platform/react';
 import { sidebarCollapsedAtom } from '../atoms/sidebar-state';
+
+const mergedStoryLayout = stylex.create({
+  part1: {
+    height: '100dvh',
+  },
+  part2: {
+    height: '100dvh',
+  },
+});
+
+const migrationStyles = stylex.create({
+  page: { height: '100dvh', overflow: 'auto' },
+});
+
+const storyLayoutStyles = stylex.create({
+  frame: {
+    width: '360px',
+    flexShrink: '0',
+    overflow: 'auto',
+    borderRightStyle: 'solid',
+    borderRightWidth: '1px',
+  },
+});
+
+const storyLayout = stylex.create({
+  frame: {
+    height: '100dvh',
+    'background-color': 'hsl(var(--background) / 1)',
+    color: 'hsl(var(--foreground) / 1)',
+  },
+  frame2: {
+    position: 'relative',
+    height: '100dvh',
+    'background-color': 'hsl(var(--background) / 1)',
+    color: 'hsl(var(--foreground) / 1)',
+  },
+  overlay: {
+    'pointer-events': 'none',
+    position: 'absolute',
+    top: '16px',
+    left: '16px',
+    'z-index': '30',
+    display: 'flex',
+    gap: 'calc(var(--spacing) * 2)',
+  },
+  frame3: {
+    width: '14px',
+    height: '14px',
+    'border-radius': 'calc(infinity * 1px)',
+    'background-color': '#ff5f57',
+  },
+  frame4: {
+    width: '14px',
+    height: '14px',
+    'border-radius': 'calc(infinity * 1px)',
+    'background-color': '#febc2e',
+  },
+  frame5: {
+    width: '14px',
+    height: '14px',
+    'border-radius': 'calc(infinity * 1px)',
+    'background-color': '#28c840',
+  },
+  row: {
+    display: 'flex',
+    height: '100dvh',
+  },
+  section: {
+    'min-width': 'calc(var(--spacing) * 0)',
+    flex: '1',
+    'background-color': 'color-mix(in oklab, hsl(var(--muted) / 1) 10%, transparent)',
+  },
+  frame6: {
+    height: '100dvh',
+  },
+  frame7: {
+    'min-height': 'calc(var(--spacing) * 0)',
+    flex: '1',
+    overflow: 'auto',
+  },
+});
 
 /** Frozen clock so "Next run" and the editor preview never drift. */
 const NOW = Date.parse('2026-09-06T09:12:00+08:00');
@@ -171,7 +257,7 @@ const meta = {
   parameters: { layout: 'fullscreen' },
   decorators: [
     (Story) => (
-      <div className="h-dvh bg-background text-foreground">
+      <div {...stylex.props(storyLayout.frame)}>
         <Story />
       </div>
     ),
@@ -224,14 +310,11 @@ function MacElectronCollapsedSidebar({ children }: { children: ReactNode }) {
   );
   return (
     <Provider store={store}>
-      <div className="relative h-dvh bg-background text-foreground">
-        <div
-          aria-hidden
-          className="pointer-events-none absolute top-[16px] left-[16px] z-30 flex gap-2"
-        >
-          <span className="size-[14px] rounded-full bg-[#ff5f57]" />
-          <span className="size-[14px] rounded-full bg-[#febc2e]" />
-          <span className="size-[14px] rounded-full bg-[#28c840]" />
+      <div {...stylex.props(storyLayout.frame2)}>
+        <div aria-hidden {...stylex.props(storyLayout.overlay)}>
+          <span {...stylex.props(storyLayout.frame3)} />
+          <span {...stylex.props(storyLayout.frame4)} />
+          <span {...stylex.props(storyLayout.frame5)} />
         </div>
         {children}
       </div>
@@ -460,6 +543,35 @@ const storyRoleItems = buildComposerAgentRoleItems({
   names: { machine: () => 'MacBook Pro', unknownAgent: 'Unknown agent' },
 });
 
+const storyMcpServers: WorkspaceMcpServerMeta[] = [
+  {
+    id: 'mcp-github' as McpServerId,
+    name: 'GitHub',
+    transport: 'http',
+    description: 'Issues, PRs, and repository context',
+    connection: { transport: 'http', url: 'https://mcp.github.example' },
+    enabledByDefault: true,
+    createdAt: 0,
+    updatedAt: 0,
+  },
+  {
+    id: 'mcp-linear' as McpServerId,
+    name: 'Linear',
+    transport: 'http',
+    description: 'Project issues and cycles',
+    connection: { transport: 'http', url: 'https://mcp.linear.example' },
+    createdAt: 0,
+    updatedAt: 0,
+  },
+  {
+    id: 'mcp-local-tools' as McpServerId,
+    name: 'Local Tools',
+    transport: 'stdio',
+    createdAt: 0,
+    updatedAt: 0,
+  },
+];
+
 type EditorFixture = {
   board?: boolean;
   chatOnly?: boolean;
@@ -468,6 +580,7 @@ type EditorFixture = {
   destination?: ScheduleDestination;
   ownChatExists?: boolean;
   noAgent?: boolean;
+  mcpServerIds?: McpServerId[];
   /** Marks the fixture shows; the same list is passed to the form. */
   issues?: ScheduleSaveIssue[];
 };
@@ -493,14 +606,15 @@ function WithPlatform({ children }: { children: ReactNode }) {
 function EditorStory({
   fixture = {},
   bare = false,
+  mobile = false,
   ...props
 }: Partial<React.ComponentProps<typeof ScheduleForm>> & {
   fixture?: EditorFixture;
   /** Render without the page scroller, e.g. inside the detail pane. */
   bare?: boolean;
+  mobile?: boolean;
 }) {
-  // Unset follows the workspace defaults (Mail here).
-  const [mcpServerIds, setMcpServerIds] = useState<McpServerId[]>();
+  const { t } = useTranslation();
   const [destination, setDestination] = useState<ScheduleDestination>(
     fixture.destination ?? { kind: 'new_session' }
   );
@@ -522,14 +636,30 @@ function EditorStory({
   const [project, setProject] = useState<ProjectRef | null>(
     fixture.chatOnly ? null : ({ kind: 'github', repoFullName: 'loro-dev/lody' } as ProjectRef)
   );
+  const [mcpServerIds, setMcpServerIds] = useState<McpServerId[] | undefined>(fixture.mcpServerIds);
   const issues = fixture.issues ?? [];
   const marks = (field: ScheduleSaveIssue['field'], revealMissing: boolean) =>
     issues
       .filter((issue) => issue.field === field && (issue.kind === 'invalid' || revealMissing))
       .map((issue) => issue.message);
   const chat = (id: string) => chats.find((entry) => entry.id === id) ?? null;
+  const inheritsChatSelection =
+    destination.kind === 'existing_session' ||
+    (destination.kind === 'own_session' && fixture.ownChatExists && destination.epoch === 0);
+  const missingMcpIds = getMissingScheduleMcpIds(mcpServerIds, storyMcpServers, true);
+  const mcpMenu = buildScheduleMcpMenu({
+    value: mcpServerIds,
+    onChange: setMcpServerIds,
+    servers: storyMcpServers,
+    defaultIds: ['mcp-github' as McpServerId],
+    inheritsChatSelection,
+    catalogLoaded: true,
+    catalogSynced: true,
+    onManageMcp: () => {},
+    t,
+  });
   return (
-    <div className={bare ? undefined : 'h-dvh overflow-auto'}>
+    <div {...stylex.props(!bare && migrationStyles.page)}>
       <ScheduleForm
         now={NOW}
         saving={false}
@@ -538,43 +668,19 @@ function EditorStory({
         clockName={storyMachine.name}
         issues={issues}
         contextNote={
-          destination.kind === 'new_session' && !project
-            ? 'Without a project each run is a plain chat with the Agent — no repository is checked out.'
-            : undefined
+          missingMcpIds.length > 0
+            ? t(
+                'schedules.mcp.removedHint',
+                'Some selected MCP servers were removed from this workspace. Uncheck them to clean up.'
+              )
+            : destination.kind === 'new_session' && !project
+              ? 'Without a project each run is a plain chat with the Agent — no repository is checked out.'
+              : undefined
         }
         agentBar={({ revealMissing }) => (
           <>
-            {destination.kind !== 'existing_session' ? (
-              <AttachmentAddMenu
-                isMobile={false}
-                mcp={{
-                  servers: [
-                    {
-                      id: 'mail' as McpServerId,
-                      name: 'Mail',
-                      transport: 'stdio',
-                      enabledByDefault: true,
-                      createdAt: 0,
-                      updatedAt: 0,
-                    },
-                    {
-                      id: 'search' as McpServerId,
-                      name: 'Search',
-                      transport: 'http',
-                      createdAt: 0,
-                      updatedAt: 0,
-                    },
-                  ],
-                  selectedIds: mcpServerIds ?? ['mail' as McpServerId],
-                  onSelectedIdsChange: setMcpServerIds,
-                  workspaceDefaults: {
-                    following: mcpServerIds === undefined,
-                    onFollowingChange: (following) =>
-                      setMcpServerIds(following ? undefined : ['mail' as McpServerId]),
-                  },
-                }}
-              />
-            ) : null}
+            <AttachmentAddMenu isMobile={mobile} isLanding menuSide="bottom" mcp={mcpMenu} />
+            <FieldIssueMark messages={marks('mcp', revealMissing)} />
             <ScheduleAgentControls
               machine={storyMachine}
               agentConfigs={storyAgents}
@@ -679,8 +785,8 @@ export const EditorOnceMachineClock: Story = editor({
  */
 export const EditorInNarrowPanel: Story = {
   render: () => (
-    <div className="flex h-dvh">
-      <div className="w-[360px] shrink-0 overflow-auto border-r">
+    <div {...stylex.props(storyLayout.row)}>
+      <div {...stylex.props(storyLayoutStyles.frame)}>
         <WithPlatform>
           <EditorStory
             initial={{
@@ -693,7 +799,7 @@ export const EditorInNarrowPanel: Story = {
           />
         </WithPlatform>
       </div>
-      <div className="min-w-0 flex-1 bg-muted/10" />
+      <div {...stylex.props(storyLayout.section)} />
     </div>
   ),
 };
@@ -793,6 +899,15 @@ export const EditorOwnChatCreated: Story = editor({
 });
 export const EditorExistingChat: Story = editor({
   fixture: { destination: { kind: 'existing_session', sessionId: 'c1' } },
+});
+export const EditorWithExplicitMcp: Story = editor({
+  fixture: { mcpServerIds: ['mcp-github' as McpServerId, 'mcp-linear' as McpServerId] },
+});
+export const EditorWithMcpDisabled: Story = editor({
+  fixture: { mcpServerIds: [] },
+});
+export const EditorWithRemovedMcp: Story = editor({
+  fixture: { mcpServerIds: ['mcp-github' as McpServerId, 'mcp-deleted' as McpServerId] },
 });
 /** A rule from an older version that the picker cannot name stays read-only. */
 export const EditorUnsupportedRule: Story = editor({
@@ -982,6 +1097,7 @@ function DetailStory({
       ) : (
         <EditorStory
           bare
+          mobile={mobile}
           stickyFooter
           onCancel={() => {}}
           fixture={
@@ -996,11 +1112,11 @@ function DetailStory({
   return (
     <WithPlatform>
       {mobile ? (
-        <div className="h-dvh">
+        <div {...stylex.props(mergedStoryLayout.part1)}>
           <ScheduleDetailPage>{frame}</ScheduleDetailPage>
         </div>
       ) : (
-        <div className="h-dvh">
+        <div {...stylex.props(mergedStoryLayout.part2)}>
           <ScheduleListView
             rows={[...rows, ...messageRows]}
             runtimes={[...runtimes, ...messageRuntimes]}

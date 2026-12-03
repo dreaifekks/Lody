@@ -6,8 +6,8 @@ Parent `AGENTS.md` files also apply.
 Settings owns the workspace catalog surfaces (Providers, MCP servers, Agent
 Roles). Before saving a catalog row, follow the durability rule in
 [shared source contracts](../../../../shared/src/AGENTS.md#workspace-mcp--roles).
-Lody Agent connections and Sorbet endpoints follow
-[Lody Agent setup](README.md#lody-agent-setup).
+Lody Agent connections, Sorbet endpoints and [the harness surface](../harness/AGENTS.md)
+follow [Lody Agent setup](README.md#lody-agent-setup).
 
 ## Layout and components
 
@@ -107,9 +107,10 @@ component details.
   Each target uses its machine's Provider RPC and memory identity. Only ready
   inventory marks missing memories; unlinking never deletes provider data.
   The editor shows shared fields and separately editable targets, including several
-  on one machine. Alias or unaliased Agent family is unique per Role/machine.
-  Lists use the upstream Role row; editors receive the complete catalog Role.
-  Catalog opening never reconciles or writes. Explicit Save can reconcile options.
+  on one machine; adding a target suggests without silently dropping unsupported values.
+  Alias or unaliased Agent family is unique per Role/machine. Lists use the flat
+  Role row; editors receive the complete catalog Role. Catalog opening never writes;
+  explicit Save reconciles options.
 
 ## Workspace ownership
 

@@ -1,4 +1,5 @@
 import { seatBillingErrorKey } from './billing-errors';
+import { useReferralPolicyRefresh } from '@/hooks/use-referral-policy-refresh';
 import {
   useLegacyWorkspaceMutation,
   useLegacyWorkspaceQuery,
@@ -27,6 +28,7 @@ import { Select } from '@lody/ui/select';
 import { CompactSection } from './compact-layout';
 import { settingsSurface as surface } from './surface';
 import { settingsType as type } from './type.stylex';
+import { copyTextToClipboard } from '@/lib/clipboard';
 
 const WIDE = '@media (min-width: 640px)';
 
@@ -123,9 +125,17 @@ export function WorkspaceJoinRequestsSettings({
     cloudOperations.workspaceJoinRequests.reviewRequest
   );
   const [approvalId, setApprovalId] = useState<string | null>(null);
+  const [seatPolicyRefreshKey, refreshSeatPolicy] = useState(0);
   const seatPreview = useCloudQuery(cloudOperations.billing.getWorkspaceSeatInvitePreview, {
     workspaceId,
+    ...(seatPolicyRefreshKey > 0 ? { policyRefreshKey: seatPolicyRefreshKey } : {}),
   });
+  useReferralPolicyRefresh(
+    seatPreview?.status === 'billed'
+      ? (seatPreview.policyNextChangeAt ?? seatPreview.promoEndsAt)
+      : undefined,
+    refreshSeatPolicy
+  );
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const live = useRef(true);
   useEffect(() => {
@@ -271,9 +281,9 @@ export function WorkspaceJoinRequestsSettings({
             size="small"
             icon
             onClick={() => {
-              void navigator.clipboard
-                .writeText(joinUrl)
-                .then(() => toast.success(t('joinRequest.admin.copied', 'Link copied.')));
+              void copyTextToClipboard(joinUrl).then(() =>
+                toast.success(t('joinRequest.admin.copied', 'Link copied.'))
+              );
             }}
           >
             <Copy {...stylex.props(styles.glyph)} />

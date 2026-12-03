@@ -461,13 +461,13 @@ describe('a stored Role resolved against what its agent reports', () => {
   });
 
   it('is not the Role when Fast is merely missing for a model that has the toggle', () => {
-    // An Opus Role with Fast off, in a session the agent last reported running
-    // Fable: that snapshot has no `fast`. Back on Opus the toggle exists, the
-    // snapshot still owns the table, and nothing says Fast is off there.
+    // An Opus Role with Fast off, in a session whose reported Opus snapshot
+    // omits `fast`: the toggle exists on Opus, the snapshot owns the table,
+    // and nothing says Fast is off there.
     const { resolved, applied } = seeded(
       { modeId: 'auto', modelId: 'opus', configOptionValues: { effort: 'high', fast: false } },
-      { model: { value: 'opus' }, configOptions: {} },
-      { ...fable, configOptionValues: { effort: 'high' } }
+      { configOptions: {} },
+      { modeId: 'auto', modelId: 'opus', configOptionValues: { effort: 'high' } }
     );
     expect(resolved.selectedModelId).toBe('opus');
     expect(resolved.configOptionValues).not.toHaveProperty('fast');

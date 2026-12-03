@@ -11,9 +11,13 @@ Credential JSON publication creates an exclusive 0600 temporary file and atomica
 replaces its destination on POSIX. New state roots use 0700; existing custom
 directories keep their permissions. Windows retains direct file writes.
 
+Before changing `machine-identity.ts`, `credentials-file.ts`, or `machine-identity-restore.ts`, read the [machine identity rules](../../../../.agents/docs/cli-lib-machine-identity.md): resolution precedence, default-dir anchor isolation, probe failure containment, telemetry read-only ordering, and offline/online restore boundaries.
+
 ## Composition and transports
 
-- Bound ordinary daemon owners read history and manage Session metadata locally; other accounts and remote targets still require cloud authorization.
+- Encrypted local RPC allows iOS simulators; `session/dispatch-turn` stays blocked.
+
+- `session-command-environment.ts` `resolveDaemonTarget` is the sole binding and local-authority gate for daemon-hosted commands (`sameReplica`, `localHost`, `authority`, `nativeOwnerAccess`): bound ordinary daemon owners act on same-machine Sessions locally, while other accounts, remote targets, and `revoked`/`unauthorized`/`unknown` daemon states require cloud checks or fail closed.
 
 - Daemon commands borrow its replica; command cleanup failures never fence.
 - Before changing GitHub authentication or agent PATH merging, read the
@@ -86,12 +90,12 @@ receive cloud status as local health.
   cached sample once pressure appears; re-check briefly before failing a turn; bound
   evictions per call. The threshold is a safety MARGIN, not "what a turn needs".
   [Per-OS signals](../../../../.agents/docs/cli-lib-memory-pressure.md). Idle counts
-  native work: never clean `running`, cap background waits. Post-turn output resets
-  it only for `sessionActivity` agents.
+  native work: never clean `running`, cap background waits. Visible post-turn output
+  resets idle and pulses presence.
   Eligibility read failures retain only that session; foreground reclamation waits at most 10s.
   Candidates include every cached Session doc (`combineGCSessionSources`): an untracked
   doc idles from its last hand-out, unloads with status preserved, and GC checks peek
-  rather than open it. A Loro heap past 3 GiB shortens the idle timeout until restart.
+  rather than open it. Loro live heap or linear memory near its own ceiling makes the sweep a process-wide recovery pass.
 - **Session attachments**: before changing preparation, transfer, materialization,
   or backfill, read the [lifecycle rules](../../../../.agents/docs/cli-lib-session-files.md).
   CLI/MCP input preparation must finish before history/dispatch; recovery uses frozen

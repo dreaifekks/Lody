@@ -1,3 +1,4 @@
+import { unexpectedE2eeWorkspaceOperation } from './fixtures/e2ee-workspaces';
 import { createPrivateKey, createPublicKey, sign } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import { Result } from 'effect';
@@ -38,6 +39,9 @@ import {
   classifyE2eeControlFailure,
   e2eeControlDiagnostics,
 } from '../src/lib/e2ee-control-failure';
+import { decodeE2eeIpcError, encodeE2eeIpcError } from '@lody/shared/e2ee-ipc-error';
+import { withAccountPairingCode } from '../src/lib/e2ee-account-pairing-ipc';
+import { requestFailureCode } from '../src/lib/e2ee-actionable-failure';
 import { createCloudE2eeWorkspaces } from '../src/providers/cloud-e2ee-workspaces';
 
 class MemoryStorage implements Storage {
@@ -267,6 +271,7 @@ describe('encrypted workspace creation recovery', () => {
         deviceCredentialHash: 'cc'.repeat(32),
         genesisHashHex: genesisHash,
       }),
+      deleteWorkspace: unexpectedE2eeWorkspaceOperation,
       create,
       describe: async () => result,
       history: async () => {
@@ -602,6 +607,7 @@ describe('encrypted workspace recovery classification', () => {
           user: { id: 'account', email: 'a@example.invalid', name: 'A', image: null },
         }),
         remote: {
+          deleteWorkspace: unexpectedE2eeWorkspaceOperation,
           create: () => Promise.reject(new Error('unused')),
           describe: () => Promise.resolve(descriptor as never),
           history: () => Promise.reject(new Error('unused')),
@@ -653,6 +659,7 @@ describe('saved creation requests after a server refusal', () => {
         deviceCredentialHash: 'cc'.repeat(32),
         genesisHashHex: 'bb'.repeat(32),
       }),
+      deleteWorkspace: unexpectedE2eeWorkspaceOperation,
       create: async () => {
         throw failure;
       },
@@ -723,6 +730,7 @@ it('keeps the prepared credential hash immutable before invoking the cloud creat
       deviceCredentialHash: 'cc'.repeat(32),
     }),
     remote: {
+      deleteWorkspace: unexpectedE2eeWorkspaceOperation,
       create: async (input) => {
         received.push(input);
         throw new Error('synthetic temporary outage');
@@ -836,3 +844,37 @@ it.each([
     });
   }
 );
+
+it('round-trips structured E2EE IPC errors and classifies desktop storage/custody-locked failures', async () => {
+  expect(classifyE2eeControlFailure(new Error('e2ee_storage'))).toEqual({
+    kind: 'local-identity',
+    code: 'e2ee_storage',
+  });
+  expect(
+    classifyE2eeControlFailure(
+      new Error("Error invoking remote method 'e2ee.open': Error: e2ee_custody_locked")
+    )
+  ).toEqual({ kind: 'custody-locked', code: 'e2ee_custody_locked' });
+  const rateLimited = encodeE2eeIpcError({
+    kind: 'self-service-rate-limited',
+    code: 'self_service_rate_limited',
+    retryAt: 1_800_000_000_000,
+  });
+  expect(requestFailureCode(new Error(`Error invoking remote: Error: ${rateLimited}`))).toBe(
+    'e2ee_self_service_rate_limited'
+  );
+  expect(decodeE2eeIpcError(rateLimited)).toEqual({
+    kind: 'self-service-rate-limited',
+    code: 'self_service_rate_limited',
+    retryAt: 1_800_000_000_000,
+  });
+  const mismatch = encodeE2eeIpcError({
+    kind: 'pairing-code-mismatch',
+    code: 'pairing-code-mismatch',
+    attemptsLeft: 2,
+  });
+  const err = await withAccountPairingCode(
+    Promise.reject(new Error(`Error invoking remote: Error: ${mismatch}`))
+  ).catch((cause: unknown) => cause);
+  expect(err).toMatchObject({ code: 'pairing-code-mismatch', attemptsLeft: 2 });
+});

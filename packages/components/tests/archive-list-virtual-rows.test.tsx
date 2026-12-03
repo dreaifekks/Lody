@@ -23,7 +23,15 @@ const fixture = vi.hoisted(() => ({
   teamSharing: false,
   mobile: false,
 }));
-vi.mock('@lody/platform/react', () => ({ usePlatformCapability: () => fixture.teamSharing }));
+vi.mock('@lody/platform/react', () => ({
+  usePlatformCapability: () => fixture.teamSharing,
+  usePlatform: () => ({
+    kind: 'cloud',
+    capabilities: new Set(fixture.teamSharing ? ['teamSharing'] : []),
+    cloudApi: null,
+    sync: { mode: 'cloud' },
+  }),
+}));
 vi.mock('@tanstack/react-router', () => ({ useRouter: () => ({ navigate: () => {} }) }));
 vi.mock('@/hooks/use-visible-session-metas', () => ({
   useMySessionScope: () => ({ currentUserId: 'owner', ownedMachineIds: new Set() }),
@@ -38,6 +46,9 @@ vi.mock('@/hooks/use-session-actions', () => ({
 }));
 vi.mock('@/hooks/useOrganization', () => ({
   useOrganization: () => ({ activeOrganization: null }),
+}));
+vi.mock('@/hooks/use-workspace-members', () => ({
+  useWorkspaceMembers: () => ({ members: [], isMultiMember: false, isLoading: false, error: false }),
 }));
 vi.mock('@/hooks/use-mobile', () => ({ useIsMobile: () => fixture.mobile }));
 vi.mock('@/hooks/use-machine-flock-rows', () => ({

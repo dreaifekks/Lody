@@ -1,13 +1,19 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { Result } from 'effect';
+import { isRequestUnavailable, requestFailureCode } from '@/lib/e2ee-actionable-failure';
+import { classifyE2eeControlFailure, custodyFailureMessage } from '@/lib/e2ee-control-failure';
+import { colors as uiColors, shadow as uiShadow } from '@lody/ui/tokens/colors.stylex';
 import {
-  derivePairingKeys,
-  disposePairingKeys,
-  parsePairingString,
-} from '@lody/e2ee-core/protocol';
+  corner as uiCorner,
+  radius as uiRadius,
+  text as uiText,
+} from '@lody/ui/tokens/scales.stylex';
+import { themeSpace as appSpace } from '../../style/theme-scale.stylex';
+import * as stylex from '@stylexjs/stylex';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Camera, ChevronDown, ChevronLeft, CircleCheck, QrCode, Smartphone } from 'lucide-react';
+import { Camera, ChevronDown, ChevronLeft, CircleCheck, Smartphone } from 'lucide-react';
 import { Button } from '@lody/ui/button';
+import { Checkbox } from '@lody/ui/checkbox';
+import { field } from '@lody/ui/field/field.tokens.stylex';
 import { Input } from '@lody/ui/input';
 import { accountPairingErrorCode } from '@lody/platform';
 import type {
@@ -20,13 +26,11 @@ import { Dialog } from '@/ui/dialog';
 import { isMacOSElectronRenderer, useElectronFullscreen } from '@/lib/electron';
 import { WINDOW_CAPTION_CLEAR_TOP, WindowDragStrip } from '@/ui/window-drag-region';
 import { Drawer } from '@lody/ui/drawer';
-import { E2eeAccountPairingRequest, failureKey, localCodeError } from './e2ee-account-pairing';
+import { E2eeAccountPairingRequest } from './e2ee-account-pairing';
 import {
   autoPairQrPayload,
-  E2eeInstantQrApprove,
   parseAutoPairQr,
   PrivatePairingSurface,
-  supportsInstantQr,
   usePairingPrivacy,
 } from './e2ee-instant-qr';
 import { LedgerQrCode, useQrCamera } from './e2ee-ledger-verification';
@@ -39,6 +43,7 @@ import {
 } from './e2ee-device-requests';
 import { toIntlLocaleOrEn } from '@/lib/intl-locale';
 import { E2eeLostAccessEntry, type E2eeLostAccessProps } from './e2ee-lost-access';
+import { E2eeDevicePairArt } from '../e2ee/e2ee-illustrations';
 
 /** Seconds left until `expiresAt`, ticking once a second; null without a deadline. */
 function useSecondsLeft(expiresAt: number | undefined) {
@@ -54,38 +59,12 @@ const clock = (seconds: number) =>
   `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
 
 const POLL_MS = 2000;
-/** The new device's poll for its QR join; the approving device signs within a second. */
-const QR_JOIN_POLL_MS = 800;
-/** A scanned join that verified approvals settled without this workspace: it was left
- * out, and every workspace that was approved finished installing, so ending the
- * request (and its secret) can no longer cost another workspace its join. */
-const leftOut = (next: E2eeAccountPairingRequestState, workspaceId: string) =>
-  next.workspaces.some((item) => item.workspaceId === workspaceId && item.approval === 'omitted') &&
-  next.workspaces.every((item) => item.approval !== 'approved' || item.state === 'joined');
+/** After 5s of syncing, guide the person to keep Lody open on the approving device. */
+const SYNC_SLOW_HINT_MS = 5_000;
+/** After 15s of syncing without key failure, surface explicit retry and cancel exits. */
+const SYNC_TIMEOUT_MS = 15_000;
 const cameraSupported = () =>
   typeof navigator !== 'undefined' && typeof navigator.mediaDevices?.getUserMedia === 'function';
-const parsePairCodeLink = (url: string): string | null => {
-  const trimmed = url.trim();
-  return /^lody:\/\/pair\//i.test(trimmed) && !localCodeError(trimmed) ? trimmed : null;
-};
-const hexBytes = (bytes: Uint8Array) =>
-  Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
-const lookupIdFromPairingString = (pairingString: string): string | null => {
-  const secret = parsePairingString(pairingString);
-  if (Result.isFailure(secret)) return null;
-  try {
-    const keys = derivePairingKeys(secret.success);
-    if (Result.isFailure(keys)) return null;
-    try {
-      return hexBytes(keys.success.lookupId);
-    } finally {
-      disposePairingKeys(keys.success);
-    }
-  } finally {
-    secret.success.fill(0);
-  }
-};
-
 /** The first service or host code carried by a failure, through wrappers. */
 function carriedCode(cause: unknown, depth = 0): string | null {
   if (!cause || typeof cause !== 'object' || depth > 3) return null;
@@ -102,26 +81,25 @@ function carriedCode(cause: unknown, depth = 0): string | null {
 /** Only an outage retries quietly; a refusal says what went wrong instead of blaming the
  * connection. */
 export function automaticPairingErrorKey(cause: unknown): string {
-  const known = accountPairingErrorCode(cause);
+  const known =
+    accountPairingErrorCode(cause) ?? accountPairingErrorCode({ code: requestFailureCode(cause) });
   if (known) return `e2ee.accountPair.error.${known}`;
   const code = carriedCode(cause)?.replace(/^e2ee_/, '') ?? null;
-  if (code === null || /^(?:network|closed|offline|timeout|unavailable)$/.test(code))
-    return 'e2ee.auto.connectionRetry';
-  if (/pairing-unavailable|account_pairing_disabled/.test(code))
+  if (/^(?:pairing-unavailable|account_pairing_disabled)$/.test(code ?? ''))
     return 'e2ee.accountPair.error.pairing-unavailable';
+  const custody = custodyFailureMessage(classifyE2eeControlFailure(cause).kind);
+  if (custody) return custody;
+  if (code === 'closed' || isRequestUnavailable(cause)) return 'e2ee.auto.connectionRetry';
   return 'e2ee.accountPair.error.failed';
 }
 const ComparisonCode = ({ code, hint }: { code: string; hint: string }) => {
   const { t } = useTranslation();
   return (
-    <div className="my-6 rounded-2xl border bg-muted/40 px-4 py-5 text-center">
-      <p
-        className="font-mono text-4xl font-semibold tracking-[0.15em] tabular-nums"
-        aria-live="polite"
-      >
+    <div {...stylex.props(themeStyles.hint)}>
+      <p {...stylex.props(pairingStyles.code)} aria-live="polite">
         {`${code.slice(0, 3)} ${code.slice(3)}`}
       </p>
-      <p className="mt-2 text-xs text-muted-foreground">{t(hint)}</p>
+      <p {...stylex.props(themeStyles.hint2)}>{t(hint)}</p>
     </div>
   );
 };
@@ -137,7 +115,7 @@ function PairingPage({ children }: { children: ReactNode }) {
   return (
     <main
       data-e2ee-pairing-surface=""
-      className="relative h-dvh overflow-y-auto bg-background px-6 pb-[max(2rem,env(safe-area-inset-bottom))]"
+      {...stylex.props(themeStyles.glyph)}
       style={{
         paddingTop: clearTrafficLights ? '2.75rem' : `max(1rem, ${WINDOW_CAPTION_CLEAR_TOP})`,
       }}
@@ -171,7 +149,6 @@ export function E2eeAutomaticPairingPage({
 }) {
   usePairingPrivacy();
   const { t, i18n } = useTranslation();
-  const [lostAllOpen, setLostAllOpen] = useState(false);
   const [approvalChoice, setApprovalChoice] = useState<{
     runtime: E2eeWorkspaceRuntime;
     workspaceId: string;
@@ -193,71 +170,31 @@ export function E2eeAutomaticPairingPage({
   const completed = useRef(false);
   const joinedRef = useRef(onJoined);
   joinedRef.current = onJoined;
-  // Scanning another device's code joins through that code instead; while it runs the
-  // automatic request is left alone, so neither flow cancels the other.
-  const [qr, setQr] = useState<'idle' | 'scanning' | 'joining' | 'joined'>('idle');
-  const [qrError, setQrError] = useState<string | null>(null);
-  const [pendingLink, setPendingLink] = useState<string | null>(null);
-  const pendingLinkRef = useRef<string | null>(null);
-  pendingLinkRef.current = pendingLink;
-  const activeQr = qr !== 'idle' || pendingLink !== null;
-  const qrPaused = useRef(false);
-  qrPaused.current = activeQr;
-  /** Lookup ID of a scanned request this page submitted and has not settled. */
-  const qrSubmitted = useRef<string | null>(null);
-  // Phones scan and computers show: a laptop webcam is never the primary path.
-  const handheld = useIsHandheldScanner();
-  const mobile = handheld;
-  const qrSupported =
-    handheld &&
-    Boolean(runtime.requestAccountPairing && runtime.accountPairingRequest) &&
-    cameraSupported();
-  // This device's exact access loss here ends any earlier approval, including a joined
-  // scan on this page: it is never shown as authorized again.
+  // Every new device shows its six-digit code; a computer also shows it as a QR code a
+  // signed-in phone can scan instead of typing.
+  const mobile = useIsHandheldScanner();
+  // This device's exact access loss here ends any earlier approval: it is never shown as
+  // authorized again.
   const lost = state?.phase === 'revoked' || state?.phase === 'removed';
-  const receiving =
-    !lost && (state?.phase === 'syncing' || state?.phase === 'joined' || qr === 'joined');
-  const linkGuardRef = useRef({ busy, canStart, lostAllOpen, receiving });
-  linkGuardRef.current = { busy, canStart, lostAllOpen, receiving };
+  const receiving = !lost && (state?.phase === 'syncing' || state?.phase === 'joined');
+  const [syncSlowHint, setSyncSlowHint] = useState(false);
+  const [syncTimedOut, setSyncTimedOut] = useState(false);
+  const [syncAttempt, setSyncAttempt] = useState(0);
   useEffect(() => {
-    const currentRuntime = runtime;
-    qrPaused.current = false;
-    pendingLinkRef.current = null;
-    setPendingLink(null);
-    setQr('idle');
-    setQrError(null);
+    if (!receiving || keyFailure) {
+      setSyncSlowHint(false);
+      setSyncTimedOut(false);
+      return undefined;
+    }
+    setSyncSlowHint(false);
+    setSyncTimedOut(false);
+    const slowTimer = setTimeout(() => setSyncSlowHint(true), SYNC_SLOW_HINT_MS);
+    const timer = setTimeout(() => setSyncTimedOut(true), SYNC_TIMEOUT_MS);
     return () => {
-      const expectedLookupId = qrSubmitted.current;
-      if (!expectedLookupId) return;
-      qrSubmitted.current = null;
-      void currentRuntime.cancelAccountPairing?.({ expectedLookupId }).catch(() => undefined);
+      clearTimeout(slowTimer);
+      clearTimeout(timer);
     };
-  }, [runtime, workspaceId]);
-  useEffect(() => {
-    if (!runtime.requestAccountPairing) return undefined;
-    return registerE2eePairLinkHandler((url) => {
-      const pairingString = parsePairCodeLink(url);
-      if (!pairingString) return false;
-      const guard = linkGuardRef.current;
-      if (!guard.canStart) return false;
-      if (
-        guard.busy ||
-        guard.receiving ||
-        guard.lostAllOpen ||
-        qrPaused.current ||
-        blockedRef.current !== null
-      )
-        return true;
-      qrPaused.current = true;
-      pendingLinkRef.current = pairingString;
-      setPendingLink(pairingString);
-      setQrError(null);
-      return true;
-    });
-  }, [runtime]);
-  useEffect(() => {
-    if (canStart) retryE2eePairLink();
-  }, [canStart, runtime, workspaceId]);
+  }, [receiving, keyFailure, syncAttempt]);
   useEffect(() => {
     if (!canStart) return undefined;
     let alive = true,
@@ -284,7 +221,7 @@ export function E2eeAutomaticPairingPage({
       }
     };
     const tick = async () => {
-      if (!alive || qrPaused.current || completed.current) return;
+      if (!alive || completed.current) return;
       if (running) {
         queued = true;
         return;
@@ -301,7 +238,7 @@ export function E2eeAutomaticPairingPage({
                 ? null
                 : await runtime.startAutomaticPairing!(workspaceId))
           );
-        } while (queued && alive && !qrPaused.current && !completed.current);
+        } while (queued && alive && !completed.current);
       } catch (cause) {
         if (alive) {
           const code = accountPairingErrorCode(cause);
@@ -339,10 +276,13 @@ export function E2eeAutomaticPairingPage({
     }
     void tick();
     const timer = setInterval(() => void tick(), POLL_MS);
+    const onOnline = () => void tick();
+    window.addEventListener('online', onOnline);
     return () => {
       alive = false;
       unsubscribe?.();
       clearInterval(timer);
+      window.removeEventListener('online', onOnline);
     };
   }, [runtime, workspaceId, generation, canStart]);
   const ownerRef = useRef({ runtime, workspaceId });
@@ -355,126 +295,6 @@ export function E2eeAutomaticPairingPage({
     },
     []
   );
-  const finishQrJoin = (next?: E2eeAccountPairingRequestState | null) => {
-    const expectedLookupId = qrSubmitted.current;
-    qrSubmitted.current = null;
-    if (
-      expectedLookupId &&
-      next &&
-      next.status !== 'joined' &&
-      next.workspaces.every((item) => item.approval !== 'approved' || item.state === 'joined')
-    ) {
-      void runtime.cancelAccountPairing?.({ expectedLookupId }).catch(() => undefined);
-    }
-    setQr('joined');
-    const wasCompleted = completed.current;
-    completed.current = true;
-    admitted.current = true;
-    // Only now is the automatic request redundant; ending it earlier would close the
-    // other device's dialog while it is still signing for the scanned code.
-    void runtime.cancelAutomaticPairing?.(workspaceId).catch(() => undefined);
-    if (!wasCompleted) {
-      joinedRef.current();
-    }
-  };
-  const qrJoined = (next: E2eeAccountPairingRequestState | null) =>
-    next?.status === 'joined' ||
-    Boolean(
-      next?.workspaces.some((item) => item.workspaceId === workspaceId && item.state === 'joined')
-    );
-  /** Leaves a scanned join that will not finish. Its own request is ended so the
-   * automatic request resumes without finding it in the way. */
-  const abandonQr = (errorKey: string | null) => {
-    setQr('idle');
-    setQrError(errorKey);
-    const expectedLookupId = qrSubmitted.current;
-    if (!expectedLookupId) return;
-    qrSubmitted.current = null;
-    void runtime.cancelAccountPairing?.({ expectedLookupId }).catch(() => undefined);
-  };
-  const joinWithCode = async (pairingString: string) => {
-    const expectedLookupId = lookupIdFromPairingString(pairingString);
-    if (!expectedLookupId) {
-      setQr('idle');
-      setQrError('e2ee.instantQr.notPairingCode');
-      return;
-    }
-    const owner = ownerRef.current;
-    setQrError(null);
-    setQr('joining');
-    try {
-      // Without `preserveExisting` the host replaces its retained request atomically,
-      // leaving the automatic discovery row open until this join settles.
-      qrSubmitted.current = expectedLookupId;
-      const next = await runtime.requestAccountPairing!({ pairingString });
-      if (!sameOwner(owner) || qrSubmitted.current !== expectedLookupId) {
-        if (!qrJoined(next)) {
-          void runtime.cancelAccountPairing?.({ expectedLookupId }).catch(() => undefined);
-        }
-        return;
-      }
-      if (qrJoined(next)) finishQrJoin(next);
-    } catch (cause) {
-      if (!sameOwner(owner) || qrSubmitted.current !== expectedLookupId) {
-        if (accountPairingErrorCode(cause) !== 'pairing-used') {
-          void runtime.cancelAccountPairing?.({ expectedLookupId }).catch(() => undefined);
-        }
-        return;
-      }
-      if (accountPairingErrorCode(cause) === 'pairing-used') qrSubmitted.current = null;
-      abandonQr(failureKey(cause));
-    }
-  };
-  const acceptScan = (scanned: string) => {
-    // A signed-in device's approval code, not one for joining.
-    if (parseAutoPairQr(scanned)) {
-      setQr('idle');
-      setQrError('e2ee.instantQr.wrongRole');
-      return;
-    }
-    // The local check wipes the decoded bytes; the host parses the code again.
-    if (localCodeError(scanned)) {
-      setQr('idle');
-      setQrError('e2ee.instantQr.notPairingCode');
-      return;
-    }
-    void joinWithCode(scanned.trim());
-  };
-  const { video: qrVideo, state: cameraState } = useQrCamera(qr === 'scanning', acceptScan);
-
-  useEffect(() => {
-    if (qr !== 'joining' || !runtime.accountPairingRequest) return undefined;
-    let alive = true,
-      running = false;
-    const timer = setInterval(() => {
-      if (running) return;
-      running = true;
-      void runtime.accountPairingRequest!()
-        .then((next) => {
-          if (!alive || qrSubmitted.current === null) return;
-          if (next?.lookupId && next.lookupId !== qrSubmitted.current) return;
-          if (qrJoined(next)) {
-            finishQrJoin(next);
-          } else if (!next || next.status === 'declined' || next.status === 'expired')
-            abandonQr(
-              `e2ee.accountPair.error.${next?.status === 'expired' ? 'pairing-expired' : 'failed'}`
-            );
-          else if (leftOut(next, workspaceId)) abandonQr('e2ee.instantQr.partial');
-        })
-        .catch(() => {
-          // A failed read keeps the same scanned request; the next poll asks again.
-        })
-        .finally(() => {
-          running = false;
-        });
-    }, QR_JOIN_POLL_MS);
-    return () => {
-      alive = false;
-      clearInterval(timer);
-    };
-    // The join belongs to this page's runtime and workspace; callbacks read refs.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [qr, runtime, workspaceId]);
   const restartPrevious = async (confirmed: E2eeAccountPairingRequestState) => {
     const owner = ownerRef.current;
     const expectedLookupId = confirmed.lookupId;
@@ -520,10 +340,7 @@ export function E2eeAutomaticPairingPage({
     if (busy) return;
     setBusy(true);
     try {
-      if (replace) {
-        abandonQr(null);
-        await runtime.cancelAutomaticPairing!(workspaceId);
-      }
+      if (replace) await runtime.cancelAutomaticPairing!(workspaceId);
       const next = await runtime.startAutomaticPairing!(workspaceId);
       if (sameOwner(owner)) {
         setState(next);
@@ -538,35 +355,57 @@ export function E2eeAutomaticPairingPage({
     }
   };
   const cancel = (manual = false) => {
-    if (busy) return;
-    abandonQr(null);
+    ownerRef.current = { runtime, workspaceId };
+    setBusy(false);
     // The relay may queue the cancellation while offline: leaving never waits for it.
     // A request it misses still expires, and a new request replaces it.
     void runtime.cancelAutomaticPairing?.(workspaceId).catch(() => undefined);
     if (manual) onManual?.();
     else onBack();
   };
+  const recovery = lostAccess?.recovery;
+  const recovered = () => {
+    // Reached only when this workspace's own restore committed: its pending request is
+    // no longer needed. Another workspace's success keeps this request.
+    void runtime.cancelAutomaticPairing?.(workspaceId).catch(() => undefined);
+    recovery?.onRecovered();
+  };
   if (!canStart)
     return (
       <PairingPage>
-        <Button
-          variant="ghost"
-          onClick={() => {
-            abandonQr(null);
-            onBack();
-          }}
-        >
+        <Button variant="ghost" onClick={onBack}>
           <ChevronLeft size={16} />
           {t('e2ee.control.back')}
         </Button>
-        <E2eeAccountPairingRequest
-          key={workspaceId}
-          runtime={runtime}
-          workspaceId={workspaceId}
-          autoStart={false}
-          onJoined={onJoined}
-          onRequestApproval={() => setApprovalChoice({ runtime, workspaceId })}
-        />
+        <section {...stylex.props(themeStyles.consentColumn)}>
+          <E2eeAccountPairingRequest
+            key={workspaceId}
+            runtime={runtime}
+            workspaceId={workspaceId}
+            autoStart={false}
+            onJoined={onJoined}
+            onRequestApproval={() => setApprovalChoice({ runtime, workspaceId })}
+          />
+          {lostAccess && (
+            <div {...stylex.props(themeStyles.spaced3)} data-testid="e2ee-lost-all-entry">
+              <E2eeLostAccessEntry
+                {...lostAccess}
+                workspaceId={workspaceId}
+                workspaceName={lostAccess.workspaceName ?? state?.workspaceName}
+                {...(runtime.openBrowserRecovery
+                  ? {
+                      recovery: undefined,
+                      entryVariant: 'link' as const,
+                      entryLabel: t('e2ee.lostAccess.entrySecondary'),
+                    }
+                  : recovery
+                    ? { recovery: { ...recovery, onRecovered: recovered } }
+                    : {})}
+                disabled={busy}
+              />
+            </div>
+          )}
+        </section>
       </PairingPage>
     );
   const formatTime = (value: number) =>
@@ -574,48 +413,23 @@ export function E2eeAutomaticPairingPage({
       hour: '2-digit',
       minute: '2-digit',
     }).format(new Date(value));
-  const recovery = lostAccess?.recovery;
-  const recovered = () => {
-    setLostAllOpen(false);
-    // Reached only when this workspace's own restore committed: its pending request is
-    // no longer needed. Another workspace's success keeps this request.
-    void runtime.cancelAutomaticPairing?.(workspaceId).catch(() => undefined);
-    recovery?.onRecovered();
-  };
   const terminal =
     !receiving &&
-    !activeQr &&
     state &&
     ['declined', 'expired', 'cancelled', 'revoked', 'removed'].includes(state.phase);
-  const scanButton = (label: string) =>
-    qrSupported && (
-      <Button
-        className="mt-5 w-full"
-        size="large"
-        disabled={busy}
-        onClick={() => {
-          setQrError(null);
-          setQr('scanning');
-        }}
-      >
-        <Camera size={18} aria-hidden="true" />
-        {t(label)}
-      </Button>
-    );
   return (
     <PairingPage>
-      <Button
-        variant="ghost"
-        onClick={() => {
-          abandonQr(null);
-          onBack();
-        }}
-      >
+      <Button variant="ghost" onClick={onBack}>
         <ChevronLeft size={16} />
         {t('e2ee.control.back')}
       </Button>
-      <section className="mx-auto flex min-h-[75dvh] max-w-sm flex-col pt-10 text-center">
-        <h1 className="text-2xl font-semibold leading-snug">
+      <section {...stylex.props(themeStyles.column, receiving && themeStyles.receivingColumn)}>
+        {receiving && (
+          <div {...stylex.props(themeStyles.receivingArt)}>
+            <E2eeDevicePairArt width={196} transferring={!keyFailure} />
+          </div>
+        )}
+        <h1 {...stylex.props(themeStyles.copy)}>
           {t(
             terminal
               ? `e2ee.auto.${state.phase}.title`
@@ -626,13 +440,11 @@ export function E2eeAutomaticPairingPage({
         </h1>
         {terminal ? (
           <>
-            <p className="mt-4 text-sm text-muted-foreground">
-              {t(`e2ee.auto.${state.phase}.help`)}
-            </p>
+            <p {...stylex.props(themeStyles.hint3)}>{t(`e2ee.auto.${state.phase}.help`)}</p>
             {/* A removed member needs a new invitation; this device cannot ask for one. */}
             {state.phase !== 'removed' && (
               <Button
-                className="mt-6"
+                xstyle={themeStyles.spaced}
                 disabled={busy}
                 data-testid={state.phase === 'revoked' ? 'e2ee-auto-pair-again' : undefined}
                 onClick={() => void restart()}
@@ -643,13 +455,42 @@ export function E2eeAutomaticPairingPage({
           </>
         ) : receiving ? (
           <>
-            <p className="mt-5 text-sm text-muted-foreground">{t('e2ee.auto.syncing.help')}</p>
+            <p role="status" {...stylex.props(themeStyles.hint3)}>
+              {t(
+                syncSlowHint && !syncTimedOut
+                  ? 'e2ee.auto.syncing.keepOpen'
+                  : 'e2ee.auto.syncing.help'
+              )}
+            </p>
+            {!keyFailure && syncTimedOut && (
+              <div {...stylex.props(themeStyles.spaced2)} data-testid="e2ee-sync-timeout">
+                <p role="status" {...stylex.props(themeStyles.hint5)}>
+                  {t('e2ee.auto.syncing.slow')}
+                </p>
+                <div {...stylex.props(themeStyles.row)}>
+                  <Button
+                    variant="secondary"
+                    onClick={() => {
+                      setSyncTimedOut(false);
+                      setSyncAttempt((attempt) => attempt + 1);
+                      if (onRetryKeys) onRetryKeys();
+                      else setGeneration((g) => g + 1);
+                    }}
+                  >
+                    {t('e2ee.auto.syncing.retry')}
+                  </Button>
+                  <Button variant="ghost" onClick={() => cancel()}>
+                    {t('common.cancel')}
+                  </Button>
+                </div>
+              </div>
+            )}
             {keyFailure && (
-              <div className="mt-5">
-                <p role="alert" className="text-sm text-muted-foreground">
+              <div {...stylex.props(themeStyles.spaced2)}>
+                <p role="alert" {...stylex.props(themeStyles.hint5)}>
                   {t('e2ee.accountPair.request.keyFailed')}
                 </p>
-                <Button className="mt-3" variant="secondary" onClick={onRetryKeys}>
+                <Button xstyle={themeStyles.spaced3} variant="secondary" onClick={onRetryKeys}>
                   {t('e2ee.accountPair.request.keyRetry')}
                 </Button>
               </div>
@@ -657,180 +498,86 @@ export function E2eeAutomaticPairingPage({
           </>
         ) : (
           <>
-            <p className="mb-1 mt-4 text-sm text-muted-foreground">{t('e2ee.auto.requesting')}</p>
-            <p className="font-medium">{state?.workspaceName}</p>
-            {qr === 'joining' ? (
-              <div className="my-8">
-                <p
-                  role="status"
-                  data-testid="e2ee-qr-joining"
-                  className="text-sm text-muted-foreground"
-                >
-                  {t('e2ee.instantQr.scannedJoining')}
-                </p>
-                <Button className="mt-3" variant="ghost" onClick={() => abandonQr(null)}>
-                  {t('common.cancel')}
-                </Button>
-              </div>
-            ) : pendingLink ? (
-              <div
-                data-testid="e2ee-link-join"
-                className="my-6 rounded-2xl border bg-muted/40 px-4 py-5 text-center"
-              >
-                <p className="text-sm font-medium">{t('e2ee.accountPair.request.title')}</p>
-                <div className="mt-4 flex flex-wrap justify-center gap-2">
-                  <Button
-                    data-testid="e2ee-link-join-confirm"
-                    onClick={() => {
-                      const code = pendingLink;
-                      qrPaused.current = true;
-                      pendingLinkRef.current = null;
-                      setPendingLink(null);
-                      void joinWithCode(code);
-                    }}
-                  >
-                    {t('e2ee.accountPair.request.useCode')}
-                  </Button>
-                  <Button
-                    variant="secondary"
-                    onClick={() => {
-                      pendingLinkRef.current = null;
-                      setPendingLink(null);
-                    }}
-                  >
-                    {t('common.cancel')}
-                  </Button>
-                </div>
-              </div>
-            ) : qr === 'scanning' ? (
-              <div className="my-6" data-testid="e2ee-qr-viewfinder">
-                <video
-                  ref={qrVideo}
-                  muted
-                  playsInline
-                  className="aspect-square w-full rounded-2xl bg-muted object-cover"
-                />
-                {cameraState === 'unavailable' && (
-                  <p role="alert" className="mt-3 text-sm text-muted-foreground">
-                    {t('e2ee.verify.cameraUnavailable')}
-                  </p>
-                )}
-                <Button className="mt-3" variant="ghost" onClick={() => setQr('idle')}>
-                  {t('common.cancel')}
-                </Button>
-              </div>
-            ) : state?.comparisonCode ? (
+            {state?.workspaceName && (
               <>
-                <p
-                  role="status"
-                  className="mx-auto mt-6 inline-flex items-center gap-1.5 rounded-full bg-muted px-3 py-1 text-sm"
-                >
+                <p {...stylex.props(themeStyles.hint6)}>{t('e2ee.auto.requesting')}</p>
+                <p {...stylex.props(themeStyles.layout)}>{state.workspaceName}</p>
+              </>
+            )}
+            {state?.comparisonCode ? (
+              <>
+                <p role="status" {...stylex.props(themeStyles.row2)}>
                   <CircleCheck size={15} aria-hidden="true" />
                   {t('e2ee.auto.prompted')}
                 </p>
-                {scanButton('e2ee.auto.scanPrompt')}
+                <ComparisonCode code={state.comparisonCode} hint="e2ee.auto.showCode" />
                 {!mobile && (
-                  <div
-                    data-testid="e2ee-auto-pair-qr"
-                    className="mx-auto mt-6 flex flex-col items-center gap-2"
-                  >
-                    <div className="rounded-xl bg-white p-2 leading-none">
+                  <div data-testid="e2ee-auto-pair-qr" {...stylex.props(themeStyles.column2)}>
+                    <div {...stylex.props(themeStyles.panel2)}>
                       <LedgerQrCode
                         payload={autoPairQrPayload(state.id, state.comparisonCode)}
                         size={168}
                         label={t('e2ee.auto.desktopQr.label')}
                       />
                     </div>
-                    <p className="text-xs text-muted-foreground">{t('e2ee.auto.desktopQr.help')}</p>
+                    <p {...stylex.props(themeStyles.hint8)}>{t('e2ee.auto.desktopQr.help')}</p>
                   </div>
                 )}
-                <ComparisonCode
-                  code={state.comparisonCode}
-                  hint={mobile ? 'e2ee.auto.showCode' : 'e2ee.auto.showCode.desktop'}
-                />
-                <p className="mt-1 text-sm leading-relaxed text-muted-foreground">
-                  {t('e2ee.auto.waiting.help')}
-                </p>
+                <p {...stylex.props(themeStyles.hint9)}>{t('e2ee.auto.waiting.help')}</p>
               </>
             ) : (
-              <div
-                data-testid="e2ee-awaiting-device"
-                className="my-6 rounded-2xl border bg-muted/40 px-4 py-5 text-left"
-              >
-                <p role="status" className="text-sm font-medium">
+              <div data-testid="e2ee-awaiting-device" {...stylex.props(themeStyles.hint10)}>
+                <div {...stylex.props(themeStyles.cardArt)}>
+                  <E2eeDevicePairArt width={152} />
+                </div>
+                <p role="status" {...stylex.props(themeStyles.copy2)}>
                   {t('e2ee.auto.awaiting.title')}
                 </p>
-                <p className="mt-2 text-sm leading-relaxed text-muted-foreground">
-                  {t(mobile ? 'e2ee.auto.awaiting.help' : 'e2ee.auto.awaiting.desktopHelp')}
-                </p>
-                {scanButton('e2ee.auto.scanJoin')}
-                {!mobile && onManual && (
-                  <Button
-                    className="mt-3"
-                    variant="secondary"
-                    disabled={busy}
-                    onClick={() => cancel(true)}
-                  >
-                    {t('e2ee.auto.offline')}
-                  </Button>
-                )}
-                {qrSupported && (
-                  <p className="mt-2 text-xs leading-relaxed text-muted-foreground">
-                    <QrCode size={12} aria-hidden="true" className="mr-1 inline" />
-                    {t('e2ee.auto.scanJoin.hint')}
-                  </p>
-                )}
+                <p {...stylex.props(themeStyles.hint11)}>{t('e2ee.auto.awaiting.help')}</p>
               </div>
             )}
-            {qrError && (
-              <p role="alert" className="mb-3 text-sm text-muted-foreground">
-                {t(qrError)}
-              </p>
-            )}
-            <details className="mt-4 text-sm text-muted-foreground">
-              <summary className="inline-flex cursor-pointer list-none items-center justify-center gap-1.5 [&::-webkit-details-marker]:hidden">
+            <details {...stylex.props(themeStyles.hint3)}>
+              <summary {...stylex.props(themeStyles.row3)}>
                 {t('e2ee.auto.noRequest')}
                 <ChevronDown size={14} />
               </summary>
-              <p className="mt-3 text-left leading-relaxed">{t('e2ee.auto.noRequest.help')}</p>
+              <p {...stylex.props(themeStyles.copy3)}>{t('e2ee.auto.noRequest.help')}</p>
               <Button variant="link" disabled={busy} onClick={() => void restart(true)}>
                 {t('e2ee.auto.changeDevice')}
               </Button>
               {onManual && (
-                <Button variant="link" disabled={busy} onClick={() => cancel(true)}>
+                <Button variant="link" onClick={() => cancel(true)}>
                   {t('e2ee.auto.manual')}
                 </Button>
               )}
             </details>
+          </>
+        )}
+        {!receiving && state?.phase !== 'removed' && (
+          <>
             {lostAccess ? (
-              <div className="mt-3" data-testid="e2ee-lost-all-entry">
+              <div {...stylex.props(themeStyles.spaced3)} data-testid="e2ee-lost-all-entry">
                 <E2eeLostAccessEntry
                   {...lostAccess}
                   workspaceId={workspaceId}
                   workspaceName={lostAccess.workspaceName ?? state?.workspaceName}
                   {...(recovery ? { recovery: { ...recovery, onRecovered: recovered } } : {})}
                   disabled={busy}
-                  onOpenChange={setLostAllOpen}
                 />
               </div>
             ) : (
-              <details
-                className="mt-2 text-sm text-muted-foreground"
-                data-testid="e2ee-lost-all-entry"
-              >
-                <summary className="inline-flex cursor-pointer list-none items-center justify-center gap-1.5 [&::-webkit-details-marker]:hidden">
+              <details {...stylex.props(themeStyles.hint14)} data-testid="e2ee-lost-all-entry">
+                <summary {...stylex.props(themeStyles.row3)}>
                   {t('e2ee.auto.noOtherDevice')}
                   <ChevronDown size={14} />
                 </summary>
-                <p className="mt-3 text-left leading-relaxed">
-                  {t('e2ee.auto.noOtherDevice.elsewhere')}
-                </p>
+                <p {...stylex.props(themeStyles.copy3)}>{t('e2ee.auto.noOtherDevice.elsewhere')}</p>
               </details>
             )}
           </>
         )}
         {error && (
-          <p role="alert" className="mt-5 text-sm text-muted-foreground">
+          <p role="alert" {...stylex.props(themeStyles.hint4)}>
             {t(error)}
           </p>
         )}
@@ -864,7 +611,7 @@ export function E2eeAutomaticPairingPage({
           </section>
         )}
         {!terminal && !receiving && (
-          <div className="mt-auto pt-10 text-xs text-muted-foreground">
+          <div {...stylex.props(themeStyles.hint15)}>
             {state && (
               <p>
                 {secondsLeft !== null && secondsLeft < 60 * 60
@@ -872,7 +619,7 @@ export function E2eeAutomaticPairingPage({
                   : t('e2ee.auto.expiry', { time: formatTime(state.expiresAt) })}
               </p>
             )}
-            <Button variant="ghost" disabled={busy} onClick={() => cancel()}>
+            <Button variant="ghost" onClick={() => cancel()}>
               {t('e2ee.auto.cancel')}
             </Button>
           </div>
@@ -882,15 +629,24 @@ export function E2eeAutomaticPairingPage({
   );
 }
 
-function ApprovalExpiry({ expiresAt }: { expiresAt: number }) {
+function ApprovalExpiry({ expiresAt, inline = false }: { expiresAt: number; inline?: boolean }) {
   const { t } = useTranslation();
   const seconds = useSecondsLeft(expiresAt);
   if (seconds === null || seconds >= 60 * 60) return null;
+  const label =
+    seconds === 0
+      ? t('e2ee.auto.expired.short')
+      : t('e2ee.auto.expiresIn', { time: clock(seconds) });
+  if (inline) {
+    return (
+      <span data-testid="e2ee-approval-expiry" {...stylex.props(themeStyles.expiryInline)}>
+        {label}
+      </span>
+    );
+  }
   return (
-    <p data-testid="e2ee-approval-expiry" className="text-xs text-muted-foreground">
-      {seconds === 0
-        ? t('e2ee.auto.expired.short')
-        : t('e2ee.auto.expiresIn', { time: clock(seconds) })}
+    <p data-testid="e2ee-approval-expiry" {...stylex.props(themeStyles.hint8)}>
+      {label}
     </p>
   );
 }
@@ -904,7 +660,7 @@ export function E2eeDeviceRequestsButton({ className }: { className?: string }) 
     <Button variant="secondary" className={className} onClick={ui.open}>
       <Smartphone size={15} />
       {t('e2ee.auto.inbox')}
-      <span className="rounded-full bg-muted px-1.5 text-xs tabular-nums">{ui.count}</span>
+      <span {...stylex.props(themeStyles.hint16)}>{ui.count}</span>
     </Button>
   );
 }
@@ -927,7 +683,7 @@ export function E2eeAutomaticPairingInbox({
   const [inbox, setInbox] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<
-    { kind: 'retry' } | { kind: 'mismatch'; attemptsLeft: number } | null
+    { kind: 'retry' | 'refused'; key: string } | { kind: 'mismatch'; attemptsLeft: number } | null
   >(null);
   const [code, setCode] = useState('');
   // The typed code belongs to one request. A poll that briefly omits it closes the dialog,
@@ -937,7 +693,7 @@ export function E2eeAutomaticPairingInbox({
   const [ended, setEnded] = useState<E2eeAutomaticPairingReview | null>(null);
   const deferred = useRef(new Set<string>());
   /** Monotonic set of request IDs that have reached a terminal outcome in this session
-   * (approved, declined, code-locked, or joined by QR); never cleared by transient poll gaps. */
+   * (approved, declined or code-locked); never cleared by transient poll gaps. */
   const settled = useRef(new Set<string>());
   const actionOwner = useRef({ runtime });
   if (actionOwner.current.runtime !== runtime) actionOwner.current = { runtime };
@@ -947,34 +703,30 @@ export function E2eeAutomaticPairingInbox({
     },
     []
   );
-  /** The request whose dialog revealed a one-time QR code. The code stays until it is
-   * used or dismissed, even if that request leaves the list mid-scan. */
-  const [qrFor, setQrFor] = useState<string | null>(null);
-  const qrSupported = supportsInstantQr(runtime);
   const selectedRef = useRef(selected);
   selectedRef.current = selected;
   const inboxRef = useRef(inbox);
   inboxRef.current = inbox;
-  const qrForRef = useRef(qrFor);
-  qrForRef.current = qrFor;
   const busyRef = useRef(busy);
   busyRef.current = busy;
   const codeRef = useRef(code);
   codeRef.current = code;
   const dialog = useRef<HTMLDivElement>(null);
-  // A phone approves by scanning the new device's screen; a computer types its code.
-  const handheld = useIsHandheldScanner();
-  const mobile = handheld;
+  // Every device types the new device's code; a phone may scan that screen instead.
+  const mobile = useIsHandheldScanner();
   const [scanning, setScanning] = useState(false);
   const [scanNotice, setScanNotice] = useState<string | null>(null);
+  /** The code an external auto-pair link carried for one request. While the field still
+   * holds it, the window shows the code to compare instead of an input to fill. */
+  const [linked, setLinked] = useState<{ id: string; code: string } | null>(null);
+  /** Workspaces the person unticked for the open request; every other one is approved. */
+  const [excluded, setExcluded] = useState<ReadonlySet<string>>(new Set());
   const requestsRef = useRef(requests);
   requestsRef.current = requests;
   useEffect(() => {
     let alive = true,
       running = false,
       queued = false;
-    qrForRef.current = null;
-    setQrFor(null);
     setRequests([]);
     busyRef.current = null;
     setBusy(null);
@@ -1015,19 +767,16 @@ export function E2eeAutomaticPairingInbox({
           // A visible window presents even without keyboard focus (another app or a
           // second screen); a hidden one leaves the request to the system notification.
           // It opens over Settings or the encryption console, but never over another
-          // pairing surface. On a computer with Instant QR, show the one-time QR as
-          // soon as local identity verifies while the 6-digit fallback finishes.
+          // pairing surface.
           if (
             !selectedRef.current &&
             !inboxRef.current &&
-            !qrForRef.current &&
             document.visibilityState === 'visible' &&
             !hasVisiblePairingSurface()
           ) {
-            const canPresentPreparing = !handheld && supportsInstantQr(runtime);
             const next = rows.find(
               (row) =>
-                (row.phase === 'waiting' || (canPresentPreparing && row.phase === 'preparing')) &&
+                row.phase === 'waiting' &&
                 !deferred.current.has(row.id) &&
                 !settled.current.has(row.id)
             );
@@ -1050,8 +799,6 @@ export function E2eeAutomaticPairingInbox({
       /* Live discovery is optional; scoped polling still verifies the same originals. */
     }
     void tick();
-    // A hidden window does not poll; the subscription and the system notification
-    // still run, and showing the window again checks at once.
     const timer = setInterval(() => {
       if (document.visibilityState === 'visible') void tick();
     }, POLL_MS);
@@ -1060,40 +807,96 @@ export function E2eeAutomaticPairingInbox({
       if (document.visibilityState === 'visible') void tick();
     };
     document.addEventListener('visibilitychange', wake);
+    window.addEventListener('online', wake);
     return () => {
       alive = false;
       unsubscribe?.();
       clearInterval(timer);
       document.removeEventListener('visibilitychange', wake);
+      window.removeEventListener('online', wake);
     };
   }, [runtime]);
   const current = requests.find((row) => row.id === selected);
-  // A computer shows its one-time code with the request at once (owner decision
-  // 2026-11-12); a phone scans the new screen and shows its own code only on request.
-  const shownQr = qrFor ?? (!handheld && qrSupported && current ? current.id : null);
-  useEffect(() => {
-    // Latch the shown code so it survives its request leaving the list mid-scan.
-    if (shownQr && !qrFor) setQrFor(shownQr);
-  }, [shownQr, qrFor]);
-  const dismissTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  useEffect(() => () => clearTimeout(dismissTimer.current), []);
-  const qrJoined = (id: string) => {
-    clearTimeout(dismissTimer.current);
-    settled.current.add(id);
-    // Show the result briefly, then close without resurfacing the request it answered.
-    dismissTimer.current = setTimeout(() => {
-      if (qrForRef.current !== id) return;
-      deferred.current.add(id);
-      if (selectedRef.current === id) setSelected(null);
-      setQrFor(null);
-    }, 1200);
-  };
+  const currentSecondsLeft = useSecondsLeft(current?.expiresAt);
+  const candidates =
+    current?.workspaces ??
+    (current ? [{ workspaceId: current.workspaceId, name: current.workspaceName }] : []);
+  // The request's own workspace is always approved; the others follow the ticks.
+  const chosenIds = candidates
+    .map((item) => item.workspaceId)
+    .filter((id) => id === current?.workspaceId || !excluded.has(id));
+  // A wrong code clears the field, which returns the window to ordinary entry.
+  const linkedCode =
+    linked && current && linked.id === current.id && code === linked.code ? linked.code : null;
   useEffect(() => {
     if (!selected || selected === codeOwner.current) return;
     codeOwner.current = selected;
     setCode('');
     setError(null);
   }, [selected]);
+  useEffect(() => {
+    setScanning(false);
+    setScanNotice(null);
+    setLinked((value) => (value && value.id !== selected ? null : value));
+    setExcluded(new Set());
+  }, [selected]);
+  const later = () => {
+    if (selected) deferred.current.add(selected);
+    setSelected(null);
+    setEnded(null);
+    setError(null);
+    setLinked(null);
+  };
+  const act = async (approve: boolean, entered = code) => {
+    const target = current;
+    if (!target || busy || !runtime || error?.kind === 'refused') return;
+    if (approve && (target.phase !== 'waiting' || !/^\d{6}$/.test(entered))) return;
+    const owner = actionOwner.current;
+    setBusy(target.id);
+    setError(null);
+    try {
+      // Exactly what the window shows, so a list that changed meanwhile signs nothing unseen.
+      if (approve) await runtime.approveAutomaticPairing!(target.id, entered, chosenIds);
+      else await runtime.declineAutomaticPairing!(target.id);
+      if (owner !== actionOwner.current) return;
+      deferred.current.add(target.id);
+      setSelected(null);
+      if (!approve) {
+        settled.current.add(target.id);
+        setRequests((rows) => rows.filter((row) => row.id !== target.id));
+      }
+    } catch (cause) {
+      if (owner !== actionOwner.current) return;
+      const refusal =
+        accountPairingErrorCode(cause) ??
+        accountPairingErrorCode({ code: requestFailureCode(cause) });
+      if (refusal === 'pairing-code-locked') {
+        settled.current.add(target.id);
+        deferred.current.add(target.id);
+        setRequests((rows) => rows.filter((row) => row.id !== target.id));
+        setSelected(null);
+        setEnded(target);
+      } else if (refusal === 'pairing-code-mismatch') {
+        const left = (cause as { attemptsLeft?: unknown }).attemptsLeft;
+        setCode('');
+        setError({ kind: 'mismatch', attemptsLeft: typeof left === 'number' ? left : 1 });
+      } else {
+        const key = automaticPairingErrorKey(cause);
+        const terminal =
+          refusal === 'pairing-expired' ||
+          refusal === 'pairing-used' ||
+          refusal === 'pairing-tampered' ||
+          refusal === 'pairing-elsewhere' ||
+          refusal === 'pairing-update-required';
+        setError({
+          kind: terminal ? 'refused' : 'retry',
+          key: key === 'e2ee.auto.connectionRetry' ? 'e2ee.accountPair.error.unavailable' : key,
+        });
+      }
+    } finally {
+      if (owner === actionOwner.current) setBusy(null);
+    }
+  };
   const { video: scanVideo, state: scanState } = useQrCamera(
     scanning && Boolean(current),
     (scanned) => {
@@ -1112,80 +915,9 @@ export function E2eeAutomaticPairingInbox({
       void act(true, parsed.code);
     }
   );
-  useEffect(() => {
-    setScanning(false);
-    setScanNotice(null);
-  }, [selected]);
-  const later = () => {
-    if (selected) deferred.current.add(selected);
-    clearTimeout(dismissTimer.current);
-    setQrFor(null);
-    setSelected(null);
-    setEnded(null);
-    setError(null);
-  };
-  const act = async (approve: boolean, entered = code) => {
-    const target = current;
-    if (!target || busy || !runtime) return;
-    if (approve && (target.phase !== 'waiting' || !/^\d{6}$/.test(entered))) return;
-    const owner = actionOwner.current;
-    setBusy(target.id);
-    setError(null);
-    try {
-      if (approve) await runtime.approveAutomaticPairing!(target.id, entered);
-      else await runtime.declineAutomaticPairing!(target.id);
-      if (owner !== actionOwner.current) return;
-      deferred.current.add(target.id);
-      setSelected(null);
-      setQrFor(null);
-      if (!approve) {
-        settled.current.add(target.id);
-        setRequests((rows) => rows.filter((row) => row.id !== target.id));
-      }
-    } catch (cause) {
-      if (owner !== actionOwner.current) return;
-      const refusal = accountPairingErrorCode(cause);
-      if (refusal === 'pairing-code-locked') {
-        settled.current.add(target.id);
-        deferred.current.add(target.id);
-        setRequests((rows) => rows.filter((row) => row.id !== target.id));
-        setSelected(null);
-        setQrFor(null);
-        setEnded(target);
-      } else if (refusal === 'pairing-code-mismatch') {
-        const left = (cause as { attemptsLeft?: unknown }).attemptsLeft;
-        setCode('');
-        setError({ kind: 'mismatch', attemptsLeft: typeof left === 'number' ? left : 1 });
-      } else setError({ kind: 'retry' });
-    } finally {
-      if (owner === actionOwner.current) setBusy(null);
-    }
-  };
-  // The one-time code another phone scans to join: shown at once on a computer, and on
-  // request on a phone.
-  const qrSlot = qrSupported && runtime && (shownQr || current) && (
-    <div className="my-5 rounded-xl border p-4" data-testid="e2ee-approval-qr">
-      {shownQr ? (
-        <E2eeInstantQrApprove key={shownQr} runtime={runtime} onJoined={() => qrJoined(shownQr)} />
-      ) : (
-        <div className="flex flex-col items-center gap-2 text-center">
-          <Button
-            data-testid="e2ee-approval-show-qr"
-            variant={mobile ? 'ghost' : 'primary'}
-            disabled={Boolean(busy)}
-            onClick={() => current && setQrFor(current.id)}
-          >
-            <QrCode size={16} aria-hidden="true" />
-            {t(mobile ? 'e2ee.auto.showQr.mobile' : 'e2ee.auto.showQr')}
-          </Button>
-          <p className="text-xs text-muted-foreground">{t('e2ee.auto.showQr.help')}</p>
-        </div>
-      )}
-    </div>
-  );
   // External links (for example from a system camera or Android BROWSABLE intent) are
-  // untrusted: an approval link only opens/prefills the matching request when no other
-  // pairing surface is active, and a join link stays queued for an open join page.
+  // untrusted: an approval link only opens the matching request when no other pairing
+  // surface is active, and approving it still takes an explicit click.
   useEffect(() => {
     if (!runtime) return undefined;
     return registerE2eePairLinkHandler(
@@ -1197,20 +929,10 @@ export function E2eeAutomaticPairingInbox({
         const row = requestsRef.current.find(
           (item) => item.id === approval.id && item.phase === 'waiting'
         );
-        if (!row) {
-          return (
-            selectedRef.current !== null || qrForRef.current !== null || hasVisiblePairingSurface()
-          );
-        }
+        if (!row) return selectedRef.current !== null || hasVisiblePairingSurface();
         const sameEmpty = selectedRef.current === row.id && codeRef.current === '';
-        const idle =
-          selectedRef.current === null && qrForRef.current === null && !hasVisiblePairingSurface();
+        const idle = selectedRef.current === null && !hasVisiblePairingSurface();
         if (!sameEmpty && !idle) return true;
-        clearTimeout(dismissTimer.current);
-        if (selectedRef.current !== row.id) {
-          qrForRef.current = null;
-          setQrFor(null);
-        }
         inboxRef.current = false;
         setInbox(false);
         selectedRef.current = row.id;
@@ -1218,6 +940,7 @@ export function E2eeAutomaticPairingInbox({
         codeOwner.current = row.id;
         codeRef.current = approval.code;
         setCode(approval.code);
+        setLinked({ id: row.id, code: approval.code });
         setError(null);
         return true;
       },
@@ -1230,48 +953,31 @@ export function E2eeAutomaticPairingInbox({
       count: requestCount,
       open: () => setInbox(true),
       review: () => {
-        const ready = requestsRef.current.filter(
-          (row) =>
-            row.phase === 'waiting' || (!handheld && qrSupported && row.phase === 'preparing')
-        );
+        const ready = requestsRef.current.filter((row) => row.phase === 'waiting');
         if (ready.length === 1) setSelected(ready[0]!.id);
         else setInbox(true);
       },
-      joinedByCode: () => {
-        // The device that just scanned also has an automatic request; closing Settings
-        // or the console must not pop it up again.
-        for (const row of requestsRef.current)
-          if (row.phase === 'waiting' || row.phase === 'preparing') {
-            deferred.current.add(row.id);
-          }
-      },
     }),
-    [requestCount, handheld, qrSupported]
+    [requestCount]
   );
   return (
     <E2eeDeviceRequestsContext.Provider value={requestsUi}>
       {children}
       <Drawer.Root open={inbox} onOpenChange={setInbox}>
-        <Drawer.Content side="end" className="w-full sm:max-w-sm">
+        <Drawer.Content side="end" xstyle={themeStyles.glyph3}>
           <PrivatePairingSurface>
             <Drawer.Title>{t('e2ee.auto.inbox')}</Drawer.Title>
             <Drawer.Description>{t('e2ee.auto.inbox.help')}</Drawer.Description>
-            <div className="mt-6 space-y-3">
+            <div {...stylex.props(themeStyles.spaced4)}>
               {requests.map((row) => (
-                <div key={row.id} className="rounded-xl border p-4">
-                  <p className="font-medium">{row.deviceName}</p>
-                  <p className="mt-1 text-sm text-muted-foreground">{row.workspaceName}</p>
+                <div key={row.id} {...stylex.props(themeStyles.panel4)}>
+                  <p {...stylex.props(themeStyles.layout)}>{row.deviceName}</p>
+                  <p {...stylex.props(themeStyles.hint17)}>{row.workspaceName}</p>
                   <Button
-                    className="mt-4 w-full"
+                    xstyle={themeStyles.glyph4}
                     variant="secondary"
-                    disabled={
-                      row.phase !== 'waiting' &&
-                      !(!handheld && qrSupported && row.phase === 'preparing')
-                    }
+                    disabled={row.phase !== 'waiting'}
                     onClick={() => {
-                      clearTimeout(dismissTimer.current);
-                      qrForRef.current = null;
-                      setQrFor(null);
                       inboxRef.current = false;
                       setInbox(false);
                       selectedRef.current = row.id;
@@ -1287,7 +993,7 @@ export function E2eeAutomaticPairingInbox({
         </Drawer.Content>
       </Drawer.Root>
       <Dialog.Root
-        open={Boolean(current || ended || qrFor)}
+        open={Boolean(current || ended)}
         onOpenChange={(open) => {
           if (!open) later();
         }}
@@ -1297,157 +1003,225 @@ export function E2eeAutomaticPairingInbox({
           data-e2ee-pairing-surface=""
           width={440}
           tabIndex={-1}
-          className="max-h-[90dvh] max-w-[calc(100vw-2rem)] overflow-y-auto rounded-2xl sm:max-w-md"
+          xstyle={themeStyles.panel5}
           closeButton={false}
           initialFocus={dialog}
         >
           <PrivatePairingSurface>
-            {ended && !current && !qrFor && (
-              <>
-                <Dialog.Title className="text-2xl leading-snug">
-                  {t('e2ee.auto.codeLocked.title')}
-                </Dialog.Title>
-                <Dialog.Description>
-                  {t('e2ee.auto.codeLocked.help', { workspace: ended.workspaceName })}
-                </Dialog.Description>
-                <Button className="mt-4" onClick={() => setEnded(null)}>
-                  {t('e2ee.auto.codeLocked.ok')}
-                </Button>
-              </>
-            )}
-            {current && (
-              <div className="flex items-center justify-between text-xs text-muted-foreground">
-                <span>{t('e2ee.auto.newRequest')}</span>
-                <Button variant="ghost" onClick={later}>
-                  {t('e2ee.auto.later')}
-                </Button>
-              </div>
-            )}
-            {current ? (
-              <>
-                <Dialog.Title className="text-2xl leading-snug">
-                  {t('e2ee.auto.approve.title')}
-                </Dialog.Title>
-                <Dialog.Description>{t('e2ee.auto.approve.help')}</Dialog.Description>
-                <p className="mt-2 text-sm font-medium">{current.deviceName}</p>
-                <p className="text-xs text-muted-foreground">
-                  {t('e2ee.auto.deviceNameUnverified')}
-                </p>
-              </>
-            ) : (
-              qrFor && (
+            <div {...stylex.props(themeStyles.dialogBody)}>
+              {ended && !current && (
                 <>
-                  <Dialog.Title className="text-2xl leading-snug">
-                    {t('e2ee.instantQr.title')}
-                  </Dialog.Title>
-                  <Button className="mt-2" variant="ghost" onClick={later}>
-                    {t('common.close')}
+                  <Dialog.Title>{t('e2ee.auto.codeLocked.title')}</Dialog.Title>
+                  <Dialog.Description>
+                    {t('e2ee.auto.codeLocked.help', { workspace: ended.workspaceName })}
+                  </Dialog.Description>
+                  <Button xstyle={themeStyles.spaced5} onClick={() => setEnded(null)}>
+                    {t('e2ee.auto.codeLocked.ok')}
                   </Button>
                 </>
-              )
-            )}
-            {/* Fixed slots, so the code survives its request leaving the list. */}
-            {!mobile && qrSlot}
-            {mobile && current && cameraSupported() && (
-              <div className="my-5" data-testid="e2ee-approval-scan">
-                {scanning ? (
-                  <>
-                    <video
-                      ref={scanVideo}
-                      muted
-                      playsInline
-                      className="aspect-square w-full rounded-xl bg-muted object-cover"
-                    />
-                    {scanState === 'unavailable' && (
-                      <p role="alert" className="mt-2 text-sm text-muted-foreground">
-                        {t('e2ee.verify.cameraUnavailable')}
+              )}
+              {current && (
+                <>
+                  <div {...stylex.props(themeStyles.row4)}>
+                    <span>{t('e2ee.auto.newRequest')}</span>
+                    <div {...stylex.props(themeStyles.headerRight)}>
+                      <ApprovalExpiry expiresAt={current.expiresAt} inline />
+                      <Button variant="ghost" size="small" onClick={later}>
+                        {t('e2ee.auto.later')}
+                      </Button>
+                    </div>
+                  </div>
+                  <div {...stylex.props(themeStyles.dialogHeader)}>
+                    <Dialog.Title>{t('e2ee.auto.approve.title')}</Dialog.Title>
+                    <Dialog.Description>{t('e2ee.auto.approve.help')}</Dialog.Description>
+                  </div>
+                  <div {...stylex.props(themeStyles.infoStrip)}>
+                    <div {...stylex.props(themeStyles.infoRow)}>
+                      <Smartphone
+                        size={14}
+                        aria-hidden="true"
+                        {...stylex.props(themeStyles.infoIcon)}
+                      />
+                      <div {...stylex.props(themeStyles.infoMeta)}>
+                        <span {...stylex.props(themeStyles.infoPrimary)}>{current.deviceName}</span>
+                        <span {...stylex.props(themeStyles.infoSecondary)}>
+                          {t('e2ee.auto.deviceNameUnverified')}
+                        </span>
+                      </div>
+                    </div>
+                    <div {...stylex.props(themeStyles.infoDivider)} />
+                    <div {...stylex.props(themeStyles.infoScope)}>
+                      {candidates.length > 1 ? (
+                        <ul
+                          data-testid="e2ee-approval-workspaces"
+                          {...stylex.props(themeStyles.workspaceList)}
+                        >
+                          {candidates.map((item) => {
+                            const own = item.workspaceId === current.workspaceId;
+                            return (
+                              <li key={item.workspaceId}>
+                                {own ? (
+                                  // Always included: a fixed row, not a checkbox that cannot change.
+                                  <div
+                                    {...stylex.props(themeStyles.workspaceRow, themeStyles.ownRow)}
+                                  >
+                                    <span {...stylex.props(themeStyles.infoWorkspace)}>
+                                      {item.name}
+                                    </span>
+                                    <span {...stylex.props(themeStyles.infoSecondary)}>
+                                      {t('e2ee.auto.requestedHere')}
+                                    </span>
+                                  </div>
+                                ) : (
+                                  <label {...stylex.props(themeStyles.workspaceRow)}>
+                                    <Checkbox
+                                      checked={!excluded.has(item.workspaceId)}
+                                      disabled={Boolean(busy)}
+                                      aria-label={item.name}
+                                      data-workspace-id={item.workspaceId}
+                                      onCheckedChange={(checked) =>
+                                        setExcluded((value) => {
+                                          const next = new Set(value);
+                                          if (checked) next.delete(item.workspaceId);
+                                          else next.add(item.workspaceId);
+                                          return next;
+                                        })
+                                      }
+                                    />
+                                    <span {...stylex.props(themeStyles.infoWorkspace)}>
+                                      {item.name}
+                                    </span>
+                                  </label>
+                                )}
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      ) : (
+                        <span {...stylex.props(themeStyles.infoWorkspace)}>
+                          {current.workspaceName}
+                        </span>
+                      )}
+                      <span {...stylex.props(themeStyles.infoSecondary)}>
+                        {t('e2ee.auto.scope')}
+                      </span>
+                    </div>
+                  </div>
+                  {linkedCode ? (
+                    <div role="status" data-testid="e2ee-approval-linked">
+                      <p {...stylex.props(themeStyles.linkedTitle)}>
+                        <CircleCheck size={15} aria-hidden="true" />
+                        {t('e2ee.auto.linked.title')}
                       </p>
-                    )}
-                    <Button className="mt-2" variant="ghost" onClick={() => setScanning(false)}>
-                      {t('common.cancel')}
-                    </Button>
-                  </>
-                ) : (
-                  <Button
-                    className="w-full"
-                    size="large"
-                    data-testid="e2ee-approval-scan-start"
-                    disabled={Boolean(busy)}
-                    onClick={() => {
-                      setScanNotice(null);
-                      setScanning(true);
-                    }}
-                  >
-                    <Camera size={18} aria-hidden="true" />
-                    {t('e2ee.auto.scanApprove')}
-                  </Button>
-                )}
-                {scanNotice && (
-                  <p role="status" className="mt-2 text-sm text-muted-foreground">
-                    {t(scanNotice)}
-                  </p>
-                )}
-              </div>
-            )}
-            {current && (
-              <>
-                {(mobile ? cameraSupported() : qrSupported) && (
-                  <p className="flex items-center gap-3 text-xs text-muted-foreground before:h-px before:flex-1 before:bg-border after:h-px after:flex-1 after:bg-border">
-                    {t(mobile ? 'e2ee.auto.orCode.mobile' : 'e2ee.auto.orCode')}
-                  </p>
-                )}
-                <form
-                  className="my-5"
-                  onSubmit={(event) => {
-                    event.preventDefault();
-                    void act(true);
-                  }}
-                >
-                  <label htmlFor="e2ee-approval-code" className="mb-2 block text-sm">
-                    {t('e2ee.auto.enterCode')}
-                  </label>
-                  <Input
-                    id="e2ee-approval-code"
-                    data-testid="e2ee-approval-code"
-                    size="large"
-                    value={code}
-                    inputMode="numeric"
-                    autoComplete="one-time-code"
-                    placeholder="000000"
-                    aria-invalid={error?.kind === 'mismatch' || undefined}
-                    aria-describedby={error ? 'e2ee-approval-code-error' : undefined}
-                    disabled={Boolean(busy) || current.phase !== 'waiting'}
-                    onChange={(event) => {
-                      // Full-width IME digits (１２３) become ASCII before filtering.
-                      setCode(event.target.value.normalize('NFKC').replace(/\D/g, '').slice(0, 6));
-                      if (error?.kind === 'retry') setError(null);
-                    }}
-                  />
-                  {error?.kind === 'mismatch' && (
-                    <p
-                      id="e2ee-approval-code-error"
-                      role="alert"
-                      className="mt-2 text-sm text-destructive"
+                      <p {...stylex.props(pairingStyles.code)}>
+                        {`${linkedCode.slice(0, 3)} ${linkedCode.slice(3)}`}
+                      </p>
+                      <p {...stylex.props(themeStyles.hint2)}>{t('e2ee.auto.linked.help')}</p>
+                    </div>
+                  ) : scanning ? (
+                    <div {...stylex.props(themeStyles.layout5)} data-testid="e2ee-approval-scan">
+                      <video
+                        ref={scanVideo}
+                        muted
+                        playsInline
+                        {...stylex.props(themeStyles.panel6)}
+                      />
+                      {(scanState === 'denied' || scanState === 'unavailable') && (
+                        <p role="alert" {...stylex.props(themeStyles.hint14)}>
+                          {t(
+                            scanState === 'denied'
+                              ? 'e2ee.verify.cameraDenied'
+                              : 'e2ee.verify.cameraUnavailable'
+                          )}
+                        </p>
+                      )}
+                      <Button
+                        xstyle={themeStyles.spaced6}
+                        variant="ghost"
+                        onClick={() => setScanning(false)}
+                      >
+                        {t('common.cancel')}
+                      </Button>
+                    </div>
+                  ) : (
+                    <form
+                      {...stylex.props(themeStyles.codeForm)}
+                      onSubmit={(event) => {
+                        event.preventDefault();
+                        void act(true);
+                      }}
                     >
-                      {t('e2ee.auto.codeMismatch', { count: error.attemptsLeft })}
-                    </p>
+                      <label htmlFor="e2ee-approval-code" {...stylex.props(themeStyles.copy6)}>
+                        {t('e2ee.auto.enterCode')}
+                      </label>
+                      <Input
+                        id="e2ee-approval-code"
+                        data-testid="e2ee-approval-code"
+                        size="large"
+                        value={code}
+                        inputMode="numeric"
+                        autoComplete="one-time-code"
+                        placeholder="000000"
+                        aria-invalid={error?.kind === 'mismatch' || undefined}
+                        aria-describedby={error ? 'e2ee-approval-code-error' : undefined}
+                        disabled={
+                          Boolean(busy) || current.phase !== 'waiting' || error?.kind === 'refused'
+                        }
+                        onChange={(event) => {
+                          // Full-width IME digits (１２３) become ASCII before filtering.
+                          setCode(
+                            event.target.value.normalize('NFKC').replace(/\D/g, '').slice(0, 6)
+                          );
+                          if (error?.kind === 'retry') setError(null);
+                        }}
+                      />
+                      {error?.kind === 'mismatch' && (
+                        <p
+                          id="e2ee-approval-code-error"
+                          role="alert"
+                          {...stylex.props(themeStyles.copy7)}
+                        >
+                          {t('e2ee.auto.codeMismatch', { count: error.attemptsLeft })}
+                        </p>
+                      )}
+                      {mobile && cameraSupported() && (
+                        <Button
+                          variant="link"
+                          size="small"
+                          data-testid="e2ee-approval-scan-start"
+                          xstyle={themeStyles.scanShortcut}
+                          disabled={Boolean(busy) || error?.kind === 'refused'}
+                          onClick={() => {
+                            setScanNotice(null);
+                            setScanning(true);
+                          }}
+                        >
+                          <Camera size={14} aria-hidden="true" />
+                          {t('e2ee.auto.scanApprove')}
+                        </Button>
+                      )}
+                      {scanNotice && (
+                        <p role="status" {...stylex.props(themeStyles.hint14)}>
+                          {t(scanNotice)}
+                        </p>
+                      )}
+                    </form>
                   )}
-                </form>
-                <div className="rounded-xl border bg-muted/30 p-4">
-                  <p className="font-medium">{current.workspaceName}</p>
-                  <p className="mt-1 text-xs text-muted-foreground">{t('e2ee.auto.scope')}</p>
-                </div>
-                <p className="text-xs text-muted-foreground">
-                  {/* The scanned code admits the phone to this device's encrypted
-                      workspaces; the typed code approves this request only. */}
-                  {t(qrSupported ? 'e2ee.auto.scopeWithQr' : 'e2ee.auto.currentWorkspaceOnly')}
-                </p>
-                <ApprovalExpiry expiresAt={current.expiresAt} />
-                <div className="mt-3 flex flex-col gap-2 sm:flex-row">
+                  <p {...stylex.props(themeStyles.scopeFootnote)}>
+                    {t(
+                      candidates.length > 1 ? 'e2ee.auto.scopeListed' : 'e2ee.auto.scopeListedOne'
+                    )}
+                  </p>
+                </>
+              )}
+            </div>
+            {current && (
+              <div {...stylex.props(themeStyles.dialogFooter)}>
+                <div {...stylex.props(themeStyles.column4)}>
                   <Button
                     variant="secondary"
-                    className="border border-destructive/20 bg-destructive/10 text-destructive hover:bg-destructive/15"
-                    disabled={Boolean(busy)}
+                    tone="destructive"
+                    disabled={Boolean(busy) || error?.kind === 'refused'}
                     onClick={() => void act(false)}
                   >
                     {t('e2ee.auto.notMine')}
@@ -1455,37 +1229,475 @@ export function E2eeAutomaticPairingInbox({
                   <Button
                     // Grow only beside "not mine": in the stacked phone layout a
                     // zero flex-basis would override the button height and crush it.
-                    className="sm:flex-1"
+                    xstyle={themeStyles.row5}
                     data-testid="e2ee-approval-authorize"
                     disabled={
                       Boolean(busy) ||
                       current.phase !== 'waiting' ||
+                      error?.kind === 'refused' ||
                       !/^\d{6}$/.test(code) ||
-                      current.expiresAt <= Date.now()
+                      currentSecondsLeft === 0
                     }
                     onClick={() => void act(true)}
                   >
-                    {t(busy ? 'e2ee.auto.confirming' : 'e2ee.auto.authorize')}
+                    {busy
+                      ? t('e2ee.auto.confirming')
+                      : candidates.length > 1
+                        ? t('e2ee.auto.authorizeSelected', { count: chosenIds.length })
+                        : t('e2ee.auto.authorize')}
                   </Button>
                 </div>
-                {error?.kind === 'retry' && (
+                {(error?.kind === 'retry' || error?.kind === 'refused') && (
                   <p
                     id="e2ee-approval-code-error"
                     role="alert"
-                    className="text-sm text-muted-foreground"
+                    {...stylex.props(themeStyles.footerError)}
                   >
-                    {t('e2ee.auto.approvalRetry')}
+                    {t(error.key)}
                   </p>
                 )}
-                <p className="text-center text-xs text-muted-foreground">
-                  {t('e2ee.auto.laterHint')}
-                </p>
-              </>
+                {error?.kind === 'refused' && (
+                  <Button variant="secondary" onClick={later}>
+                    {t('common.close')}
+                  </Button>
+                )}
+              </div>
             )}
-            {mobile && qrSlot}
           </PrivatePairingSurface>
         </Dialog.Content>
       </Dialog.Root>
     </E2eeDeviceRequestsContext.Provider>
   );
 }
+
+const themeStyles = stylex.create({
+  linkedTitle: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: appSpace[2],
+    margin: 0,
+    fontWeight: 500,
+    color: uiColors.label,
+  },
+  workspaceList: {
+    listStyle: 'none',
+    margin: 0,
+    padding: 0,
+    display: 'flex',
+    flexDirection: 'column',
+    gap: appSpace[1],
+  },
+  workspaceRow: { display: 'flex', alignItems: 'center', gap: appSpace[2] },
+  // Aligned with the names beside the checkboxes below it.
+  ownRow: {
+    minHeight: field.boxSize,
+    paddingInlineStart: `calc(${field.boxSize} + ${appSpace[2]})`,
+  },
+  scanShortcut: { alignSelf: 'center' },
+  hint: {
+    marginBlock: appSpace[6],
+    borderRadius: uiRadius.large,
+    cornerShape: uiCorner.shape,
+    boxShadow: uiShadow.card,
+    backgroundColor: uiColors.elevatedBackground,
+    paddingInline: appSpace[4],
+    paddingBlock: appSpace[5],
+    textAlign: 'center',
+  },
+  hint2: {
+    marginTop: appSpace[2],
+    fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
+    color: uiColors.secondaryLabel,
+  },
+  glyph: {
+    position: 'relative',
+    height: '100dvh',
+    overflowY: 'auto',
+    backgroundColor: uiColors.background,
+    paddingInline: appSpace[6],
+    paddingBottom: 'max(2rem,env(safe-area-inset-bottom))',
+  },
+  consentColumn: {
+    marginInline: 'auto',
+    display: 'flex',
+    maxWidth: '24rem',
+    flexDirection: 'column',
+    paddingTop: appSpace[10],
+  },
+  column: {
+    marginInline: 'auto',
+    display: 'flex',
+    minHeight: '75dvh',
+    maxWidth: '24rem',
+    flexDirection: 'column',
+    paddingTop: appSpace[10],
+    textAlign: 'center',
+  },
+  copy: { fontSize: uiText.titleSize, lineHeight: 1.375, fontWeight: 600 },
+  hint3: {
+    marginTop: appSpace[4],
+    fontSize: uiText.subheadlineSize,
+    lineHeight: uiText.subheadlineLeading,
+    color: uiColors.secondaryLabel,
+  },
+  spaced: { marginTop: appSpace[6] },
+  hint4: {
+    marginTop: appSpace[5],
+    fontSize: uiText.subheadlineSize,
+    lineHeight: uiText.subheadlineLeading,
+    color: uiColors.secondaryLabel,
+  },
+  spaced2: { marginTop: appSpace[5] },
+  hint5: {
+    fontSize: uiText.subheadlineSize,
+    lineHeight: uiText.subheadlineLeading,
+    color: uiColors.secondaryLabel,
+  },
+  spaced3: { marginTop: appSpace[3] },
+  hint6: {
+    marginBottom: appSpace[1],
+    marginTop: appSpace[4],
+    fontSize: uiText.subheadlineSize,
+    lineHeight: uiText.subheadlineLeading,
+    color: uiColors.secondaryLabel,
+  },
+  layout: { fontWeight: 500 },
+  copy2: {
+    fontSize: uiText.subheadlineSize,
+    lineHeight: uiText.subheadlineLeading,
+    fontWeight: 500,
+  },
+  row: {
+    marginTop: appSpace[4],
+    display: 'flex',
+    flexWrap: 'wrap',
+    justifyContent: 'center',
+    gap: appSpace[2],
+  },
+  panel: {
+    aspectRatio: '1',
+    width: '100%',
+    borderRadius: uiRadius.large,
+    cornerShape: uiCorner.shape,
+    backgroundColor: uiColors.secondaryBackground,
+    objectFit: 'cover',
+  },
+  row2: {
+    marginInline: 'auto',
+    marginTop: appSpace[6],
+    display: 'inline-flex',
+    maxWidth: '100%',
+    alignItems: 'center',
+    gap: appSpace[1.5],
+    borderRadius: uiRadius.full,
+    cornerShape: uiCorner.round,
+    backgroundColor: uiColors.secondaryBackground,
+    paddingInline: appSpace[2.5],
+    paddingBlock: appSpace[1],
+    fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
+    textAlign: 'start',
+  },
+  /** Receiving keys is a wait with nothing to do: the column centres on the transfer. */
+  receivingColumn: {
+    justifyContent: 'center',
+    alignItems: 'center',
+    paddingTop: 0,
+    paddingBottom: appSpace[10],
+  },
+  receivingArt: { display: 'flex', justifyContent: 'center', marginBottom: appSpace[8] },
+  cardArt: { display: 'flex', justifyContent: 'center', marginBottom: appSpace[4] },
+  dialogBody: {
+    flex: '1 1 auto',
+    minHeight: 0,
+    overflowY: 'auto',
+    display: 'flex',
+    flexDirection: 'column',
+    gap: appSpace[3],
+    paddingTop: '18px',
+    paddingInline: '20px',
+    paddingBottom: '14px',
+  },
+  dialogHeader: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: appSpace[1],
+  },
+  headerRight: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: appSpace[2],
+  },
+  expiryInline: {
+    fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
+    color: uiColors.secondaryLabel,
+    fontVariantNumeric: 'tabular-nums',
+  },
+  infoStrip: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: appSpace[2],
+    paddingBlock: '10px',
+    paddingInline: '12px',
+    borderRadius: uiRadius.medium,
+    cornerShape: uiCorner.shape,
+    backgroundColor: uiColors.secondaryBackground,
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: uiColors.separator,
+  },
+  infoRow: {
+    display: 'flex',
+    alignItems: 'flex-start',
+    gap: appSpace[2],
+  },
+  infoIcon: {
+    flexShrink: 0,
+    marginTop: '2px',
+    color: uiColors.secondaryLabel,
+  },
+  infoMeta: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '2px',
+    minWidth: 0,
+  },
+  infoPrimary: {
+    fontSize: uiText.subheadlineSize,
+    lineHeight: uiText.subheadlineLeading,
+    fontWeight: 600,
+    color: uiColors.label,
+  },
+  infoWorkspace: {
+    fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
+    fontWeight: 600,
+    color: uiColors.label,
+  },
+  infoSecondary: {
+    fontSize: uiText.captionSize,
+    lineHeight: uiText.captionLeading,
+    color: uiColors.secondaryLabel,
+  },
+  infoDivider: {
+    height: '1px',
+    backgroundColor: uiColors.separator,
+  },
+  infoScope: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '2px',
+  },
+  tabPanel: {
+    paddingTop: appSpace[2],
+  },
+  codeForm: {
+    marginBlock: appSpace[1],
+  },
+  scopeFootnote: {
+    margin: 0,
+    fontSize: uiText.captionSize,
+    lineHeight: uiText.captionLeading,
+    color: uiColors.secondaryLabel,
+  },
+  dialogFooter: {
+    flexShrink: 0,
+    display: 'flex',
+    flexDirection: 'column',
+    gap: appSpace[2],
+    paddingBlock: '14px',
+    paddingInline: '20px',
+    borderTopWidth: '1px',
+    borderTopStyle: 'solid',
+    borderTopColor: uiColors.separator,
+    backgroundColor: uiColors.elevatedBackground,
+  },
+  footerError: {
+    margin: 0,
+    fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
+    color: uiColors.destructive,
+  },
+  column2: {
+    marginInline: 'auto',
+    marginTop: appSpace[6],
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'center',
+    gap: appSpace[2],
+  },
+  panel2: {
+    borderRadius: uiRadius.large,
+    cornerShape: uiCorner.shape,
+    backgroundColor: '#fff',
+    padding: appSpace[2],
+    lineHeight: 1,
+  },
+  hint8: {
+    fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
+    color: uiColors.secondaryLabel,
+  },
+  hint9: {
+    marginTop: appSpace[1],
+    fontSize: uiText.subheadlineSize,
+    lineHeight: 1.625,
+    color: uiColors.secondaryLabel,
+  },
+  hint10: {
+    marginBlock: appSpace[6],
+    borderRadius: uiRadius.large,
+    cornerShape: uiCorner.shape,
+    boxShadow: uiShadow.card,
+    backgroundColor: uiColors.elevatedBackground,
+    paddingInline: appSpace[4],
+    paddingBlock: appSpace[5],
+    textAlign: 'start',
+  },
+  hint11: {
+    marginTop: appSpace[2],
+    fontSize: uiText.subheadlineSize,
+    lineHeight: 1.625,
+    color: uiColors.secondaryLabel,
+  },
+  row3: {
+    display: { default: 'inline-flex', '::-webkit-details-marker': 'none' },
+    cursor: 'pointer',
+    listStyleType: 'none',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: appSpace[1.5],
+  },
+  copy3: { marginTop: appSpace[3], textAlign: 'start', lineHeight: 1.625 },
+  hint14: {
+    marginTop: appSpace[2],
+    fontSize: uiText.subheadlineSize,
+    lineHeight: uiText.subheadlineLeading,
+    color: uiColors.secondaryLabel,
+  },
+  hint15: {
+    marginTop: 'auto',
+    paddingTop: appSpace[10],
+    fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
+    color: uiColors.secondaryLabel,
+  },
+  hint16: {
+    borderRadius: uiRadius.full,
+    cornerShape: uiCorner.round,
+    backgroundColor: uiColors.secondaryBackground,
+    paddingInline: appSpace[1.5],
+    fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
+    fontVariantNumeric: 'tabular-nums',
+  },
+  glyph3: { width: '100%', maxWidth: { default: null, '@media (min-width: 640px)': '24rem' } },
+  spaced4: {
+    marginTop: appSpace[6],
+    display: 'flex',
+    flexDirection: 'column',
+    rowGap: appSpace[3],
+  },
+  panel4: {
+    borderRadius: uiRadius.large,
+    cornerShape: uiCorner.shape,
+    boxShadow: uiShadow.card,
+    backgroundColor: uiColors.elevatedBackground,
+    padding: appSpace[4],
+  },
+  hint17: {
+    marginTop: appSpace[1],
+    fontSize: uiText.subheadlineSize,
+    lineHeight: uiText.subheadlineLeading,
+    color: uiColors.secondaryLabel,
+  },
+  glyph4: { marginTop: appSpace[4], width: '100%' },
+  panel5: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 0,
+    padding: 0,
+    maxHeight: '90dvh',
+    width: '100%',
+    maxWidth: { default: 'calc(100vw - 2rem)', '@media (min-width: 640px)': '28rem' },
+    overflow: 'hidden',
+    borderRadius: uiRadius.large,
+    cornerShape: uiCorner.shape,
+  },
+  copy4: { fontSize: uiText.titleSize, lineHeight: 1.375 },
+  spaced5: { marginTop: appSpace[4] },
+  row4: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
+    color: uiColors.secondaryLabel,
+  },
+  copy5: {
+    marginTop: appSpace[2],
+    fontSize: uiText.subheadlineSize,
+    lineHeight: uiText.subheadlineLeading,
+    fontWeight: 500,
+  },
+  spaced6: { marginTop: appSpace[2] },
+  layout5: { marginBlock: appSpace[5] },
+  panel6: {
+    aspectRatio: '1',
+    width: '100%',
+    borderRadius: uiRadius.large,
+    cornerShape: uiCorner.shape,
+    backgroundColor: uiColors.secondaryBackground,
+    objectFit: 'cover',
+  },
+  copy6: {
+    marginBottom: appSpace[2],
+    display: 'block',
+    fontSize: uiText.subheadlineSize,
+    lineHeight: uiText.subheadlineLeading,
+  },
+  copy7: {
+    marginTop: appSpace[2],
+    fontSize: uiText.subheadlineSize,
+    lineHeight: uiText.subheadlineLeading,
+    color: uiColors.destructive,
+  },
+  panel7: {
+    borderRadius: uiRadius.large,
+    cornerShape: uiCorner.shape,
+    boxShadow: uiShadow.card,
+    backgroundColor: uiColors.elevatedBackground,
+    padding: appSpace[4],
+  },
+  hint18: {
+    marginTop: appSpace[1],
+    fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
+    color: uiColors.secondaryLabel,
+  },
+  column4: {
+    display: 'flex',
+    flexDirection: { default: 'column-reverse', '@media (min-width: 640px)': 'row' },
+    gap: appSpace[2],
+  },
+  row5: { flex: { default: null, '@media (min-width: 640px)': '1 1 0%' } },
+  hint19: {
+    textAlign: 'center',
+    fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
+    color: uiColors.secondaryLabel,
+  },
+});
+
+const pairingStyles = stylex.create({
+  code: {
+    fontFamily: 'var(--font-mono)',
+    fontSize: '2.25rem',
+    lineHeight: '2.5rem',
+    fontWeight: 600,
+    letterSpacing: '0.15em',
+    fontVariantNumeric: 'tabular-nums',
+  },
+});

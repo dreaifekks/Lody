@@ -4,6 +4,7 @@ import {
   buildGroups,
   getVisibleSessionGroupRows,
   MAX_VISIBLE_SESSIONS,
+  SESSION_ROW_OPENED_BY_TREE_ACCESSORS,
   sessionGroupOverflowsPreview,
   type SessionRowGroup,
   type SessionListProjectGroupState,
@@ -12,6 +13,7 @@ import {
 } from '@/components/session-list';
 import { isOpenerCollapsed } from '@/lib/low-stimulus';
 import { buildOpenedBySessionTree, countOpenedByTreeRoots } from '@/lib/session-opened-by-tree';
+import { isSidebarBucketCollapsed } from '@/lib/sidebar-status-group';
 import {
   buildSidebarUpdatedBuckets,
   getVisibleUpdatedItems,
@@ -26,7 +28,8 @@ export type SidebarNavigationLocalProject = {
   machineId: string;
   localProjectId: string;
   collapsed: boolean;
-  showFull: boolean;
+  /** Extra top-level rows revealed beyond the preview, like the render. */
+  revealedRows: number;
   sessions: Array<{
     id: string;
     /** Sidebar row to nest under; resolved by the sidebar (child Tab → root). */
@@ -53,7 +56,8 @@ export type SidebarNavigationLocalSection = {
 
 export type SidebarNavigationModelOptions = {
   organizeMode: SidebarOrganizeMode;
-  showFullSessionGroups: Record<string, boolean>;
+  /** Extra top-level rows each capped group reveals beyond the preview. */
+  revealedRowsByGroup: Record<string, number>;
   /**
    * Opener session ids whose opened Sessions are collapsed in the sidebar tree.
    * Keyboard navigation must skip rows the user cannot see.
@@ -61,10 +65,15 @@ export type SidebarNavigationModelOptions = {
   collapsedOpenedBySessions?: Record<string, boolean>;
   /** Low-stimulus mode: opened Sessions start collapsed (`isOpenerCollapsed`). */
   lowStimulusMode?: boolean;
-  pinnedItems: SidebarUpdatedItem[];
-  pinnedSectionCollapsed: boolean;
+  pinnedItems?: SidebarUpdatedItem[];
+  pinnedSectionCollapsed?: boolean;
   /** Pinned local projects, listed in the Pinned section before its Sessions. */
   pinnedProjects?: SidebarNavigationLocalProject[];
+  /**
+   * Pin sections as rendered (default first, rows in manual order). When
+   * present it replaces {@link pinnedItems}/{@link pinnedSectionCollapsed}.
+   */
+  pinnedSections?: readonly SidebarNavPinSection[];
   workspace: {
     localSections: SidebarNavigationLocalSection[];
     githubSectionCollapsed: boolean;
@@ -81,25 +90,25 @@ export type SidebarNavigationModelOptions = {
     items: SidebarUpdatedItem[];
     /** Per-section collapse state; missing keys are expanded. */
     collapsedBuckets: Partial<Record<SidebarUpdatedBucketKey, boolean>>;
-    /** Per-section "Show all" state; missing keys show the preview. */
-    showFullBuckets: Partial<Record<SidebarUpdatedBucketKey, boolean>>;
+    /** Per-section incremental reveal; missing keys show the preview. */
+    revealedRowsByBucket: Partial<Record<SidebarUpdatedBucketKey, number>>;
   };
 };
 
 function emitSessionGroup(
   items: SidebarNavItem[],
   group: SessionRowGroup,
-  showFullSessionGroups: Record<string, boolean>,
+  revealedRowsByGroup: Record<string, number>,
   collapsedOpenedBySessions: Record<string, boolean>,
   lowStimulusMode: boolean
 ): void {
   items.push({ kind: 'group-header', groupKey: group.key, collapsed: group.collapsed });
   if (group.collapsed) return;
 
-  const showFull = showFullSessionGroups[group.key] ?? false;
+  const revealedRows = revealedRowsByGroup[group.key] ?? 0;
   for (const session of getVisibleSessionGroupRows(
     group,
-    showFull,
+    revealedRows,
     collapsedOpenedBySessions,
     lowStimulusMode
   )) {
@@ -107,14 +116,22 @@ function emitSessionGroup(
   }
 
   if (sessionGroupOverflowsPreview(group)) {
-    items.push({ kind: 'show-more', groupKey: group.key, expanded: showFull });
+    if (
+      countOpenedByTreeRoots(group.sessions, SESSION_ROW_OPENED_BY_TREE_ACCESSORS) >
+      MAX_VISIBLE_SESSIONS + revealedRows
+    ) {
+      items.push({ kind: 'show-more', groupKey: group.key });
+    }
+    if (revealedRows > 0) {
+      items.push({ kind: 'show-less', groupKey: group.key });
+    }
   }
 }
 
 function emitLocalSections(
   items: SidebarNavItem[],
   sections: SidebarNavigationLocalSection[],
-  showFullSessionGroups: Record<string, boolean>,
+  revealedRowsByGroup: Record<string, number>,
   collapsedOpenedBySessions: Record<string, boolean>,
   lowStimulusMode: boolean
 ): void {
@@ -132,7 +149,7 @@ function emitLocalSections(
         emitSessionGroup(
           items,
           group,
-          showFullSessionGroups,
+          revealedRowsByGroup,
           collapsedOpenedBySessions,
           lowStimulusMode
         );
@@ -164,36 +181,65 @@ function emitLocalProjects(
       isCollapsed: (openerId) =>
         isOpenerCollapsed(lowStimulusMode, collapsedOpenedBySessions, openerId),
       rootRank: (session) => session.rootRankMs ?? 0,
-      ...(project.showFull ? {} : { maxRoots: MAX_VISIBLE_SESSIONS }),
+      maxRoots: MAX_VISIBLE_SESSIONS + project.revealedRows,
     });
     for (const node of nodes) {
       items.push({ kind: 'session', sessionId: node.item.id, groupKey: projectKey });
     }
-    if (
-      countOpenedByTreeRoots(project.sessions, {
-        getId: (session) => session.id,
-        getOpenedBySessionId: (session) => session.openedByRowSessionId ?? null,
-      }) > MAX_VISIBLE_SESSIONS
-    ) {
-      items.push({ kind: 'show-more', groupKey: projectKey, expanded: project.showFull });
+    const rootCount = countOpenedByTreeRoots(project.sessions, {
+      getId: (session) => session.id,
+      getOpenedBySessionId: (session) => session.openedByRowSessionId ?? null,
+    });
+    if (rootCount > MAX_VISIBLE_SESSIONS) {
+      if (rootCount > MAX_VISIBLE_SESSIONS + project.revealedRows) {
+        items.push({ kind: 'show-more', groupKey: projectKey });
+      }
+      if (project.revealedRows > 0) {
+        items.push({ kind: 'show-less', groupKey: projectKey });
+      }
     }
   }
 }
 
+export type SidebarNavPinSection = {
+  id: string | null;
+  items: SidebarUpdatedItem[];
+  collapsed: boolean;
+};
+
 export function buildSidebarNavigationItems({
   organizeMode,
-  showFullSessionGroups,
+  revealedRowsByGroup,
   collapsedOpenedBySessions = {},
   lowStimulusMode = false,
-  pinnedItems,
-  pinnedSectionCollapsed,
+  pinnedItems = [],
+  pinnedSectionCollapsed = false,
   pinnedProjects = [],
+  pinnedSections,
   workspace,
   updated,
 }: SidebarNavigationModelOptions): SidebarNavItem[] {
   const items: SidebarNavItem[] = [];
 
-  if (!pinnedSectionCollapsed) {
+  if (pinnedSections) {
+    const defaultSectionCollapsed =
+      pinnedSections.find((section) => section.id === null)?.collapsed ?? pinnedSectionCollapsed;
+    if (!defaultSectionCollapsed && pinnedProjects.length > 0) {
+      emitLocalProjects(items, pinnedProjects, collapsedOpenedBySessions, lowStimulusMode);
+    }
+    for (const section of pinnedSections) {
+      if (section.collapsed) continue;
+      // Manual order: roots stay where the user put them, nesting as rendered.
+      const nodes = buildOpenedBySessionTree(section.items, {
+        ...SIDEBAR_UPDATED_OPENED_BY_TREE_ACCESSORS,
+        isCollapsed: (openerId) =>
+          isOpenerCollapsed(lowStimulusMode, collapsedOpenedBySessions, openerId),
+      });
+      for (const node of nodes) {
+        items.push({ kind: 'session', sessionId: node.item.id, groupKey: '__pinned__' });
+      }
+    }
+  } else if (!pinnedSectionCollapsed) {
     // Pinned projects render before the pinned Sessions, in pin order.
     emitLocalProjects(items, pinnedProjects, collapsedOpenedBySessions, lowStimulusMode);
     // The Pinned section renders through the same list component, so it gets the
@@ -211,13 +257,14 @@ export function buildSidebarNavigationItems({
   if (organizeMode === 'updated' || organizeMode === 'status') {
     const grouping = organizeMode === 'updated' ? 'recency' : 'status';
     for (const bucket of buildSidebarUpdatedBuckets(updated.items, grouping)) {
-      if (updated.collapsedBuckets[bucket.key]) continue;
+      if (isSidebarBucketCollapsed(bucket.key, updated.collapsedBuckets)) continue;
       const groupKey = bucket.key === 'all' ? '__updated__' : `__status:${bucket.key}__`;
       for (const item of getVisibleUpdatedItems(
         bucket.items,
         updatedBucketCanFold(bucket.key),
-        Boolean(updated.showFullBuckets[bucket.key]),
+        updated.revealedRowsByBucket[bucket.key] ?? 0,
         collapsedOpenedBySessions,
+        bucket.key === 'focus' || bucket.key === 'later',
         lowStimulusMode
       )) {
         items.push({ kind: 'session', sessionId: item.id, groupKey });
@@ -229,7 +276,7 @@ export function buildSidebarNavigationItems({
   emitLocalSections(
     items,
     workspace.localSections,
-    showFullSessionGroups,
+    revealedRowsByGroup,
     collapsedOpenedBySessions,
     lowStimulusMode
   );
@@ -245,7 +292,7 @@ export function buildSidebarNavigationItems({
       emitSessionGroup(
         items,
         group,
-        showFullSessionGroups,
+        revealedRowsByGroup,
         collapsedOpenedBySessions,
         lowStimulusMode
       );
@@ -256,7 +303,7 @@ export function buildSidebarNavigationItems({
     emitSessionGroup(
       items,
       group,
-      showFullSessionGroups,
+      revealedRowsByGroup,
       collapsedOpenedBySessions,
       lowStimulusMode
     );

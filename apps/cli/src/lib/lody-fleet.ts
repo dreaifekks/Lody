@@ -1,6 +1,8 @@
 import type net from 'node:net';
+import path from 'node:path';
 import { Effect } from 'effect';
-import type { ManagedDaemonUpgradeOptions } from '@lody/shared';
+import { encryptedGithubTokenPort } from './e2ee/runtime-cloud-port';
+import type { LodyPresenceStateMap, ManagedDaemonUpgradeOptions } from '@lody/shared';
 import { isCloudE2eeDeviceRevoked, isCloudE2eeMemberRemoved } from './cloud-e2ee-errors';
 import { listMergedAgentConfigs } from '@/lib/agent-config-machine-flock';
 import { worktreeGitLegacy } from '@/session/worktree/git-execution-legacy';
@@ -160,8 +162,8 @@ import { makeTerminalPtyService, type TerminalPtyServiceApi } from '@/lib/termin
 import { findWorkspacesBySelector, formatWorkspaceCandidate } from '@/lib/workspace-selector';
 import { MemoryPressureSampler } from '@/monitor/memory-pressure-sampler';
 import pkg from '@/pkg';
-
 import { formatErrorWithCauses } from '@/utils/format-error';
+import { reportIfWasmFault } from '@/lib/loro/wasm-runtime-health';
 import {
   authorityStamp,
   authorityTimeLeft,
@@ -617,7 +619,7 @@ export class LodyFleet {
             ok: true,
             result: await (
               await this.ensureAutomations(runtime)
-            ).command(message.command, message.requesterSessionId),
+            ).command(message.command, message.requesterSessionId, message.source),
           };
         } catch (cause) {
           return {
@@ -661,6 +663,21 @@ export class LodyFleet {
       },
       dispatchMachineRpc: async (message, signal) =>
         await this.dispatchLocalMachineRpc(message, signal),
+      dispatchMachineRpcProxy: async (message, signal) =>
+        await this.dispatchLocalMachineRpcProxy(message, signal),
+      dispatchWorkspaceBundle: async (message) => {
+        const runtime = await this.resolveWorkspaceRuntime(message.workspaceId as WorkspaceId);
+        const { handleWorkspaceBundleControl } = await import('./workspace-bundle/control');
+        const { daemonBundleWorkspace } = await import('./workspace-bundle/daemon');
+        return await handleWorkspaceBundleControl(message, {
+          workspace: daemonBundleWorkspace(runtime.workspace.id, runtime.lody.documentManager, {
+            sync: !this.localPlatform,
+          }),
+          role: runtime.workspace.role,
+          actor: { userId: this.userId, machineId: this.machineId, lodyVersion: pkg.version },
+          journalDir: path.join(getLodyDataDir(), 'workspace-imports'),
+        });
+      },
     };
     await traceAsync(this.logger, 'startup.local_ipc', undefined, async () => {
       await startLocalIpcSocketServers({
@@ -763,6 +780,23 @@ export class LodyFleet {
       async () =>
         await this.startWorkspaceSubscription({ waitForInitial: !this.localFirstBootstrap })
     );
+  }
+
+  /**
+   * Presence snapshots of every hosted workspace, read on demand when a turn
+   * finishes. A workspace whose presence cannot be read is skipped, never fatal.
+   */
+  private readHostedPresenceStates(): LodyPresenceStateMap[] {
+    const snapshots: LodyPresenceStateMap[] = [];
+    for (const { lody } of this.runtimes.values()) {
+      try {
+        const states = lody.documentManager.getPresenceStates();
+        if (states) snapshots.push(states);
+      } catch (error) {
+        reportIfWasmFault(error);
+      }
+    }
+    return snapshots;
   }
 
   private async bootstrapFromLocalCatalog(): Promise<void> {
@@ -1564,6 +1598,11 @@ export class LodyFleet {
             [...this.runtimes.values()].some((runtime) => runtime.workspace.contentMode === 'e2ee'),
           prepareManagedUpgrade: this.prepareManagedUpgrade,
           closeSessionTerminals: (sessionId) => this.terminalPtyService.closeSession(sessionId),
+          hasSessionTerminals: (sessionId, workdir) =>
+            workdir
+              ? this.terminalPtyService.hasActiveTerminalForWorkdir(workdir, sessionId)
+              : this.terminalPtyService.list(sessionId).length > 0,
+          readHostedPresenceStates: () => this.readHostedPresenceStates(),
           cleanupLocalProjectWorktreeSetupIfUnreferenced: (localProjectId) =>
             this.cleanupLocalProjectWorktreeSetupIfUnreferenced(localProjectId),
           onFatalAuthFailure: this.onFatalAuthFailure,
@@ -1652,34 +1691,33 @@ export class LodyFleet {
         }
 
         const startedLody = lody;
-        // The poller reads decrypted repo/branch metadata and has independent
-        // hosted credential/association ports. Do not construct it for E2EE:
-        // sanitizing Lody's own cloud port does not fence this Fleet owner.
-        const prPollerWorkspace =
-          workspace.contentMode === 'e2ee'
-            ? null
-            : (partialPoller = createLodyPrPollerWorkspace({
-                documentManager: startedLody.documentManager,
-                workspaceId: workspace.id,
-                userId: workspace.userId ?? this.userId,
-                machineId: this.machineId,
-                githubTokens: this.cloudPort.githubTokens,
-                prAssociation: this.cloudPort.prAssociation,
-                logger: workspaceLogger,
-                wantsWorkflowObservations: (sessionId) =>
-                  this.runtimes
-                    .get(workspace.id)
-                    ?.automations?.wantsWorkflowObservations(sessionId) ?? false,
-                recordWorkflowObservations: async (...args) => {
-                  await this.runtimes
-                    .get(workspace.id)
-                    ?.automations?.recordWorkflowObservations(...args);
-                },
-                recordObservations: async (...args) => {
-                  const runtime = this.runtimes.get(workspace.id);
-                  await runtime?.automations?.recordObservations(...args);
-                },
-              }));
+        const prPollerUserId = workspace.userId ?? this.userId;
+        const prPollerWorkspace = (partialPoller = createLodyPrPollerWorkspace({
+          documentManager: startedLody.documentManager,
+          workspaceId: workspace.id,
+          userId: prPollerUserId,
+          machineId: this.machineId,
+          githubTokens:
+            workspace.contentMode === 'e2ee'
+              ? encryptedGithubTokenPort(this.cloudPort.githubTokens, prPollerUserId)
+              : this.cloudPort.githubTokens,
+          prAssociation: workspace.contentMode === 'e2ee' ? null : this.cloudPort.prAssociation,
+          logger: workspaceLogger,
+          workflowObservationOwners: () =>
+            this.runtimes.get(workspace.id)?.automations?.workflowObservationOwners() ?? new Set(),
+          deliveryObservationOwners: () =>
+            this.runtimes.get(workspace.id)?.automations?.deliveryObservationOwners() ?? new Set(),
+          onPullRequestMetaWritten: async () => {
+            await this.runtimes.get(workspace.id)?.automations?.wake();
+          },
+          recordWorkflowObservations: async (...args) => {
+            await this.runtimes.get(workspace.id)?.automations?.recordWorkflowObservations(...args);
+          },
+          recordObservations: async (...args) => {
+            const runtime = this.runtimes.get(workspace.id);
+            await runtime?.automations?.recordObservations(...args);
+          },
+        }));
         // Scheduled automation: this machine runs the schedules it owns, so
         // entrusted work continues while nobody is looking.
         const schedules: ScheduleWorkspaceHandle = !workspaceSupports(
@@ -1778,7 +1816,8 @@ export class LodyFleet {
           workspace.id as WorkspaceId,
           this.machineId,
           startedLody.documentManager,
-          stop.signal
+          stop.signal,
+          { verifyProjectIdentity: startedLody.documentManager.isEncryptedWorkspace?.() === true }
         ).catch((error: unknown) => {
           workspaceLogger.warn(`Failed to reconcile local projects: ${formatErrorMessage(error)}`);
         });
@@ -1831,7 +1870,7 @@ export class LodyFleet {
         if (
           workspace.contentMode === 'e2ee' &&
           error instanceof Error &&
-          error.message === 'e2ee_pairing_required'
+          (error.message === 'e2ee_pairing_required' || error.message === 'e2ee_device_revoked')
         ) {
           this.waitingForPairing.add(workspace.id);
           this.runtimeStateReporter.clearIssue(`workspace_start_failed:${workspace.id}`);
@@ -2570,6 +2609,54 @@ export class LodyFleet {
         error: formatErrorMessage(error),
       };
     }
+  }
+
+  private async dispatchLocalMachineRpcProxy(
+    message: import('@lody/shared').LocalMachineRpcProxyRequestValidated,
+    signal?: AbortSignal
+  ): Promise<import('@lody/shared').LocalMachineRpcResponse> {
+    if (message.requesterUserId !== this.userId || message.requesterMachineId !== this.machineId) {
+      return {
+        ok: false,
+        code: 'daemon_identity_mismatch',
+        error: 'Daemon identity mismatch',
+      };
+    }
+
+    const isLocalTarget = message.request.machineId === this.machineId;
+    if (isLocalTarget) {
+      const pendingStart = this.startInFlight.get(message.request.workspaceId);
+      if (pendingStart) {
+        await pendingStart;
+      }
+    }
+
+    const runtime = this.runtimes.get(message.request.workspaceId);
+    if (!runtime) {
+      return {
+        ok: false,
+        code: 'workspace_runtime_unavailable',
+        error: `workspace_runtime_unavailable:${message.request.workspaceId}`,
+      };
+    }
+
+    if (message.deadlineAtMs !== undefined && getServerNow() >= message.deadlineAtMs) {
+      return {
+        ok: false,
+        code: 'timeout',
+        error: 'RPC deadline expired before dispatch',
+      };
+    }
+
+    if (isLocalTarget) {
+      return await runtime.lody.dispatchLocalMachineRpc(message.request, signal);
+    }
+
+    return await runtime.lody.dispatchRemoteMachineRpcProxy(
+      message.request,
+      signal,
+      message.deadlineAtMs
+    );
   }
 
   // Resolves the push-based data-plane engine for a workspace the CLI socket
@@ -3620,6 +3707,23 @@ export class LodyFleet {
         };
       }
 
+      if (message.type === 'local-project/list-branches') {
+        const runtime = await this.resolveWorkspaceRuntime(message.workspaceId);
+        const rootPath = await this.resolveWorkspaceProjectRootPath(
+          runtime,
+          message.localProjectId
+        );
+        return {
+          ok: true,
+          type: 'local-project/list-branches',
+          result: await this.localProjectControlService.listProjectBranches(rootPath, {
+            query: message.query,
+            limit: message.limit,
+            cursor: message.cursor,
+          }),
+        };
+      }
+
       if (message.type === 'local-project/list-files') {
         const runtime = await this.resolveWorkspaceRuntime(message.workspaceId);
         const rootPath = await this.resolveWorkspaceProjectRootPath(
@@ -3631,6 +3735,22 @@ export class LodyFleet {
           type: 'local-project/list-files',
           result: await this.localProjectControlService.listProjectFiles(rootPath, {
             maxFiles: message.maxFiles,
+          }),
+        };
+      }
+
+      if (message.type === 'local-project/search-files') {
+        const runtime = await this.resolveWorkspaceRuntime(message.workspaceId);
+        const rootPath = await this.resolveWorkspaceProjectRootPath(
+          runtime,
+          message.localProjectId
+        );
+        return {
+          ok: true,
+          type: 'local-project/search-files',
+          result: await this.localProjectControlService.searchProjectFiles(rootPath, {
+            query: message.query,
+            limit: message.limit,
           }),
         };
       }
@@ -3663,7 +3783,8 @@ export class LodyFleet {
           type: 'local-project/list-skills',
           result: await this.localProjectControlService.listProjectSkills(
             rootPath,
-            message.skillDirs
+            message.skillDirs,
+            { knownFingerprint: message.knownFingerprint }
           ),
         };
       }
@@ -3673,7 +3794,10 @@ export class LodyFleet {
         return {
           ok: true,
           type: 'local-project/list-global-skills',
-          result: await this.localProjectControlService.listGlobalSkills(),
+          result: await this.localProjectControlService.listGlobalSkills({
+            magpieGatewayUrl: message.magpieGatewayUrl,
+            knownFingerprint: message.knownFingerprint,
+          }),
         };
       }
 

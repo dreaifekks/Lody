@@ -16,7 +16,7 @@ Translation: current
 `session/list` 长达 24 小时。现仅保留确定性的 Antigravity 兼容逻辑（`isAntigravityServer`、
 `realpath` `cwd` 协商、`session/resume` 优先、`CommandLine`/`Cwd` 与 `Path`/`TargetFile`
 规范化），仅在服务端权威声明时消费 Core `sessionActivity` v1 与 `_meta.lody.backgroundTaskId`，
-并在 `MessageHandler.enqueueACPUpdate` 对所有实时 post-turn 模型/工具输出无条件刷新空闲 GC 计时。
+并在 `MessageHandler.enqueueACPUpdate` 对所有实时 post-turn 模型/工具输出刷新空闲 GC 计时并触发有界短 TTL 活跃脉冲。
 
 ## 问题
 
@@ -44,18 +44,23 @@ Translation: current
   `runAntigravityPollLoop`、`BG_TASK_PLACEHOLDER_LINE_PATTERN` 与
   `extractAntigravityBackgroundTaskId`。`AgentClient.reportsSessionActivity()` 仅在 agent
   权威声明 Core `sessionActivity` v1 时返回 `true`。在 `agy` 未提供权威活动协议之前，turn 在
-  `end_turn` 正常结束并沿用标准空闲 GC，与
+  `end_turn` 正常结束并发送标准完成通知，与
   [Session GC 尊重原生 Agent 的工作](2026-10-18-gc-respects-native-agent-work.zh.md) 一致。
   `packages/shared` 与 `packages/components` 中基于权威 Core `sessionActivity` v1 的 presence
   （`backgroundTaskState`、`backgroundTaskCount`、`BackgroundTaskStatusRow`、侧栏呼吸环）及
   `_meta.lody.backgroundTaskId` 契约完整保留，继续服务 Claude、DeepSeek Harness 及未来声明
   Core `sessionActivity` v1 的 `agy` 版本。
-- **实时 post-turn 输出无条件保活空闲 GC。** `MessageHandler.enqueueACPUpdate` 在收到路由至
-  `finalized_turn` 的实时模型/工具输出（`agent_message_chunk`、`agent_thought_chunk`、
-  `tool_call`、`tool_call_update`、`subagent_event`、`plan`、`plan_update`、`plan_removed`）
-  时无条件调用 `touchSession(sessionId)`（不再门控于 `reportsSessionActivity()`），防止
-  `agy 1.5.10+` 在唤醒实时吐字或跑工具中途被 20 分钟空闲 GC 回收；纯元信息通知
-  （`session_info_update`、`available_commands_update` 等）不刷新空闲计时。
+- **实时 post-turn 输出无条件保活空闲 GC 并提供有界短 TTL 活跃脉冲。** `agy` 1.5.10+ 在
+  `end_turn` 后被后台子代理唤醒时，会持续向 `finalized_turn` 推送实时可见 ACP `session/update`
+  （`agent_message_chunk`、`agent_thought_chunk`、`tool_call`、`tool_call_update`、
+  `subagent_event`、`plan`、`plan_update`、`plan_removed`）。`MessageHandler.enqueueACPUpdate`
+  对这些实时输出无条件调用 `touchSession(sessionId)`，并对未声明 Core `sessionActivity` 的 agent
+  调用 `SessionActivePresence.noteLateActivity(sessionId)`（忽略纯元数据通知）。
+  `SessionActivePresence` 复用既有的 1 秒定时协调器维护 30 秒滑动 TTL
+  （`DEFAULT_LATE_STREAM_ACTIVITY_TTL_MS`），在静默超时、新 Turn `hold()`、停止/清理
+  （`clearLateActivity`）或 `retire()` 时清除；有效且进程存活期间 `MessageHandler.getNativeWork`
+  向 `SessionGCManager` 返回 `'running'`，防止空闲 GC 或内存压力驱逐中断活跃唤醒，同时不引入任务计数、
+  轮询或 24 小时卡死风险。
 - **保留确定性的 Antigravity 兼容逻辑。** `antigravity-background.ts` 保留 `isAntigravityServer`
   （内置 `antigravity` 与自定义 `Antigravity ACP Server` 对齐，排除旧版 `antigravity-acp`），
   `AgentClient` 保留 `realpath` `cwd` 协商、`session/resume` 优先于 `session/load`、`toolName`
@@ -78,5 +83,5 @@ Translation: current
 `toolName` 规范化；未声明 Core `sessionActivity` 时 `end_turn` 后绝不合成 `nativeWork`、
 占位 `backgroundTaskId`，也不轮询 `session/list` / `session/load`；若服务端权威声明 Core
 `sessionActivity` v1 与 `_meta.lody.backgroundTaskId` 则正常消费；以及 `realpath` `cwd` 协商。
-`apps/cli/tests/message-handler-acp-batching.test.ts` 固定了实时 post-turn 输出不受
-`reportsSessionActivity()` 限制均刷新空闲 GC 计时、纯元信息通知不刷新的行为。
+`apps/cli/tests/message-handler-acp-batching.test.ts` 固定了实时 post-turn 输出刷新空闲 GC 计时与
+短 TTL 活跃脉冲、纯元信息通知不刷新的行为。

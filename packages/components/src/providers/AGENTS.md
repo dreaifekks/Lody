@@ -15,20 +15,21 @@ Test: `packages/shared/tests/session-doc-forward-compat.test.ts`.
 
 ## Streams connection cardinality
 
-- Discovery/refresh reuse workspace Machine Flock/RPC transports. Connections follow
-  machine/workspace topology; extra configs add serialized RPCs, never subscriptions.
-  Release unowned handles/subscriptions.
-
-- Probe startup capabilities once per config/runtime via `refreshedConfigKeys`.
-  Re-arm aborted passes after presence recovers; never re-probe answered configs.
-  These launch real agents. Use machine cache unless user/setup/auth actions set
-  `force`. [Intent](../../../../specs/acp-capability-refresh-cache.md).
+- WebSocket defaults off; enabling it must retain HTTP shards and HTTP-only prefetch.
+- Discovery/refresh reuse existing workspace Machine Flock/RPC transports, with no
+  subscription per request. Connections follow workspace/machine topology; more configs
+  add serialized RPCs only. Release unowned handles and subscriptions.
+- Discover startup capabilities once per config/runtime, tracked in `refreshedConfigKeys`.
+  Re-arm aborted passes after presence recovers; never re-probe answered configs. Probes launch real agents. Refresh defaults to machine
+  cache; only user or setup/authentication actions set `force`.
+  Intent: [capability refresh cache](../../../../specs/acp-capability-refresh-cache.md).
+- Already-joined live rooms never perform polling catch-ups; reserve one-shot `syncOnce()` for unjoined or one-shot documents via allowlisted helpers (post-mutation `resyncMachineFlockRows`, offline-to-online recovery, or bounded startup fallback), and construct product `StreamsCrdt` instances via `createStreamsCrdt` with explicit WebSocket and shard policies.
 
 ## Workspace switching
 
-- Prompt Shortcut instances retire on effect cleanup and never cross platform, capability,
-  retry generation, account/session or workspace boundaries. Legacy admission gates cloud
-  work: unknown waits, encrypted disables; preserve local stores. V2 token owners retain
+- Prompt Shortcuts retire on cleanup and never cross platform, capability,
+  retry generation, account/session or workspace boundaries. Plaintext requires legacy admission; encrypted shortcuts require verified admission,
+  protection, ledger roles and identity-scoped storage. V2 owners retain
   local retry counts and one diagnostic per fault until success, notify auth recovery,
   and never cache authorization; see [retry reporting](../../../../.agents/notes/implemented/bug-fix/2026-11-17-shortcut-token-retry-diagnostics.md).
 - The `$workspaceName` route owns the render-time target slug. Workspace-scoped UI must
@@ -72,33 +73,28 @@ Test: `packages/shared/tests/session-doc-forward-compat.test.ts`.
   Never restore proxy-authoring/write-intent mirrors or additional writers.
 - Runtime close retries recoverable cleanup, retaining fencing until confirmed Repo destruction.
   Failed startup shares this close path.
-- Bootstrap exchanges only owned same-workspace CRDT snapshots. Check disk first;
-  Web Locks restrict requests to live runtimes, and negative replies release waits.
-  Never open stores for requests, trust peers as authority or replace live docs.
-  Merge into the receiving Repo; seed before subscribing, persist before adoption/
-  cursor advancement and import before reader creation to avoid bulk-event replay.
-
-- Repo storage, LoroDoc cursors and eager-sync high-water state share a renderer
-  namespace; independent replicas never share checkpoints. Meta/Flock cursors remain
-  repo-owned; delete Meta progress through `repo.getReplicaCheckpointStore`.
-
+- Local-only bootstrap exchanges CRDT snapshots only from already owned documents
+  in the same workspace. Merge into the receiving Repo; peer state is not authoritative,
+  and requests must not open stores. Check disk first; Web Locks bound requests to live
+  runtimes, and negative replies release missing-document waits. Seed cold documents
+  before Repo subscribes; persist merged snapshots before adoption and storage-loaded
+  versions before cursor advancement. Never replace live documents. Import before
+  creating the history reader to avoid replaying bulk-import events.
+- Storage, cursors, recovery metadata and eager-sync high-water marks share a per-renderer
+  cache namespace. Independently persisted replicas must not share checkpoints.
+  Meta/Flock cursors stay repo-owned; delete Meta progress via `repo.getReplicaCheckpointStore`.
 - Unknown workspace mode permits local Repo access, never ordinary body egress.
   Preserve drafts until authenticated classification; retire and cancel provisional
   transports before recording an encrypted or contradictory verdict.
-- E2EE uses local host keys, a dedicated bucket, Loro history and waiting-key leases;
-  plaintext bypass is forbidden. Retain sealed old-epoch sends/historical reads.
-  Prefer installed current keys; genuine absence allows retained published keys
-  within the durable fifteen-minute grace, then fails for retry. Hints never pick
-  write keys. Never persist tokens; forward rejected ones for exact eviction.
-  Bind caches/inputs to account/workspace/genesis/signing key; drain before deletion
-  and retain exact receipts.
+- Open E2EE locally; keep host keys, a dedicated bucket and waiting-key
+  leases. No plaintext bypass. Keep already sealed old-epoch sends and historical reads;
+  hosts prefer installed current keys; genuine absence permits retained published keys within
+  the durable fifteen-minute grace, then fails for retry. Cached hints never select write keys. Never persist content tokens; forward rejected tokens for exact eviction. E2EE caches/inputs bind account/workspace/genesis/signing key.
+  Drain before deleting that instance; retain exact receipts.
   [Sealing](../../../../.agents/notes/implemented/architecture/2026-10-27-e2ee-epoch-receive-barrier.md),
   [M2](../../../../.agents/notes/proposed/architecture/2026-10-22-e2ee-m2-product-integration.md),
   [transport](../../../../specs/workspace-streams-content.md).
-
-- Missing-key notices begin 30 seconds after explicit post-grace seal failure and
-  clear on successful saves. They never retry, gate or discard edits.
-
+- Missing-key notices appear 5 seconds after an explicit post-grace seal failure and offer a manual check at 20 seconds. A successful save or key installation clears the notice. It never gates edits or starts an automatic retry.
 - Select transport per room, never merge. Use `getReadinessTransportForRoom`;
   hooks without the router use `src/lib/room-readiness.ts`. Keep rules aligned.
 - The local renderer identity comes atomically from the Electron local-platform snapshot
@@ -110,42 +106,40 @@ Test: `packages/shared/tests/session-doc-forward-compat.test.ts`.
 - Cloud Electron dual runtimes await the first **Run local agent** snapshot; encrypted
   runtimes always sync through cloud and ignore the setting. Enabled uses dual sync;
   disabled uses cloud-only sync without the local data plane or reconnect state.
-- Meta-room attachment is single-flight per runtime. Token, network, and visibility edges may
-  force one immediate recovery attempt, but they must preserve the current outage's retry history;
-  only a sustained healthy dwell resets backoff. Every attempt after the first is a `recovery`
-  phase, including one prompted by a rotated token.
-- Workspace-level rooms without a machine owner use the platform fallback.
-  Returning no transport silently disables synchronization for those rooms.
+- Meta-room attachment is single-flight per runtime. Token/network/visibility retries preserve
+  outage history; sustained health alone resets backoff. Attempts after first use `recovery`,
+  including token rotation. Periodic repair honors per-`kind:id` error backoff (30s–5min), clears
+  it on leaving error, charges attempted rooms only, and cannot revive waiting rooms or delay failures.
+  [Recovery](../../../../.agents/docs/components-package.md#cloud-room-recovery).
+- Workspace rooms without machine owners use the platform fallback. Without transport,
+  their synchronization is silently disabled.
 - Resource monitoring follows machine ownership: local or optional remote transport;
   unknown ownership remains pending.
 - Presence: local origin/absence wins over cloud; UI uses display state, recovery raw state.
   Encrypted presence uses its authorized bucket and shared minimal plaintext allowlist
   on publish/cloud/local read; unimplemented protected side channels stay disabled.
-- Doc-metadata bootstrap and the live repo watch overlap by design: merge per field with
-  live winning (`mergeBootstrapMetaCache`), never letting the snapshot undo an archive
-  already applied live.
+- Merge overlapping doc-metadata bootstrap and live Repo updates per field with live
+  winning (`mergeBootstrapMetaCache`). Snapshots preserve live archives.
 
 ## Attachment transfer ownership
 
-The Loro queue validates protected image/file manifests before history writes.
-Records stay bound to their original workspace; protected mode excludes Roost.
+Validate protected attachment manifests before history writes. Queue records bind their workspace. Encrypted Roost requires the owner’s advertised capability and persists signed input before delivery.
 
-`sendResources` owns preparation/I/O/borrows; cancel/join before transport/cache
-close. Only caches dispose stores. Loro commits locally then dispatches best-effort;
-Roost freezes input/target and shares ordered queue leases. Negotiate
-`sessionInputDispatch` v1: one owner request commits history/activation, and the
-sender uses its receipt without readback/second RPC. Guide handoff needs an owner
-receipt. Archive/delete cancel all durable work and join leases, beyond local
-snapshots. Unready Blobs stay in memory; never replay uncertain steers.
+`sendResources` owns preparation/I/O/borrows; cancel/join before transports/caches
+close. Only caches dispose stores. Loro commits locally, then dispatches best-effort.
+Roost freezes input/target and shares ordered leases with queues. Ordinary input
+negotiates `sessionInputDispatch` v1: one owner request commits history and activation;
+the sender uses its receipt without history readback or a second dispatch RPC.
+Guide handoff needs an owner receipt. Archive/delete cancel durable work beyond local
+snapshots and join leases. Keep unready Blobs in memory. Never replay uncertain steers.
 [Decision](../../../../.agents/notes/proposed/architecture/2026-10-13-backend-independent-send-acceptance.md).
 
-- Protected leases retain account/readers until confirmed close. Preallocated leases
-  fence cold opens.
-  Start native fencing at renderer cleanup; retain incomplete owners. Only overlapping
-  custody/Repo namespaces wait. Device replacement shares account/workspace/genesis
-  writers. First key receipt stays pending; usable epochs wake content.
-
-The LAN follower obtains its process-lifetime bridge token only through product
-IPC before publishing a LAN transport. Keep it in renderer memory, pass it to
-Streams and hub-clock reads, and never substitute a public placeholder or persist
-it in workspace state. A failed IPC read remains retryable through the next refresh.
+- Protected leases retain the captured account/reader through confirmed close; preallocate
+  to fence cold opens, start native fencing at renderer cleanup, and retain incomplete
+  owners. Only overlapping custody bindings or Repo namespaces wait; device replacement
+  shares its writer.
+- Initial encrypted admission awaits a usable epoch, rechecking 1s, 2s and 4s after
+  completed checks (cancelled by access loss or retirement); exhaustion offers manual check.
+- LAN followers obtain their process-lifetime bridge token only via product IPC before
+  publishing a LAN transport; keep it in renderer memory for Streams/hub-clock reads,
+  never substitute a placeholder or persist it, and retry failed reads on next refresh.

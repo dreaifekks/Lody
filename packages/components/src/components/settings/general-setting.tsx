@@ -14,6 +14,7 @@ import { Select } from '@lody/ui/select';
 import { toast } from '@/lib/toast';
 import {
   electronSessionCompletionNotificationsEnabledAtom,
+  electronSuppressMobilePushWhenFocusedAtom,
   mobileKeyboardActionAtom,
   prRemoteImagesEnabledAtom,
   queuedMessageBehaviorAtom,
@@ -21,6 +22,7 @@ import {
   userAtom,
 } from '@/atoms';
 import { useAtom, useAtomValue } from 'jotai';
+import { usePlatformCapability } from '@lody/platform/react';
 import { CompactRow, CompactSection } from './compact-layout';
 import { settingContainerClass } from '.';
 import { AgentFeaturesSection } from './agent-features-setting';
@@ -31,7 +33,7 @@ import {
   initPush,
 } from '@/lib/push-notifications';
 import { isNativeAppShell } from '@/lib/native-platform';
-import { usePostHog } from '@posthog/react';
+import { usePostHog } from '@/lib/posthog-context';
 import { capturePostHogEvent } from '@/lib/posthog-analytics';
 import { ClearCacheConfirmDialog, useClearCache } from './clear-cache';
 import { useIsMobile } from '@/hooks/use-mobile';
@@ -40,6 +42,7 @@ import { MobileGeneralSettings } from '@/components/mobile/mobile-general-settin
 import { PathLaunchersSettings } from './path-launchers-setting';
 import { QueuedMessageBehaviorControl } from './queued-message-behavior-control';
 import { CliDaemonSetting } from './cli-daemon-setting';
+import { GitCommitIdentitySection } from './git-commit-identity-setting';
 import { getIpcServices } from '@/lib/electron-ipc-client';
 import { useElectronAutoLaunch } from '@/hooks/use-electron-auto-launch';
 
@@ -137,6 +140,10 @@ export function GeneralSettingsComponent() {
   const user = useAtomValue(userAtom);
   const [electronCompletionNotificationsEnabled, setElectronCompletionNotificationsEnabled] =
     useAtom(electronSessionCompletionNotificationsEnabledAtom);
+  const [suppressMobilePushWhenFocused, setSuppressMobilePushWhenFocused] = useAtom(
+    electronSuppressMobilePushWhenFocusedAtom
+  );
+  const mobilePushAvailable = usePlatformCapability('notifications');
   const [mobileKeyboardAction, setMobileKeyboardAction] = useAtom(mobileKeyboardActionAtom);
   const [sessionSidebarCodeChangesOnly, setSessionSidebarCodeChangesOnly] = useAtom(
     sessionSidebarCodeChangesOnlyAtom
@@ -644,11 +651,15 @@ export function GeneralSettingsComponent() {
         setCliAutoStartEnabled(result.enabled);
       } else {
         setCliAutoStartEnabled(previous);
-        toast.error(t('settings.general.cliAutoStart.toggleFailed', 'Failed to update auto start'));
+        toast.error(
+          t('settings.general.cliAutoStart.toggleFailed', 'Failed to update local agent setting')
+        );
       }
     } catch {
       setCliAutoStartEnabled(previous);
-      toast.error(t('settings.general.cliAutoStart.toggleFailed', 'Failed to update auto start'));
+      toast.error(
+        t('settings.general.cliAutoStart.toggleFailed', 'Failed to update local agent setting')
+      );
     } finally {
       setCliAutoStartLoading(false);
     }
@@ -661,10 +672,7 @@ export function GeneralSettingsComponent() {
       <div className={settingContainerClass}>
         {showMobileInputSettings ? (
           <CompactSection title={t('settings.input.title')}>
-            <CompactRow
-              label={t('settings.input.mobileKeyboardAction.label')}
-              helper={t('settings.input.mobileKeyboardAction.helper')}
-            >
+            <CompactRow label={t('settings.input.mobileKeyboardAction.label')}>
               <Select.Root
                 items={mobileKeyboardActionOptions}
                 value={selectedMobileKeyboardAction}
@@ -699,7 +707,7 @@ export function GeneralSettingsComponent() {
               'settings.general.sessions.queuedMessageBehavior.label',
               'Queued message behavior'
             )}
-            helper={t(
+            info={t(
               'settings.general.sessions.queuedMessageBehavior.helper',
               'For messages you send while the agent is working.'
             )}
@@ -769,7 +777,7 @@ export function GeneralSettingsComponent() {
             <div id="cli-auto-start" {...stylex.props(styles.anchor)}>
               <CompactRow
                 label={t('settings.general.cliAutoStart.label', 'Run local agent')}
-                helper={t(
+                info={t(
                   'settings.general.cliAutoStart.helper',
                   'Turn off to use Lody only to control agents on other machines.'
                 )}
@@ -791,14 +799,26 @@ export function GeneralSettingsComponent() {
             </div>
             <CliDaemonSetting />
             <AutoLaunchSettingRows autoLaunch={autoLaunch} />
-            <div id="prevent-sleep" {...stylex.props(styles.anchor)}>
+            {mobilePushAvailable && (
               <CompactRow
-                label={t('settings.general.preventSleep.label', 'Prevent sleep')}
-                helper={t(
-                  'settings.general.preventSleep.helper',
-                  'Keep this computer awake while Lody runs, so agents are not cut off.'
+                label={t(
+                  'settings.general.suppressMobilePushWhenFocused.label',
+                  'Pause phone notifications while using this computer'
+                )}
+                info={t(
+                  'settings.general.suppressMobilePushWhenFocused.helper',
+                  'While Lody is focused on this computer, finished tasks skip your phone. Permission requests and questions still notify.'
                 )}
               >
+                <Switch
+                  id="suppress-mobile-push-when-focused-toggle"
+                  checked={suppressMobilePushWhenFocused}
+                  onCheckedChange={setSuppressMobilePushWhenFocused}
+                />
+              </CompactRow>
+            )}
+            <div id="prevent-sleep" {...stylex.props(styles.anchor)}>
+              <CompactRow label={t('settings.general.preventSleep.label', 'Prevent sleep')}>
                 <Switch
                   id="prevent-sleep-toggle"
                   checked={preventSleepEnabled}
@@ -834,11 +854,13 @@ export function GeneralSettingsComponent() {
         )}
 
         <ExperimentalFeaturesSection />
+
+        <GitCommitIdentitySection />
         {/* Clear local cache stays last in General settings. */}
         <CompactSection title={t('settings.general.sections.advanced', 'Advanced')}>
           <CompactRow
             label={t('settings.cache.clearCache.label')}
-            helper={t('settings.cache.clearCache.description')}
+            info={t('settings.cache.clearCache.description')}
           >
             <Button variant="secondary" size="small" onClick={() => clearCache.setDialogOpen(true)}>
               <Trash2 {...stylex.props(styles.icon)} />

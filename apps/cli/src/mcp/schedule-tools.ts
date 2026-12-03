@@ -1,4 +1,11 @@
-import type { LodyToolServer } from './tool-help';
+import type { CallToolResult } from '@modelcontextprotocol/server';
+import {
+  actionToolInputSchema,
+  defineToolAction,
+  runToolAction,
+  type LodyToolAction,
+  type LodyToolServer,
+} from './tool-help';
 import { z } from 'zod';
 import {
   ScheduleProposalDestinationSchema,
@@ -55,37 +62,95 @@ const id = z
   .min(1)
   .max(50)
   .regex(/^[a-zA-Z0-9_-]+$/);
-export function registerScheduleTools(
-  server: LodyToolServer,
+// The HTTP host creates a server per request. Share only immutable schemas;
+// each registration below still binds that server's own dependencies.
+const listInputSchema = z
+  .object({
+    query: z.string().max(200).optional(),
+    boardId: ScheduleDefinitionSchema.shape.boardId,
+    limit: z.number().int().min(1).max(100).default(30),
+    offset: z.number().int().min(0).max(100_000).optional(),
+  })
+  .strict();
+const getInputSchema = z.object({ scheduleId: id }).strict();
+/** Read one by scheduleId or list a page; each mode keeps its own bounds and defaults. */
+const scheduleReadInputSchema = z
+  .object({
+    scheduleId: id.optional().describe('Read one Schedule.'),
+    query: listInputSchema.shape.query,
+    boardId: listInputSchema.shape.boardId,
+    // Absence must survive to get-mode validation, which rejects list fields.
+    limit: listInputSchema.shape.limit.unwrap().optional(),
+    offset: listInputSchema.shape.offset,
+  })
+  .strict()
+  .superRefine((value, ctx) => {
+    const parsed = (value.scheduleId === undefined ? listInputSchema : getInputSchema).safeParse(
+      value
+    );
+    if (!parsed.success)
+      for (const issue of parsed.error.issues)
+        ctx.addIssue({ code: 'custom', path: issue.path, message: issue.message });
+  });
+const pauseInputSchema = z.object({ scheduleId: id, requestId: id }).strict();
+const proposeInputSchema = z
+  .object({
+    requestId: id,
+    boardId: ScheduleDefinitionSchema.shape.boardId,
+    title: z.string().trim().min(1).max(200),
+    prompt: z.string().min(1).max(32768),
+    rule: ScheduleProposalRuleSchema,
+    destination: ScheduleProposalDestinationSchema.optional(),
+    target: ScheduleProposalTargetSchema.optional(),
+    mcpServerIds: ScheduleDefinitionSchema.shape.mcpServerIds,
+  })
+  .strict();
+const proposeEditInputSchema = z
+  .object({
+    scheduleId: id,
+    requestId: id,
+    title: proposeInputSchema.shape.title.optional(),
+    prompt: proposeInputSchema.shape.prompt.optional(),
+    rule: ScheduleProposalRuleSchema.optional(),
+  })
+  .strict();
+
+const respondSchedule = async (run: () => Promise<unknown>): Promise<CallToolResult> => {
+  try {
+    return {
+      content: [{ type: 'text' as const, text: JSON.stringify(await run()) }],
+    };
+  } catch (error) {
+    return {
+      isError: true,
+      content: [
+        {
+          type: 'text' as const,
+          text: JSON.stringify({
+            ok: false,
+            error: error instanceof Error ? error.message : 'Schedule request failed',
+          }),
+        },
+      ],
+    };
+  }
+};
+
+const scheduleCall =
+  (deps: Pick<Dependencies, 'execute'>) =>
+  async (command: ScheduleCommand): Promise<CallToolResult> =>
+    respondSchedule(() => deps.execute(command));
+
+/** Bounded agent-write Schedule tools executed in the daemon against the invoking Turn's tier. */
+export function registerScheduleWriteTools(
   registerSessionTool: ReturnType<typeof createSessionToolRegistrar>,
-  deps: Dependencies
+  writeFn: Dependencies['write']
 ): void {
-  const respond = async (run: () => Promise<unknown>) => {
-    try {
-      return {
-        content: [{ type: 'text' as const, text: JSON.stringify(await run()) }],
-      };
-    } catch (error) {
-      return {
-        isError: true,
-        content: [
-          {
-            type: 'text' as const,
-            text: JSON.stringify({
-              ok: false,
-              error: error instanceof Error ? error.message : 'Schedule request failed',
-            }),
-          },
-        ],
-      };
-    }
-  };
-  const call = (command: ScheduleCommand) => respond(() => deps.execute(command));
-  const write = (request: ScheduleAgentWrite) => respond(() => deps.write(request));
+  const write = (request: ScheduleAgentWrite) => respondSchedule(() => writeFn(request));
   const ceiling = [
     'The schedule may run with at most the permissions this conversation runs with now (its',
     'permission mode), and so may a chat it sends into; anything higher is refused, and then',
-    'lody_schedule_propose lets the user confirm it instead. A permission option the Agent has',
+    'lody_schedule action propose lets the user confirm it instead. A permission option the Agent has',
     'beside its mode (such as permission_mode) must be set, by this conversation or by the',
     'Agent Role in target, or the schedule cannot be ranked and is refused. Pi schedules are',
     'exempt.',
@@ -112,7 +177,7 @@ export function registerScheduleTools(
       title: 'Change a scheduled task',
       description: [
         'Change the title, prompt, rule, destination or target of a Schedule the user owns.',
-        'Omitted fields stay as they are; `target` is resolved as in lody_schedule_propose, with',
+        'Omitted fields stay as they are; `target` is resolved as in lody_schedule action propose, with',
         'this conversation’s Agent and permission mode as defaults, and without it the Agent or',
         'Agent Role reference, machine and project stay. A `target` without agentRoleId drops the',
         'Role reference. A schedule that already runs with more permissions than this',
@@ -140,46 +205,33 @@ export function registerScheduleTools(
     },
     (input) => write({ action: 'resume', input })
   );
-  server.registerTool(
-    'lody_schedule_list',
-    {
-      summary: 'Find scheduled tasks in this workspace and their owner-machine execution scope.',
-      description:
-        'List scheduled-task summaries in the current workspace; `agentRoleId` is set on one that runs as an Agent Role. Use get for details; execution belongs to the owner machine.',
-      inputSchema: z
-        .object({
-          query: z.string().max(200).optional(),
-          boardId: ScheduleDefinitionSchema.shape.boardId,
-          limit: z.number().int().min(1).max(100).default(30),
-          offset: z.number().int().min(0).max(100_000).optional(),
-        })
-        .strict(),
-    },
-    (args) => call({ action: 'list', ...args })
-  );
-  server.registerTool(
-    'lody_schedule_get',
-    {
-      summary: 'Read one scheduled task prompt, configuration activity and upcoming run times.',
-      description:
-        'Read a Schedule, its prompt, recent configuration activity and next five times. `definition.agentRole` is the Agent Role it runs as, read again at every run; `definition.agent` is then only what that Role resolved to when the schedule was saved. definition.mcpServerIds contains the saved workspace MCP ids; absent uses enabledByDefault, [] selects none. Ordinary Sessions own execution results.',
-      inputSchema: z.object({ scheduleId: id }).strict(),
-    },
-    (args) => call({ action: 'show', ...args })
-  );
-  server.registerTool(
-    'lody_schedule_pause',
-    {
-      summary: 'Pause future schedule runs; already accepted Sessions continue.',
-      description:
-        'Pause a Schedule owned by the authenticated user. Already accepted Sessions continue. Reuse requestId when retrying. lody_schedule_resume starts it again.',
-      inputSchema: z.object({ scheduleId: id, requestId: id }).strict(),
-    },
-    (args) => call({ action: 'pause', ...args })
-  );
-  server.registerTool(
-    'lody_schedule_propose',
-    {
+}
+
+/** The read-only `schedules` action of `lody_catalog`: list, or one Schedule by id. */
+export function scheduleCatalogAction(deps: Pick<Dependencies, 'execute'>): LodyToolAction {
+  const call = scheduleCall(deps);
+  return defineToolAction({
+    summary: 'Scheduled tasks in this workspace, or one Schedule with its upcoming run times.',
+    description:
+      'Without scheduleId: list scheduled-task summaries in the current workspace (query, boardId, limit default 30, offset); `agentRoleId` is set on one that runs as an Agent Role; execution belongs to the owner machine. With scheduleId alone: read a Schedule, its prompt, recent configuration activity and next five times. `definition.agentRole` is the Agent Role it runs as; `definition.mcpServerIds` contains the saved workspace MCP ids (absent uses enabledByDefault, [] selects none). Ordinary Sessions own execution results.',
+    inputSchema: scheduleReadInputSchema,
+    run: (args) =>
+      args.scheduleId === undefined
+        ? call({ action: 'list', ...listInputSchema.parse(args) })
+        : call({ action: 'show', ...getInputSchema.parse(args) }),
+  });
+}
+
+export const SCHEDULE_TOOL_NAME = 'lody_schedule';
+
+/** `lody_schedule` changes Schedules; reads are the read-only `lody_catalog` `schedules` action. */
+export function registerScheduleTool(
+  server: LodyToolServer,
+  deps: Pick<Dependencies, 'execute'>
+): void {
+  const call = scheduleCall(deps);
+  const actions = {
+    propose: defineToolAction({
       summary:
         'Propose scheduled work for user confirmation; it is created only when the user clicks Create.',
       description: [
@@ -189,19 +241,44 @@ export function registerScheduleTools(
         'when lody_schedule_create refuses the permissions the schedule would run with.',
         DRAFT_GUIDE,
       ].join(' '),
-      inputSchema: z
-        .object({
-          requestId: id,
-          boardId: ScheduleDefinitionSchema.shape.boardId,
-          title: z.string().trim().min(1).max(200),
-          prompt: z.string().min(1).max(32768),
-          rule: ScheduleProposalRuleSchema,
-          destination: ScheduleProposalDestinationSchema.optional(),
-          target: ScheduleProposalTargetSchema.optional(),
-          mcpServerIds: ScheduleDefinitionSchema.shape.mcpServerIds,
-        })
-        .strict(),
+      inputSchema: proposeInputSchema,
+      run: (args) => call({ action: 'propose', ...args }),
+    }),
+    propose_edit: defineToolAction({
+      summary:
+        'Propose a change to an owned Schedule for user confirmation; it changes only when the user clicks Apply.',
+      description: [
+        'Propose a change to the title, prompt or rule of an existing Schedule owned by the',
+        'authenticated user. This writes a card into the current chat that shows the change; the',
+        'Schedule changes only when the user presses Apply. Fields left out keep their value.',
+        '`prompt` replaces the whole prompt. `rule` takes the',
+        'shapes of propose. The card can no longer be applied after the Schedule is edited, and a',
+        'proposal for the edited Schedule needs a new requestId. The same requestId with the same',
+        'change returns that proposal and its outcome.',
+      ].join(' '),
+      inputSchema: proposeEditInputSchema,
+      run: ({ scheduleId, requestId, ...patch }) =>
+        call({ action: 'propose_edit', scheduleId, requestId, patch }),
+    }),
+    pause: defineToolAction({
+      summary: 'Pause future runs of one owned Schedule; already accepted Sessions continue.',
+      description:
+        'Pause a Schedule owned by the authenticated user. Already accepted Sessions continue. Reuse requestId when retrying. lody_schedule_resume starts it again when within this conversation’s permissions; otherwise resume requires a human.',
+      inputSchema: pauseInputSchema,
+      run: (args) => call({ action: 'pause', ...args }),
+    }),
+  };
+  server.registerTool(
+    SCHEDULE_TOOL_NAME,
+    {
+      summary:
+        'Propose scheduled work or a change to an owned Schedule for user confirmation, or pause an owned Schedule. Read Schedules with lody_catalog.',
+      title: 'Change Lody Schedules',
+      description:
+        'Actions: propose (writes a confirmation card; nothing is scheduled until the user clicks Create), propose_edit (writes a card with a change to an existing Schedule; nothing changes until the user clicks Apply) and pause. Read Schedules with lody_catalog action schedules.',
+      inputSchema: actionToolInputSchema(actions),
+      actions,
     },
-    (args) => call({ action: 'propose', ...args })
+    (input) => runToolAction(actions, input)
   );
 }

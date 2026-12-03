@@ -1,0 +1,32 @@
+{
+  "version": 1,
+  "scopes": {
+    "apps/cli": 9347,
+    "apps/electron": 1748,
+    "apps/mobile": 7,
+    "apps/mobile-capacitor": 296,
+    "e2e/cucumber.mjs": 0,
+    "e2e/fixtures": 1,
+    "e2e/scripts": 3,
+    "e2e/src": 76,
+    "packages/cli-supervisor": 31,
+    "packages/client-e2ee": 180,
+    "packages/cloud-api": 0,
+    "packages/code-review-helper": 232,
+    "packages/code-review-viewer": 0,
+    "packages/components": 21085,
+    "packages/e2ee-client": 545,
+    "packages/e2ee-core": 547,
+    "packages/e2ee-lab": 378,
+    "packages/e2ee-machine-sharing": 64,
+    "packages/genui": 0,
+    "packages/ignore": 105,
+    "packages/iroh-native": 22,
+    "packages/lan-share-reader": 42,
+    "packages/loro-streams-rpc": 263,
+    "packages/platform": 23,
+    "packages/shared": 2408,
+    "packages/turn-diff-store": 14,
+    "packages/ui": 766
+  }
+}

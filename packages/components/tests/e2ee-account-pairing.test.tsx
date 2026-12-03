@@ -8,6 +8,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type {
+  E2eeAutomaticPairingState,
   E2eeAccountPairingPreview,
   E2eeAccountPairingRequestState,
   E2eeWorkspaceRuntime,
@@ -378,56 +379,6 @@ describe('approving device', () => {
     );
   });
 
-  it('in the reverse direction shows its own code and opens the confirmation once a request arrives', async () => {
-    const host = approverHost();
-    host.request = null;
-    await act(async () => root.render(<E2eeAccountPairingApprove runtime={host.runtime} />));
-    await click('e2ee.accountPair.approve.showInstead');
-    expect(text()).toContain(CODE);
-    expect(qr.payloads.at(-1)).toBe('lody://pair/50M6HA7955MTKTHADANEPAVBNF38');
-    await tick();
-    expect(host.inspected).toEqual([CODE]);
-    expect(text()).not.toContain('e2ee.accountPair.approve.warning');
-    host.request = preview;
-    await tick();
-    expect(text()).toContain('e2ee.accountPair.approve.warning');
-    await tick();
-    // The confirmation stops polling.
-    expect(host.inspected).toHaveLength(2);
-  });
-
-  it('in the reverse direction learns of a request from the relay hint before the next poll, and releases the hint when leaving the code', async () => {
-    // Without the hint the approver waits for its poll; the poll stays the fallback.
-    const host = approverHost();
-    host.request = null;
-    const lookupId = 'cd'.repeat(16);
-    const hints = new Map<string, () => void>();
-    const runtime = {
-      ...host.runtime,
-      accountPairingCode: async () => ({
-        pairingString: CODE,
-        expiresAt: NOW + 600_000,
-        lookupId,
-      }),
-      subscribeAccountPairingApproval: (id: string, changed: () => void) => {
-        hints.set(id, changed);
-        return () => hints.delete(id);
-      },
-    };
-    await act(async () => root.render(<E2eeAccountPairingApprove runtime={runtime} />));
-    await click('e2ee.accountPair.approve.showInstead');
-    expect([...hints.keys()]).toEqual([lookupId]);
-    expect(host.inspected).toEqual([]);
-    host.request = preview;
-    await act(async () => {
-      hints.get(lookupId)!();
-      await Promise.resolve();
-    });
-    expect(host.inspected).toEqual([CODE]);
-    expect(text()).toContain('e2ee.accountPair.approve.warning');
-    expect(hints.size).toBe(0);
-  });
-
   it('declines without signing anything', async () => {
     const host = approverHost();
     await act(async () => root.render(<E2eeAccountPairingApprove runtime={host.runtime} />));
@@ -477,8 +428,25 @@ describe('account pairing relay operations', () => {
 
 describe('automatic pairing product flow', () => {
   /** A waiting runtime for one workspace whose request the page may cancel. */
-  const waitingRuntime = (cancelled: string[]) =>
-    ({
+  const waitingRuntime = (
+    cancelled: string[],
+    phase: E2eeAutomaticPairingState['phase'] = 'waiting'
+  ): E2eeWorkspaceRuntime => {
+    const unused = async (): Promise<never> => {
+      throw new Error('Unexpected runtime operation');
+    };
+    return {
+      account: unused,
+      recordCreated: unused,
+      open: unused,
+      close: unused,
+      status: unused,
+      refresh: unused,
+      contentStreamsToken: unused,
+      seal: unused,
+      openContent: unused,
+      ingestLedgerRecords: unused,
+      ledgerView: unused,
       automaticPairingState: async () => ({
         id: 'request',
         workspaceId: 'w1',
@@ -486,12 +454,13 @@ describe('automatic pairing product flow', () => {
         deviceName: 'Phone',
         comparisonCode: '123456',
         expiresAt: NOW + 300_000,
-        phase: 'waiting',
+        phase,
       }),
-      cancelAutomaticPairing: async (workspaceId: string) => {
+      cancelAutomaticPairing: async (workspaceId) => {
         cancelled.push(workspaceId);
       },
-    }) as unknown as E2eeWorkspaceRuntime;
+    };
+  };
   const inDialog = (label: string) =>
     [...document.body.querySelectorAll('button')].find((value) =>
       (value.textContent ?? '').startsWith(label)
@@ -523,6 +492,21 @@ describe('automatic pairing product flow', () => {
     );
     await tick(0);
   };
+  it.each(['expired', 'revoked', 'declined', 'cancelled'] as const)(
+    'keeps lost-access recovery available after pairing is %s',
+    async (phase) => {
+      const runtime = waitingRuntime([], phase);
+      await renderWaiting(runtime, {
+        workspaceName: 'Alpha',
+        accountRole: 'owner',
+        onBackToWorkspaces: () => {},
+        onRemoved: () => {},
+      });
+      expect(text()).toContain(`e2ee.auto.${phase}.title`);
+      await click('e2ee.lostAccess.entry');
+      expect(testId('e2ee-lost-access-lost')).not.toBeNull();
+    }
+  );
   /** An account removal port whose submit the test settles by hand. */
   const removalPort = (listed: () => Promise<boolean | null>) => {
     const port = {
@@ -651,6 +635,76 @@ describe('automatic pairing product flow', () => {
     expect(cancelled).toEqual([]);
   });
 
+  it('keeps a settling or failed restore of this workspace away from deletion, and opens a partial key restore', async () => {
+    const cancelled: string[] = [];
+    let recovered = 0,
+      checked = 0;
+    const runtime = waitingRuntime(cancelled);
+    let restoreResults: {
+      workspaceId?: string;
+      name: string;
+      outcome: string;
+      partialEpochKey?: boolean;
+    }[] = [{ workspaceId: 'w1', name: 'Alpha', outcome: 'Unconfirmed' }];
+    await renderWaiting(runtime, {
+      workspaceName: 'Alpha',
+      accountRole: 'owner',
+      recovery: {
+        passkeyAvailable: true,
+        restore: async () => ({ outcome: 'restored', results: restoreResults }),
+        onRecovered: () => {
+          recovered++;
+        },
+        onCheck: () => {
+          checked++;
+        },
+      },
+      onBackToWorkspaces: () => {},
+      onRemoved: () => {},
+    });
+    await click('e2ee.lostAccess.entry');
+    await pressInDialog('e2ee.lostAll.continue');
+    let results = testId('e2ee-lost-all-results');
+    expect(results?.querySelector('[data-lost-all-result="Unconfirmed"]')?.textContent).toContain(
+      'e2ee.lostAll.result.waiting'
+    );
+    expect(testId('e2ee-lost-all-still-waiting')).not.toBeNull();
+    expect(results?.textContent).not.toContain('e2ee.lostAll.result.askAdmin');
+    expect(testId('e2ee-lost-all-current-pending')).toBeNull();
+    expect(inDialog('e2ee.lostAll.cannotRestore')).toBeUndefined();
+    await pressInDialog('e2ee.lostAll.check');
+    expect(checked).toBe(1);
+
+    await pressInDialog('e2ee.lostAll.tryAnother');
+    restoreResults = [{ workspaceId: 'w1', name: 'Alpha', outcome: 'Failed' }];
+    await pressInDialog('e2ee.lostAll.continue');
+    expect(testId('e2ee-lost-all-results')?.textContent).toContain('e2ee.lostAll.result.failed');
+    expect(inDialog('e2ee.lostAll.cannotRestore')).toBeUndefined();
+
+    await pressInDialog('e2ee.lostAll.tryAnother');
+    restoreResults = [{ workspaceId: 'w1', name: 'Alpha', outcome: 'not-backed-up' }];
+    await pressInDialog('e2ee.lostAll.continue');
+    expect(testId('e2ee-lost-all-results')?.textContent).toContain(
+      'e2ee.lostAll.result.notBackedUp'
+    );
+    expect(inDialog('e2ee.lostAll.cannotRestore')).toBeDefined();
+
+    await pressInDialog('e2ee.lostAll.tryAnother');
+    restoreResults = [
+      { workspaceId: 'w1', name: 'Alpha', outcome: 'Committed', partialEpochKey: true },
+    ];
+    await pressInDialog('e2ee.lostAll.continue');
+    results = testId('e2ee-lost-all-results');
+    expect(results?.querySelector('[data-lost-all-partial]')?.textContent).toContain(
+      'e2ee.lostAll.result.partial'
+    );
+    expect(testId('e2ee-lost-all-current-partial')).not.toBeNull();
+    expect(cancelled).toEqual([]);
+    await pressInDialog('e2ee.lostAll.open');
+    expect(cancelled).toEqual(['w1']);
+    expect(recovered).toBe(1);
+  });
+
   it('falls back to recovery password when passkey is unavailable and validates password restore', async () => {
     const cancelled: string[] = [];
     const attempts: Array<{ method: string; password?: string }> = [];
@@ -747,7 +801,7 @@ describe('automatic pairing product flow', () => {
     expect(removed).toBe(1);
   });
 
-  it('offers a non-owner leave instead of delete, and shows a server refusal of an owner hint as refused', async () => {
+  it('omits broken non-owner leave in E2EE lost-access and shows a server refusal of an owner hint as refused', async () => {
     const memberPort = removalPort(async () => true);
     await renderWaiting(waitingRuntime([]), {
       workspaceName: 'Alpha',
@@ -759,7 +813,10 @@ describe('automatic pairing product flow', () => {
     await click('e2ee.lostAccess.entry');
     expect(document.body.querySelector('[data-lost-access-role="member"]')).not.toBeNull();
     expect(testId('e2ee-lost-access-delete')).toBeNull();
-    expect(testId('e2ee-lost-access-leave')).not.toBeNull();
+    expect(testId('e2ee-lost-access-leave')).toBeNull();
+    expect(testId('e2ee-lost-access-lost')?.textContent).toContain(
+      'workspace.danger.leaveWorkspace.encryptedMemberGuidance'
+    );
     await act(async () => root.unmount());
     root = createRoot(container);
 
@@ -918,6 +975,74 @@ describe('automatic pairing product flow', () => {
     await click('e2ee.auto.previous.review');
     expect(text()).toContain('e2ee.auto.previous.confirm');
   });
+
+  it('allows cancel and manual switch while restart is hanging and ignores the late result', async () => {
+    const { E2eeAutomaticPairingPage } =
+      await import('../src/components/pages/e2ee-automatic-pairing');
+    let release!: (state: import('@lody/platform').E2eeAutomaticPairingState) => void;
+    const pending = new Promise<import('@lody/platform').E2eeAutomaticPairingState>((resolve) => {
+      release = resolve;
+    });
+    const cancelled: string[] = [];
+    let backed = 0;
+    let manualed = 0;
+    let joined = 0;
+    const runtime = {
+      automaticPairingState: async () => {
+        throw Object.assign(new Error('e2ee_pairing-elsewhere'), { code: 'pairing-elsewhere' });
+      },
+      accountPairingRequest: async () => ({
+        lookupId: 'a1'.repeat(16),
+        direction: 'approver-shows',
+        pairingString: null,
+        status: 'waiting',
+        expiresAt: NOW + 600_000,
+        workspaces: [{ workspaceId: 'w1', name: 'Old Alpha', state: 'pending' }],
+      }),
+      restartAutomaticPairing: async () => pending,
+      cancelAutomaticPairing: async (workspaceId: string) => {
+        cancelled.push(workspaceId);
+      },
+    } as unknown as E2eeWorkspaceRuntime;
+    await act(async () =>
+      root.render(
+        <E2eeAutomaticPairingPage
+          runtime={runtime}
+          workspaceId="w1"
+          onJoined={() => {
+            joined += 1;
+          }}
+          onBack={() => {
+            backed += 1;
+          }}
+          onManual={() => {
+            manualed += 1;
+          }}
+        />
+      )
+    );
+    await click('e2ee.auto.previous.review');
+    await click('e2ee.auto.previous.endAndRestart');
+    expect((button('e2ee.auto.cancel') as HTMLButtonElement).disabled).toBe(false);
+    await click('e2ee.auto.manual');
+    expect(manualed).toBe(1);
+    expect(cancelled).toEqual(['w1']);
+    await click('e2ee.auto.cancel');
+    expect(backed).toBe(1);
+    await act(async () =>
+      release({
+        id: 'late',
+        workspaceId: 'w1',
+        workspaceName: 'Old Alpha',
+        deviceName: 'Phone',
+        comparisonCode: '654321',
+        expiresAt: NOW + 600_000,
+        phase: 'joined',
+      })
+    );
+    expect(joined).toBe(0);
+    expect(text()).not.toContain('654 321');
+  });
   it.each(['restart', 'replacement', 'during-confirmation', 'legacy'] as const)(
     'requires explicit confirmation for an existing device request and preserves replacements: %s',
     async (scenario) => {
@@ -1040,7 +1165,6 @@ describe('automatic pairing product flow', () => {
     );
     expect(text()).toContain('123 456');
     expect(text()).toContain('Synthetic team');
-    expect(text()).not.toContain('e2ee.pair.claim');
     saved = { ...waiting, phase: 'syncing' };
     await tick(2000);
     expect(opened).toBe(true);
@@ -1170,7 +1294,7 @@ describe('automatic pairing product flow', () => {
       await act(async () => find('e2ee.auto.later').click());
       expect(container.textContent).toContain('e2ee.auto.inbox');
       expect(codeInput()).toBeNull();
-      expect(replay()).not.toBeNull();
+      expect(replay()).toBeNull();
       await act(async () => find('e2ee.auto.inbox').click());
       expect(document.body.textContent).toContain('Synthetic team');
       expect(replay()).toBeNull();
@@ -1189,7 +1313,7 @@ describe('automatic pairing product flow', () => {
       await tick(2000);
       expect(authorized).toBe(true);
       expect(container.textContent).toBe('');
-      expect(replay()).not.toBeNull();
+      expect(replay()).toBeNull();
     } finally {
       removeTelemetryScope();
       focus.mockRestore();

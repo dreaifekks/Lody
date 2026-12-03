@@ -8,6 +8,7 @@ import {
   buildMissingEmail,
   buildPendingUserHistoryEntry,
   buildSessionTurnInputConfig,
+  getServerNow,
   normalizeSessionTurnInputConfig,
   getSessionRoomId,
   isSessionCancelRequestMarker,
@@ -51,6 +52,7 @@ import {
   resolveDispatchAcpSessionId,
   resolveResumableAcpSessionId,
   resolveSessionCancelAction,
+  isImportFencedQueueItem,
   resolveSessionDispatchAction,
   shouldWatchSession,
   type SessionDispatchSnapshot,
@@ -169,6 +171,7 @@ const sessionDocVersion = (sessionDoc: SessionDocumentHandle): string | undefine
  * (owner decision 2026-11-10). Evidence events are the primary trigger. */
 const EVIDENCE_RETRY_FIRST_MS = 1_000;
 const EVIDENCE_RETRY_MAX_MS = 5 * 60_000;
+const AUTOMATION_ADMISSION_RETRY_MAX_MS = 30_000;
 
 type WatchedSession = {
   unsubscribe: () => void;
@@ -1477,16 +1480,18 @@ export class SessionDispatchWatcher {
       await this.deps.reconcileLocalImages?.(sessionId, sessionDoc, meta.latestUserMsgId);
       ensureActive();
 
-      // ── Gather snapshot ──
       const snapshot = {
         meta,
         history: [] as SessionHistoryInput[], // deferred — only needed after guard checks
         ...this.deps.executionService.getExecutionSnapshot(sessionId),
       };
 
-      const guardAction = resolveSessionDispatchAction(snapshot, this.deps.machineId);
+      const guardAction = resolveSessionDispatchAction(
+        snapshot,
+        this.deps.machineId,
+        this.deps.workspaceId
+      );
 
-      // ── Handle guard/stale-status results (no history needed) ──
       if (guardAction.type === 'noop') {
         outcome = `guard-noop-${guardAction.reason}`;
         if (guardAction.reason === 'release-blocked') {
@@ -1542,7 +1547,6 @@ export class SessionDispatchWatcher {
         // Fall through to turn-finding below (status is now idle)
       }
 
-      // ── Find dispatchable turn (with bounded history sync wait) ──
       const nextUserTurn = await traceAsync(
         this.deps.logger,
         'dispatch.find_or_await_turn',
@@ -1565,7 +1569,6 @@ export class SessionDispatchWatcher {
         }
         return;
       }
-      // ── Re-read state and re-evaluate before dispatching ──
       // The wait above can take up to 5 minutes. Session state may have changed
       // (archived, reassigned, another path created a session, etc.).
       const freshMeta = await traceAsync(
@@ -1587,7 +1590,11 @@ export class SessionDispatchWatcher {
         history: [nextUserTurn],
         ...this.deps.executionService.getExecutionSnapshot(sessionId),
       };
-      const dispatchAction = resolveSessionDispatchAction(dispatchSnapshot, this.deps.machineId);
+      const dispatchAction = resolveSessionDispatchAction(
+        dispatchSnapshot,
+        this.deps.machineId,
+        this.deps.workspaceId
+      );
 
       if (dispatchAction.type !== 'dispatch') {
         outcome = `fresh-action-${dispatchAction.type}`;
@@ -1816,12 +1823,15 @@ export class SessionDispatchWatcher {
             dispatchSource,
             accessPromise: executionAccessPromise,
             requestPromise,
-            onExecutionDeferred: () => {
+            onExecutionDeferred: (wait) => {
               if (isActive())
                 this.forkExecutionEvidenceRetry(
                   sessionId,
                   nextUserTurn.id,
-                  sessionDocVersion(sessionDoc)
+                  sessionDocVersion(sessionDoc),
+                  wait === 'automation-admission'
+                    ? AUTOMATION_ADMISSION_RETRY_MAX_MS
+                    : EVIDENCE_RETRY_MAX_MS
                 );
             },
             onAccessAllowed: async () => {
@@ -1950,7 +1960,12 @@ export class SessionDispatchWatcher {
     });
   }
 
-  private forkExecutionEvidenceRetry(sessionId: SessionId, turnId: string, version?: string): void {
+  private forkExecutionEvidenceRetry(
+    sessionId: SessionId,
+    turnId: string,
+    version?: string,
+    maxDelayMs = EVIDENCE_RETRY_MAX_MS
+  ): void {
     this.interruptAccessRetry(sessionId);
     const previous = this.evidenceRetryAttempts.get(sessionId);
     const attempts = previous?.turnId === turnId ? Math.min(previous.attempts + 1, 16) : 0;
@@ -1959,7 +1974,7 @@ export class SessionDispatchWatcher {
       this.detachExecutionEvidence = this.deps.subscribeExecutionEvidence((roomId) =>
         this.wakeExecutionEvidence(roomId)
       );
-    const delay = Math.min(EVIDENCE_RETRY_FIRST_MS * 2 ** attempts, EVIDENCE_RETRY_MAX_MS);
+    const delay = Math.min(EVIDENCE_RETRY_FIRST_MS * 2 ** attempts, maxDelayMs);
     const program = Effect.sleep(delay).pipe(
       Effect.andThen(
         Effect.sync(() => {
@@ -2443,7 +2458,8 @@ export class SessionDispatchWatcher {
   private buildQueuedMessageEntry(
     queuedItem: Awaited<ReturnType<SessionBackend['getMessageQueue']>>[number],
     meta: SessionMeta,
-    queuedTurnId: string
+    queuedTurnId: string,
+    timestamp = new Date(getServerNow()).toISOString()
   ): SessionHistoryInput | null {
     const inputBlocks = normalizeSessionInputBlocks(
       queuedItem.acpSessionConfig?.inputBlocks,
@@ -2477,8 +2493,9 @@ export class SessionDispatchWatcher {
     )?._lodyAutomation;
     const pendingEntry = buildPendingUserHistoryEntry({
       userId: queuedItem.userId ?? meta.userId,
+      userName: queuedItem.userId ? queuedItem.userName : undefined,
       inputBlocks,
-      timestamp: queuedItem.timestamp,
+      timestamp,
       inputConfig: { ...inputConfig, ...(automation ? { _lodyAutomation: automation } : {}) },
     });
     return pendingEntry
@@ -2521,6 +2538,14 @@ export class SessionDispatchWatcher {
       for (const [operationId] of pending) {
         const record = await backend.getQueuePromotionRecord(operationId);
         if (!record || record.state === 'queue_consumed') continue;
+        // A promotion carried in by a workspace import never runs here.
+        if (
+          isImportFencedQueueItem(currentMeta, this.deps.workspaceId, {
+            $cid: record.queueCid,
+            userTurnId: record.userTurnId,
+          })
+        )
+          continue;
 
         // A previous receipt may have consumed the head. Re-read both the row
         // and the head for every operation so a later receipt can recover in
@@ -2535,6 +2560,24 @@ export class SessionDispatchWatcher {
           read.state === 'ready' && read.turn.role === 'user'
             ? (read.turn as SessionHistoryInput)
             : undefined;
+
+        if (queuedItem?.paused) {
+          // Stop can arrive between history acceptance and queue removal.
+          // Close the old input, retaining the draft for an explicit new send.
+          if (existingEntry)
+            await backend.applyHistoryAction({
+              kind: 'user-status',
+              turnId: record.userTurnId,
+              status: 'canceled',
+              onlyAwaitingStart: true,
+            });
+          await backend.setQueuePromotionRecord(operationId, {
+            ...record,
+            state: 'queue_consumed',
+            updatedAt: Date.now(),
+          });
+          continue;
+        }
 
         const latestMeta = await backend.getMetaState();
         if (!latestMeta) continue;
@@ -2647,31 +2690,28 @@ export class SessionDispatchWatcher {
     }
     try {
       const backend = await createSessionBackend(sessionDoc, meta);
-      const queuedItem = await backend.peekReadyMessageQueue();
+      let queuedItem = await backend.peekReadyMessageQueue();
+      // Stop retires execution eligibility, not the user's queued draft. Repair
+      // missing display markers after a crash before selecting later input.
+      while (
+        queuedItem &&
+        this.deps.executionService.isInboxInputCanceled?.(
+          meta.id,
+          queuedItem.userTurnId?.trim() || `queued-${queuedItem.$cid}`
+        )
+      ) {
+        const cid = queuedItem.$cid;
+        await sessionDoc.pauseMessageQueueItems([cid]);
+        queuedItem = await backend.peekReadyMessageQueue();
+        if (queuedItem?.$cid === cid) return null;
+      }
       if (!queuedItem) {
         return null;
       }
+      // Queued input carried in by a workspace import is held, never promoted here.
+      if (isImportFencedQueueItem(meta, this.deps.workspaceId, queuedItem)) return null;
 
       const queuedTurnId = queuedItem.userTurnId?.trim() || `queued-${queuedItem.$cid}`;
-      if (this.deps.executionService.isInboxInputCanceled?.(meta.id, queuedTurnId)) {
-        const canceled = this.buildQueuedMessageEntry(queuedItem, meta, queuedTurnId);
-        if (canceled) {
-          await backend.applyHistoryAction({
-            kind: 'upsert-turn',
-            turn: {
-              ...canceled,
-              status: 'canceled',
-              read: true,
-              cancellationReason: this.deps.executionService.getInboxInputCancellationReason?.(
-                meta.id,
-                queuedTurnId
-              ),
-            },
-          });
-          await backend.removeMessageQueueItem(queuedItem.$cid);
-        }
-        return null;
-      }
       const operationId = backend.getQueueOperationId(queuedItem);
       // The queue can acquire a different head after the dispatch observation.
       // Refresh its exact identity and completion evidence before promotion.
@@ -2978,6 +3018,8 @@ export class SessionDispatchWatcher {
       let unsubscribeLifecycle: (() => void) | undefined;
       let progressTimer: ReturnType<typeof setInterval> | null = null;
       let timer: ReturnType<typeof setTimeout> | null = null;
+      let roostCatchUpTimer: ReturnType<typeof setTimeout> | null = null;
+      const roostCatchUpAbort = new AbortController();
       const waitStartedAt = Date.now();
 
       const finish = (turn: SessionHistoryInput | null) => {
@@ -2985,6 +3027,11 @@ export class SessionDispatchWatcher {
           return;
         }
         settled = true;
+        roostCatchUpAbort.abort();
+        if (roostCatchUpTimer) {
+          clearTimeout(roostCatchUpTimer);
+          roostCatchUpTimer = null;
+        }
         if (timer) {
           clearTimeout(timer);
         }
@@ -3176,6 +3223,37 @@ export class SessionDispatchWatcher {
       // Close the check-to-subscribe race, then let CRDT readiness feed the
       // same coordinator. The recovery timeout covers this entire preflight;
       // neither join retries nor waitUntilSynced extend it.
+      let roostCatchUpAttempt = 0;
+      const scheduleRoostCatchUp = (delayMs: number) => {
+        if (
+          settled ||
+          !isActive() ||
+          roostCatchUpAbort.signal.aborted ||
+          sessionDoc.historyBackend !== 'roost' ||
+          !sessionDoc.syncRoostHistory
+        ) {
+          return;
+        }
+        if (roostCatchUpTimer) clearTimeout(roostCatchUpTimer);
+        roostCatchUpTimer = SessionDispatchWatcher.setUnrefTimeout(() => {
+          roostCatchUpTimer = null;
+          if (settled || !isActive() || roostCatchUpAbort.signal.aborted) return;
+          void sessionDoc
+            .syncRoostHistory?.({ timeoutMs: 2_000, signal: roostCatchUpAbort.signal })
+            .catch(() => false)
+            .finally(() => {
+              if (settled || !isActive() || roostCatchUpAbort.signal.aborted) return;
+              requestTurnCheck();
+              const rawDelay = Math.min(2_000, 100 * 2 ** Math.min(roostCatchUpAttempt, 8));
+              roostCatchUpAttempt += 1;
+              scheduleRoostCatchUp(rawDelay + Math.floor(Math.random() * Math.min(250, rawDelay)));
+            });
+        }, delayMs);
+      };
+      if (sessionDoc.historyBackend === 'roost') {
+        sessionDoc.wakeRoostHistory?.();
+        scheduleRoostCatchUp(0);
+      }
       requestTurnCheck();
       void (async () => {
         try {
@@ -3330,6 +3408,11 @@ export class SessionDispatchWatcher {
       await this.deps.executionService.reconcileSteerHistory(meta.id, sessionDoc);
       const backend = await createSessionBackend(sessionDoc, meta);
       await this.recoverIncompleteQueuePromotions(sessionDoc, meta);
+      const pausedQueueIds = new Set(
+        (await backend.getMessageQueue())
+          .filter((item) => item.paused)
+          .map((item) => item.userTurnId?.trim() || `queued-${item.$cid}`)
+      );
       const queued = await backend.peekReadyMessageQueue();
       let preferred = this.deps.executionService.getPreferredInboxHumanInput?.(meta.id);
       const requestedIds = () =>
@@ -3342,9 +3425,11 @@ export class SessionDispatchWatcher {
           queued ? queued.userTurnId?.trim() || `queued-${queued.$cid}` : undefined,
           ...Object.keys(meta.steerTurnStatuses ?? {}),
           ...(this.rpcTurnStash.get(meta.id)?.keys() ?? []),
+          ...pausedQueueIds,
         ].filter((id): id is string => typeof id === 'string' && id.length > 0);
       const select = (entries: readonly SessionDispatchEntry[]): string | undefined => {
-        if (!preferred) return findNextDispatchableUserTurn(entries, meta)?.id;
+        if (!preferred)
+          return findNextDispatchableUserTurn(entries, meta, this.deps.workspaceId)?.id;
         const last = findLastHistoryEntry(entries, preferred);
         return last?.role === 'user' && ['pending', 'seen', 'prepared'].includes(last.status ?? '')
           ? last.id
@@ -3414,10 +3499,13 @@ export class SessionDispatchWatcher {
               );
             });
         }
-        if (
+        const awaitingStart =
           entry.role === 'user' &&
-          ['pending', 'seen', 'prepared', 'pending_apply'].includes(entry.status ?? '') &&
-          this.deps.executionService.isInboxInputCanceled?.(meta.id, entry.id)
+          ['pending', 'seen', 'prepared', 'pending_apply'].includes(entry.status ?? '');
+        if (
+          awaitingStart &&
+          (pausedQueueIds.has(entry.id) ||
+            this.deps.executionService.isInboxInputCanceled?.(meta.id, entry.id))
         ) {
           await backend.applyHistoryAction({
             kind: 'user-status',
@@ -3430,6 +3518,40 @@ export class SessionDispatchWatcher {
           });
           entry.status = 'canceled';
           canceledInput = true;
+        } else if (
+          awaitingStart &&
+          this.deps.executionService.isInboxInputEnded?.(meta.id, entry.id)
+        ) {
+          const continued =
+            (await this.deps.executionService.continueInterruptedTurn?.(
+              meta.id,
+              sessionDoc,
+              entry.id
+            )) ?? false;
+          if (continued) {
+            entry.status = 'canceled';
+            canceledInput = true;
+            if (meta.processingUserMsgId === entry.id) {
+              meta.processingUserMsgId = undefined;
+            }
+          } else {
+            /** The ended input is never admitted again; settle the turn so a surviving processingUserMsgId cannot keep Path 3 re-selecting it. */
+            await backend.applyHistoryAction({
+              kind: 'user-status',
+              turnId: entry.id,
+              status: 'failed',
+            });
+            entry.status = 'failed';
+            canceledInput = true;
+            if (meta.processingUserMsgId === entry.id) {
+              await this.deps.workspaceDocument.repo.upsertDocMeta?.(getSessionRoomId(meta.id), {
+                lastHandledUserMsgId: entry.id,
+                lastFailedUserMsgId: entry.id,
+                processingUserMsgId: undefined,
+              });
+              meta.processingUserMsgId = undefined;
+            }
+          }
         }
       }
       const observedPreferred = preferred;

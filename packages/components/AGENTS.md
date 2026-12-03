@@ -6,12 +6,16 @@ Root `AGENTS.md` also applies.
 Shared React UI serves browser-shaped, Electron and responsive mobile hosts. Read:
 [.agents/docs/components-package.md](../../.agents/docs/components-package.md).
 
+Migration rationale: [Tailwind to StyleX](../../.agents/notes/implemented/architecture/2026-10-22-tailwind-to-stylex-migration.md).
+
 ## General rules
 
 - Native shells never emit `$pageview`/`$pageleave`; browser tracking stays enabled.
   Mention-fetch failures reach consumers, never analytics. Use `app/active` for
   authenticated readiness, never duplicate `onboarding/account_ready`.
-
+- Text is unselectable by default on every host. Mark reading containers
+  `data-text-selectable`, not `select-text`, which skips descendants
+  ([text selection](../../.agents/docs/components-package.md#text-selection)).
 - Regenerate TanStack routes after changing route files.
 - Use `pnpm --filter @lody/components dev` to generate and format the route tree
   with Oxfmt before CI compares it with the committed file.
@@ -21,14 +25,11 @@ Shared React UI serves browser-shaped, Electron and responsive mobile hosts. Rea
   `toIntlLocaleOrEn` / `formatCompactNumber`, never the host OS locale.
 - Use `@lody/ui` controls without visual `className` overrides.
   Follow the [legacy primitive rules](src/ui/AGENTS.md).
-
-- New/reworked product styling uses StyleX, never Tailwind. Use
-  `@lody/ui/tokens/colors.stylex` / `scales.stylex` for colour/shadow/radius/space,
-  component `stylex.create` for styles and the area's `surface.ts` for shared styles
-  (e.g. `components/settings/surface.ts`). Copy following `--ui-font-size` uses `em`.
-  Use `@lody/ui` materials: raised cards/controls, one recessed value well and one
-  ruled card for a record list.
-
+- New/reworked product styling uses StyleX, never Tailwind. Use `src/style/` or
+  `@lody/ui/tokens/*.stylex` for colour/shadow/radius/space, component `stylex.create`
+  for styles and the area's `surface.ts` for shared styles. Copy following
+  `--ui-font-size` uses `em`. Use `@lody/ui` materials: raised cards/controls, one
+  recessed value well and one ruled card for a record list.
 - `PlatformContext` intentionally has no default. Cloud-shaped component tests use
   `tests/test-platform.tsx`'s `TestCloudPlatformProvider`; plain-module tests install
   and remove the exact platform port they need.
@@ -69,11 +70,9 @@ Shared React UI serves browser-shaped, Electron and responsive mobile hosts. Rea
   `window.__LODY_STARTUP_THEME__.persist` from its storage (typed here like
   `LodyLiveActivityBridge`). Never send previews to startup painters.
   `lib/boot-shell-script.ts` applies the renderer's initial class before parse.
-
-- Never `@source`-scan third-party libraries in `src/tailwind/index.css`.
+- Never `@source`-scan third-party libraries in `src/style/index.css`.
   Keep `#root` off `<body>`'s tail with `lib/body-tail-sentinel.ts`, mounted by
   `routes/__root.tsx`. See the [portal restyle note](../../.agents/notes/implemented/bug-fix/2026-09-23-portal-full-restyle.md).
-
 - Sidebar session-row lists use `SIDEBAR_ROW_LIST_CLASS` (`content-visibility: auto`,
   which also applies paint containment): a row must draw inside its own box (inset
   focus rings; connectors inside the leading slot). Recursive GitHub trees go through
@@ -92,11 +91,8 @@ Shared React UI serves browser-shaped, Electron and responsive mobile hosts. Rea
   14.6:1), `text-foreground-strong` (headings, bold), the selected sidebar row and the
   active tab go above it. Unselected sidebar text uses `text-sidebar-row-foreground`. Never hard-code
   white text on theme surfaces. Hover changes a row's fill, never its text color.
-- Sidebar top-level groups (machines, GitHub Worktrees, Chats) all use
-  `SIDEBAR_GROUP_LABEL_CLASS`, with no leading icon or sticky positioning; labels scroll
-  with their rows. Project, repo and conversation rows
-  are 1em. A machine is identified by its Offline pill and hover card
-  (`sidebar-machine-card.tsx`); never show "offline" while its status is unknown.
+- Before changing sidebar group labels or project, repo and conversation row typography,
+  read [sidebar rules](src/components/AGENTS.md#sidebar-and-session-rows).
 - `@lody/ui` colours come from the VS Code theme: `theme-provider.tsx` puts
   `lib/vscode-theme/lody-ui-palette.stylex.ts` on the root in the resolved mode. Override
   its tokens there with `createTheme`, never with Tailwind classes on package parts.

@@ -221,10 +221,10 @@ describe('MobileRunConfigSheet agent-role row', () => {
     );
     expect(options.every(Boolean)).toBe(true);
     for (const option of options) {
-      expect(option?.querySelector('span.h-4.w-4')).not.toBeNull();
+      expect(option?.querySelector('span[data-picker-option-icon]')).not.toBeNull();
     }
     // The trigger shows one value, not a column, so it stays flush.
-    expect(view.querySelector('button[aria-label="Role"] span.h-4.w-4')).toBeNull();
+    expect(view.querySelector('button[aria-label="Role"] span[data-picker-option-icon]')).toBeNull();
   });
 
   it('reports null for None — it clears the name, not the configuration', async () => {

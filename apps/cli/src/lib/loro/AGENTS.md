@@ -48,17 +48,29 @@ see [observe scopes](../../commands/session-observe-runtime.ts).
 
 ## Streams cursors are replica-bound
 
-Per identity, share `repo.sqlite3`, not replicas: Meta/Flock cursors use `createRepoStreamsPersistence`, LoroDoc cursors from
-`createDocumentRemoteCursorStore` (shared rows: daemon only). No shared
-`remoteCursorStore` or schedule-only `onPersist*`. Test:
-`tests/cli-streams-replica-checkpoints.test.ts`.
-
-The manager's incomplete-recovery scope survives cloud reattachment; cursors remain replica-bound.
+Per identity, share `repo.sqlite3`, not replicas. Meta/Flock cursors use
+`createRepoStreamsPersistence`. Only the daemon writes shared LoroDoc cursors.
+Process seeds are captured with document loading in one SQLite transaction and
+require nonempty peer clocks covered by the synchronized document's applied version
+and no pending updates;
+process saves and deletions stay in memory. The [decision](../../../../../.agents/notes/implemented/architecture/2026-09-27-loro-repo-flock-persistence-migration.md)
+explains why unchecked shared reads lose data. Never use a shared `remoteCursorStore`
+or schedule-only `onPersist*`. The incomplete-recovery scope survives reattachment.
+Its metadata persists independently of cursors; only daemons publish it.
+One-shot managers disable cloud ephemeral sinks. SQLite repo maintenance
+(`createSqliteRepoMaintenanceStore` / `makeSqliteRepoMaintenance`) is daemon-only
+(`shared-durable` scope): it purges local bodies and cursors for soft-deleted
+non-machine docs without touching active in-memory docs or `metaFlock`
+tombstones, compacts accumulated or stale `doc_updates`, and reclaims freelist
+pages only with a disk-headroom check before full `VACUUM`. Test:
+`tests/cli-streams-replica-checkpoints.test.ts`, `src/lib/loro/sqlite-repo-store.test.ts`.
 
 ## Shared ACP runtime config contains no secrets
 
 `SessionDocument.applyAcpRuntimeConfigPatch` must remove every option matched by
 `isSensitiveAcpConfigOptionId`, even after upstream filtering.
+
+One-shot command managers disable cloud ephemeral sinks while keeping durable Streams sync.
 
 ## Presence is ephemeral and partitioned by origin
 
@@ -77,8 +89,8 @@ only at status transitions. MachineMeta.lastSeen stays retired even at registrat
 heartbeat is online without a joined room, and absence is offline only when `synced`,
 otherwise unknown.
 
-`session-active-presence.ts` owns Turn leases, native agent activity, Clock heartbeats and
-latched stall signals. Only lease release retires a Turn; native activity can remain after it. Its Legacy entry owns execution/analytics. Intent:
+`session-active-presence.ts` owns Turn leases, native agent activity, bounded late-stream activity, Clock heartbeats and
+latched stall signals. Only lease release retires a Turn; native or bounded late-stream activity can remain after it. Its Legacy entry owns execution/analytics. Intent:
 `specs/session-initialization-deadline.md`.
 
 `workspace-presence.ts` owns Scopes; `presence-replica.ts` is synchronous.
@@ -140,5 +152,6 @@ must not erase it. Retain `tests/reconnect-storm-repro.test.ts`.
 
 Health follows the Meta room. While Meta is joined, aggregate `disconnected`
 means a doc/Flock failure: report `rooms-degraded`, retry that room with 1s to 30s
-backoff, and keep cloud side effects running. Never reconnect the whole transport
-for one failed room ([rationale](../../../../../.agents/notes/implemented/bug-fix/2026-11-02-cross-machine-read-room-lifetime.md)).
+backoff, and keep cloud side effects running. While a room stays `error`, the 30s
+watchdog backs off that room alone, up to 5 minutes; other rooms are not delayed. Never
+reconnect the whole transport for one failed room ([rationale](../../../../../.agents/notes/implemented/bug-fix/2026-11-02-cross-machine-read-room-lifetime.md)).

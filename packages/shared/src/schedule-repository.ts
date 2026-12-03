@@ -38,8 +38,8 @@ export type ScheduleDraft = Pick<
   | 'overlapPolicy'
   | 'agent'
   | 'agentRole'
-  | 'mcpServerIds'
   | 'project'
+  | 'mcpServerIds'
   | 'retryPolicy'
 > & {
   prompt: string;
@@ -178,8 +178,9 @@ export class ScheduleRepository {
       mirror.setState({
         ...document,
         message: { payload: document.message },
-        // Spread `project` and `agentRole` explicitly: they are optional on the
-        // definition but present (possibly undefined) keys in the mirrored map.
+        // Spread optional keys explicitly: they are optional on the definition
+        // but present (possibly undefined) keys in the mirrored map so resetting
+        // back to undefined clears the stored LoroMap entry.
         definition: {
           ...document.definition,
           messageVersion: document.definition.messageVersion,
@@ -215,7 +216,7 @@ export class ScheduleRepository {
     }
   }
 
-  private async owned(scheduleId: string, actorId: string): Promise<ScheduleDocument> {
+  async owned(scheduleId: string, actorId: string): Promise<ScheduleDocument> {
     const row = (await this.list()).find((entry) => entry.scheduleId === scheduleId);
     const document = await this.read(scheduleId);
     if (!row || !document) throw new Error('Schedule not found');
@@ -244,6 +245,13 @@ export class ScheduleRepository {
       ...args.draft,
       title: args.draft.title.trim(),
       trigger: ScheduleTriggerSchema.parse(args.draft.trigger),
+      ...(args.draft.mcpServerIds !== undefined
+        ? {
+            mcpServerIds: ScheduleDefinitionSchema.shape.mcpServerIds.parse(
+              args.draft.mcpServerIds
+            ),
+          }
+        : {}),
       ...(args.draft.message ? { message: ScheduledMessageSchema.parse(args.draft.message) } : {}),
       destination: args.draft.destination ?? defaultScheduleDestination(args.draft.boardId),
     };
@@ -259,9 +267,9 @@ export class ScheduleRepository {
         overlapPolicy,
         agent,
         agentRole,
-        mcpServerIds,
         boardId,
         project,
+        mcpServerIds,
         destination,
         retryPolicy,
       } = previous!.definition;
@@ -273,9 +281,9 @@ export class ScheduleRepository {
         overlapPolicy,
         agent,
         agentRole,
-        mcpServerIds,
         boardId,
         project,
+        mcpServerIds,
         destination,
         retryPolicy,
         prompt: previous!.prompt,

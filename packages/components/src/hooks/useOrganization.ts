@@ -25,12 +25,23 @@ import {
   workspaceContextSnapshotAtom,
 } from '@/atoms';
 import { WorkspaceId } from '@lody/shared';
+import {
+  decodeBetterAuthActiveOrganization,
+  decodeBetterAuthOrganizations,
+  formatBoundaryDecodeDiagnostic,
+  type BoundaryDecodeDiagnostic,
+} from '@lody/shared/boundary-decode';
+import { recordClientLog } from '@/lib/client-log';
 import { useStableSession } from '@/hooks/useStableSession';
 import { useAuthClient } from '../providers/convex-provider';
-import { resolveWorkspaceRemovalTransition } from '@/lib/workspace-removal-transition';
+import {
+  deleteAccountWorkspace,
+  hasEncryptedContentMode,
+  resolveWorkspaceRemovalTransition,
+} from '@/lib/workspace-removal-transition';
 import type { LodyAuthClient } from '@/lib/auth';
 import type { PlatformUser, WorkspaceSummary } from '@lody/platform';
-import { usePlatformSession } from '@lody/platform/react';
+import { usePlatform, usePlatformSession } from '@lody/platform/react';
 import { isLocalAppPlatform } from '@/lib/app-platform';
 import {
   getLocalPlatformProvider,
@@ -45,8 +56,26 @@ type UseOrganizationOptions = {
 
 const selectedEncryptedWorkspaceAtom = atom<{ accountId: string; id: string } | null>(null);
 
+// A retained directory or a late Better Auth refresh can still publish a deleted workspace.
+const deletedEncryptedWorkspacesAtom = atom<{ accountId: string; ids: ReadonlySet<string> } | null>(
+  null
+);
+
 const inFlightSetActiveRequests = new Map<string, Promise<void>>();
 let completedUnobservedSetActiveRequestKey: string | null = null;
+let organizationSwitchSeq = 0;
+
+function reportOrganizationHookDiagnostic(diagnostic: BoundaryDecodeDiagnostic): void {
+  const summary = formatBoundaryDecodeDiagnostic(diagnostic);
+  console.warn(`[useOrganization] ${summary}`);
+  recordClientLog('warn', 'boundary.decode', summary, {
+    boundary: diagnostic.boundary,
+    kind: diagnostic.kind,
+    droppedCount: diagnostic.droppedCount,
+    totalCount: diagnostic.totalCount,
+    issueCount: diagnostic.issueCount,
+  });
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object';
@@ -234,6 +263,7 @@ function useLocalOrganizationState(options?: UseOrganizationOptions): UseOrganiz
 
 function useCloudOrganizationState(options?: UseOrganizationOptions) {
   const authClient = useAuthClient();
+  const { e2eeWorkspaces } = usePlatform();
   const targetSlug = options?.targetSlug;
   const [isMutating, setIsMutating] = useState(false);
   const [mutationError, setMutationError] = useState<string | null>(null);
@@ -249,17 +279,58 @@ function useCloudOrganizationState(options?: UseOrganizationOptions) {
   } = useStableSession();
   const user = session?.user ?? null;
   const {
-    data: ordinaryOrganizations,
+    data: rawOrdinaryOrganizations,
     isPending: ordinaryOrganizationsPending,
-    error: organizationsError,
+    error: rawOrganizationsError,
     refetch: refetchOrganizations,
   } = authClient.useListOrganizations();
   const {
-    data: ordinaryActiveOrganization,
+    data: rawListedActiveOrganization,
     isPending: activeOrganizationIsPending,
     refetch: refetchActiveOrganization,
-    error: activeOrganizationQueryError,
+    error: rawActiveOrganizationQueryError,
   } = authClient.useActiveOrganization();
+
+  const decodedOrdinaryOrganizations = useMemo(() => {
+    if (rawOrdinaryOrganizations === undefined || rawOrdinaryOrganizations === null) {
+      return { data: rawOrdinaryOrganizations, error: null as Error | null };
+    }
+    const decoded = decodeBetterAuthOrganizations(
+      'useOrganization.ordinaryOrganizations',
+      rawOrdinaryOrganizations,
+      { onDiagnostic: reportOrganizationHookDiagnostic }
+    );
+    if (!decoded.ok) {
+      return { data: null, error: decoded.error };
+    }
+    return {
+      data: decoded.data as typeof rawOrdinaryOrganizations,
+      error: null as Error | null,
+    };
+  }, [rawOrdinaryOrganizations]);
+  const ordinaryOrganizations = decodedOrdinaryOrganizations.data;
+  const organizationsError = rawOrganizationsError ?? decodedOrdinaryOrganizations.error;
+
+  const decodedActiveOrganization = useMemo(() => {
+    if (rawListedActiveOrganization === undefined || rawListedActiveOrganization === null) {
+      return { data: rawListedActiveOrganization, error: null as Error | null };
+    }
+    const decoded = decodeBetterAuthActiveOrganization(
+      'useOrganization.activeOrganization',
+      rawListedActiveOrganization,
+      { onDiagnostic: reportOrganizationHookDiagnostic }
+    );
+    if (!decoded.ok) {
+      return { data: null, error: decoded.error };
+    }
+    return {
+      data: decoded.data as typeof rawListedActiveOrganization,
+      error: null as Error | null,
+    };
+  }, [rawListedActiveOrganization]);
+  const listedActiveOrganization = decodedActiveOrganization.data;
+  const activeOrganizationQueryError =
+    rawActiveOrganizationQueryError ?? decodedActiveOrganization.error;
 
   const encryptedDirectory = useOptionalCloudPlatformQuery(
     cloudOperations.e2eeMembers.workspaces,
@@ -277,30 +348,57 @@ function useCloudOrganizationState(options?: UseOrganizationOptions) {
   const [selectedEncryptedWorkspace, setSelectedEncryptedWorkspace] = useAtom(
     selectedEncryptedWorkspaceAtom
   );
+  const [deletedEncrypted, setDeletedEncrypted] = useAtom(deletedEncryptedWorkspacesAtom);
+  const deletedIds = deletedEncrypted?.accountId === user?.id ? deletedEncrypted?.ids : undefined;
+  const ordinaryActiveOrganization =
+    listedActiveOrganization &&
+    typeof listedActiveOrganization === 'object' &&
+    typeof listedActiveOrganization.id === 'string' &&
+    !deletedIds?.has(listedActiveOrganization.id)
+      ? listedActiveOrganization
+      : null;
   const encryptedOrganizations = useMemo(
     () =>
-      encryptedWorkspaces?.map((workspace) => ({
-        ...workspace,
-        logo: null,
-        createdAt: LOCAL_ORGANIZATION_EPOCH,
-        metadata: null,
-        members: workspace.members.map((member) => ({
-          ...member,
-          organizationId: workspace.id,
-          createdAt: LOCAL_ORGANIZATION_EPOCH,
-        })),
-        invitations: [],
-      })),
-    [encryptedWorkspaces]
+      Array.isArray(encryptedWorkspaces)
+        ? encryptedWorkspaces
+            .filter(
+              (workspace): workspace is NonNullable<typeof workspace> =>
+                workspace != null &&
+                typeof workspace === 'object' &&
+                typeof workspace.id === 'string' &&
+                workspace.id.length > 0 &&
+                !deletedIds?.has(workspace.id)
+            )
+            .map((workspace) => ({
+              ...workspace,
+              logo: null,
+              createdAt: LOCAL_ORGANIZATION_EPOCH,
+              metadata: null,
+              members: (Array.isArray(workspace.members) ? workspace.members : [])
+                .filter(
+                  (member) =>
+                    member != null && typeof member.userId === 'string' && member.userId.length > 0
+                )
+                .map((member) => ({
+                  ...member,
+                  organizationId: workspace.id,
+                  createdAt: LOCAL_ORGANIZATION_EPOCH,
+                })),
+              invitations: [],
+            }))
+        : undefined,
+    [deletedIds, encryptedWorkspaces]
   );
   const organizationsRaw = useMemo(() => {
     if (!ordinaryOrganizations) return ordinaryOrganizations;
     const encryptedIds = new Set(encryptedOrganizations?.map((workspace) => workspace.id));
     return [
-      ...ordinaryOrganizations.filter((workspace) => !encryptedIds.has(workspace.id)),
+      ...ordinaryOrganizations.filter(
+        (workspace) => !encryptedIds.has(workspace.id) && !deletedIds?.has(workspace.id)
+      ),
       ...(encryptedOrganizations ?? []),
     ];
-  }, [ordinaryOrganizations, encryptedOrganizations]);
+  }, [ordinaryOrganizations, encryptedOrganizations, deletedIds]);
   const directoryNeeded =
     Boolean(user) &&
     (targetSlug
@@ -314,7 +412,7 @@ function useCloudOrganizationState(options?: UseOrganizationOptions) {
     directoryNeeded && encryptedWorkspaces === undefined ? encryptedDirectory.error : null;
   const organizationsPending =
     ordinaryOrganizationsPending ||
-    (ordinaryOrganizations?.length === 0 && encryptedWorkspaces === undefined && !directoryError);
+    (directoryNeeded && encryptedWorkspaces === undefined && !directoryError);
   const selectedEncryptedId =
     selectedEncryptedWorkspace?.accountId === user?.id ? selectedEncryptedWorkspace?.id : null;
   const encryptedActive = encryptedOrganizations?.find((workspace) =>
@@ -608,6 +706,7 @@ function useCloudOrganizationState(options?: UseOrganizationOptions) {
       if (!user?.id) {
         throw new Error('User not available');
       }
+      const seq = ++organizationSwitchSeq;
       const currentWorkspaceId = resolvedActiveOrganization?.id as WorkspaceId | undefined;
       if (currentWorkspaceId === organizationId) {
         return;
@@ -617,7 +716,9 @@ function useCloudOrganizationState(options?: UseOrganizationOptions) {
         return;
       }
       await setActiveOrganizationOnce(authClient, user.id, organizationId);
-      setSelectedEncryptedWorkspace(null);
+      if (organizationSwitchSeq === seq) {
+        setSelectedEncryptedWorkspace(null);
+      }
     },
     [
       authClient,
@@ -803,13 +904,13 @@ function useCloudOrganizationState(options?: UseOrganizationOptions) {
    * Delete organization (owner only).
    */
   const deleteOrganization = useCallback(
-    async (organizationId: string) => {
+    async (organizationId: string, options?: { isEncrypted?: boolean }) => {
       const draftOwner = workspaceContextStore.get(sessionRunConfigDraftAccountAtom);
       setIsMutating(true);
       setMutationError(null);
       const removalTransition = resolveWorkspaceRemovalTransition({
         organizationId,
-        organizations,
+        organizations: organizations ?? encryptedOrganizations,
         activeOrganization: resolvedActiveOrganization,
       });
       let didDelete = false;
@@ -821,11 +922,31 @@ function useCloudOrganizationState(options?: UseOrganizationOptions) {
         transitionRevision = setWorkspaceContext({ slug: null, workspaceId: null });
       }
       try {
-        const { data, error } = await authClient.organization.delete({
+        const isEncrypted =
+          options?.isEncrypted === true ||
+          encryptedOrganizations?.some((workspace) => workspace.id === organizationId) ||
+          organizations?.some(
+            (workspace) => workspace.id === organizationId && hasEncryptedContentMode(workspace)
+          ) ||
+          (resolvedActiveOrganization?.id === organizationId &&
+            hasEncryptedContentMode(resolvedActiveOrganization));
+        const { data, error } = await deleteAccountWorkspace(
           organizationId,
-        });
+          isEncrypted,
+          authClient,
+          e2eeWorkspaces
+        );
         if (data) {
           didDelete = true;
+          if (isEncrypted && user?.id) {
+            setDeletedEncrypted((previous) => ({
+              accountId: user.id,
+              ids: new Set(previous?.accountId === user.id ? previous.ids : []).add(organizationId),
+            }));
+          }
+          setSelectedEncryptedWorkspace((selected) =>
+            selected?.accountId === user?.id && selected?.id === organizationId ? null : selected
+          );
           if (draftOwner.accountId) {
             workspaceContextStore.set(clearSessionRunConfigDraftsAtom, {
               workspaceId: organizationId,
@@ -885,7 +1006,6 @@ function useCloudOrganizationState(options?: UseOrganizationOptions) {
               });
             }
           }
-          // TODO: delete local workspace data
           void refetchOrganizations();
           void refetchActiveOrganization();
         }
@@ -913,6 +1033,11 @@ function useCloudOrganizationState(options?: UseOrganizationOptions) {
     },
     [
       authClient,
+      e2eeWorkspaces,
+      encryptedOrganizations,
+      setSelectedEncryptedWorkspace,
+      setDeletedEncrypted,
+      user?.id,
       organizations,
       refetchActiveOrganization,
       refetchOrganizations,
@@ -931,6 +1056,18 @@ function useCloudOrganizationState(options?: UseOrganizationOptions) {
     async (organizationId: string) => {
       if (!user) {
         throw new Error('User not available');
+      }
+      const targetOrganization =
+        organizations?.find((organization) => organization.id === organizationId) ??
+        (resolvedActiveOrganization?.id === organizationId ? resolvedActiveOrganization : null);
+      if (
+        targetOrganization &&
+        'contentMode' in targetOrganization &&
+        targetOrganization.contentMode === 'e2ee'
+      ) {
+        throw new Error(
+          'Non-owner members cannot leave an encrypted workspace directly; ask an owner or admin to remove you from Encryption Settings.'
+        );
       }
       const draftOwner = workspaceContextStore.get(sessionRunConfigDraftAccountAtom);
       setIsMutating(true);

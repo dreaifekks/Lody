@@ -44,6 +44,8 @@ vi.mock('@xterm/addon-fit', () => ({
   },
 }));
 
+vi.mock('../src/lib/native-browser', () => ({ openExternalUrl: vi.fn() }));
+
 vi.mock('@xterm/xterm', () => ({
   Terminal: class {
     options: Record<string, unknown>;
@@ -77,6 +79,14 @@ vi.mock('@xterm/xterm', () => ({
       mocks.terminalInstances.push(this);
     }
 
+    registerLinkProvider(provider: ILinkProvider) {
+      this.linkProvider = provider;
+      return {
+        dispose: () => {
+          this.linkProvider = undefined;
+        },
+      };
+    }
     loadAddon() {}
     open() {}
     focus() {}
@@ -130,10 +140,6 @@ vi.mock('@xterm/xterm', () => ({
       return { dispose: vi.fn() };
     }
     onTitleChange() {
-      return { dispose: vi.fn() };
-    }
-    registerLinkProvider(provider: ILinkProvider) {
-      this.linkProvider = provider;
       return { dispose: vi.fn() };
     }
   },

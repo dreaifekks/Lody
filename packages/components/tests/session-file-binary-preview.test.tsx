@@ -7,6 +7,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { SessionFileBinaryPreview } from '../src/components/sessions/session-file-binary-preview';
+import { XlsxSheetBar } from '../src/components/sessions/session-file-xlsx-renderer';
 import Papa from 'papaparse';
 import { readXlsxSelectionClipboard } from '../src/components/sessions/session-file-xlsx-clipboard';
 import { createSpreadsheetClipboard } from '../src/components/sessions/session-file-spreadsheet-clipboard';
@@ -113,6 +114,73 @@ describe('worker-backed XLSX clipboard', () => {
   });
 });
 
+describe('XLSX worksheet switcher', () => {
+  let container: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(() => {
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  });
+
+  afterEach(async () => {
+    await act(async () => root.unmount());
+    container.remove();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('switches the active worksheet tab and hides the sheet menu for single-sheet workbooks', async () => {
+    const selected: number[] = [];
+    const tabs = [
+      { id: 'sheet-0', index: 0, kind: 'sheet' as const, name: 'Revenue', sheetIndex: 0 },
+      { id: 'sheet-1', index: 1, kind: 'sheet' as const, name: 'Expenses', sheetIndex: 1 },
+      { id: 'sheet-2', index: 2, kind: 'sheet' as const, name: 'Summary', sheetIndex: 2 },
+    ];
+    const renderBar = async (activeTabIndex: number, currentTabs = tabs) => {
+      await act(async () =>
+        root.render(
+          withTestI18n(
+            createElement(XlsxSheetBar, {
+              controller: {
+                tabs: currentTabs,
+                activeTabIndex,
+                setActiveTabIndex: (index: number) => {
+                  selected.push(index);
+                },
+              },
+            }),
+            testI18n
+          )
+        )
+      );
+    };
+
+    await renderBar(0, [tabs[0]!]);
+    expect(container.querySelector('[role="tablist"]')).not.toBeNull();
+    expect(container.querySelector('button[aria-label="All sheets"]')).toBeNull();
+
+    await renderBar(0);
+    expect(container.querySelector('button[aria-label="All sheets"]')).not.toBeNull();
+    const tabButtons = Array.from(container.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+    expect(tabButtons.map((tab) => tab.textContent)).toEqual(['Revenue', 'Expenses', 'Summary']);
+    expect(tabButtons[0]!.getAttribute('aria-selected')).toBe('true');
+
+    await act(async () => tabButtons[2]!.click());
+    expect(selected).toEqual([2]);
+
+    await renderBar(2);
+    const updatedTabs = Array.from(container.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+    expect(updatedTabs[0]!.getAttribute('aria-selected')).toBe('false');
+    expect(updatedTabs[2]!.getAttribute('aria-selected')).toBe('true');
+
+    await renderBar(0, []);
+    expect(container.querySelector('[data-xlsx-sheet-bar]')).toBeNull();
+  });
+});
+
 describe.each([
   ['video', 'webm', 'mp4', 'video/webm', 'video/mp4', 'Video'],
   ['audio', 'wav', 'm4a', 'audio/wav', 'audio/mp4', 'Audio'],
@@ -168,10 +236,18 @@ describe.each([
     await render(`clip.${extension}`);
     const video = container.querySelector<HTMLMediaElement>(kind)!;
     expect(video).not.toBeNull();
-    expect(video.controls).toBe(true);
-    if (video instanceof HTMLVideoElement) expect(video.playsInline).toBe(true);
-    expect(video.preload).toBe('metadata');
-    expect(video.autoplay).toBe(false);
+    if (kind === 'video') {
+      expect(video.controls).toBe(false);
+      if (video instanceof HTMLVideoElement) expect(video.playsInline).toBe(true);
+      expect(video.autoplay).toBe(false);
+      expect(container.querySelector('button[aria-label="Play"]')).not.toBeNull();
+      expect(container.querySelector('input[aria-label="Seek"]')).not.toBeNull();
+      expect(container.querySelector('button[aria-label="Mute"]')).not.toBeNull();
+    } else {
+      expect(video.controls).toBe(true);
+      expect(video.preload).toBe('metadata');
+      expect(video.autoplay).toBe(false);
+    }
     expect(blobs.get(video.src)).toMatchObject({ type: mime, size: bytes.length });
     Object.defineProperty(video, 'paused', { configurable: true, value: false });
     await render(`clip.${extension}`, false);

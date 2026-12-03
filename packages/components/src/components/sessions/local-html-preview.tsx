@@ -58,7 +58,7 @@ export function LocalHtmlPreviewFrame({
   );
 }
 
-/** Asks once per preview entry; scripts stay off unless the user ticks the box. */
+/** Asks once per preview entry; JavaScript starts checked and can be unchecked before confirming. */
 export function LocalHtmlPreviewConsentDialog({
   open,
   fileName,
@@ -71,7 +71,7 @@ export function LocalHtmlPreviewConsentDialog({
   readonly onCancel: () => void;
 }) {
   const { t } = useTranslation();
-  const [allowScripts, setAllowScripts] = useState(false);
+  const [allowScripts, setAllowScripts] = useState(true);
   const checkboxId = useId();
   return (
     <AlertDialog.Root
@@ -90,7 +90,7 @@ export function LocalHtmlPreviewConsentDialog({
           <AlertDialog.Description>
             {t(
               'sessions.fileViewer.htmlPreview.consentDescription',
-              'The page opens from the file on disk and may load files from its own folder, such as stylesheets and images. It runs isolated from Lody.'
+              'The page opens from the file on disk and may load local files, such as stylesheets and images. It runs isolated from Lody.'
             )}
           </AlertDialog.Description>
         </AlertDialog.Header>
@@ -105,7 +105,7 @@ export function LocalHtmlPreviewConsentDialog({
             <span {...stylex.props(styles.optionHint)}>
               {t(
                 'sessions.fileViewer.htmlPreview.allowScriptsHint',
-                'Only allow this for pages you trust. Scripts can make network requests.'
+                'Only allow this for pages you trust. Scripts can read local files and make network requests.'
               )}
             </span>
           </span>
@@ -170,7 +170,11 @@ export function useLocalHtmlPreview({
         try {
           const services = getIpcServices();
           const result = services
-            ? await services.machineRpc.openHtmlPreview({ machineId, path: hostPath, allowScripts })
+            ? await services.machineRpc.openHtmlPreview({
+                machineId,
+                path: hostPath,
+                allowScripts,
+              })
             : null;
           if (request !== requestRef.current) return;
           if (result === null) {

@@ -19,9 +19,10 @@ type Options = CommonCommandOptions & {
   offset?: string;
   every?: string;
   timeZone?: string;
+  mcpServerIds?: string;
 };
 
-/** Read the draft file, filling `trigger` from `--every` when given. */
+/** Read the draft file, filling `trigger` from `--every` and `mcpServerIds` from `--mcp-server-ids` when given. */
 async function readDraft(
   options: Options,
   action: 'create' | 'edit',
@@ -30,7 +31,16 @@ async function readDraft(
   const parsed: unknown = JSON.parse(await readFile(options.file!, 'utf8'));
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))
     throw new Error('The draft file must contain a JSON object');
-  const draft = { ...parsed, ...(options.board ? { boardId: options.board } : {}) };
+  let draft: Record<string, unknown> = {
+    ...(parsed as Record<string, unknown>),
+    ...(options.board ? { boardId: options.board } : {}),
+  };
+  if (options.mcpServerIds !== undefined) {
+    if ('mcpServerIds' in draft)
+      throw new Error('Remove "mcpServerIds" from the draft file, or omit --mcp-server-ids');
+    const { parseCliMcpServerIds } = await import('./session');
+    draft = { ...draft, mcpServerIds: parseCliMcpServerIds(options.mcpServerIds) };
+  }
   if (options.every === undefined) {
     if (options.timeZone !== undefined) throw new Error('--time-zone applies only with --every');
     return draft;
@@ -95,6 +105,10 @@ for (const action of [
       .requiredOption(
         '--file <path>',
         'JSON draft: title, prompt, machineId, trigger, agent, project, policies and optional mcpServerIds (ids/names; omit for workspace defaults, [] for none)'
+      )
+      .option(
+        '--mcp-server-ids <json>',
+        'JSON array of workspace MCP server ids to enable on each run (use [] for none; omit to inherit defaults)'
       )
       .option(
         '--every <step>',

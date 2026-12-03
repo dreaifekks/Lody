@@ -18,7 +18,6 @@ import {
   ListFilter,
   MessageSquare,
   MoreHorizontal,
-  PanelLeft,
   Pause,
   Play,
   Plus,
@@ -36,18 +35,18 @@ import { Menu } from '@lody/ui/menu';
 import { Popover } from '@lody/ui/popover';
 import { Skeleton } from '@lody/ui/skeleton';
 import { Tooltip } from '@lody/ui/tooltip';
-import { navigationSidebarVisibleAtom, showNavigationSidebarAtom } from '@/atoms/layout-state';
+import { mainPageAtWindowEdgeAtom, showNavigationSidebarAtom } from '@/atoms/layout-state';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { isMacOSElectronRenderer, useElectronFullscreen } from '@/lib/electron';
 import { isNativeAppShell } from '@/lib/native-platform';
-import { withClassName } from '@/lib/stylex';
 import { cn } from '@/lib/utils';
+import { SidebarHistoryControls } from '../sidebar-history-controls';
 import {
   WINDOW_DRAG_EXEMPT_CLASS,
-  useMacTrafficLightRowPadClass,
-  useWindowDragRegionClass,
-  useWindowsCaptionPadClass,
-  useWindowsCaptionRowPadClass,
+  useMacTrafficLightRowPadStyle,
+  useWindowDragRegionStyle,
+  useWindowsCaptionPadStyle,
+  useWindowsCaptionRowPadStyle,
 } from '@/ui/window-drag-region';
 import {
   describeScheduleState,
@@ -630,7 +629,7 @@ function Destination({
         <Button
           variant="ghost"
           size="small"
-          className={stylex.props(styles.chatButton).className}
+          xstyle={styles.chatButton}
           title={t('schedules.openChat', 'Open chat “{{title}}”', { title: chat.title })}
           onClick={() => onOpenSession(chat.sessionId!)}
         >
@@ -757,7 +756,7 @@ function ScheduleListRow({
                   variant="ghost"
                   size="small"
                   icon
-                  className={stylex.props(styles.hoverAction).className}
+                  xstyle={styles.hoverAction}
                   onClick={primary.onClick}
                   aria-label={primary.label}
                 >
@@ -856,7 +855,7 @@ function FilterMenu<T extends string>({
             variant={active ? 'secondary' : 'ghost'}
             size="small"
             aria-label={`${label}: ${current.label}`}
-            className={stylex.props(styles.shrinkless).className}
+            xstyle={styles.shrinkless}
           />
         }
       >
@@ -953,28 +952,21 @@ export function ScheduleListView({
 }) {
   const { t, i18n } = useTranslation();
   const isMobile = useIsMobile();
-  const isLeftSidebarHidden = !useAtomValue(navigationSidebarVisibleAtom);
+  // Hidden sidebar and no pinned Today in front: this page owns the window's left edge.
+  const isLeftSidebarHidden = useAtomValue(mainPageAtWindowEdgeAtom);
   const showNavigationSidebar = useSetAtom(showNavigationSidebarAtom);
   const isElectronFullscreen = useElectronFullscreen();
-  const windowDrag = useWindowDragRegionClass();
-  const windowsCaptionPadClass = useWindowsCaptionPadClass();
-  const macTrafficLightRowPadClass = useMacTrafficLightRowPadClass({
+  const windowDragStyle = useWindowDragRegionStyle();
+  const windowsCaptionPadStyle = useWindowsCaptionPadStyle();
+  const macTrafficLightRowPadStyle = useMacTrafficLightRowPadStyle({
     insideWorkspaceFrame: true,
     includeDesktopWeb: !isMobile,
   });
-  const windowsCaptionRowPadClass = useWindowsCaptionRowPadClass();
+  const windowsCaptionRowPadStyle = useWindowsCaptionRowPadStyle();
   const hasMacOSTitlebarInset =
     !isNativeAppShell() && isMacOSElectronRenderer() && !isElectronFullscreen;
   const showSidebarToggle = !board && !isMobile && isLeftSidebarHidden;
   const besideTrafficLights = showSidebarToggle && hasMacOSTitlebarInset;
-  const headerChromeClassName = [
-    windowDrag,
-    windowsCaptionPadClass,
-    windowsCaptionRowPadClass,
-    macTrafficLightRowPadClass,
-  ]
-    .filter(Boolean)
-    .join(' ');
   const [localQuery, setLocalQuery] = useState('');
   const query = (controlledQuery ?? localQuery).trim().toLowerCase();
   const [project, setProject] = useState<ScheduleListProjectFilter>(
@@ -1135,32 +1127,26 @@ export function ScheduleListView({
           // Joins the Electron window's drag strip, which would otherwise
           // swallow clicks on the search and New button under it.
           <header
-            {...withClassName(
-              stylex.props(
-                styles.header,
-                insetSafeArea && styles.headerSafeArea,
-                besideTrafficLights && styles.headerBesideTrafficLights
-              ),
-              headerChromeClassName
+            {...stylex.props(
+              styles.header,
+              insetSafeArea && styles.headerSafeArea,
+              besideTrafficLights && styles.headerBesideTrafficLights,
+              windowDragStyle,
+              windowsCaptionPadStyle,
+              windowsCaptionRowPadStyle,
+              macTrafficLightRowPadStyle
             )}
             data-safe-area-inset={insetSafeArea ? '' : undefined}
             data-beside-traffic-lights={besideTrafficLights ? '' : undefined}
           >
             {showSidebarToggle ? (
-              <Button
-                type="button"
-                variant="ghost"
-                size="small"
-                icon
-                onClick={() => showNavigationSidebar()}
-                aria-label={t('sessions.leftSidebar.show', 'Show navigation sidebar')}
+              <SidebarHistoryControls
+                onToggleSidebar={() => showNavigationSidebar()}
                 className={cn(
                   stylex.props(styles.sidebarToggle).className,
                   WINDOW_DRAG_EXEMPT_CLASS
                 )}
-              >
-                <PanelLeft {...stylex.props(styles.glyph)} />
-              </Button>
+              />
             ) : null}
             {board ? null : (
               <h1 {...stylex.props(styles.pageTitle)}>{t('schedules.title', 'Schedules')}</h1>
@@ -1170,14 +1156,16 @@ export function ScheduleListView({
               leading={<Search {...stylex.props(styles.mutedIcon)} aria-hidden="true" />}
               aria-label={t('schedules.search', 'Search schedules')}
               placeholder={t('schedules.search', 'Search schedules')}
-              className={cn(stylex.props(styles.search).className, WINDOW_DRAG_EXEMPT_CLASS)}
+              xstyle={styles.search}
+              className={WINDOW_DRAG_EXEMPT_CLASS}
               value={localQuery}
               onChange={(event) => setLocalQuery(event.target.value)}
             />
             <Button
               variant="primary"
               size="small"
-              className={cn(stylex.props(styles.shrinkless).className, WINDOW_DRAG_EXEMPT_CLASS)}
+              xstyle={styles.shrinkless}
+              className={WINDOW_DRAG_EXEMPT_CLASS}
               onClick={onNew}
               // The label is the only text and it is hidden on narrow screens.
               aria-label={t('schedules.new', 'New schedule')}
@@ -1213,11 +1201,7 @@ export function ScheduleListView({
               {[0, 1, 2].map((index) => (
                 <div key={index} {...stylex.props(styles.skeletonRow)}>
                   <Skeleton shape="line" width={192} />
-                  <Skeleton
-                    shape="line"
-                    width={96}
-                    className={stylex.props(styles.skeletonTrailing).className}
-                  />
+                  <Skeleton shape="line" width={96} xstyle={styles.skeletonTrailing} />
                 </div>
               ))}
             </div>
@@ -1233,12 +1217,7 @@ export function ScheduleListView({
                       'Choose a prompt and a time. Your machine will start a new chat for each run.'
                     )}
               </p>
-              <Button
-                variant="secondary"
-                size="small"
-                className={stylex.props(styles.emptyAction).className}
-                onClick={onNew}
-              >
+              <Button variant="secondary" size="small" xstyle={styles.emptyAction} onClick={onNew}>
                 <Plus {...stylex.props(styles.icon14)} />
                 {t('schedules.new', 'New schedule')}
               </Button>
@@ -1286,7 +1265,7 @@ export function ScheduleListView({
                   <Button
                     variant="ghost"
                     size="small"
-                    className={stylex.props(styles.shrinkless).className}
+                    xstyle={styles.shrinkless}
                     onClick={() => {
                       setProject({ kind: 'all' });
                       setStatusFilter('all');

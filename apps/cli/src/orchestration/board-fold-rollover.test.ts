@@ -7,7 +7,6 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   boardMaintenanceStepId,
   boardMaintenanceTurn,
-  createSessionMirror,
   getBoardRoomId,
   getSessionRoomId,
   getWorkspaceFlockDocId,
@@ -25,6 +24,7 @@ import {
   type WorkspaceId,
 } from '@lody/shared';
 import { createLoroSessionData } from '@lody/shared/session-data';
+import { createSessionMirror } from '@lody/shared/session-mirror';
 import { BoardLineStore, FOLD_TRIGGER_COUNT } from '@/lib/board-line-store';
 import {
   BOARD_NOTES_TIDY_THRESHOLD_BYTES,

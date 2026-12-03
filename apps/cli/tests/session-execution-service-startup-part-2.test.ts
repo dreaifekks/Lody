@@ -1,3 +1,4 @@
+import { nativeSessionCredentials } from '@/session/session-credentials';
 import { type ContentBlock } from '@agentclientprotocol/sdk';
 import {
   buildSessionTurnInputConfig,
@@ -78,6 +79,7 @@ describe('SessionExecutionService', () => {
       agentClient,
       terminalManager: {} as unknown,
       getWorkdir: () => '/tmp',
+      getGitHubCredentials: () => nativeSessionCredentials,
       getHostWorkdir: () => '/tmp',
       getParentSessionId: () => undefined,
       exec: vi.fn(async () => ''),
@@ -195,6 +197,7 @@ describe('SessionExecutionService', () => {
       agentClient,
       terminalManager: {} as unknown,
       getWorkdir: () => '/tmp',
+      getGitHubCredentials: () => nativeSessionCredentials,
       getHostWorkdir: () => '/tmp',
       getParentSessionId: () => undefined,
       exec: vi.fn(async (_command: string, args: string[]) =>
@@ -299,6 +302,162 @@ describe('SessionExecutionService', () => {
     }
   });
 
+  it.each(['create', 'continue', 'restore'] as const)(
+    'retains frozen execution input after a failed start retried through %s',
+    async (retryPath) => {
+      const sessionId = 'session-frozen-retry' as SessionId;
+      const userTurnId = 'turn-frozen';
+      const fileBlock: SessionInputBlock = {
+        type: 'file',
+        fileId: 'file-12345678',
+        fileName: 'trace.json',
+        mimeType: 'application/json',
+        sizeBytes: 1024,
+        sha256: 'a'.repeat(64),
+        textPreview: true,
+        transport: 'r2',
+        uploadedAt: 123,
+      };
+      const inputConfig = buildSessionTurnInputConfig({
+        inputBlocks: [{ type: 'text', text: 'TASK_TEXT' }, fileBlock],
+        prompt: 'CONFIG_INSTRUCTION\n\nROLE_INSTRUCTION\n\nTASK_TEXT',
+        cliType: 'builtin',
+        agentType: 'codex',
+        agentRoleId: 'role-frozen' as AgentRoleId,
+        agentRoleRevision: 7,
+        agentRoleSnapshot: { id: 'role-frozen', revision: 7, name: 'Reviewer', emoji: '' },
+      });
+      let meta: Partial<SessionMeta> = { id: sessionId, isArchived: false };
+      const repo = {
+        getDocMeta: async () => ({ meta }),
+        upsertDocMeta: async (_room: string, patch: Partial<SessionMeta>) => {
+          meta = { ...meta, ...patch };
+        },
+      };
+      const sessionDoc = new SessionDocument(
+        repo as never,
+        sessionId,
+        async () => {},
+        createSilentLogger()
+      );
+      composeTestSessionDoc(sessionDoc, {
+        history: [
+          {
+            id: userTurnId,
+            role: 'user',
+            userId: 'user-1',
+            status: 'pending',
+            timestamp: '2026-10-08T00:00:00.000Z',
+            items: inputBlocksToHistoryItems(inputConfig.inputBlocks ?? []),
+            inputConfig,
+          },
+        ],
+      });
+      const requests: ContentBlock[][] = [];
+      const agentClient = {
+        isCreated: () => true,
+        cancel: async () => {},
+        prompt: async (_id: string, blocks: ContentBlock[]) => {
+          requests.push(blocks);
+          if (requests.length === 1) throw new Error('synthetic first-attempt failure');
+          return { stopReason: 'end_turn' };
+        },
+      };
+      const session = {
+        sessionId,
+        acpSessionId: 'acp-frozen' as ACPSessionId,
+        agentClient,
+        terminalManager: {},
+        getWorkdir: () => '/tmp',
+        getGitHubCredentials: () => nativeSessionCredentials,
+        getHostWorkdir: () => '/tmp',
+        getParentSessionId: () => undefined,
+        exec: async () => '',
+        terminate: async () => {},
+        updateGitIdentity: () => {},
+        createAgent: async () => 'acp-frozen',
+        applyExecutionPlaneLimits: async () => {},
+      };
+      let live = false;
+      const deps = createBaseDeps({
+        sessionManager: {
+          getSession: () => (live ? session : null),
+          getPendingSession: () => null,
+          createSession: async () => {
+            live = true;
+            return session;
+          },
+          setSessionError: () => {},
+          terminateSession: async () => {
+            live = false;
+          },
+          validateSessionCredentials: async () => {},
+        } as unknown as SessionManager,
+        workspaceDocument: {
+          repo,
+          getOrCreateSessionDoc: async () => sessionDoc,
+          updateAcpCapabilities: async () => {},
+        } as unknown as LoroDocumentManager,
+        // Attachment I/O is a port; execute the real turn and observe provider payloads.
+        buildAcpPromptBlocks: async ({ inputBlocks }) =>
+          inputBlocks.flatMap((block): ContentBlock[] => {
+            if (block.type === 'text') return [{ type: 'text', text: block.text }];
+            if (block.type === 'file')
+              return [
+                { type: 'resource_link', uri: `file:///${block.fileId}`, name: block.fileName },
+              ];
+            throw new Error('Unexpected fixture block');
+          }),
+      });
+      const service = new SessionExecutionService(deps);
+      const readRequest = async () => {
+        const read = await sessionDoc.sessionData.history.readTurn(userTurnId);
+        const turn = read.state === 'ready' ? read.turn : undefined;
+        if (!turn?.inputConfig) throw new Error('Frozen turn missing');
+        expect(turn.inputConfig).toEqual(inputConfig);
+        return {
+          sessionId,
+          machineId: 'machine-1',
+          workspaceId: 'workspace-1' as WorkspaceId,
+          userTurnId,
+          userId: 'user-1',
+          userName: 'User',
+          userEmail: 'user@example.com',
+          acpSessionConfig: { ...inputConfig, ...resolveDispatchTurnInput(turn) },
+        };
+      };
+      await service.startSession({ ...(await readRequest()), type: 'session/create' });
+      expect(requests).toHaveLength(1);
+      expect(service.getExecutionSnapshot(sessionId)).toMatchObject({ hasActiveTurn: false });
+      // A fresh executor has no in-memory prompt cache; only the persisted turn survives.
+      const retryService = new SessionExecutionService(deps);
+      live = retryPath === 'continue';
+      if (retryPath === 'create') {
+        await retryService.startSession({ ...(await readRequest()), type: 'session/create' });
+      } else {
+        await retryService.continueSession({ ...(await readRequest()), type: 'session/chat' });
+      }
+      await readRequest(); // Frozen config remains intact after both attempts.
+      expect(requests).toHaveLength(2);
+      for (const request of requests) {
+        const text = request
+          .filter((block) => block.type === 'text')
+          .map((block) => block.text)
+          .join('\n');
+        for (const instruction of ['CONFIG_INSTRUCTION', 'ROLE_INSTRUCTION', 'TASK_TEXT']) {
+          expect(text.split(instruction)).toHaveLength(2);
+        }
+        expect(request.filter((block) => block.type === 'resource_link')).toEqual([
+          { type: 'resource_link', uri: 'file:///file-12345678', name: 'trace.json' },
+        ]);
+      }
+      expect(await sessionDoc.sessionData.history.readTurn(userTurnId)).toMatchObject({
+        state: 'ready',
+        turn: { items: [{ type: 'text', text: 'TASK_TEXT' }, fileBlock] },
+      });
+    }
+  );
+
   it.each([
     { scenario: 'missing process', live: false, memory: undefined },
     {
@@ -324,9 +483,80 @@ describe('SessionExecutionService', () => {
       mcp: ['server-a'],
       reuse: true,
     },
-  ])(
+    {
+      scenario: 'edited MCP configuration under the same ID',
+      live: true,
+      previousMcp: ['server-a'],
+      mcp: ['server-a'],
+      mounted: { fingerprint: 'stdio-config' },
+      current: { fingerprint: 'http-config' },
+    },
+    {
+      scenario: 'unchanged MCP configuration',
+      live: true,
+      previousMcp: ['server-a', 'server-b'],
+      mcp: ['server-b', 'server-a'],
+      mounted: { fingerprint: 'same-config' },
+      current: { fingerprint: 'same-config' },
+      reuse: true,
+    },
+    {
+      scenario: 'an unreadable MCP catalog',
+      live: true,
+      previousMcp: ['server-a'],
+      mcp: ['server-a'],
+      mounted: { fingerprint: 'same-config' },
+      current: { fingerprint: undefined },
+      reuse: true,
+    },
+    {
+      scenario: 'an MCP catalog that was unavailable at startup',
+      live: true,
+      previousMcp: ['server-a'],
+      mcp: ['server-a'],
+      mounted: { fingerprint: undefined },
+      current: { fingerprint: 'readable-config' },
+    },
+    {
+      scenario: 'a local sign-out while the MCP catalog is unreadable',
+      live: true,
+      previousMcp: ['server-a'],
+      mcp: ['server-a'],
+      mounted: { fingerprint: 'same-config', authRevisions: { 'server-a': 1 } },
+      current: { fingerprint: undefined, authRevisions: { 'server-a': 2 } },
+    },
+    {
+      scenario: 'an MCP configuration edited while the ACP was starting',
+      live: true,
+      starting: true,
+      previousMcp: ['server-a'],
+      mcp: ['server-a'],
+      mounted: { fingerprint: 'config-a' },
+      current: { fingerprint: 'config-b' },
+    },
+    {
+      scenario: 'an unchanged MCP configuration while the ACP was starting',
+      live: true,
+      starting: true,
+      previousMcp: ['server-a'],
+      mcp: ['server-a'],
+      mounted: { fingerprint: 'config-a' },
+      current: { fingerprint: 'config-a' },
+      reuse: true,
+    },
+  ] as Array<{
+    scenario: string;
+    live: boolean;
+    starting?: boolean;
+    memory?: { providerId: string; memoryId: string };
+    previousMcp?: string[];
+    mcp?: string[];
+    mounted?: { fingerprint: string | undefined; authRevisions?: Record<string, number> };
+    current?: { fingerprint: string | undefined; authRevisions?: Record<string, number> };
+    reuse?: boolean;
+  }>)(
     'restores ACP with frozen configuration after $scenario',
-    async ({ live, memory, previousMcp, mcp, reuse }) => {
+    async ({ live, starting, memory, previousMcp, mcp, mounted, current, reuse }) => {
       const mcpServerIds = mcp as SessionConfig['mcpServerIds'] | undefined;
       const events: string[] = [];
       const codexAuth = {
@@ -367,6 +597,7 @@ describe('SessionExecutionService', () => {
         agentClient,
         terminalManager: {} as unknown,
         getWorkdir: () => '/tmp',
+        getGitHubCredentials: () => nativeSessionCredentials,
         getHostWorkdir: () => '/tmp',
         getParentSessionId: () => undefined,
         exec: vi.fn(async () => ''),
@@ -377,13 +608,26 @@ describe('SessionExecutionService', () => {
       };
 
       let retired = !live;
+      let ready = !starting;
       const oldSession = {
         ...restoredSession,
+        get acpSessionId() {
+          return ready ? ('acp-1' as ACPSessionId) : undefined;
+        },
         getMemoryBinding: () =>
           previousMcp ? undefined : { providerId: 'nowledge-mem', memoryId: 'previous' },
         getMcpServerIds: () => previousMcp as SessionConfig['mcpServerIds'],
+        ...(mounted
+          ? {
+              getMcpMount: () => ({
+                fingerprint: mounted.fingerprint,
+                authRevisions: mounted.authRevisions ?? {},
+              }),
+            }
+          : {}),
         agentClient: {
           ...agentClient,
+          isCreated: () => ready,
           prompt: async () => {
             if (!reuse) throw new Error('Old process must not receive the new prompt');
             events.push('prompt');
@@ -398,7 +642,25 @@ describe('SessionExecutionService', () => {
           retired = true;
           events.push('retire');
         },
-        getPendingSession: vi.fn(() => null),
+        getPendingSession: vi.fn(() =>
+          ready
+            ? null
+            : Promise.resolve().then(() => {
+                ready = true;
+                return oldSession;
+              })
+        ),
+        ...(current
+          ? {
+              readMcpConfigurationFingerprint: async (ids: readonly string[], userId: string) => {
+                expect([...ids]).toEqual(mcpServerIds);
+                expect(userId).toBe('user-1');
+                return current.fingerprint;
+              },
+              readMcpAuthRevisions: (ids: readonly string[]) =>
+                current.authRevisions ?? Object.fromEntries(ids.map((id) => [id, 0])),
+            }
+          : {}),
         createSession: vi.fn(async (config, agentStart) => {
           expect(retired).toBe(true);
           events.push('restore');
@@ -484,9 +746,17 @@ describe('SessionExecutionService', () => {
     }
   );
 
-  it.each(['create', 'continue'] as const)(
-    'replays failed first-turn input through %s dispatch without a resumable ACP id',
-    async (mode) => {
+  it.each([
+    ['create', 'stable'],
+    ['continue', 'stable'],
+    ['create', 'transferred'],
+    ['continue', 'transferred'],
+    ['create', 'changed again'],
+    ['continue', 'changed again'],
+    ['continue', 'transferred before disconnect'],
+  ] as const)(
+    'replays failed first-turn input through %s dispatch without a resumable ACP id (owner %s)',
+    async (mode, ownership) => {
       const meta = {
         repoFullName: 'owner/repo',
         isArchived: false,
@@ -532,7 +802,11 @@ describe('SessionExecutionService', () => {
         isCreated: vi.fn(() => true),
         cancel: vi.fn(async () => {}),
         prompt: vi.fn(
-          async (_id: string, _blocks: { type: string; text: string }[], _options: unknown) => ({})
+          async (_id: string, _blocks: { type: string; text: string }[], _options: unknown) => {
+            if (ownership === 'transferred before disconnect')
+              throw new Error('ACP connection closed');
+            return {};
+          }
         ),
         currentModel: undefined,
       };
@@ -542,6 +816,7 @@ describe('SessionExecutionService', () => {
         agentClient,
         terminalManager: {} as unknown,
         getWorkdir: () => '/tmp',
+        getGitHubCredentials: () => nativeSessionCredentials,
         getHostWorkdir: () => '/tmp',
         getParentSessionId: () => undefined,
         exec: vi.fn(async () => ''),
@@ -554,14 +829,47 @@ describe('SessionExecutionService', () => {
         { type: 'text' as const, text: args.replayPromptText ?? '' },
         { type: 'text' as const, text: '?' },
       ]);
+      const stalePrompts: unknown[] = [];
+      const oldSession = {
+        ...restoredSession,
+        agentClient: {
+          ...agentClient,
+          prompt: async (...args: unknown[]) => {
+            stalePrompts.push(args);
+            return {};
+          },
+        },
+      };
+      let retired = false;
+      let validationReached = false;
       const deps = createBaseDeps({
         sessionManager: {
           getSession: vi.fn(() => null),
           getPendingSession: vi.fn(() => null),
-          createSession: vi.fn(async () => restoredSession as unknown),
+          createSession: async (config: SessionConfig) => {
+            if (ownership !== 'stable' && !retired) {
+              config.env = { ...config.env, LODY_GIT_CRED_CONTEXT_TOKEN: 'old-fixture-lease' };
+              return oldSession;
+            }
+            expect(config.env?.LODY_GIT_CRED_CONTEXT_TOKEN).toBeUndefined();
+            return restoredSession;
+          },
+          retireSessionForReconfiguration: async () => {},
           setSessionError: vi.fn(),
           terminateSession: vi.fn(),
-          validateSessionCredentials: vi.fn(async () => {}),
+          validateSessionCredentials: async (
+            session: unknown,
+            _requester: string,
+            mode?: string
+          ) => {
+            if (session === oldSession) {
+              if (mode !== 'replace-before-prompt') throw new Error('github_owner_changed');
+              retired = true;
+              return 'retired';
+            }
+            validationReached = true;
+            if (ownership === 'changed again') throw new Error('github_owner_changed');
+          },
         } as unknown as SessionManager,
         workspaceDocument: {
           repo: {
@@ -571,6 +879,7 @@ describe('SessionExecutionService', () => {
           getOrCreateSessionDoc: vi.fn(async () => sessionDoc),
           updateAcpCapabilities: vi.fn(async () => {}),
         } as unknown as LoroDocumentManager,
+        hasPromptEventsForTurn: () => ownership !== 'transferred before disconnect',
         buildAcpPromptBlocks,
       });
 
@@ -593,6 +902,18 @@ describe('SessionExecutionService', () => {
         await service.continueSession(request);
       }
 
+      expect(stalePrompts).toEqual([]);
+      expect(validationReached).toBe(true);
+      if (ownership === 'changed again') {
+        expect(agentClient.prompt.mock.calls).toHaveLength(0);
+        expect(deps.recordChatFailure).toHaveBeenCalledWith(
+          sessionDoc,
+          'turn_pre_prompt_failed',
+          expect.stringContaining('github_owner_changed')
+        );
+        return;
+      }
+      expect(agentClient.prompt.mock.calls).toHaveLength(1);
       const delivered = agentClient.prompt.mock.calls[0]?.[1];
       expect(delivered).toEqual([
         { type: 'text', text: expect.stringContaining('Build this on the two MIT packages.') },
@@ -681,6 +1002,7 @@ describe('SessionExecutionService', () => {
       agentClient,
       terminalManager: {} as unknown,
       getWorkdir: () => '/tmp',
+      getGitHubCredentials: () => nativeSessionCredentials,
       getHostWorkdir: () => '/tmp',
       getParentSessionId: () => undefined,
       exec: vi.fn(async () => ''),
@@ -761,6 +1083,7 @@ describe('SessionExecutionService', () => {
       agentClient,
       terminalManager: {} as unknown,
       getWorkdir: () => '/tmp',
+      getGitHubCredentials: () => nativeSessionCredentials,
       getHostWorkdir: () => '/tmp',
       getParentSessionId: () => undefined,
       exec: vi.fn(async () => ''),
@@ -841,6 +1164,7 @@ describe('SessionExecutionService', () => {
       agentClient,
       terminalManager: {} as unknown,
       getWorkdir: () => '/tmp',
+      getGitHubCredentials: () => nativeSessionCredentials,
       getHostWorkdir: () => '/tmp',
       getParentSessionId: () => undefined,
       exec: vi.fn(async () => ''),
@@ -979,6 +1303,7 @@ describe('SessionExecutionService', () => {
       agentClient,
       terminalManager: {} as unknown,
       getWorkdir: () => '/tmp',
+      getGitHubCredentials: () => nativeSessionCredentials,
       getHostWorkdir: () => '/tmp',
       getParentSessionId: () => undefined,
       exec: vi.fn(async () => ''),
@@ -1096,6 +1421,7 @@ describe('SessionExecutionService', () => {
       agentClient,
       terminalManager: {} as unknown,
       getWorkdir: () => rootPath,
+      getGitHubCredentials: () => nativeSessionCredentials,
       getHostWorkdir: () => rootPath,
       getParentSessionId: () => undefined,
       exec: vi.fn(async () => ''),
@@ -1212,6 +1538,7 @@ describe('SessionExecutionService', () => {
       agentClient,
       terminalManager: {} as unknown,
       getWorkdir: () => rootPath,
+      getGitHubCredentials: () => nativeSessionCredentials,
       getHostWorkdir: () => rootPath,
       getParentSessionId: () => undefined,
       exec: vi.fn(async () => ''),
@@ -1326,6 +1653,7 @@ describe('SessionExecutionService', () => {
       agentClient,
       terminalManager: {} as unknown,
       getWorkdir: () => '/tmp',
+      getGitHubCredentials: () => nativeSessionCredentials,
       getHostWorkdir: () => '/tmp',
       getParentSessionId: () => undefined,
       exec: vi.fn(async () => ''),
@@ -1399,6 +1727,118 @@ describe('SessionExecutionService', () => {
     });
   });
 
+  it('abandons an in-flight initial createSession on Stop so an unprompted acpSessionId is not persisted', async () => {
+    const sessionId = 'session-start-stop-abandon' as SessionId;
+    const userTurnId = 'user-1';
+    const turnId = `assistant:${userTurnId}`;
+    let persistedAcpSessionId: ACPSessionId | undefined;
+    const history: Array<Record<string, unknown>> = [
+      {
+        id: userTurnId,
+        role: 'user',
+        items: [{ type: 'text', text: 'first prompt' }],
+        status: 'pending',
+        read: false,
+      },
+    ];
+    const sessionDoc = withHistoryPort({
+      sessionId,
+      roomId: `session-${sessionId}`,
+      getMetaState: vi.fn(async () => ({
+        id: sessionId,
+        machineId: 'machine-1',
+        cliType: 'builtin',
+        agentType: 'codex',
+        acpSessionId: persistedAcpSessionId,
+        status: SessionStatusFactory.initializing(),
+      })),
+      getHistory: vi.fn(() => history),
+      updateHistory: vi.fn(async (updater: (prev: typeof history) => typeof history) => {
+        const next = updater(history);
+        history.splice(0, history.length, ...next);
+      }),
+      setStatus: vi.fn(async () => {}),
+      setProject: vi.fn(async () => {}),
+      setBaseBranch: vi.fn(async () => {}),
+      setACPSessionId: vi.fn(async (id: ACPSessionId) => {
+        persistedAcpSessionId = id;
+      }),
+    });
+
+    const createStarted = Promise.withResolvers<void>();
+    const releaseNewSession = Promise.withResolvers<void>();
+    const pendingCreateAbort = new AbortController();
+    const abandonPendingSessionCreate = vi.fn(() => {
+      pendingCreateAbort.abort(new Error('turn-cancelled'));
+      return true;
+    });
+    const sessionManager = {
+      getSession: vi.fn(() => null),
+      getPendingSession: vi.fn(() => null),
+      abandonPendingSessionCreate,
+      createSession: vi.fn(async () => {
+        createStarted.resolve();
+        await releaseNewSession.promise;
+        // Mirrors SessionManager.createSessionInnerWithAgent: abort before setACPSessionId.
+        pendingCreateAbort.signal.throwIfAborted();
+        await sessionDoc.setACPSessionId('codex-unmaterialized-thread' as ACPSessionId);
+        throw new Error('unexpected completion after abort');
+      }),
+      setSessionError: vi.fn(),
+      terminateSession: vi.fn(),
+      validateSessionCredentials: vi.fn(async () => 'valid'),
+    } as unknown as SessionManager;
+    const deps = createBaseDeps({
+      sessionManager,
+      beginConversationTurn: vi.fn(() => turnId),
+      workspaceDocument: {
+        repo: {
+          upsertDocMeta: vi.fn(async () => {}),
+          getDocMeta: vi.fn(async () => ({ meta: await sessionDoc.getMetaState() })),
+        },
+        getOrCreateSessionDoc: vi.fn(async () => sessionDoc),
+        updateAcpCapabilities: vi.fn(async () => {}),
+      } as unknown as LoroDocumentManager,
+    });
+
+    const service = new SessionExecutionService(deps);
+    const startPromise = service.startSession({
+      type: 'session/create',
+      sessionId,
+      machineId: 'machine-1',
+      workspaceId: 'workspace-1' as WorkspaceId,
+      userTurnId,
+      userId: 'user-1',
+      userName: 'User',
+      userEmail: 'user@example.com',
+      acpSessionConfig: {
+        prompt: 'first prompt',
+        cliType: 'builtin',
+        agentType: 'codex',
+      },
+    } as never);
+
+    await createStarted.promise;
+    await expect(
+      service.cancelSession({
+        type: 'session/cancel',
+        sessionId,
+        machineId: 'machine-1',
+        workspaceId: 'workspace-1' as WorkspaceId,
+        turnId,
+      })
+    ).resolves.toEqual({ success: true });
+    await startPromise;
+
+    expect(abandonPendingSessionCreate).toHaveBeenCalledWith(sessionId, 'turn-cancelled');
+    expect(pendingCreateAbort.signal.aborted).toBe(true);
+
+    releaseNewSession.resolve();
+    await Promise.resolve();
+    expect(persistedAcpSessionId).toBeUndefined();
+    expect(sessionDoc.setACPSessionId).not.toHaveBeenCalled();
+  });
+
   it('creates and starts a new session turn', async () => {
     const sessionDoc = withHistoryPort({
       getMetaState: vi.fn(async () => undefined),
@@ -1421,6 +1861,7 @@ describe('SessionExecutionService', () => {
       agentClient,
       terminalManager: {} as unknown,
       getWorkdir: () => '/tmp',
+      getGitHubCredentials: () => nativeSessionCredentials,
       getHostWorkdir: () => '/tmp',
       getParentSessionId: () => undefined,
       exec: vi.fn(async () => ''),
@@ -1576,6 +2017,7 @@ describe('SessionExecutionService', () => {
       agentClient,
       terminalManager: {} as unknown,
       getWorkdir: () => rootPath,
+      getGitHubCredentials: () => nativeSessionCredentials,
       getHostWorkdir: () => rootPath,
       getParentSessionId: () => undefined,
       exec: vi.fn(async () => ''),
@@ -1689,6 +2131,7 @@ describe('SessionExecutionService', () => {
       agentClient,
       terminalManager: {} as unknown,
       getWorkdir: () => rootPath,
+      getGitHubCredentials: () => nativeSessionCredentials,
       getHostWorkdir: () => rootPath,
       getParentSessionId: () => undefined,
       exec: vi.fn(async () => ''),
@@ -1925,6 +2368,7 @@ describe('SessionExecutionService', () => {
         agentClient,
         terminalManager: {},
         getWorkdir: () => '/tmp',
+        getGitHubCredentials: () => nativeSessionCredentials,
         getHostWorkdir: () => '/tmp',
         getParentSessionId: () => undefined,
         exec: async () => '',

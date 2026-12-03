@@ -7,7 +7,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   boardMaintenanceStepId,
   boardMaintenanceTurn,
-  createSessionMirror,
   getSessionRoomId,
   normalizeBoardMeta,
   workspaceFlockKeys,
@@ -17,6 +16,7 @@ import {
   type SessionMeta,
 } from '@lody/shared';
 import { createLoroSessionData } from '@lody/shared/session-data';
+import { createSessionMirror } from '@lody/shared/session-mirror';
 import { BoardDirectory } from '@/lib/board-directory';
 import { BOARD_LINE_MAX_PINS, BoardLineStore } from '@/lib/board-line-store';
 import { LanFileHandoff, type LanFileWorkspace } from '@/lib/lan/lan-file-handoff';

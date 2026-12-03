@@ -57,12 +57,17 @@ const logger = createLogger({ level: 'silent', transports: 'console' });
 
 function fixture(
   workspace = workspaceId,
-  options: { memberPorts?: LanMemberPorts } = {},
   remotePreview: ConstructorParameters<typeof PreviewService>[0]['remotePreview'] = {
     verifyControl: async ({ intent }) => ({
       requesterUserId: intent.requesterUserId,
       expiresAt: Date.now() + 120_000,
     }),
+  },
+  stopTargetProcess?: ConstructorParameters<typeof PreviewService>[0]['stopTargetProcess'],
+  options?: {
+    memberPorts?: LanMemberPorts;
+    metaOverrides?: Partial<SessionMeta>;
+    verifySessionAccess?: ConstructorParameters<typeof PreviewService>[0]['verifySessionAccess'];
   }
 ) {
   let preview: SessionPreviewDocState = {};
@@ -73,6 +78,7 @@ function fixture(
     createdAt: '2026-09-21',
     cliType: 'builtin',
     agentType: 'codex',
+    ...options?.metaOverrides,
   };
   const changes: SessionPreviewDocState[] = [];
   const sessionDoc = {
@@ -96,11 +102,13 @@ function fixture(
     now: () => Date.now(),
     runtimeBaseUrl: 'https://runtime.example.test',
     remotePreview,
+    verifySessionAccess: options?.verifySessionAccess,
+    stopTargetProcess,
     workspaceDocument: {
       getOrCreateSessionDoc: async () => sessionDoc,
       repo,
     },
-    ...(options.memberPorts ? { memberPorts: options.memberPorts } : {}),
+    ...(options?.memberPorts ? { memberPorts: options.memberPorts } : {}),
   });
   return { service, changes, sessionDoc, repo, state: () => preview, meta: () => meta };
 }
@@ -178,10 +186,11 @@ describe('PreviewService Quick Tunnel lifecycle', () => {
 
   function setup(
     workspace = workspaceId,
-    options: { memberPorts?: LanMemberPorts } = {},
-    remotePreview?: Parameters<typeof fixture>[2]
+    remotePreview?: Parameters<typeof fixture>[1],
+    stopTargetProcess?: Parameters<typeof fixture>[2],
+    options?: Parameters<typeof fixture>[3]
   ) {
-    const result = fixture(workspace, options, remotePreview);
+    const result = fixture(workspace, remotePreview, stopTargetProcess, options);
     services.push(result.service);
     return result;
   }
@@ -190,7 +199,7 @@ describe('PreviewService Quick Tunnel lifecycle', () => {
     const encryptedPort = encryptedRuntimeCloudPort(
       createLocalCloudPort({ identity: { userId }, workspaces: [] })
     );
-    const { service } = setup(workspaceId, {}, encryptedPort.remotePreview);
+    const { service } = setup(workspaceId, encryptedPort.remotePreview);
     const result = await service.createPreview(createRequest());
     expect(result).toMatchObject({ success: true, connection: { status: 'active' } });
     expect(
@@ -494,7 +503,7 @@ describe('PreviewService Quick Tunnel lifecycle', () => {
       },
       closeAll: async () => {},
     } as unknown as LanMemberPorts;
-    const { service, repo } = setup(workspaceId, { memberPorts });
+    const { service, repo } = setup(workspaceId, undefined, undefined, { memberPorts });
     await repo.upsertDocMeta('', { machineId: member });
     const acquired = await service.acquireEndpoint(request);
     expect(acquired.success, JSON.stringify(acquired)).toBe(true);
@@ -756,4 +765,156 @@ describe('PreviewService Quick Tunnel lifecycle', () => {
       }
     }
   );
+
+  it('stops the target server process only when revoke explicitly requests stopProcess', async () => {
+    const stopTargetProcess = vi.fn(async () => {});
+    const { service, state } = setup(workspaceId, undefined, stopTargetProcess);
+    const request = createRequest();
+    const local = await service.acquireEndpoint(request);
+    expect(local.success).toBe(true);
+    const remote = await service.createPreview(request);
+    expect(remote.success).toBe(true);
+
+    // Normal revoke closes only the remote tunnel and keeps local proxy & server untouched.
+    const normalRevoke = await service.revokePreview({
+      ...request,
+      type: 'session/preview-revoke',
+    });
+    expect(normalRevoke.success).toBe(true);
+    expect(stopTargetProcess).not.toHaveBeenCalled();
+    expect(await (await fetch(local.endpoint?.viewerUrl ?? '')).text()).toBe('development server');
+
+    // Explicit stopProcess closes local proxy too and stops the exact validated loopback target.
+    const fullRevoke = await service.revokePreview({
+      ...request,
+      type: 'session/preview-revoke',
+      stopProcess: true,
+    });
+    expect(fullRevoke.success).toBe(true);
+    expect(state().connection?.status).toBe('closed');
+    expect(stopTargetProcess).toHaveBeenCalledTimes(1);
+    expect(stopTargetProcess).toHaveBeenCalledWith(
+      expect.objectContaining({ protocol: 'http', host: '127.0.0.1', port })
+    );
+    await expect(fetch(local.endpoint?.viewerUrl ?? '')).rejects.toThrow();
+  });
+
+  it('allows authorized team members to remotely view and manage previews while enforcing resolved localProjectId and denying unauthorized members', async () => {
+    const verifyControl = vi.fn(async ({ intent }) => ({
+      requesterUserId: intent.requesterUserId,
+      expiresAt: Date.now() + 120_000,
+    }));
+    const allowedMembers = new Set(['teammate-1', 'e2ee-member:aa']);
+    const verifySessionAccess = vi.fn(async ({ requesterUserId }) => ({
+      allowed: allowedMembers.has(requesterUserId),
+      ...(allowedMembers.has(requesterUserId) ? {} : { message: 'Project not shared.' }),
+    }));
+    const localProjectId = 'proj-shared' as import('@lody/shared').LocalProjectId;
+    const { service, state } = setup(workspaceId, { verifyControl }, undefined, {
+      metaOverrides: {
+        project: { kind: 'local', machineId, localProjectId },
+      },
+      verifySessionAccess,
+    });
+
+    const teammateRequest = createRequest({
+      requestedByUserId: 'teammate-1',
+      approval: {
+        source: 'browser_address',
+        targetClass: 'loopback',
+        target: { protocol: 'http', host: '127.0.0.1', port },
+        confirmedByUserId: 'teammate-1',
+        confirmedAt: Date.now(),
+      },
+    });
+
+    await service.authorizeRemoteControl(
+      sessionId,
+      'teammate-1',
+      { action: 'create', target: teammateRequest.target, restart: false },
+      {
+        runtimeNonce: service.controlAuthority.runtimeNonce,
+        requestId: '00000000-0000-4000-8000-000000000101',
+        requestToken: 'member-proof',
+      }
+    );
+    expect(verifyControl).toHaveBeenCalledWith(
+      expect.objectContaining({ localProjectId: 'proj-shared' })
+    );
+    expect(verifySessionAccess).toHaveBeenCalledWith({
+      sessionId,
+      requesterUserId: 'teammate-1',
+      localProjectId: 'proj-shared',
+    });
+
+    const created = await service.createPreview(teammateRequest);
+    expect(created.success).toBe(true);
+    expect(created.connection?.status).toBe('active');
+    expect(created.connection?.approvedByUserId).toBe('teammate-1');
+
+    const status = await service.getStatus({
+      type: 'session/preview-status',
+      machineId,
+      workspaceId,
+      sessionId,
+      requestedByUserId: 'teammate-1',
+      renewEndpointId: created.connection?.endpointId,
+    });
+    expect(status.success).toBe(true);
+    expect(status.connection?.publicUrl).toBe(created.connection?.publicUrl);
+
+    const e2eeStatus = await service.getStatus(
+      {
+        type: 'session/preview-status',
+        machineId,
+        workspaceId,
+        sessionId,
+        requestedByUserId: 'member-account',
+      },
+      { accessRequesterUserId: 'e2ee-member:aa' }
+    );
+    expect(e2eeStatus.success).toBe(true);
+    expect(e2eeStatus.connection?.publicUrl).toBe(created.connection?.publicUrl);
+
+    await expect(
+      service.authorizeRemoteControl(
+        sessionId,
+        'outsider',
+        { action: 'status' },
+        {
+          runtimeNonce: service.controlAuthority.runtimeNonce,
+          requestId: '00000000-0000-4000-8000-000000000102',
+          requestToken: 'outsider-proof',
+        }
+      )
+    ).rejects.toThrow('Project not shared.');
+    const deniedStatus = await service.getStatus({
+      type: 'session/preview-status',
+      machineId,
+      workspaceId,
+      sessionId,
+      requestedByUserId: 'outsider',
+    });
+    expect(deniedStatus).toMatchObject({ success: false, error: 'grant_denied' });
+    expect(deniedStatus.connection).toBeUndefined();
+    const deniedRevoke = await service.revokePreview({
+      type: 'session/preview-revoke',
+      machineId,
+      workspaceId,
+      sessionId,
+      requestedByUserId: 'outsider',
+    });
+    expect(deniedRevoke).toMatchObject({ success: false, error: 'grant_denied' });
+    expect(state().connection?.status).toBe('active');
+
+    const revoked = await service.revokePreview({
+      type: 'session/preview-revoke',
+      machineId,
+      workspaceId,
+      sessionId,
+      requestedByUserId: 'teammate-1',
+    });
+    expect(revoked.success).toBe(true);
+    expect(state().connection?.status).toBe('closed');
+  });
 });

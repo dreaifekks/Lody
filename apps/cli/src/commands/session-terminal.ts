@@ -85,7 +85,10 @@ async function readMachineNames(target: TerminalToolTarget): Promise<Map<string,
   let cursor: string | undefined;
   do {
     const page = PageSchema(MachineRowSchema).parse(
-      await callTerminalSessionTool(target, 'lody_machine_list', { limit: 100, cursor })
+      await callTerminalSessionTool(target, 'lody_catalog', {
+        action: 'machines',
+        arguments: { limit: 100, cursor },
+      })
     );
     for (const machine of page.items) names.set(machine.id, machine.name);
     cursor = page.nextCursor;

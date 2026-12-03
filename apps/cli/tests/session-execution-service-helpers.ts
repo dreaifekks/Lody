@@ -1,5 +1,6 @@
 import type { NativeAgentWork } from '@/agent/agent-client';
 import { createSessionBackend } from '@/session/session-backend';
+import { nativeSessionCredentials } from '@/session/session-credentials';
 import { type ContentBlock } from '@agentclientprotocol/sdk';
 import { makeStreamsUpdateBinding } from '@lody/e2ee-core/adapters/loro-streams';
 import { makeNodeE2eeCustody } from '@lody/e2ee-core/adapters/node-custody';
@@ -455,6 +456,7 @@ const runSilentPromptTurn = async (options: {
     agentClient,
     terminalManager: {} as unknown,
     getWorkdir: () => '/tmp',
+    getGitHubCredentials: () => nativeSessionCredentials,
     getHostWorkdir: () => '/tmp',
     getParentSessionId: () => options.liveConfig?.parentSessionId,
     getExecutionScope: () => options.liveConfig ?? {},
@@ -1344,6 +1346,7 @@ const createGoalService = ({
     agentClient,
     acpSessionId: 'acp-goal',
     getWorkdir: () => '/tmp',
+    getGitHubCredentials: () => nativeSessionCredentials,
     getHostWorkdir: () => '/tmp',
     getParentSessionId: () => undefined,
     exec: async () => '',
@@ -1560,7 +1563,8 @@ function inboxExecutionFixture(
   prompt: (blocks: ContentBlock[]) => Promise<unknown>,
   build?: (blocks: SessionInputBlock[]) => Promise<ContentBlock[]>,
   automaticFinished?: () => void,
-  sessionId = 'inbox-session' as SessionId
+  sessionId = 'inbox-session' as SessionId,
+  encryptedExecution?: ReturnType<typeof makeEncryptedAgentExecution>
 ) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'lody-inbox-execution-'));
   const now = () => Date.parse('2026-10-12T00:00:00Z');
@@ -1619,6 +1623,7 @@ function inboxExecutionFixture(
     agentClient: client,
     terminalManager: {},
     getWorkdir: () => '/tmp',
+    getGitHubCredentials: () => nativeSessionCredentials,
     getHostWorkdir: () => '/tmp',
     getParentSessionId: () => undefined,
     getProviderBinding: () => ({ bindingId: capabilityConfigId, fingerprint: 'frozen-launch' }),
@@ -1633,6 +1638,7 @@ function inboxExecutionFixture(
   };
   let liveSession: typeof session | undefined = session;
   const deps = createBaseDeps({
+    ...(encryptedExecution ? { encryptedExecution } : {}),
     sessionManager: {
       getSession: () => liveSession,
       detachSession: (old: typeof session) => {
@@ -1696,6 +1702,7 @@ function inboxExecutionFixture(
         turn: { ...entry.turn, finished: true, endedAt: Date.parse('2026-10-12T00:00:01Z') },
       });
   };
+  deps.workspaceDocument.sessions = new Map([[sessionId, doc]]);
   const service = new SessionExecutionService(deps);
   store.inbox.activate('workspace-1', 'owner');
   const bridge = operationInboxLegacy({
@@ -1736,7 +1743,14 @@ function inboxExecutionFixture(
     userName: 'User',
     userEmail: 'user@example.com',
   };
-  const add = (id: string, depth = 0, origins: string[] = [], finish = true, userId = 'user-1') => {
+  const add = (
+    id: string,
+    depth = 0,
+    origins: string[] = [],
+    finish = true,
+    userId = 'user-1',
+    sourceTurnId = 'older-source'
+  ) => {
     store.accept({
       workspaceId: 'workspace-1' as WorkspaceId,
       ownerMachineId: 'machine-1' as MachineId,
@@ -1747,7 +1761,7 @@ function inboxExecutionFixture(
       canonicalCommand: { id },
       frozenContinuationConfig: {
         inputConfig: { prompt: 'OBSOLETE_REQUEST' },
-        sourceTurnId: 'older-source',
+        sourceTurnId,
         notificationOriginTurnIds: origins,
       },
       initiatorChainDepth: depth,

@@ -99,7 +99,7 @@ export async function listWorkspaceMcpCatalog(
  * A catalog mutation is durable once it is flushed locally; the workspace sync
  * that follows is best effort and its failure is reported, never rolled back.
  */
-async function commitCatalogChange(
+export async function commitWorkspaceFlockChange(
   repo: WorkspaceMcpRepo,
   workspaceId: WorkspaceId,
   options: { sync?: boolean },
@@ -127,7 +127,7 @@ export async function upsertWorkspaceMcpCatalogEntry(
   entry: WorkspaceMcpServerMeta,
   options: { sync?: boolean } = {}
 ): Promise<McpCatalogWriteResult> {
-  return commitCatalogChange(repo, workspaceId, options, (flock) =>
+  return commitWorkspaceFlockChange(repo, workspaceId, options, (flock) =>
     writeWorkspaceMcpServerToFlock(flock, entry)
   );
 }
@@ -138,7 +138,7 @@ export async function deleteWorkspaceMcpCatalogEntry(
   mcpServerId: McpServerId,
   options: { sync?: boolean } = {}
 ): Promise<McpCatalogWriteResult> {
-  return commitCatalogChange(repo, workspaceId, options, (flock) =>
+  return commitWorkspaceFlockChange(repo, workspaceId, options, (flock) =>
     deleteWorkspaceMcpServerFromFlock(flock, mcpServerId)
   );
 }
@@ -150,7 +150,7 @@ export async function upsertWorkspaceAgentRoleEntry(
   role: AgentRole,
   options: { sync?: boolean } = {}
 ): Promise<McpCatalogWriteResult> {
-  return commitCatalogChange(repo, workspaceId, options, (flock) =>
+  return commitWorkspaceFlockChange(repo, workspaceId, options, (flock) =>
     writeWorkspaceAgentRoleToFlock(flock, role)
   );
 }

@@ -207,6 +207,25 @@ describe('SettingsCategoryList', () => {
     expect(container.querySelector('[role="switch"]')).toBeNull();
   });
 
+  it('omits Today from Experimental features even when the master switch is on', async () => {
+    store?.set(experimentalFeaturesEnabledAtom, true);
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root?.render(
+        <Provider store={store}>
+          <ExperimentalFeaturesSection />
+        </Provider>
+      );
+    });
+    expect(
+      container.querySelector('[role="switch"][aria-label="Enable experimental features"]')
+    ).not.toBeNull();
+    expect(container.querySelector('[role="switch"][aria-label="Today"]')).toBeNull();
+    expect(container.textContent).not.toContain('Today');
+  });
+
   it('keeps Roost in developer features without an experimental master gate', async () => {
     store?.set(experimentalFeaturesEnabledAtom, false);
     store?.set(developerModeEnabledAtom, true);

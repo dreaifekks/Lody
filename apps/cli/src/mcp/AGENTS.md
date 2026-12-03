@@ -8,7 +8,7 @@ Parent rules apply; see [README](README.md).
   ALS in `session-command-environment.ts`. Require exact workspace/machine scope
   and an active Turn (local: its user). After a clean release, the same live Agent
   still acts for that Turn until Stop, its exit or the next Turn.
-  Cloud keeps authenticated commands/recovery.
+  Cloud keeps remote/collaborator auth and catch-up; same-machine owners use the daemon repo.
   `cli/call-tool` permits only read-only TERMINAL_SESSION_TOOLS under daemon identity.
 
 - MCP sharing requires the active Turn user to equal the CLI authenticated account.
@@ -17,13 +17,11 @@ Parent rules apply; see [README](README.md).
 - `lody_mcp_configure` derives the workspace from MCP context and reauthorizes with the
   daemon credential. Require an explicit human request for configuration/credentials.
   Create random ids without default selection; UI/CLI owns review, updates and selection.
-  Credential fields allow only ${VAR} or daemon passthrough; never echo connection values.
+  Credential fields allow only `${VAR}` or daemon passthrough; never echo connection values.
   Changes affect future starts, never the running Agent.
-
-- End responses; GET /mcp returns 405.
-- Apply withLoopbackNoProxy last in session/acp-runner environments, preserving both
-  NO_PROXY and no_proxy for loopback. See [proxy rationale](README.md#http-and-loopback).
-
+- End every HTTP response; answer `GET /mcp` with 405. Apply `withLoopbackNoProxy` last
+  in `session.ts`/`acp-runner.ts` env assembly (`NO_PROXY` and `no_proxy`).
+  [Rationale](README.md#http-and-loopback).
 - Bound every Agent-authored persisted field, collection, complete configuration, and catalog.
   Serialize per-workspace Agent config writes before checking local name/count bounds;
   the shared CRDT is not a global CAS. Keep catalog writes locally durable while surfacing sync
@@ -59,49 +57,38 @@ Parent rules apply; see [README](README.md).
   catalogs and inferred defaults rederive until authored; explicit access remains strict.
   Follow [freshness rules](README.md#machine-catalog-retry-guidance).
 
-- Native-app tools use ios_simulator_preview/android_emulator_preview; web uses
-  report_preview_candidate. Bind local control to the MCP Session and resolve the active
-  user in the daemon. Return operation handles, never viewer URLs/raw transport errors.
-  Reuse the existing lifecycle owner and schema.
-
-- Share lib/resource-discovery.ts. Daemon catalogs report catalog_syncing before baseline;
-  Role targets require fresh sync. Standalone CLI syncs unless offline. Use active-Turn
-  identity and canReadAgentRole; explicit creation retains its grant contract. Preserve
-  unavailable readable Roles, three-state presence and credential allowlists.
-
-- MCP defaults wait at most one second for the daemon baseline. Only a persisted remote
-  workspace checkpoint permits cold cached defaults; local rows do not. Otherwise reject
-  retryably before Operation acceptance. Freeze ids; explicit [] bypasses defaults.
-  Startup may warn and use complete selected rows locally; missing rows fail. Timeouts
-  never stop the shared reader.
+- `lody_session_manage` `pr_*` actions act only on the calling Session from MCP context,
+  with source `agent`. `lody_simulator_preview` serves native apps (`ios` macOS-only, fixed
+  at build); web previews use `lody_report_preview_candidate`. Bind local control to MCP
+  context and resolve the user in the daemon; return operation handles, reuse existing owners.
+- Share `lib/resource-discovery.ts`. Daemon catalogs report `catalog_syncing` before
+  baseline; Role targets require fresh sync. Use active-Turn identity and `canReadAgentRole`.
+  Preserve unavailable readable Roles, three-state presence and credential allowlists.
+- MCP defaults wait <=1s for daemon baseline; cold cache requires persisted remote
+  checkpoint, else retryable rejection. Freeze ids; `[]` bypasses defaults.
 
 - Directory cursors bind resource, workspace, user and filters. Operations additionally
   bind requester Session and query only that user's machine-local rows; list replies
   contain no canonical prompt or assistant output. See
   [discovery Spec](../../../../specs/resource-discovery.md).
 
-- Use stable ids and strict inputs. Create/chat require caller-chosen Operation ids.
-  Persist creates before availability checks; transient post-accept failures leave fixed
-  targets for replay. resume=true recovers without a prompt. Deliver completion through
-  Inbox; expose no wait tool and disallow new uses of legacy wait=true.
-
-- Chat inherits omitted mode/model/options from the target's last model turn, otherwise
-  last matching turn. Explicit fields/category options win; model changes drop old options.
-  Validate effort/Fast against the final model; missing per-model data defers to runtime.
-  Drop incompatible inherited selectors even with uncertain freshness; only explicit misses
-  block. Fill builtin mode only when empty. [Rationale](README.md#chat-configuration).
-- Create MCP order is explicit input, exact sourceTurnId selection, target project defaults,
-  then workspace defaults. Chat uses its target's latest choice. Preserve [] and freeze
-  every target at Operation acceptance.
-
-- `lody_session_create_options` publishes modes and option ids/types/choices per config,
-  never current values. Defaults stay sparse: online machines, one config, current local
-  project and no GitHub fetch. Expand only explicit queries. Permissions follow user
-  authorization. Daemon reads use its replica without starting Streams sync; unresolved
-  selection returns retryable SYNC_UNAVAILABLE. See [freshness](README.md#machine-catalog-retry-guidance).
-
-- Machine presence is online/offline/unknown. absence from an unsynced `classifyMachinePresence` view means
-  unknown; block dispatch/report `MACHINE_OFFLINE` only for definite offline, never on
+- Canonicalize entity selectors to stable IDs before acceptance, failing closed with `Did
+  you mean` restricted to `canReadAgentRole` and authorized targets ([selectors](README.md#entity-selector-resolution));
+  keep strict schemas. Create/chat require caller-chosen Operation ids; create persists
+  before availability checks, `resume: true` recovers without a prompt, completion delivers
+  via Inbox (no wait tool; forbid new `wait=true`).
+- Chat inherits omitted mode/model/options from target's last model turn, else last matching
+  turn; explicit fields win; model changes drop old options. Validate effort/Fast against
+  final model without probe-mismatch rejection. Drop incompatible inherited selectors; only
+  explicit misses block. Fill builtin mode only if empty. [Rationale](README.md#chat-configuration).
+- Create MCP order: explicit, `sourceTurnId` selection, project defaults, workspace defaults;
+  chat uses target's latest choice. Preserve `[]` and freeze at acceptance.
+- `lody_session_create_options` publishes modes/option ids/types/choices per config, never
+  current values; stay sparse by default, expanding on explicit queries. Daemon reads use
+  its replica without starting Streams sync (`SYNC_UNAVAILABLE` is retryable).
+  [Freshness](README.md#machine-catalog-retry-guidance).
+- Machine presence is online/offline/unknown via `classifyMachinePresence`: absence from an
+  unsynced view is unknown; block dispatch/report `MACHINE_OFFLINE` only for definite offline, never on
   an RPC timeout. Unknown proceeds under its own deadline. Expose three-state liveness,
   never a boolean.
   Contract: `specs/loro-ephemeral-presence-channel.md`;
@@ -112,16 +99,16 @@ Parent rules apply; see [README](README.md).
   one unreadable item must not fail others. Follow [Operation rules](../orchestration/AGENTS.md).
 
 - LAN history uses the bound local machine-access check across owned members; hosted grants never replace it.
-
-- `session_history` uses `SessionData.history.readVisiblePage`, never getHistory.
-  Limits count displayable turns; cursors retain raw positions through hidden/empty rows.
-  hasMore follows raw rows, so scan-budget exhaustion cannot claim completion.
-  Mentions use `[@Title](lody://session/<id>?workspace=<id>)`; bare ids and legacy
-  session:// remain accepted, with explicit workspace matching tool context.
-
-- Single create/chat attachments require durable Operations and sessionInputAttachments
-  on the calling daemon. Resolve within the calling Session's workspace; freeze references
-  before acceptance and reuse on retry. Legacy wait/batch inputs reject attachments.
+- `session_history` uses `SessionData.history.readVisiblePage` (displayable-turn limits, raw
+  cursors, `hasMore` from raw rows); mentions accept `[@Title](lody://session/<id>?workspace=<id>)`.
+- Keep one published tool per job ([catalog size](README.md#catalog-size)): batch is a mode,
+  low-frequency families are action tools. Never mix reads into mutating families when it
+  drops `readOnlyHint`; update `lody-mcp-server.test.ts` guards on changes. Zod is the sole
+  schema; keep every field description reachable ([help](README.md#command-help)).
+- Single create/chat attachments require durable Operations and `sessionInputAttachments` on
+  the calling daemon. Resolve in the calling Session's authoritative workspace, freeze before
+  acceptance, reuse on retry; batch/legacy-wait reject attachments.
+  [Input Spec](../../../../specs/cli-session-attachments.md).
 
 - The user-owned inherited `collaborationStopped` barrier rejects delegation. Agents and
   completion callbacks must never clear it; execution also fences setup and prompt dispatch.

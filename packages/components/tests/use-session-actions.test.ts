@@ -1,3 +1,4 @@
+import { createSessionControlPlaneMirror } from '@lody/shared/session-control-plane';
 // @vitest-environment jsdom
 import { cloudOperations } from '../src/lib/cloud-api-operations';
 import { buildVisibleMachineIndex } from '../src/lib/visible-machine-index';
@@ -34,7 +35,6 @@ import {
   CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
   getSessionRoomId,
   getSessionCancelRequestMarker,
-  createSessionControlPlaneMirror,
   isLoroRepoDocDeleted,
   machineFlockKeys,
   type LocalProjectId,
@@ -138,12 +138,6 @@ vi.mock('../src/hooks/use-authenticated-convex', () => ({
 }));
 
 import { runtimeAtom, type WorkspaceRuntime } from '../src/atoms/runtime';
-import { lodyPresenceNowMsAtom, lodyPresenceStatesAtom } from '../src/atoms/presence';
-import {
-  SessionArchiveConfirmationDialog,
-  useArchiveSessionWithConfirmation,
-} from '../src/components/sessions/session-archive-confirmation';
-import { initI18n } from '../src/i18n';
 import { docMetaCacheReadyAtom, sessionMetaCacheAtom } from '../src/atoms/doc-meta';
 import {
   editSessionRunConfigDraftAtom,
@@ -179,16 +173,6 @@ import {
 (
   globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }
 ).IS_REACT_ACT_ENVIRONMENT = true;
-
-type ConfirmedArchive = (sessionId: SessionId, options?: { confirm?: boolean }) => Promise<boolean>;
-
-function ConfirmedArchiveProbe({ onReady }: { onReady: (archive: ConfirmedArchive) => void }) {
-  const archive = useArchiveSessionWithConfirmation(useSessionActions().archiveSession);
-  useEffect(() => {
-    onReady(archive);
-  }, [archive, onReady]);
-  return createElement(SessionArchiveConfirmationDialog);
-}
 
 function ActionsProbe({ onReady }: { onReady: (actions: SessionActions) => void }) {
   const actions = useSessionActions();
@@ -1158,7 +1142,31 @@ describe('useSessionActions', () => {
     const doc = new LoroDoc();
     const control = createSessionControlPlaneMirror({
       doc,
-      initialState: { session: { id: sessionId } },
+      initialState: {
+        session: { id: sessionId },
+        mq: [
+          {
+            task: 'queued B',
+            userId: 'user-1',
+            userTurnId: 'queued-B',
+            timestamp: '2026-11-20T00:00:00Z',
+            project: undefined,
+            acpSessionConfig: { prompt: 'queued B', cliType: 'builtin', agentType: 'codex' },
+          },
+        ],
+      },
+    });
+    control.setState((draft) => {
+      draft.mq = [
+        {
+          task: 'queued B',
+          userId: 'user-1',
+          userTurnId: 'queued-B',
+          timestamp: '2026-11-20T00:00:00Z',
+          project: undefined,
+          acpSessionConfig: { prompt: 'queued B', cliType: 'builtin', agentType: 'codex' },
+        },
+      ] as never;
     });
     const runtime = createRuntime({ repo: metaRepo.repo });
     runtime.withSessionStore = async (_id, fn) =>
@@ -1174,6 +1182,7 @@ describe('useSessionActions', () => {
 
       expect(rpcOptions).toEqual([{ timeoutMs: 2_000, pauseInbox: false }]);
       expect(control.getState().cancelRequest?.id).toBeUndefined();
+      expect(control.getState().mq?.[0]?.paused).not.toBe(true);
       expect(metaRepo.getSession(sessionId)?.lastCanceledTurn).toBe('assistant-running');
     } finally {
       control.dispose();
@@ -1198,7 +1207,31 @@ describe('useSessionActions', () => {
     const doc = new LoroDoc();
     const control = createSessionControlPlaneMirror({
       doc,
-      initialState: { session: { id: sessionId } },
+      initialState: {
+        session: { id: sessionId },
+        mq: [
+          {
+            task: 'queued B',
+            userId: 'user-1',
+            userTurnId: 'queued-B',
+            timestamp: '2026-11-20T00:00:00Z',
+            project: undefined,
+            acpSessionConfig: { prompt: 'queued B', cliType: 'builtin', agentType: 'codex' },
+          },
+        ],
+      },
+    });
+    control.setState((draft) => {
+      draft.mq = [
+        {
+          task: 'queued B',
+          userId: 'user-1',
+          userTurnId: 'queued-B',
+          timestamp: '2026-11-20T00:00:00Z',
+          project: undefined,
+          acpSessionConfig: { prompt: 'queued B', cliType: 'builtin', agentType: 'codex' },
+        },
+      ] as never;
     });
     const runtime = createRuntime({ repo: metaRepo.repo });
     runtime.withSessionStore = async (_id, fn) =>
@@ -1222,6 +1255,7 @@ describe('useSessionActions', () => {
       const stopped = actions.requestSessionCancel(sessionId, 'assistant-stop');
       await flushEntered.promise;
       expect(control.getState().cancelRequest?.turnId).toBe('assistant-stop');
+      expect(control.getState().mq?.[0]).toMatchObject({ task: 'queued B', paused: true });
       expect(metaRepo.getSession(sessionId)?.lastCanceledTurn).toBeUndefined();
       expect(rpcReceipts).toEqual([
         {
@@ -1345,6 +1379,30 @@ describe('useSessionActions', () => {
     await streamCreate.promise;
   });
 
+  it('records encrypted workspace daily activity after creating a session when usage sharing is allowed', async () => {
+    const { writeDeviceUsageSharing } = await import('../src/lib/usage-sharing');
+    writeDeviceUsageSharing(true);
+    try {
+      const sessionId = 'encrypted-dau' as SessionId;
+      const runtime = createRuntime({ contentMode: 'e2ee' });
+      const actions = await renderActions(runtime);
+      const created = await actions.startSession(createSessionPayload(sessionId), {
+        role: 'user',
+        userId: 'user-1',
+        timestamp: '2026-11-23T00:00:00.000Z',
+        items: [{ type: 'text', text: 'synthetic' }],
+        fileDiff: [],
+        inputConfig: { inputBlocks: [{ type: 'text', text: 'synthetic' }] },
+      } as never);
+      expect(created?.sessionId).toBe(sessionId);
+      expect(recordMyWorkspaceDailyActiveUser.mock.calls).toContainEqual([
+        { workspaceId: runtime.workspaceId },
+      ]);
+    } finally {
+      window.localStorage.clear();
+    }
+  });
+
   it('blocks a new free session when the Flock metadata cache is at the limit', async () => {
     billingEntitlementState.effectivePlanTier = 'free';
     const sessionMetaCache = Object.fromEntries(
@@ -1398,6 +1456,37 @@ describe('useSessionActions', () => {
     await expect(
       actions.createSession(createSessionPayload('new-session-while-loading' as SessionId))
     ).resolves.toMatchObject({ sessionId: 'new-session-while-loading' });
+  });
+
+  it('pins a conversation started from a pin section at the top of that section', async () => {
+    const existingId = 'existing-top' as SessionId;
+    const sessionMetaCache = {
+      [getSessionRoomId(existingId)]: {
+        id: existingId,
+        isPinned: true,
+        pinSectionId: 'maintenance',
+        orderKey: '80',
+      } as SessionMeta,
+    };
+    const upsertDocMeta = vi.fn(async () => undefined);
+    const runtime = createRuntime({
+      repo: { upsertDocMeta } as unknown as WorkspaceRuntime['repo'],
+    });
+    const actions = await renderActions(runtime, { docMetaCacheReady: true, sessionMetaCache });
+    const sessionId = 'session-in-section' as SessionId;
+
+    const { sessionMeta } = await actions.createSession({
+      ...createSessionPayload(sessionId),
+      isPinned: true,
+      pinSectionId: 'maintenance',
+    });
+
+    expect(sessionMeta).toMatchObject({ isPinned: true, pinSectionId: 'maintenance' });
+    expect(sessionMeta.orderKey! < '80').toBe(true);
+    expect(upsertDocMeta).toHaveBeenCalledWith(
+      getSessionRoomId(sessionId),
+      expect.objectContaining({ isPinned: true, pinSectionId: 'maintenance' })
+    );
   });
 
   it('does not mutate through a runtime from a different workspace slug', async () => {
@@ -1544,6 +1633,62 @@ describe('useSessionActions', () => {
     metaWrite.resolve();
     await dispatchPromise;
     expect(requestSessionDispatchTurn).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps a later activation watermark and advances an older one across a long history', async () => {
+    const sessionId = 'session-dispatch-watermark' as SessionId;
+    const machineId = 'machine-1' as MachineId;
+    const history = Array.from({ length: 300 }, (_, index) => ({
+      id: `turn-${index}`,
+      role: index % 2 === 0 ? 'user' : 'assistant',
+      userId: 'user-1',
+      timestamp: '2026-07-03T00:00:00.000Z',
+      status: 'pending',
+      read: false,
+      inputConfig: {
+        prompt: 'hello',
+        inputBlocks: [{ type: 'text', text: 'hello' }],
+        cliType: 'builtin',
+        agentType: 'codex',
+      },
+    }));
+    const meta: { machineId: MachineId; latestUserMsgId?: string } = { machineId };
+    const runtime = createRuntime({
+      repo: {
+        getDocMeta: vi.fn(async () => ({ meta: { ...meta } })),
+        upsertDocMeta: vi.fn(async (_roomId: string, patch: { latestUserMsgId?: string }) => {
+          Object.assign(meta, patch);
+        }),
+      } as unknown as WorkspaceRuntime['repo'],
+    }) as WorkspaceRuntime & {
+      withSessionStore: WorkspaceRuntime['withSessionStore'];
+      requestSessionDispatchTurn: WorkspaceRuntime['requestSessionDispatchTurn'];
+    };
+    const control: { humanInputReceipts?: Record<string, { userId: string }> } = {};
+    runtime.withSessionStore = vi.fn(async (_sessionId: unknown, fn: (store: unknown) => unknown) =>
+      fn({
+        getState: vi.fn(() => ({ history })),
+        sessionData: sessionDataOver(history),
+        setState: (update: (draft: typeof control) => void) => update(control),
+        waitUntilSynced: vi.fn(async () => undefined),
+      })
+    ) as unknown as WorkspaceRuntime['withSessionStore'];
+    runtime.requestSessionDispatchTurn = vi.fn(async (_sessionId, userTurnId) => ({
+      type: 'session/dispatch-turn_response' as const,
+      sessionId,
+      userTurnId,
+      accepted: true,
+      disposition: 'accepted' as const,
+    })) as unknown as WorkspaceRuntime['requestSessionDispatchTurn'];
+    const actions = await renderActions(runtime);
+
+    meta.latestUserMsgId = 'turn-298';
+    await actions.requestSessionDispatch(sessionId, 'turn-0', { machineId });
+    expect(meta.latestUserMsgId).toBe('turn-298');
+
+    meta.latestUserMsgId = 'turn-0';
+    await actions.requestSessionDispatch(sessionId, 'turn-298', { machineId });
+    expect(meta.latestUserMsgId).toBe('turn-298');
   });
 
   it('resolves when the metadata write fails after RPC fast-path delivery', async () => {

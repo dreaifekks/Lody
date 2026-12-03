@@ -58,6 +58,8 @@ export function scheduleDefinitionFingerprint(
   if (definition.messageVersion === 1 && !document.message)
     throw new Error('Scheduled message payload is missing');
   if (document.message) {
+    if (definition.mcpServerIds !== undefined)
+      throw new Error('Scheduled messages store MCP selection in the message payload');
     ScheduledMessageSchema.parse(document.message);
     const text = scheduledMessagePrompt(document.message);
     if (text !== document.prompt)
@@ -127,6 +129,11 @@ export function manualScheduleRunKey(scheduleId: string, manualRunId: string): s
 export function scheduleOwnSessionId(scheduleId: string, epoch: number, sequence = 0): SessionId {
   const identity = ['lody.schedule.v1', 'own-session', scheduleId, epoch];
   return uuidV8(sequence === 0 ? identity : [...identity, sequence]) as SessionId;
+}
+
+/** Activity id of the save that applies one edit proposal card: fixed per card, unique across cards. */
+export function scheduleEditProposalActivityId(sessionId: string, proposalId: string): string {
+  return uuidV8(['lody.schedule.v1', 'edit-proposal', sessionId, proposalId]);
 }
 
 function uuidV8(payload: unknown): string {

@@ -6,24 +6,33 @@ Agent exits and across daemon restarts. `false` keeps waiting;
 registering Session. Workspace identifies the daemon/storage owner; it does not
 replace the Session as the continuation target.
 
+Automations perceive state transitions; time-triggered work belongs to Schedules. The
+[Session automation events Spec](../../../../specs/session-automation-events.md) (draft) defines the
+event-perception boundary, slot supersession and causal-depth contract, and the
+[event perception design note](../../../../.agents/notes/implemented/architecture/2026-11-28-session-automation-event-perception.md)
+records the rationale and rejected alternatives behind it.
+
 | Boundary            | Owner                                                                                                                                               | Responsibility                                                                                |
 | ------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
 | Public API          | [condition contracts](../../../../packages/shared/src/automations/conditions.ts), [control](../../../../packages/shared/src/automations/control.ts) | Registration, result, inspection, cancellation and Session feature settings                   |
 | Agent guidance      | [MCP skill](../mcp/skills/lody-automations/SKILL.md)                                                                                                | Progressive workflow, data references, runnable example and generated API schemas             |
-| Persistence         | [ledger](storage/ledger.ts)                                                                                                                         | Waits, results, fixed continuation identities, source observations and native unfinished work |
-| Scheduling          | [runtime](runtime/engine.ts)                                                                                                                        | Reevaluation, expiry, submission fencing, reconciliation and cancellation                     |
-| JavaScript          | [programs](programs/codemode.ts)                                                                                                                    | CodeMode interpreter and scoped read capability                                               |
-| Product policy      | [Session policies](policies/session.ts)                                                                                                             | Fixed merge/archive, quota/recovery and idle/compact behavior                                 |
-| Resource effects    | [Session adapter](actions/session-actions-legacy.ts)                                                                                                | Existing queue, permissions, native continuation and compaction                               |
-| Composition         | [workspace](workspace-legacy.ts)                                                                                                                    | Fleet lifetime, local control and existing source owners                                      |
-| Execution authority | [Session authority](../session/session-automation-authority.ts)                                                                                     | Admission barriers, release proof, group settlement and exact-input cancellation              |
+| Persistence         | [ledger](storage/ledger.ts), [schema](storage/schema.ts)                                              | Waits, results, fixed continuation identities, source observations and native unfinished work |
+| Scheduling          | [runtime](runtime/engine.ts), [managed runs](runtime/managed-runs.ts)                                 | Reevaluation, expiry, submission fencing, reconciliation, cancellation and long-run ownership |
+| JavaScript          | [programs](programs/codemode.ts)                                                                      | CodeMode interpreter and scoped read capability                                               |
+| Product policy      | [Session policies](policies/session.ts), [delivery](policies/delivery.ts)                             | Fixed merge/archive, auto delivery coordinator, quota/recovery and idle/compact behavior      |
+| Admission & effects | [authorization](actions/authorization.ts), [Session adapter](actions/session-actions-legacy.ts)       | Built-in conditions, sync/async admission, queue handoff, archive and compaction              |
+| Control surface     | [commands](control/commands.ts)                                                                       | Local CLI/MCP command routing and proof-verified remote machine control                       |
+| Composition         | [workspace](workspace-legacy.ts)                                                                      | Fleet lifetime, shutdown drain, shared wake queue and existing source owners                  |
+| Execution authority | [Session authority](../session/session-automation-authority.ts)                                       | Admission barriers, release proof, group settlement and exact-input cancellation              |
 
 Automations run in plaintext and encrypted workspaces. In an encrypted workspace, the
 [Session adapter](actions/session-actions-legacy.ts) signs each queued continuation as this
 machine, and encrypted admission refuses an automation input without that signature, as it
 does for scheduled runs. The ledger stays machine-local, and continuation text enters the
-Session through its encrypted history. The PR poller is not registered there, so `github.*`
-reads stay `unknown`. Remote control rides workspace Machine RPC, which encrypted
+Session through its encrypted history. The local PR poller uses the account’s repository-scoped GitHub credentials and feeds
+PR/CI observations into the local automation ledger. PR state stays in protected Loro metadata;
+hosted PR association and content caches remain disabled. Device-only machine composition
+keeps its existing lack of account GitHub credentials. Remote control rides workspace Machine RPC, which encrypted
 workspaces withhold. Fleet therefore installs the remote verifier, and the renderer offers
 remote controls, only where the shared content policy supports `rpc`.
 
@@ -68,8 +77,19 @@ Optional `reason`, `intervalMs` (default 30 seconds, minimum 1 second) and
 `--interval` and `--expires-at` (ISO time or epoch milliseconds). Checks begin at
 registration; already-ready conditions do not require a later source transition.
 Intervals are minimum delays after a check, subject to bounded concurrency and Host
-availability. Expired waits cannot create a continuation. Matching active
-registrations in the same Session deduplicate; a terminal wait may be registered again.
+availability. Expired waits cannot create a continuation.
+
+Every registration belongs to a slot: its optional `key` (CLI `--key`), or the
+Session's shared default slot when omitted. Registering into a slot atomically
+supersedes that slot's unfinished wait and withdraws its continuation when it has
+not started execution, atomically at the Session input owner; a continuation
+already running is never cancelled by replacement. Rephrasing or
+redirecting a task therefore replaces its watcher rather than multiplying it, and
+cancelling the visible wait ends the lineage behind it. Parallel observation is an
+explicit opt-in through distinct keys. Registration reports the superseded wait ids
+and the Session's active waits, so a caller never needs a prior `list` to know what
+already watches. Matching active registrations in the same slot deduplicate; a
+terminal wait may be registered again.
 
 Each evaluation receives `{ctx}` with `sessionId`, `workspaceId`, `now` and
 `read(resource, parameters?)`. Reads return `{value, observedAt}`; the Host checks
@@ -92,13 +112,19 @@ Programs cannot select another Session or directly access Node or the daemon env
 [event composition](examples/wait-for-event.js); an event example requires an
 installed source that publishes that fact.
 
-`ctx.exec({ command, args?, cwd? })` runs a local executable without shell interpolation in the Session workdir; `cwd` is relative to that directory. It returns `exitCode`, `signal`, `stdout` and `stderr`, including nonzero exits. Commands run with the local OS user's authority and can access files and the network. The Host supplies a limited environment. Use only checks that are safe to repeat: interruption and Host restart may cause another execution, and a Host crash can leave a process running.
+`ctx.exec({ command, args?, cwd? })` runs a local executable without shell interpolation in the Session workdir; `cwd` is relative to that directory. It returns `exitCode`, `signal`, `stdout` and `stderr`, including nonzero exits. Commands run with the local OS user's authority and can access files and the network. The Host supplies a limited environment (`PATH`, home/temp directories, and host proxy variables `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY` in either case, which may carry proxy URL credentials, while excluding unrelated host or Agent credentials). Use only checks that are safe to repeat: interruption and Host restart may cause another execution, and a Host crash can leave a process running.
 
 Each check has a 30-second deadline, at most 32 read, fetch or exec calls, four concurrent calls
 and a 128-KiB bound per operation. Cancellation interrupts the interpreter and
 joins in-flight operations. Five consecutive check errors
 end the wait as `failed`; successful checks reset the error count. `show` retains
 the error, check count, next check time and continuation state.
+
+A wake is never produced without observation: a check returning a result without
+any `read`, `fetch` or `exec` call fails the wait immediately, because it can only
+encode a clock comparison or a constant, and time-triggered work belongs to
+Schedules. Answering `false` — observed or not — costs no agent wake at all, so
+polling stays with the Host.
 
 CI reads request observations through the existing PR poller, using its credential,
 quota and cooldown owners. Active demand shortens the observation interval under
@@ -108,6 +134,31 @@ Run attempt and source revision are captured by the Host, separately from the
 program's result. Accepted continuations keep observation demand alive. A changed
 HEAD or rerun supersedes old evidence; dispatch checks it again, and CI continuations also verify the referenced checkouts immediately before the native
 prompt, resolving Project members through their existing scoped worktree paths.
+
+## Run a long command
+
+`run` hands a long command to the Host instead of a check: `lody automation run --
+pnpm test`, or MCP `{command: {type: "run", command, args?, cwd?, env?, reason?}}`.
+It is a wait without a program, so it shares `list`, `show`, `cancel`, the
+Session group's unsettled state and the continuation path above. The
+[run owner](runtime/managed-runs.ts) starts the process on the first check, in the
+Session workdir or a `cwd` inside it, with no shell and an explicit environment:
+the login-shell and daemon `PATH`, home/temp variables, host proxy variables (`HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY` in either case, which may carry proxy URL credentials), plus the caller's `env`.
+Output goes to `<data dir>/automations/runs/<workspace>/<wait>.log`, capped at
+16 MiB; logs older than seven days are removed when another run starts.
+
+The start is persisted before spawn. The exit, or a failure to start, is recorded
+with the bounded output tail and makes the wait due at once; the next check
+completes it with facts only: command, outcome, exit code or signal, duration,
+log path and tail. Cancel interrupts the owner, which terminates the process tree.
+Closing the owner terminates every run without recording an exit. A restarted owner
+reports each started, unfinished run as interrupted, with its pid, and never starts
+it again; a Host crash can leave that process running. Identical unfinished runs in
+one Session deduplicate. The [run decision](../../../../.agents/notes/implemented/feature/2026-11-16-managed-long-runs.md)
+records the ownership, no-restart and environment trade-offs.
+[Agent guidance](../../../../.agents/notes/implemented/simplification/2026-11-21-automation-guidance-scope.md)
+limits `run` to work that must continue beyond the current turn and resume the
+Session on exit; ordinary commands stay in the current turn.
 
 ## Completion and cancellation
 
@@ -136,6 +187,31 @@ is not undone. `activities --limit 50` also exposes native maintenance/recovery
 receipts; pass the returned `nextCursor` as JSON to `--before` for the next page.
 Private launch snapshots and credential-derived fingerprints stay in local storage.
 
+A continuation input opens with frozen provenance facts — the wait, its key,
+reason and registration time — before the resume text, so the agent can tell an
+automation wake from a human message and a superseded continuation never
+masquerades as a fresh instruction. The prefix states facts only. Every
+automation continuation advances the Session's causal chain depth by one hop
+over the depth frozen into its registration: the exact invoking turn when the
+runtime carries provenance, otherwise the requesting Session's in-flight turn,
+otherwise a human or external root at depth zero. Target-Session history never
+resets that count. A turn at the cap cannot register new machine-caused work,
+and a continuation whose frozen depth would exceed it fails durably instead of
+blocking, so an unattended loop through the ledger or cross-Session messages
+reaches `CHAIN_DEPTH_EXCEEDED` within the shared hop budget. A receipt settles
+when the input it delivered settles, regardless of other work the Session group
+still runs; delegated outcomes report through their own owners.
+
+The ledger retires what has ended. Terminal waits — cancelled, expired, failed,
+superseded — and their one-shot rules are pruned 48 hours after their terminal
+update; a normally matched wait retires from its continuation's settlement,
+measured from settlement time, while receipts stay inspectable through
+`activities`. One-shot rules share their wait's id; policy rules do not, so
+settling a continuation disables only its one-shot rule. Archiving or
+deleting the Session cancels its unfinished waits on the next evaluation. `list`
+returns only live rows: unfinished waits and failed waits still awaiting a
+decision; completed history is paged through `activities`.
+
 ## Built-in Session behavior
 
 `lody automation configure --file settings.json` changes ordinary Session settings;
@@ -146,6 +222,7 @@ Lody code and is not a caller-authored rule graph.
 {
   "recoverCapacity": true,
   "archiveAfterMerge": true,
+  "autoDeliver": { "fixCi": true, "resolveConflicts": true, "merge": false },
   "compactWhenIdle": {
     "contextTokens": 300000,
     "cacheTtlMs": 600000,
@@ -174,6 +251,24 @@ to `false` to prevent new submissions. Use `cancel` for an already accepted inpu
   evidence. Archive waits for the entire Session group, including children, queues,
   Goals and native/automation work, then rechecks under existing admission barriers
   and commits the root last.
+- **Auto delivery:** the user's click or request turns it on for the Session's current
+  pull request ([Spec](../../../../specs/session-auto-delivery.md)). [`policies/delivery.ts`](policies/delivery.ts)
+  decides each step from PR poller checkpoints, which now record CI and merge state,
+  and keeps attempts per enablement in its own checkpoint. A step publishes one
+  `session.delivery.step` event with a deterministic id before progress is recorded,
+  so a crash repeats nothing. The policy turns the event into the existing Create PR,
+  Fix CI, Resolve Conflicts or a merge request. Admission checks that the target
+  Session and its contained Tabs are idle and that the PR head still matches.
+  Opened Sessions have independent lifecycles. Progress is written to
+  `SessionMeta.autoDelivery` at transitions only, under a `Semaphore` that `configure`
+  also holds, so a pass never republishes a status the user cleared. Only an open or
+  draft current PR binds an enablement; a head with no reported check waits out
+  `DELIVERY_CI_REPORT_GRACE_MS` before it counts as having no CI, and uncommitted or
+  unpushed work stops with `workspace_unpushed`. Turning it off cancels a request that
+  has not reached the Session queue, since a disabled rule's receipt would stay
+  `blocked` and keep the group from settling. The daemon never mutates GitHub;
+  the agent merges with `gh`. Encrypted workspaces refuse it because no PR poller runs
+  there.
 - **Idle compact:** context occupancy must reach the configured threshold. The same
   idle turn must still be current and the native adapter must advertise `/compact`.
   New input or the deadline invalidates maintenance. `cacheTtlMs` is an operator

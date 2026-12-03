@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import {
+  SESSION_HISTORY_READ_MAX_PAGE,
   SessionHistoryChangesSchema,
   ResumeFromExternalChatHistoryMetaSchema,
   buildReplayPromptFromHistory,
@@ -7,6 +8,8 @@ import {
   type SessionHistoryInput,
   type SessionHistoryReadQuery,
   type SessionHistoryReadResponse,
+  type SessionHistoryPublication,
+  type SessionHistorySubscription,
   type SessionHistoryWriteOperation,
   type SessionHistoryWriteResponse,
 } from '@lody/shared';
@@ -29,6 +32,12 @@ import type { RoostSessionBackendServices } from './roost-session-backend';
 /** A command client has no native history owner, even when it runs on that machine. */
 export type RoostSessionRpc = {
   readonly coherentInspection?: boolean;
+  readonly encryptedInputOwner?: string;
+  subscribe?: (
+    subscription: Extract<SessionHistorySubscription, { action: 'open' }>,
+    onPublication: (publication: SessionHistoryPublication) => void,
+    signal: AbortSignal
+  ) => Promise<void>;
   read(query: SessionHistoryReadQuery): Promise<SessionHistoryReadResponse>;
   write(
     operation: SessionHistoryWriteOperation,
@@ -36,6 +45,8 @@ export type RoostSessionRpc = {
   ): Promise<SessionHistoryWriteResponse>;
 };
 
+const accepted = (id: string) =>
+  z.object({ status: z.literal('accepted'), turnId: z.literal(id), active: z.boolean() });
 const historyEntriesSchema = z.array(
   z
     .object({
@@ -171,47 +182,85 @@ export function createRoostRpcSessionServices(
   };
   let disposed = false;
   let checkpoint: string | undefined;
-  let watchRevision = -1;
-  let watching = false;
+  let observedRevision = -1;
+  let subscription: AbortController | undefined;
   let retry: ReturnType<typeof setTimeout> | undefined;
   const observeHead = (response: SessionHistoryReadResponse, next: string) => {
-    if ((response.historyRevision ?? -1) < watchRevision) return;
-    watchRevision = response.historyRevision ?? watchRevision;
+    if ((response.historyRevision ?? -1) < observedRevision) return;
+    observedRevision = response.historyRevision ?? observedRevision;
     checkpoint = next;
   };
-  const startWatch = () => {
-    if (disposed || !listeners.size || watching || retry || !checkpoint) return;
-    watching = true;
-    const from = checkpoint;
-    let delay = 0;
-    void (async () => {
-      const response = await readResponse({
-        kind: 'watchChanges',
-        checkpoint: from,
-        waitMs: 15_000,
-      });
-      if (disposed || !listeners.size) return;
-      const change = SessionHistoryChangesSchema.parse(response.result);
-      observeHead(response, change.checkpoint);
-      if (change.state === 'reset') {
-        notify({ kind: 'structure', from: 0, to: response.historyCount ?? 0 });
-      } else {
-        if (change.from !== undefined)
-          notify({ kind: 'structure', from: change.from, to: response.historyCount ?? 0 });
-        if (change.ids.length) notify({ kind: 'changed', ids: change.ids });
-      }
-    })()
+  const startSubscription = () => {
+    if (!rpc.subscribe || disposed || !listeners.size || subscription || retry || !checkpoint)
+      return;
+    const controller = new AbortController();
+    subscription = controller;
+    let queued = Promise.resolve();
+    let failed = false;
+    const onPublication = (publication: SessionHistoryPublication) => {
+      queued = queued
+        .then(async () => {
+          if (
+            controller.signal.aborted ||
+            disposed ||
+            !listeners.size ||
+            publication.checkpoint === checkpoint
+          )
+            return;
+          const response = await readResponse({
+            kind: 'readChanges',
+            checkpoint: checkpoint!,
+            includeBodies: false,
+          });
+          if (controller.signal.aborted || disposed || !listeners.size) return;
+          const change = SessionHistoryChangesSchema.parse(response.result);
+          if (change.state === 'reset') {
+            checkpoint = change.checkpoint;
+            observedRevision = response.historyRevision ?? -1;
+            notify(
+              response.historyCount !== undefined
+                ? { kind: 'structure', from: 0, to: response.historyCount }
+                : { kind: 'structure' }
+            );
+          } else {
+            observeHead(response, change.checkpoint);
+            if (change.structure || change.from !== undefined) {
+              notify(
+                change.from !== undefined && response.historyCount !== undefined
+                  ? { kind: 'structure', from: change.from, to: response.historyCount }
+                  : { kind: 'structure' }
+              );
+            }
+            if (change.ids.length) notify({ kind: 'changed', ids: change.ids });
+          }
+        })
+        .catch(() => {
+          failed = true;
+          controller.abort();
+        });
+    };
+    void rpc
+      .subscribe(
+        { action: 'open', id: crypto.randomUUID(), checkpoint },
+        onPublication,
+        controller.signal
+      )
       .catch((error) => {
-        delay = 250;
-        if (!disposed && listeners.size) console.error('Owner history observation failed', error);
+        failed = true;
+        if (!controller.signal.aborted && !disposed && listeners.size)
+          console.error('Owner history subscription failed', error);
       })
-      .finally(() => {
-        watching = false;
+      .finally(async () => {
+        await queued;
+        subscription = undefined;
         if (!disposed && listeners.size)
-          retry = setTimeout(() => {
-            retry = undefined;
-            startWatch();
-          }, delay);
+          retry = setTimeout(
+            () => {
+              retry = undefined;
+              startSubscription();
+            },
+            failed ? 250 : 0
+          );
       });
   };
   const readEntries = async (query: SessionHistoryReadQuery) =>
@@ -236,10 +285,43 @@ export function createRoostRpcSessionServices(
     count: () => readResult<number>({ kind: 'count' }),
     readAt: (position) => readResult<SessionTurnRead>({ kind: 'readAt', position }),
     readTurn: (turnId) => readResult<SessionTurnRead>({ kind: 'readTurn', turnId }),
+    readTurns: async (turnIds) => {
+      if (!turnIds.length) return [];
+      const results: SessionTurnRead[] = [];
+      for (let start = 0; start < turnIds.length; start += 500) {
+        const chunk = turnIds.slice(start, start + 500);
+        results.push(
+          ...(await readResult<readonly SessionTurnRead[]>({ kind: 'readTurns', turnIds: chunk }))
+        );
+      }
+      return results;
+    },
     readRange: (from, to) => readRange('readRange', from, to),
     readDirectory: (from, to) => readRange('readDirectory', from, to),
-    readLatestDirectoryPage: (limit) => readResult({ kind: 'readLatestPage', limit }),
-    readOlderDirectoryPage: (cursor, limit) => readResult({ kind: 'readOlderPage', cursor, limit }),
+    readLatestDirectoryPage: (limit) =>
+      readResult({
+        kind: 'readLatestPage',
+        limit: limit > SESSION_HISTORY_READ_MAX_PAGE ? SESSION_HISTORY_READ_MAX_PAGE : limit,
+        cursorAddressed: true,
+      }),
+    readOlderDirectoryPage: (cursor, limit) =>
+      readResult({
+        kind: 'readOlderPage',
+        cursor,
+        limit: limit > SESSION_HISTORY_READ_MAX_PAGE ? SESSION_HISTORY_READ_MAX_PAGE : limit,
+        cursorAddressed: true,
+      }),
+    readOldestDirectoryPage: (limit) =>
+      readResult({
+        kind: 'readOldestPage',
+        limit: limit > SESSION_HISTORY_READ_MAX_PAGE ? SESSION_HISTORY_READ_MAX_PAGE : limit,
+      }),
+    readNewerDirectoryPage: (cursor, limit) =>
+      readResult({
+        kind: 'readNewerPage',
+        cursor,
+        limit: limit > SESSION_HISTORY_READ_MAX_PAGE ? SESSION_HISTORY_READ_MAX_PAGE : limit,
+      }),
     readAll: () => readResult({ kind: 'readAll' }),
     readTurnOutput: (userTurnId) => readResult({ kind: 'readTurnOutput', userTurnId }),
     observe(listener) {
@@ -248,11 +330,12 @@ export function createRoostRpcSessionServices(
         kind: 'readLatestPage',
         limit: 40,
         withCheckpoint: true,
+        cursorAddressed: true,
       }).then((response) => {
         const page = response.result as SessionHistoryDirectoryPage;
         if (!page.checkpoint) throw new Error('Owner history checkpoint is unavailable');
         observeHead(response, page.checkpoint);
-        startWatch();
+        startSubscription();
         return page;
       });
       return {
@@ -260,6 +343,7 @@ export function createRoostRpcSessionServices(
         initialPage,
         unsubscribe: () => {
           listeners.delete(listener);
+          if (!listeners.size) subscription?.abort();
           if (!listeners.size && retry) {
             clearTimeout(retry);
             retry = undefined;
@@ -360,9 +444,28 @@ export function createRoostRpcSessionServices(
     sessionData: createRoostSessionData({
       sessionId: doc.sessionId,
       history,
+      ...(rpc.encryptedInputOwner
+        ? {
+            inputAcceptance: {
+              targetMachineId: rpc.encryptedInputOwner,
+              accept: async (entry) =>
+                accepted(entry.id).parse(await write('accept_input', { entry })),
+              acceptAndDispatch: async (entry) =>
+                accepted(entry.id).parse(await write('accept_input_and_dispatch', { entry })),
+              lookup: async (entry) =>
+                accepted(entry.id)
+                  .or(z.object({ status: z.literal('unobserved') }))
+                  .parse(await readResult({ kind: 'inputAcceptance', entry })),
+            },
+          }
+        : {}),
       commands: {
         applyHistoryAction: (action) => write<SessionActionResult>('apply_action', { action }),
-        appendTurn: (entry) => write<void>('append', { entry }),
+        appendTurn: async (entry) => {
+          if (rpc.encryptedInputOwner) {
+            accepted(entry.id).parse(await write('accept_input', { entry }));
+          } else await write<void>('append', { entry });
+        },
         replaceTurn: (turnId, entry) => write<void>('replace', { turnId, entry }),
         respondPermission: (requestId, outcome, options) =>
           write<boolean>('respond_permission', { requestId, outcome, options }),
@@ -392,6 +495,7 @@ export function createRoostRpcSessionServices(
     setPlan: unsupported,
     dispose: () => {
       disposed = true;
+      subscription?.abort();
       if (retry) clearTimeout(retry);
       listeners.clear();
     },

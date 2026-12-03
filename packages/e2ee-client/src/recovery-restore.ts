@@ -7,12 +7,65 @@ import {
   RecoveryVaultError,
   type LedgerView,
   type RecoveryEntryReference,
+  type RecoveryPrivatePackage,
   type RecoveryVault,
   type WorkspaceRecoveryInput,
   type WorkspaceRestorePlan,
 } from '@lody/e2ee-core';
 import { verifyLedger, wipeRecoveryPackage } from '@lody/e2ee-core/protocol';
 import { fromHex } from './bytes';
+
+const copyRecoveryPackage = (value: RecoveryPrivatePackage): RecoveryPrivatePackage => ({
+  ...value,
+  signingPublic: new Uint8Array(value.signingPublic),
+  encryptionPublic: new Uint8Array(value.encryptionPublic),
+  signingPrivate: new Uint8Array(value.signingPrivate),
+  encryptionPrivate: new Uint8Array(value.encryptionPrivate),
+  trust: { ...value.trust, genesisRecord: new Uint8Array(value.trust.genesisRecord) },
+});
+
+/**
+ * Scope-bound wrapper around `vault` that reads and decrypts `reference` at most once
+ * within a single restore attempt, returning owned copies to each caller and wiping the
+ * retained copy when the enclosing Scope closes.
+ */
+export const scopedRecoveryVault = (
+  vault: RecoveryVault,
+  reference: RecoveryEntryReference,
+  initialIndex?: Effect.Success<ReturnType<RecoveryVault['readIndex']>>
+): Effect.Effect<RecoveryVault, never, Scope.Scope> =>
+  Effect.gen(function* () {
+    let held: RecoveryPrivatePackage | undefined;
+    let cachedIndex = initialIndex;
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => {
+        if (held) {
+          wipeRecoveryPackage(held);
+          held = undefined;
+        }
+      })
+    );
+    return {
+      ...vault,
+      readIndex: () =>
+        cachedIndex
+          ? Effect.succeed(cachedIndex)
+          : Effect.tap(vault.readIndex(), (index) =>
+              Effect.sync(() => {
+                cachedIndex = index;
+              })
+            ),
+      readEntry: (ref) =>
+        ref.entryId === reference.entryId && ref.digest === reference.digest
+          ? held
+            ? Effect.sync(() => copyRecoveryPackage(held!))
+            : Effect.map(vault.readEntry(ref), (bundle) => {
+                held = bundle;
+                return copyRecoveryPackage(bundle);
+              })
+          : vault.readEntry(ref),
+    };
+  });
 
 /** Workspaces this vault can restore: the live entries of its authenticated index. */
 export const listVaultWorkspaces = (
@@ -185,6 +238,38 @@ export const recoveryRestoreIncomplete = (
   workspaceId: string
 ) => Effect.map(local.read(restoreProgressKey(workspaceId)), isIncomplete);
 
+/** Durable progress of one workspace's restore, shared by `restoreVaultWorkspaces` and
+ * the personal host's single-workspace restore. `begin` marks the restore open (a
+ * finished marker from an earlier vault is reopened, so it cannot hide this attempt's
+ * failure); `finish` records `partial` or `done` and fails as `conflict` when another
+ * writer moved the marker, so an unrecorded restore is never reported as finished. */
+export const recoveryRestoreProgress = (
+  local: WorkspaceRecoveryInput['local'],
+  workspaceId: string
+) => {
+  const key = restoreProgressKey(workspaceId);
+  return {
+    begin: () =>
+      Effect.gen(function* () {
+        const progress = yield* local.read(key);
+        if (isOpen(progress)) return;
+        const opened = yield* local.compareAndSwap(key, progress, RESTORE_OPEN);
+        if (opened !== 'Committed')
+          return yield* Effect.fail(new RecoveryVaultError({ code: 'conflict' }));
+      }),
+    finish: (partialEpochKey: boolean | undefined) =>
+      Effect.gen(function* () {
+        const finished = yield* local.compareAndSwap(
+          key,
+          RESTORE_OPEN,
+          partialEpochKey === true ? RESTORE_PARTIAL : RESTORE_DONE
+        );
+        if (finished !== 'Committed')
+          return yield* Effect.fail(new RecoveryVaultError({ code: 'conflict' }));
+      }),
+  };
+};
+
 /** One workspace a vault can restore onto this device. */
 export interface RecoveryRestoreTarget {
   readonly id: string;
@@ -218,13 +303,33 @@ export interface RecoveryRestoreTarget {
   >;
 }
 
-/** A verified, adopted workspace result; partial keys remain separately marked. */
-export type VaultWorkspaceRestoreResult = {
+/** One workspace's restore outcome. Only a committed restore can be partial: admitted,
+ * with newer epoch keys still to be installed by a later restore. `Unconfirmed` is a
+ * wait that ran out while the restore continues; `not-backed-up` means the vault has no
+ * package for the workspace. */
+export type RestoreOutcome =
+  | { readonly outcome: 'Committed'; readonly partialEpochKey?: true }
+  | {
+      readonly outcome: 'Pending' | 'Conflict' | 'Unconfirmed' | 'Failed' | 'not-backed-up';
+      readonly partialEpochKey?: never;
+    };
+
+/** A workspace's restore result, keyed by ID because names repeat. */
+export type VaultWorkspaceRestoreResult = RestoreOutcome & {
   readonly workspaceId: string;
   readonly name: string;
-  readonly outcome: string;
-  readonly partialEpochKey?: boolean;
 };
+
+/** The outcome a restore workflow result reports, keeping its partial marker. */
+export const restoreOutcome = (result: {
+  readonly outcome: 'Committed' | 'Conflict' | 'Pending';
+  readonly partialEpochKey?: boolean;
+}): RestoreOutcome =>
+  result.outcome === 'Committed'
+    ? result.partialEpochKey === true
+      ? { outcome: 'Committed', partialEpochKey: true }
+      : { outcome: 'Committed' }
+    : { outcome: result.outcome };
 
 /**
  * Restore every workspace a vault covers and this account can name. The genesis comes
@@ -266,8 +371,7 @@ export const restoreVaultWorkspaces = Effect.fnUntraced(function* (input: {
     (lane) =>
       Effect.gen(function* () {
         for (const { reference, target, position } of lane) {
-          const key = restoreProgressKey(target.id);
-          const progress = yield* input.local.read(key);
+          const progress = yield* input.local.read(restoreProgressKey(target.id));
           const identity = target.hasIdentity();
           if (identity === 'unknown' && !isIncomplete(progress)) {
             yield* report(position, {
@@ -281,12 +385,8 @@ export const restoreVaultWorkspaces = Effect.fnUntraced(function* (input: {
           if (target.prepareHistory) yield* target.prepareHistory();
           const attempt = Effect.scoped(
             Effect.gen(function* () {
-              // A finished marker from an earlier vault must not hide this attempt's failure.
-              if (!isOpen(progress)) {
-                const opened = yield* input.local.compareAndSwap(key, progress, RESTORE_OPEN);
-                if (opened !== 'Committed')
-                  return yield* Effect.fail(new RecoveryVaultError({ code: 'conflict' }));
-              }
+              const marker = recoveryRestoreProgress(input.local, target.id);
+              yield* marker.begin();
               let connected:
                 | Effect.Success<ReturnType<RecoveryRestoreTarget['connect']>>
                 | undefined;
@@ -308,21 +408,16 @@ export const restoreVaultWorkspaces = Effect.fnUntraced(function* (input: {
               });
               if (result.outcome === 'Committed') {
                 yield* connected!.adopt(connected!.recovered());
-                yield* input.local.compareAndSwap(
-                  key,
-                  RESTORE_OPEN,
-                  result.partialEpochKey === true ? RESTORE_PARTIAL : RESTORE_DONE
-                );
+                yield* marker.finish(result.partialEpochKey);
               }
-              return { outcome: result.outcome as string, partialEpochKey: result.partialEpochKey };
+              return restoreOutcome(result);
             })
           );
           const exit = yield* Effect.exit(attempt);
           yield* report(position, {
             workspaceId: target.id,
             name: target.name,
-            outcome: Exit.isSuccess(exit) ? exit.value.outcome : 'Failed',
-            ...(Exit.isSuccess(exit) ? { partialEpochKey: exit.value.partialEpochKey } : {}),
+            ...(Exit.isSuccess(exit) ? exit.value : { outcome: 'Failed' as const }),
           });
         }
       }),
@@ -352,5 +447,24 @@ export interface PersonalHostRecoveryInput {
 /** Vault setup transports; personal signing and installed keys remain in the admitted session. */
 export type PersonalRecoverySetupInput = Pick<
   WorkspaceRecoveryInput,
-  'vault' | 'local' | 'submitOriginal' | 'fetchCurrentEnvelope'
->;
+  'vault' | 'local' | 'fetchCurrentEnvelope'
+> & {
+  /** Skip the redundant leading control.refresh() when the caller just opened the session. */
+  readonly skipInitialRefresh?: boolean;
+  readonly submitOriginal: (
+    ...args: Parameters<WorkspaceRecoveryInput['submitOriginal']>
+  ) => Effect.Effect<
+    import('@lody/e2ee-core').RecoverySubmitResult & {
+      readonly historyPage?: import('@lody/cloud-api').E2eeWorkspaceHistoryPage;
+    },
+    unknown
+  >;
+};
+
+/** Vault abandonment transports; revokes this device's journaled R without holding V. */
+export type PersonalRecoveryAbandonInput = Pick<
+  PersonalRecoverySetupInput,
+  'local' | 'submitOriginal' | 'skipInitialRefresh'
+> & {
+  readonly vaultId: string;
+};

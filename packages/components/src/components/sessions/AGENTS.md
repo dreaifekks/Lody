@@ -17,6 +17,13 @@ Read [README](README.md) and these rules.
 - `Change owner` writes the OWNER `SessionMeta.userId`, never sharing;
   candidates need machine/project access.
 
+## Opener provenance
+
+- Keep `openedBySessionId` (precise opener) distinct from `openedByRowSessionId`
+  (row). `buildSidebarOpenerRowResolver` walks `parentSessionId` to root using
+  `allActiveSessions`, never visible rows; `parentSessionId` children stay out of
+  `sessionListAtom`.
+
 ## [Shell](../../../../../.agents/docs/sessions-side-panel.md)
 
 - File/diff/browser/PR viewers are closeable right-panel tabs, never conversation
@@ -43,7 +50,7 @@ Read [README](README.md) and these rules.
   navigation-stripped HTML with an empty sandbox.
   The only other executable frame is the consented desktop direct preview in
   `local-html-preview.tsx` (same doc).
-  Never preview truncated text; static frames die with their tab.
+  Paged HTML may open from disk after consent. Never preview partial text; static frames die with their tab.
 - Encrypted remote controls require protected host features/verified write role,
   never ordinary proofs. Disclose plaintext tunnel bytes.
 - Comments use `runtime.writer.mutatePreviewVisualComments`, never `setState`.
@@ -53,9 +60,9 @@ Read [README](README.md) and these rules.
 - Mobile composers/questions lift for keyboards; other panels use `nativeKeyboardInset`.
   Wide sessions inherit root padding once.
 - Message-list crashes preserve the composer and copy the shared report with original
-  error/React stacks. Read receipts require `isVisible`, not mounting.
+  error/React stacks. Read receipts require `isVisible`, foreground and interaction.
 - `useSessionActions` checks current Repo metadata for all affected
-  target, including contained/opened sessions, before effects.
+  targets, including contained/opened sessions, before effects.
 - Read-only sessions require authoritative root grants matching the current Meta machine. Mount only the independent reader, preserving preferences, Markdown and references. Never expose machine controls or management. [Boundary](../../../../../specs/session-access.md).
 - Window-top headers use shared drag regions, exempting controls.
 - Retain question drafts through navigation/IME Enter and show failures.
@@ -90,7 +97,7 @@ Read [README](README.md) and these rules.
   CLI pointers. Derive only dispatched-but-not-started activity from durable turn
   time, capped at 30s. Without presence, queue behind unfinished turns, never relight
   Working. Busy composers without authoritative steer use Queue.
-- Interrupt-and-send uses `{ interrupt: true }`, never Stop identity.
+- Interrupt-and-send uses `{ interrupt: true }`, never Stop identity (Stop retains paused drafts).
 - Follow the [upload contract](../../../../../specs/composer-send-during-upload.md).
 - Coordinators retain Board maintenance; ordinary sessions use negotiated automations.
 
@@ -116,6 +123,8 @@ preview admission, repository-action priority and workspace diff presentation.
 
 ## [File surfaces](../../../../../.agents/docs/sessions-file-surfaces.md)
 
+- Visible Changes lists fetch the complete Branch manifest on opening; hidden lists
+  cancel paging, and file bodies load on demand.
 - Share `hooks/use-session-file-actions.ts` and `lib/session-file-actions.ts`
   capability checks. Hide unavailable local-host actions.
 - Failed conversation indexes release optional leases and pause until shown;

@@ -1252,6 +1252,77 @@ for (const mode of ['conflict', 'empty', 'misbound', 'paged']) {
   })
 }
 
+for (const code of [
+  'workspace_transfer_active_subscription',
+  'workspace_transfer_payment_required'
+]) {
+  void test(`retains only the transfer billing refusal code: ${code}`, async () => {
+    const group = stagedGroup()
+    const base = { head: Result.getOrThrow(Bytes.recordHash(Buffer.alloc(32, 2))), length: 1 }
+    const anchor = Result.getOrThrow(Bytes.genesisHash(Buffer.from(group.genesis, 'hex')))
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const client = yield* build(async () =>
+            Response.json(
+              {
+                status: 'error',
+                errorMessage: 'synthetic-private-cause',
+                errorData: { code, secret: 'private' }
+              },
+              { status: 560 }
+            )
+          )
+          const log = client.ledgerLog(access.workspaceId)
+          yield* log.observe(base)
+          const result = yield* Effect.result(log.appendCas(anchor, base, group.record))
+          assert.equal(result.failure?._tag, 'LedgerLogError')
+          assert.equal(result.failure?.cause?.code, code)
+          assert.equal(JSON.stringify(result.failure).includes('private'), false)
+        })
+      )
+    )
+  })
+}
+
+for (const [retryAt, expected] of [
+  [1_800_000_000_000, { reason: 'self-service-rate-limited', retryAt: 1_800_000_000_000 }],
+  ['soon', { reason: undefined, retryAt: undefined }]
+]) {
+  void test(`maps the ledger self-service quota refusal once, without retrying (retryAt=${retryAt})`, async () => {
+    const group = stagedGroup()
+    const base = { head: Result.getOrThrow(Bytes.recordHash(Buffer.alloc(32, 2))), length: 1 }
+    const anchor = Result.getOrThrow(Bytes.genesisHash(Buffer.from(group.genesis, 'hex')))
+    const calls = []
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const client = yield* build(async (_url, init) => {
+            calls.push(JSON.parse(init.body).path)
+            return Response.json(
+              {
+                status: 'error',
+                errorMessage: 'synthetic-private-cause',
+                errorData: { code: 'e2ee_self_service_rate_limited', retryAt }
+              },
+              { status: 560 }
+            )
+          })
+          const log = client.ledgerLog(access.workspaceId)
+          yield* log.observe(base)
+          const appended = yield* Effect.result(log.appendCas(anchor, base, group.record))
+          assert.equal(appended.failure?._tag, 'LedgerLogError')
+          assert.deepEqual(
+            { reason: appended.failure.reason, retryAt: appended.failure.retryAt },
+            expected
+          )
+          assert.deepEqual(calls, ['e2eeWorkspaces:appendRecord'])
+        })
+      )
+    )
+  })
+}
+
 void test('mailbox put and epoch staging inline receipts save post-write readbacks and stop asking older backends', async () => {
   const group = stagedGroup(),
     dto = encodeEpochStagedGroup(group),
@@ -1481,7 +1552,7 @@ void test('concurrent mailbox status calls coalesce via batchStatus while single
 })
 
 void test('E2EE cloud HTTP client recovers from transient 502/503/504 gateway blips with bounded backoff without masking 401/403/409/429/500/560 or e2ee_* refusals', async () => {
-  // 1. Recovers after 1 and 2 transient 502/503/504 responses using [60, 150] ms delays without burning token cache.
+  // 1. Recovers after transient 502/503/504 responses using [100, 300] ms delays without burning token cache.
   {
     const delays = []
     let minted = 0
@@ -1511,11 +1582,11 @@ void test('E2EE cloud HTTP client recovers from transient 502/503/504 gateway bl
       )
     )
     assert.equal(attempts, 3)
-    assert.deepEqual(delays, [60, 150])
+    assert.deepEqual(delays, [100, 300])
     assert.equal(minted, 1)
   }
 
-  // 2. Exhausting 3 consecutive 503 attempts surfaces unavailable and drops cached token.
+  // 2. Exhausting 4 consecutive 504 attempts surfaces unavailable and drops cached token.
   {
     const delays = []
     let minted = 0
@@ -1526,7 +1597,7 @@ void test('E2EE cloud HTTP client recovers from transient 502/503/504 gateway bl
           const client = yield* build(
             async () => {
               attempts++
-              if (attempts <= 3) return new Response('bad gateway', { status: 504 })
+              if (attempts <= 4) return new Response('bad gateway', { status: 504 })
               return response({ ...target, status: 'NeedsEnvelope', revision: 0 })
             },
             {
@@ -1540,8 +1611,8 @@ void test('E2EE cloud HTTP client recovers from transient 502/503/504 gateway bl
           const failed = yield* Effect.result(client.mailbox(access).status(target))
           assert.equal(failed._tag, 'Failure')
           assert.equal(failed.failure.reason, 'unavailable')
-          assert.equal(attempts, 3)
-          assert.deepEqual(delays, [60, 150])
+          assert.equal(attempts, 4)
+          assert.deepEqual(delays, [100, 300, 800])
           // Next call mints a fresh token and succeeds.
           const recovered = yield* client.mailbox(access).status(target)
           assert.equal(recovered.status, 'NeedsEnvelope')

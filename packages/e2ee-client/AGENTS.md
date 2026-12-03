@@ -90,13 +90,10 @@ and [platform rules](../platform/AGENTS.md) before changing these boundaries.
   round, even before the current key is installed: it receives and installs before it
   distributes. At most one is in flight, spaced by an interval; it borrows the reader
   only while it runs, never opens one, and only reports failure.
-  Automatic approval never trusts the relay's `source`: it signs only after
-  `verifyAutomaticMemberAdmission` accepts the endorser-signed email offer against the
-  verified ledger (eligible endorser now, unexpired, token-derived request id, unused).
-  Desktop uses the same verifier; a refusal keeps its precise code and leaves the
-  request for explicit approval. Only that verifier requires the signature: retained
-  joins, links and lists read offers without it, and a retained join keeps its signed
-  request id rather than re-deriving one.
+  Unattended automatic approval is disabled on both portable and desktop hosts:
+  `approveMemberJoin` accepts only `'explicit'` and refuses `'automatic'` with
+  `invalid-input`. Retained joins, links and lists still read offers without signatures,
+  and a retained join keeps its signed request id.
 - Removing a member on the portable runtime follows core authority, as desktop does: only
   the owner removes and publishes the next epoch in one record. An administrator removes
   the member plainly, declaring removal support first if the ledger lacks it; that marks
@@ -112,18 +109,26 @@ and [platform rules](../platform/AGENTS.md) before changing these boundaries.
   only `cancelled` writes the terminal receipt that settles it. The old credential is
   pinned to that membership, so the new one gets a replacement identity, activated only
   after its own verified admission. An admitted or still-live join keeps refusing.
-- Automatic pairing approval signs only after the person enters the code the new
-  device shows, typed or scanned from that screen, and it equals this device's derived
-  code. Reviews never expose that code, and the third wrong entry ends the request on
-  the approver before any signing. A request verified under an approver's own shown
-  account pairing QR code is signed for every listed workspace without another
-  confirmation; showing it on a computer as a request arrives is an owner decision.
-  An approver publishes only once every workspace it admitted has its invitation, so
-  the requester's `omitted` coverage is exact.
+- Automatic pairing approval signs only after the typed or scanned code matches
+  this device's derived code. Reviews never expose that code, and the third wrong
+  entry ends the request before signing. An approver-shown QR signs every listed
+  workspace without another confirmation; showing it as a request arrives is an
+  owner decision. Approvers publish only once every admitted workspace has its
+  invitation, so `omitted` coverage is exact. Offline account pairing stays
+  `waiting` until all requested workspaces join (supporting multiple approvers);
+  single-approver automatic pairing releases its underlying request once every
+  approved workspace settles and retries remaining approved siblings in bounded
+  background work after the opened workspace joins.
 - Requester listings open only the workspaces a request names. Cached history saves
   downloads, never verification.
 
 - Management exposes last-personal-device risk from the verified ledger and requires
   explicit recovery-only confirmation before signing its revocation.
+
+- Content `openContent` uses `'admitted-on-delivery'` to run post-decrypt
+  `verifiedLoss` and wipe plaintext on refusal. `SessionReadCycle` fences
+  in-cycle reads via `untilStable` and triggers `InstalledEpochHistory.invalidate()`.
+  Cold `open` hands off its preopened identity scope once and never reuses it
+  across replacement.
 
 [Recovery scheduling](src/AGENTS.md) owns workspace concurrency and joins.

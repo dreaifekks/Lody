@@ -1,10 +1,11 @@
-import * as stylex from '@stylexjs/stylex';
 import { useEffect, useRef, useState } from 'react';
-import { useTranslation } from 'react-i18next';
+import * as stylex from '@stylexjs/stylex';
 import { space } from '@lody/ui/tokens/scales.stylex';
+import { useTranslation } from 'react-i18next';
 import type { SessionFileErrorActions } from '@/lib/session-file-actions';
 import { getVideoMimeTypeForPath } from '@/lib/video-file-preview';
 import { SessionFileNoticeCard } from './session-file-error-state';
+import { VideoPlayer } from '../shared/video-player';
 
 interface SessionFileVideoPreviewProps {
   readonly path: string;
@@ -29,7 +30,6 @@ const styles = stylex.create({
   compactFrame: { width: '100%', height: 'auto', padding: 0, boxSizing: 'border-box' },
   compact: { display: 'block', height: 'auto', maxHeight: 'none' },
 });
-
 /** Only consumes provider-authorized sources; never resolves host file paths. */
 export function SessionFileVideoPreview({
   path,
@@ -64,25 +64,27 @@ export function SessionFileVideoPreview({
   if (!active || !source || source.path !== path || source.bytes !== bytes || source.url !== url) {
     return null;
   }
+  if (compact) {
+    return (
+      <CompactVideoPlayback
+        key={source.src}
+        src={source.src}
+        fileActions={fileActions}
+        onError={onError}
+      />
+    );
+  }
   return (
-    <VideoPlayback
-      key={source.src}
-      src={source.src}
-      compact={compact}
-      fileActions={fileActions}
-      onError={onError}
-    />
+    <VideoPlayer key={source.src} src={source.src} active={active} fileActions={fileActions} />
   );
 }
 
-function VideoPlayback({
+function CompactVideoPlayback({
   src,
-  compact,
   fileActions,
   onError,
 }: {
   readonly src: string;
-  readonly compact: boolean;
   readonly fileActions?: SessionFileErrorActions;
   readonly onError?: () => void;
 }) {
@@ -110,7 +112,7 @@ function VideoPlayback({
   if (failed) {
     return (
       <SessionFileNoticeCard
-        compact={compact}
+        compact
         presentation={{
           title: t('sessions.videoPreview.failedTitle', 'Video unavailable'),
           description: t(
@@ -124,10 +126,10 @@ function VideoPlayback({
   }
 
   return (
-    <div {...stylex.props(styles.frame, compact && styles.compactFrame)}>
+    <div {...stylex.props(styles.frame, styles.compactFrame)}>
       <video
         ref={videoRef}
-        {...stylex.props(styles.video, compact && styles.compact)}
+        {...stylex.props(styles.video, styles.compact)}
         src={src}
         controls
         playsInline

@@ -1,10 +1,11 @@
+import { createHistoryWriter } from '@lody/shared/history-writer';
 import { LoroRepo } from 'loro-repo';
 import {
   runWithSessionCommandEnvironment,
   type SessionCommandEnvironment,
 } from '@/lib/session-command-environment';
 import { LoroDoc, LoroMap } from 'loro-crdt';
-import { getAgentRoleTargets, createHistoryWriter } from '@lody/shared';
+import { getAgentRoleTargets } from '@lody/shared';
 import { createLoroSessionData } from '@lody/shared/session-data';
 import path from 'path';
 import os from 'node:os';
@@ -21,6 +22,7 @@ import {
   legacyAgentRoleInstanceId,
   withAgentRoleTargets,
   SESSION_FILE_MAX_COUNT,
+  SESSION_IMAGE_MAX_COUNT,
   getStaticBuiltinAcpCapabilities,
   listWorkspaceAgentRoles,
   readWorkspaceFlockRowsFromFlock,
@@ -29,11 +31,11 @@ import {
   getSessionRoomId,
   workspaceFlockKeys,
   type AgentConfigId,
+  type AgentConfigMeta,
   type AcpCapabilityCacheEntry,
   type AgentRole,
   type AgentRoleId,
   type AgentRoleInstanceId,
-  type AgentConfigMeta,
   type LocalProjectMeta,
   type MachineId,
   type MachineMeta,
@@ -55,13 +57,21 @@ import {
 import {
   prepareSessionInput,
   resolveTurnDispatchConfig,
+  AgentConfigAmbiguousError,
   applyAgentRunConfigSelection,
+  rankAgentConfigCandidates,
   resolveEffectiveSessionCreateDispatchConfig,
   validateTurnConfigOptionValues,
   validateTurnModeAndModel,
   withBuiltinDefaultTurnMode,
 } from '@/commands/session';
 
+import {
+  LODY_HELP_FIRST_COMMANDS,
+  LODY_HELP_INSTRUCTIONS,
+  registeredCommandSchemas,
+} from './tool-help';
+import { allDescriptions } from './tool-signature';
 import {
   __lodyMcpServerInternals,
   buildLodyMcpServer,
@@ -90,6 +100,7 @@ const {
   SessionCreateOptionsToolInputSchema,
   SessionCreateToolInputSchema,
   SessionCreateManyToolInputSchema,
+  SessionCreateCombinedToolInputSchema,
   SessionChatToolInputSchema,
   SessionChatManyToolInputSchema,
   SessionCancelToolInputSchema,
@@ -297,6 +308,11 @@ describe('Lody MCP tool catalog', () => {
               frontmatter: { name: 'lody-automations' },
               resources: expect.any(Array),
             },
+            {
+              uri: 'skill://genui/SKILL.md',
+              frontmatter: { name: 'genui' },
+              resources: expect.any(Array),
+            },
           ],
         },
       });
@@ -337,14 +353,16 @@ describe('Lody MCP tool catalog', () => {
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
     await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
     try {
-      const { tools } = await client.listTools();
+      expect(client.getInstructions()).toMatch(
+        /^Lody tools coordinate work across Lody conversations/
+      );
+      expect(client.getInstructions()).toContain(LODY_HELP_INSTRUCTIONS);
       for (const name of [
         'lody_session_create',
-        'lody_session_create_many',
+        'lody_session_create',
         'lody_session_chat',
-        'lody_session_chat_many',
+        'lody_session_chat',
       ]) {
-        expect(tools.find((tool) => tool.name === name)?.description).toContain('lody_help');
         const help = CallToolResultSchema.parse(
           await client.callTool({ name: 'lody_help', arguments: { command: name } })
         );
@@ -386,32 +404,271 @@ describe('Lody MCP tool catalog', () => {
       vi.unstubAllEnvs();
     }
   });
-  it('publishes session tools and never advertises a Task family', async () => {
+
+  // Guards the published names: every name costs eager context in each Lody-started Agent,
+  // and paired single/batch or get/list tools are merged into one tool per job.
+  it('publishes exactly the merged Lody tool catalog, with no Task family', async () => {
     const names = await listPublishedToolNames();
-    expect(names).toContain('lody_feedback');
-    expect(names).toContain('lody_help');
-    expect(names).toEqual(
-      expect.arrayContaining([
-        'lody_session_rename',
-        'lody_session_rename_many',
-        'lody_ios_simulator_preview',
-      ])
-    );
+    expect([...names].sort()).toEqual([
+      'lody_agent_role',
+      'lody_agent_role_create',
+      'lody_agent_role_update',
+      'lody_automation',
+      'lody_catalog',
+      'lody_feedback',
+      'lody_help',
+      'lody_mcp_configure',
+      'lody_operation',
+      'lody_operation_cancel',
+      'lody_report_preview_candidate',
+      'lody_schedule',
+      'lody_schedule_create',
+      'lody_schedule_resume',
+      'lody_schedule_update',
+      'lody_session_cancel',
+      'lody_session_chat',
+      'lody_session_create',
+      'lody_session_create_options',
+      'lody_session_history',
+      'lody_session_list',
+      'lody_session_manage',
+      'lody_session_queue',
+      'lody_session_status_many',
+      'lody_simulator_preview',
+      'lody_upload',
+    ]);
     expect(names.filter((name) => name.startsWith('lody_task_'))).toEqual([]);
-    expect(names).not.toContain('lody_review_submit');
+    expect(names).toEqual(expect.arrayContaining([...LODY_HELP_FIRST_COMMANDS]));
   });
 
-  it('always advertises the bounded Schedule family', async () => {
+  it('always advertises the bounded Schedule write family', async () => {
     const names = await listPublishedToolNames();
-    expect(names.filter((name) => name.startsWith('lody_schedule_')).sort()).toEqual([
+    expect(names.filter((name) => name.startsWith('lody_schedule')).sort()).toEqual([
+      'lody_schedule',
       'lody_schedule_create',
-      'lody_schedule_get',
-      'lody_schedule_list',
-      'lody_schedule_pause',
-      'lody_schedule_propose',
       'lody_schedule_resume',
       'lody_schedule_update',
     ]);
+  });
+
+  it('serves every field description from the catalog, default help or a help section', async () => {
+    const server = buildLodyMcpServer();
+    const client = new Client({ name: 'help-coverage-test-client', version: '1.0.0' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    const read = async (args: Record<string, unknown>) => {
+      const result = CallToolResultSchema.parse(
+        await client.callTool({ name: 'lody_help', arguments: args })
+      );
+      const block = result.content.find((item) => item.type === 'text');
+      if (!block || block.type !== 'text' || result.isError) throw new Error('Missing help');
+      return JSON.parse(block.text) as { sections?: string[]; actions?: unknown[] };
+    };
+    try {
+      const { tools } = await client.listTools();
+      const missing: string[] = [];
+      for (const { command, schema, actions } of registeredCommandSchemas(server)) {
+        const tool = tools.find(({ name }) => name === command);
+        const help = await read({ command });
+        const sections = await Promise.all(
+          (help.sections ?? []).map((section) => read({ command, section }))
+        );
+        const reachable = JSON.stringify([tool, help, sections]);
+        const texts = [schema, ...Object.values(actions)].flatMap(allDescriptions);
+        for (const text of new Set(texts))
+          if (!reachable.includes(JSON.stringify(text).slice(1, -1)))
+            missing.push(`${command}: ${text}`);
+      }
+      expect(missing).toEqual([]);
+    } finally {
+      await Promise.all([client.close(), server.close()]);
+    }
+  });
+
+  // Clients may auto-approve read-only tools, so reads never share a tool with writes.
+  it('keeps every read-only family in a read-only tool', async () => {
+    const server = buildLodyMcpServer();
+    const client = new Client({ name: 'read-only-test-client', version: '1.0.0' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    try {
+      const { tools } = await client.listTools();
+      expect(
+        tools
+          .filter((tool) => tool.annotations?.readOnlyHint === true)
+          .map((tool) => tool.name)
+          .sort()
+      ).toEqual(['lody_catalog', 'lody_help', 'lody_operation']);
+    } finally {
+      await Promise.all([client.close(), server.close()]);
+    }
+  });
+
+  it('publishes cross-client compatible JSON Schemas across the entire Lody MCP catalog', async () => {
+    const server = buildLodyMcpServer();
+    const client = new Client({ name: 'schema-compat-test-client', version: '1.0.0' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    try {
+      const { tools } = await client.listTools();
+      const violations: string[] = [];
+      const inspect = (node: unknown, path: string, inSchemaMap = false) => {
+        if (Array.isArray(node)) {
+          node.forEach((item, index) => inspect(item, `${path}[${index}]`, false));
+          return;
+        }
+        if (!node || typeof node !== 'object') return;
+        const record = node as Record<string, unknown>;
+        if (!inSchemaMap) {
+          if (
+            Array.isArray(record.type) &&
+            record.type.filter((entry) => entry !== 'null').length > 1
+          ) {
+            violations.push(`${path}.type=${JSON.stringify(record.type)}`);
+          }
+          if (typeof record.const === 'boolean') {
+            violations.push(`${path}.const=${JSON.stringify(record.const)}`);
+          }
+        }
+        for (const [key, value] of Object.entries(record)) {
+          if (key === 'const' || key === 'default' || key === 'enum' || key === 'examples') {
+            continue;
+          }
+          const nextIsMap =
+            !inSchemaMap &&
+            (key === 'properties' ||
+              key === 'patternProperties' ||
+              key === 'dependentSchemas' ||
+              key === '$defs' ||
+              key === 'definitions');
+          inspect(value, `${path}.${key}`, nextIsMap);
+        }
+      };
+
+      for (const tool of tools) {
+        inspect(tool.inputSchema, tool.name);
+      }
+      expect(violations).toEqual([]);
+
+      const createTool = tools.find((tool) => tool.name === 'lody_session_create');
+      const createProperties = (
+        createTool?.inputSchema as { properties?: Record<string, Record<string, unknown>> }
+      )?.properties;
+      expect(createProperties).not.toHaveProperty('wait');
+      expect(createProperties).not.toHaveProperty('timeoutSeconds');
+      expect(createProperties).toMatchObject({
+        configOptionValues: { type: 'object', additionalProperties: {} },
+        defaults: { type: 'object' },
+        items: { type: 'array', maxItems: 20, items: { type: 'object' } },
+      });
+      expect(createProperties?.defaults).not.toHaveProperty('properties');
+      const chatTool = tools.find((tool) => tool.name === 'lody_session_chat');
+      expect(chatTool?.inputSchema).toMatchObject({
+        properties: { items: { maxItems: 20, items: { properties: { sessionId: {} } } } },
+      });
+      expect(chatTool?.inputSchema).not.toHaveProperty('properties.wait');
+
+      expect(
+        SessionCreateCombinedToolInputSchema.safeParse({
+          operationId: 'op-bad-config-value',
+          prompt: 'run',
+          configOptionValues: { fast: 123 },
+        }).success
+      ).toBe(false);
+      expect(
+        SessionCreateCombinedToolInputSchema.safeParse({
+          operationId: 'op-bad-batch-config-value',
+          items: [{ prompt: 'run', configOptionValues: { nested: { a: 1 } } }],
+        }).success
+      ).toBe(false);
+      expect(
+        SessionCreateCombinedToolInputSchema.safeParse({
+          prompt: 'run',
+          wait: false,
+        }).success
+      ).toBe(false);
+    } finally {
+      await Promise.all([client.close(), server.close()]);
+    }
+  });
+});
+
+describe('merged single/batch and get/list tool modes', () => {
+  const {
+    SessionCreateCombinedToolInputSchema: create,
+    SessionChatCombinedToolInputSchema: chat,
+    SessionRenameCombinedToolInputSchema: rename,
+    OperationToolInputSchema: operation,
+    UploadToolInputSchema: upload,
+  } = __lodyMcpServerInternals;
+  const ok = (schema: z.ZodType, value: unknown) => schema.safeParse(value).success;
+
+  it('keeps single-create-only fields out of batch mode and batch fields out of single mode', () => {
+    const items = [{ prompt: 'review', useCurrentSessionAsParent: false }];
+    expect(ok(create, { operationId: 'batch-1', items })).toBe(true);
+    expect(ok(create, { operationId: 'batch-1', defaults: { prompt: 'x' }, items: [{}] })).toBe(
+      true
+    );
+    expect(ok(create, { items })).toBe(false);
+    for (const extra of [
+      { attachments: ['a.png'] },
+      { resume: true },
+      { wait: true },
+      { prompt: 'top-level prompt' },
+      { machineId: 'machine-1' },
+    ])
+      expect(ok(create, { operationId: 'batch-1', items, ...extra })).toBe(false);
+    expect(ok(create, { operationId: 'single-1', prompt: 'review' })).toBe(true);
+    expect(ok(create, { operationId: 'single-1', resume: true })).toBe(true);
+    expect(ok(create, { operationId: 'single-1', attachments: ['a.png'] })).toBe(true);
+  });
+
+  it('keeps quotes, attachments and sessionId out of batch chat', () => {
+    const items = [{ sessionId: 's-1', prompt: 'continue' }];
+    expect(ok(chat, { operationId: 'chat-1', items })).toBe(true);
+    for (const extra of [
+      { sessionId: 's-1' },
+      { quotes: [{ messageId: 'm-1' }] },
+      { attachments: ['a.log'] },
+      { wait: true },
+    ])
+      expect(ok(chat, { operationId: 'chat-1', items, ...extra })).toBe(false);
+    expect(ok(chat, { operationId: 'chat-1', sessionId: 's-1', prompt: 'continue' })).toBe(true);
+    expect(ok(chat, { operationId: 'chat-1', prompt: 'continue' })).toBe(false);
+  });
+
+  it('renames one Session or a unique batch, never both', () => {
+    expect(ok(rename, { title: 'New' })).toBe(true);
+    expect(ok(rename, { items: [{ sessionId: 'a', title: 'A' }] })).toBe(true);
+    expect(ok(rename, { title: 'New', items: [{ sessionId: 'a', title: 'A' }] })).toBe(false);
+    expect(
+      ok(rename, {
+        items: [
+          { sessionId: 'a', title: 'A' },
+          { sessionId: 'a', title: 'B' },
+        ],
+      })
+    ).toBe(false);
+  });
+
+  it('reads one Operation, one batch page or a list, each with its own bounds', () => {
+    const batchId = '00000000-0000-4000-8000-000000000001';
+    expect(ok(operation, { operationId: 'op-1' })).toBe(true);
+    expect(ok(operation, { batchId, limit: 50 })).toBe(true);
+    expect(ok(operation, { batchId, limit: 51 })).toBe(false);
+    expect(ok(operation, { state: 'active', limit: 100 })).toBe(true);
+    expect(ok(operation, { operationId: 'op-1', batchId })).toBe(false);
+    expect(ok(operation, { operationId: 'op-1', limit: 5 })).toBe(false);
+    expect(ok(operation, { batchId, state: 'active' })).toBe(false);
+  });
+
+  it('applies the image or file path bound of the selected upload kind', () => {
+    const paths = (count: number) => Array.from({ length: count }, (_, index) => `f${index}`);
+    expect(ok(upload, { kind: 'files', paths: paths(SESSION_FILE_MAX_COUNT) })).toBe(true);
+    expect(ok(upload, { kind: 'images', paths: paths(SESSION_IMAGE_MAX_COUNT) })).toBe(true);
+    expect(ok(upload, { kind: 'images', paths: paths(SESSION_IMAGE_MAX_COUNT + 1) })).toBe(false);
+    expect(ok(upload, { kind: 'files', paths: paths(SESSION_FILE_MAX_COUNT + 1) })).toBe(false);
+    expect(ok(upload, { paths: ['a.png'] })).toBe(false);
   });
 
   it('runs Agent Role and Schedule writes in the daemon, never from a terminal', () => {
@@ -720,7 +977,7 @@ describe('lody_feedback input schema', () => {
   });
 });
 
-describe('lody_upload_files input schema', () => {
+describe('lody_upload files input schema', () => {
   it('accepts 1..N file paths', () => {
     expect(FileUploadToolInputSchema.safeParse({ paths: ['a.log'] }).success).toBe(true);
     const max = Array.from({ length: SESSION_FILE_MAX_COUNT }, (_, index) => `f${index}.bin`);
@@ -748,6 +1005,96 @@ describe('resolveUploadPath', () => {
 });
 
 describe('session MCP input schemas', () => {
+  it('names ambiguous agent configs by the MCP field, most recently run first', () => {
+    const config = (id: string, extra: Partial<AgentConfigMeta> = {}) =>
+      ({ id, machineId: 'machine-1', name: 'Claude Code', ...extra }) as AgentConfigMeta;
+    const configs = [
+      config('config-a', { description: 'Personal account' }),
+      config('config-b', { brandId: 'deepseek' as never }),
+      ...['c', 'd', 'e', 'f'].map((id) => config(`config-${id}`)),
+    ];
+    const session = (agentConfigId: string, lastMessageAt: number, replied = true) =>
+      ({
+        machineId: 'machine-1',
+        agentConfigId,
+        lastMessageAt,
+        lastModel: replied ? { name: 'Synthetic Model' } : null,
+      }) as SessionMeta;
+    const candidates = rankAgentConfigCandidates(configs, 'machine-1' as MachineId, [
+      session('config-b', 2_000),
+      session('config-a', 1_000),
+      session('config-f', 3_000, false),
+      { ...session('config-c', 9_000), machineId: 'other-machine' } as SessionMeta,
+    ]);
+    expect(candidates.map(({ id }) => id)).toEqual([
+      'config-b',
+      'config-a',
+      'config-c',
+      'config-d',
+      'config-e',
+      'config-f',
+    ]);
+    const error = new AgentConfigAmbiguousError('machine-1' as MachineId, configs, candidates);
+    expect(error.message).toContain('pass --agent-config');
+    const result = mcpErrorResult(error);
+    const content = result.content[0];
+    if (!content || content.type !== 'text') throw new Error('expected text result');
+    const { error: reply } = JSON.parse(content.text);
+    expect(reply).toMatchObject({ code: 'AGENT_CONFIG_AMBIGUOUS', retryable: false });
+    expect(reply.message).toContain('pass agentConfigId');
+    expect(reply.message).not.toContain('--agent-config');
+    expect(reply.message).toContain(
+      'config-b "Claude Code" (brand deepseek; model Synthetic Model; last ran here 1970-01-01T00:00:02.000Z)'
+    );
+    expect(reply.message).toContain('config-a "Claude Code" (Personal account;');
+    expect(reply.message).not.toContain('config-f');
+    expect(reply.message).toContain(
+      '1 more: lody_catalog({action:"agent_configs", arguments:{machineId:"machine-1"}})'
+    );
+  });
+
+  it('names a created Session with title and points a single-mode label to it', () => {
+    const create = SessionCreateCombinedToolInputSchema;
+    expect(
+      create.safeParse({ operationId: 'single-1', prompt: 'review', title: 'Review PR 590' })
+        .success
+    ).toBe(true);
+    expect(
+      create.safeParse({
+        operationId: 'batch-1',
+        items: [{ prompt: 'review', title: 'Review PR 590', label: 'pr-590' }],
+      }).success
+    ).toBe(true);
+    expect(
+      create.safeParse({ operationId: 'single-1', prompt: 'review', title: 'x'.repeat(201) })
+        .success
+    ).toBe(false);
+    const labelled = create.safeParse({ operationId: 'single-1', prompt: 'review', label: 'x' });
+    expect(labelled.success).toBe(false);
+    expect(labelled.error?.issues).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          message: 'label is a batch-mode result label; name a single Session with title.',
+        }),
+      ])
+    );
+    expect(
+      buildResolvedMcpCreateCanonicalCommand({
+        prompt: 'review',
+        input: { prompt: 'review', title: 'Review PR 590' },
+      } as never)
+    ).toMatchObject({ prompt: 'review', title: 'Review PR 590' });
+    expect(
+      buildResolvedMcpCreateCanonicalCommand({
+        prompt: 'review',
+        input: { prompt: 'review' },
+      } as never)
+    ).not.toHaveProperty('title');
+    expect(
+      buildMcpCreateOptions({ prompt: 'review', title: 'Review PR 590' }, createMcpContext())
+    ).toMatchObject({ title: 'Review PR 590' });
+  });
+
   it('preserves retryable daemon overload errors at the MCP boundary', () => {
     const result = mcpErrorResult(
       new LocalDaemonAvailabilityError({
@@ -892,12 +1239,7 @@ describe('session MCP input schemas', () => {
     const server = new McpServer({ name: 'schema-test-server', version: '1.0.0' });
     server.registerTool(
       'lody_session_create',
-      { inputSchema: SessionCreateToolInputSchema },
-      async () => ({ content: [] })
-    );
-    server.registerTool(
-      'lody_session_create_many',
-      { inputSchema: SessionCreateManyToolInputSchema },
+      { inputSchema: SessionCreateCombinedToolInputSchema },
       async () => ({ content: [] })
     );
     const client = new Client({ name: 'schema-test-client', version: '1.0.0' });
@@ -906,8 +1248,9 @@ describe('session MCP input schemas', () => {
     await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
     try {
       const result = await client.listTools();
+      // Single and batch modes share one tool; batch fields publish beside the single ones.
       const createTool = result.tools.find((tool) => tool.name === 'lody_session_create');
-      const createManyTool = result.tools.find((tool) => tool.name === 'lody_session_create_many');
+      const createManyTool = createTool;
 
       const workContextSchema = {
         oneOf: expect.arrayContaining([
@@ -1643,6 +1986,42 @@ describe('session MCP input schemas', () => {
       mcpServerIds: [],
       inheritSessionDefaults: false,
     });
+
+    const multiSpeedCapability = createCapability('codex');
+    multiSpeedCapability.configOptions = multiSpeedCapability.configOptions?.map((option) =>
+      option.id === 'fast-mode'
+        ? {
+            id: 'fast-mode',
+            name: 'Speed',
+            type: 'select' as const,
+            currentValue: 'off',
+            options: [
+              { value: 'off', name: 'Standard' },
+              { value: 'fast', name: 'Fast' },
+              { value: 'ultrafast', name: 'Ultrafast' },
+            ],
+          }
+        : option
+    );
+    multiSpeedCapability.declaredModelControls = {
+      'gpt-5.5': {
+        effortValues: ['low', 'medium', 'high'],
+        fastMode: true,
+        speedTiers: ['fast', 'ultrafast'],
+      },
+    };
+    expect(
+      resolveCreateConfig({ modelId: 'gpt-5.5', speedTier: 'ultrafast' }, multiSpeedCapability)
+    ).toMatchObject({
+      modelId: 'gpt-5.5',
+      configOptionValues: { 'fast-mode': 'ultrafast' },
+    });
+    expect(
+      resolveCreateConfig({ modelId: 'gpt-5.5', speedTier: 'normal' }, multiSpeedCapability)
+    ).toMatchObject({
+      modelId: 'gpt-5.5',
+      configOptionValues: { 'fast-mode': 'off' },
+    });
   });
 
   it('validates semantic reasoning against a model selected by a raw option', () => {
@@ -1932,6 +2311,14 @@ describe('session MCP input schemas', () => {
     expect(SessionHistoryToolInputSchema.safeParse({ limit: 51 }).success).toBe(false);
     expect(SessionHistoryToolInputSchema.safeParse({ all: true }).success).toBe(false);
     expect(
+      SessionHistoryToolInputSchema.safeParse({ turnId: 'assistant:t', offset: 8_000 }).success
+    ).toBe(true);
+    expect(SessionHistoryToolInputSchema.safeParse({ offset: 10 }).success).toBe(false);
+    for (const extra of [{ cursor: 'c' }, { limit: 5 }, { direction: 'forward' }, { role: 'user' }])
+      expect(
+        SessionHistoryToolInputSchema.safeParse({ turnId: 'assistant:t', ...extra }).success
+      ).toBe(false);
+    expect(
       SessionChatToolInputSchema.safeParse({
         sessionId: 'target-session',
         prompt: 'follow up',
@@ -2075,16 +2462,18 @@ describe('session MCP input schemas', () => {
           runWithMcpSessionContext(
             { sessionId: 'caller', workspaceId: 'workspace-1', machineId: 'host-machine' },
             () =>
-              handlers.get(`lody_session_${operation === 'rename' ? 'rename_many' : 'archive'}`)!(
-                operation === 'rename'
-                  ? {
-                      items: [
-                        { sessionId: privateId, title: 'Changed private' },
-                        { sessionId: editableId, title: 'Changed shared' },
-                      ],
-                    }
-                  : { sessionIds: [privateId, editableId] }
-              )
+              handlers.get('lody_session_manage')!({
+                action: operation,
+                arguments:
+                  operation === 'rename'
+                    ? {
+                        items: [
+                          { sessionId: privateId, title: 'Changed private' },
+                          { sessionId: editableId, title: 'Changed shared' },
+                        ],
+                      }
+                    : { sessionIds: [privateId, editableId] },
+              })
           )
         );
         const results = JSON.parse((response.content![0] as { text: string }).text).items;
@@ -2216,6 +2605,16 @@ describe('session MCP input schemas', () => {
         items: [{ sessionId: 's', prompt: 'p' }],
       }).success
     ).toBe(true);
+    const items = Array.from({ length: 21 }, (_, index) => ({ prompt: `item ${index}` }));
+    expect(
+      SessionCreateManyToolInputSchema.safeParse({ operationId: 'batch-21', items }).success
+    ).toBe(false);
+    expect(
+      SessionChatManyToolInputSchema.safeParse({
+        operationId: 'batch-chat-21',
+        items: items.map((item) => ({ ...item, sessionId: 's' })),
+      }).success
+    ).toBe(false);
     expect(() => assertBatchSize(21, 20)).toThrow(/BATCH_TOO_LARGE|between 1 and 20/);
     expect(() => assertBatchSize(0, 20)).toThrow(/BATCH_TOO_LARGE|between 1 and 20/);
     expect(SessionStatusManyToolInputSchema.safeParse({ sessionIds: ['a', 'b'] }).success).toBe(

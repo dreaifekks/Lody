@@ -24,12 +24,11 @@ import { getMachineMetaByIdAtomFamily } from '@/atoms';
 import { currentWorkspaceIdAtom } from '@/atoms/workspace-context';
 import { localHomeDirAtom, localMachineIdAtom } from '@/atoms/local-probe';
 import { useSessionWorkspacePath } from '@/hooks/use-session-workspace-path';
-import { usePostHog } from '@posthog/react';
+import { usePostHog } from '@/lib/posthog-context';
 import { writeTextToClipboard } from '@/lib/clipboard';
 import { capturePostHogEvent, getAnalyticsFileKind } from '@/lib/posthog-analytics';
-import { downloadBytesAsFile, getDownloadFileName } from '@/lib/download-file';
+import { getDownloadFileName, saveBytesAsFile } from '@/lib/download-file';
 import { isNativeAppShell } from '@/lib/native-platform';
-import { shareFileBytesNatively } from '@/lib/session-file-native-save';
 import { getIpcServices } from '@/lib/electron-ipc-client';
 import type {
   FileWorkspaceBinarySnapshot,
@@ -120,6 +119,7 @@ type SessionFileAnalyticsAction =
 type SessionFileAnalyticsSource = 'file_fallback' | 'md_link_context_menu' | 'file_menu';
 
 export type SessionFileActions = {
+  readonly workspacePath: string | null;
   /** Absolute path on the machine that owns the file, when it resolves. */
   readonly resolveHostPath: (filePath: string) => string | null;
   readonly copyPath: (filePath: string) => void;
@@ -627,8 +627,7 @@ export function useSessionFileActions({
       void (async () => {
         try {
           const exportBytes = async (bytes: Uint8Array) => {
-            if (nativeShell) await shareFileBytesNatively(getDownloadFileName(filePath), bytes);
-            else downloadBytesAsFile(filePath, bytes);
+            await saveBytesAsFile(filePath, bytes);
           };
           const downloadOriginal = async () => {
             if (largeDownloadInProgress.current) return true;
@@ -914,6 +913,7 @@ export function useSessionFileActions({
   ]);
 
   return {
+    workspacePath,
     resolveHostPath,
     copyPath,
     localHost,

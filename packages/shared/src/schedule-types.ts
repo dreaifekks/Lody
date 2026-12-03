@@ -7,10 +7,12 @@ import {
   SessionInputBlocksSchema,
   ACPTurnConfigSchema,
 } from './message-schemas';
+import type { McpServerId } from './ids';
 import type { ProjectRef } from './project';
 import { classifyPermissionModeFace, type AcpConfigOptionSummary } from './ai';
 import { isSensitiveAcpConfigOptionId } from './acp-config-option-sensitivity';
 import { isAcpFastModeConfigId } from './acp-run-config';
+import { normalizeMcpServerIdSelection } from './workspace-mcp';
 
 export const SCHEDULE_PROMPT_MAX_BYTES = 32 * 1024;
 export { SCHEDULES_PROTOCOL_VERSION as SCHEDULE_PROTOCOL_VERSION } from './machine-protocol-capabilities';
@@ -164,8 +166,6 @@ export const ScheduleDefinitionSchema = z
     misfirePolicy: z.object({ kind: z.enum(['skip', 'run_once']) }).strict(),
     overlapPolicy: z.enum(['skip', 'queue_one']),
     agent: ScheduleAgentSchema,
-    // Omitted follows workspace defaults at dispatch; [] explicitly selects none.
-    mcpServerIds: z.array(z.string().min(1).max(256)).max(256).optional(),
     // With a Role, `agent` is what that Role resolved to when the schedule was
     // saved: it names the Agent for listing and admission, and no run reads it.
     // A daemon that predates the field rejects the definition and runs nothing.
@@ -173,6 +173,13 @@ export const ScheduleDefinitionSchema = z
     // Optional: a schedule may be a plain chat with an Agent, with no
     // repository or working directory attached at all.
     project: ProjectRefSchema.transform((value) => value as ProjectRef).optional(),
+    // Absent inherits defaults (project/workspace default for new chats, or
+    // existing chat selection for chat destinations); `[]` disables all external MCPs.
+    mcpServerIds: z
+      .array(z.string().trim().min(1).max(128))
+      .max(100)
+      .transform((ids) => (normalizeMcpServerIdSelection(ids) ?? []) as McpServerId[])
+      .optional(),
     destination: ScheduleDestinationSchema.default(DEFAULT_SCHEDULE_DESTINATION),
     retryPolicy: z
       .object({

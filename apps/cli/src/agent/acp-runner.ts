@@ -5,15 +5,6 @@ import {
   isAntigravityBuiltinAgent,
   isAntigravityRegistryAgent,
 } from './antigravity-quota';
-import {
-  createSorbetAcpCustomProvider,
-  deleteSorbetAcpCustomProvider,
-  listSorbetAcpCredentials,
-  listSorbetAcpCustomProviders,
-  logoutSorbetAcpCredential,
-  type SorbetAcpCredential,
-  type SorbetAcpCustomProvider,
-} from './sorbet-acp-credentials';
 import { platformLayer, toShared } from '@/platform/process-options';
 import { Effect } from 'effect';
 import { prepareDeepSeekNodeEnvironment } from './deepseek-system-node';
@@ -80,7 +71,6 @@ import type {
 } from '@lody/shared';
 
 import { createStdinWritableStream, createStdoutReadableStream } from '@/utils/stream';
-import type { SorbetCustomProviderInput } from '@lody/shared/local-machine-rpc';
 import type {
   LodyPromptSuggestion,
   RateLimitsSnapshot,
@@ -103,7 +93,10 @@ import {
   classifyCliSpawnReason,
   resolveAcpLauncher,
 } from './acp-analytics';
-import { withoutElectronBootstrapCredentials } from '@/electron-bootstrap-env';
+import {
+  resolveElectronRunAsNodeEnv,
+  withoutElectronBootstrapCredentials,
+} from '@/electron-bootstrap-env';
 import { ACP_STARTUP_QUEUE_WAIT_TIMEOUT_MS } from '@lody/shared/acp-startup-budget';
 import { withLoopbackNoProxy } from '@lody/shared/proxy-env';
 import { withAcpSessionStartSlot } from './acp-session-start-gate';
@@ -159,6 +152,7 @@ export type CreateAcpClientOptions = {
   loadBoardId?: AgentClientOptions['loadBoardId'];
   loadLodyAgentTools?: AgentClientOptions['loadLodyAgentTools'];
   loadPromptSuggestionsEnabled?: AgentClientOptions['loadPromptSuggestionsEnabled'];
+  onExternalMcpServersMounted?: AgentClientOptions['onExternalMcpServersMounted'];
   onImageGenerationBegin?(event: ImageGenerationBeginEvent): void;
   onImageGenerationEnd?(event: ImageGenerationEndEvent): void;
   onWriteTextFile?(event: AcpWriteTextFileEvidence): void | Promise<void>;
@@ -204,6 +198,7 @@ export const createAcpClient = async (options: CreateAcpClientOptions) => {
     loadLodyAgentTools: options.loadLodyAgentTools,
     loadBoardId: options.loadBoardId,
     loadPromptSuggestionsEnabled: options.loadPromptSuggestionsEnabled,
+    onExternalMcpServersMounted: options.onExternalMcpServersMounted,
     onImageGenerationBegin: options.onImageGenerationBegin,
     onImageGenerationEnd: options.onImageGenerationEnd,
     onWriteTextFile: options.onWriteTextFile,
@@ -303,7 +298,11 @@ export const spawnAcpProcess = (options: SpawnAcpProcessOptions): ChildProcess =
     {
       command: executable.command,
       args: executable.args,
-      options: { cwd: options.workdir, env: options.env, stdio: ['pipe', 'pipe', 'pipe'] },
+      options: {
+        cwd: options.workdir,
+        env: resolveElectronRunAsNodeEnv(executable.command, options.env),
+        stdio: ['pipe', 'pipe', 'pipe'],
+      },
       processGroup: true,
     },
     toShared(withSpawn(options.spawnImpl))
@@ -413,8 +412,23 @@ export const __test__ = {
   withTitleAgentCodexConfig,
 };
 
+type LocalAcpProtocolOptions = Omit<
+  StartLocalAcpAgentOptions,
+  'terminalManager' | 'terminalEnabled' | 'onUpdateMessage' | 'onRequestPermission'
+>;
+type LocalAcpConnectionOptions = Pick<
+  CreateAcpClientOptions,
+  'stream' | 'startupAbort' | 'launcher' | 'startupTimeouts'
+>;
+
 export const startLocalAcpAgent = (options: StartLocalAcpAgentOptions) =>
-  startLocalAcpProtocol(options, createAcpClient);
+  startLocalAcpProtocol(options, (connection) =>
+    createAcpClient({
+      ...options,
+      ...connection,
+      agentConfig: { cliType: options.cliType, agentType: options.agentType },
+    })
+  );
 
 export class AcpQuotaCleanupError extends Error {
   constructor(
@@ -446,167 +460,6 @@ export async function initializeAndReadAcpRateLimits(stream: Stream) {
   );
 }
 
-export type SorbetAcpOperation =
-  | { type: 'list' }
-  | { type: 'logout'; providerId: string }
-  | { type: 'providers-list' }
-  | { type: 'providers-create'; provider: SorbetCustomProviderInput }
-  | { type: 'providers-delete'; providerId: string };
-
-/** What one bounded Sorbet operation produced; the caller narrows by the operation it ran. */
-export type SorbetAcpOperationOutcome =
-  | { kind: 'credentials'; credentials: SorbetAcpCredential[] }
-  | { kind: 'providers'; providers: SorbetAcpCustomProvider[] }
-  | { kind: 'provider'; provider: SorbetAcpCustomProvider }
-  | { kind: 'none' };
-
-function openSorbetConnection(stream: Stream) {
-  return new ClientSideConnection(
-    () => ({
-      requestPermission: async () => ({ outcome: { outcome: 'cancelled' as const } }),
-      sessionUpdate: async () => {},
-    }),
-    stream
-  );
-}
-
-export async function initializeAndRunSorbetCredentials(
-  stream: Stream,
-  signal: AbortSignal,
-  operation: { type: 'list' } | { type: 'logout'; providerId: string },
-  onInitialized?: () => void
-) {
-  const connection = openSorbetConnection(stream);
-  const initialized = await connection.initialize({
-    protocolVersion: PROTOCOL_VERSION,
-    clientCapabilities: { terminal: false, fs: { readTextFile: false, writeTextFile: false } },
-  });
-  onInitialized?.();
-  signal.throwIfAborted();
-  if (operation.type === 'list') {
-    return await listSorbetAcpCredentials(connection, initialized.agentCapabilities);
-  }
-  await logoutSorbetAcpCredential(connection, initialized.agentCapabilities, operation.providerId);
-  return [];
-}
-
-/** Custom Provider operations run on their own bounded connection, like credentials. */
-export async function initializeAndRunSorbetOperation(
-  stream: Stream,
-  signal: AbortSignal,
-  operation: SorbetAcpOperation,
-  onInitialized?: () => void
-): Promise<SorbetAcpOperationOutcome> {
-  if (operation.type === 'list' || operation.type === 'logout') {
-    const credentials = await initializeAndRunSorbetCredentials(
-      stream,
-      signal,
-      operation,
-      onInitialized
-    );
-    return { kind: 'credentials', credentials };
-  }
-  const connection = openSorbetConnection(stream);
-  const initialized = await connection.initialize({
-    protocolVersion: PROTOCOL_VERSION,
-    clientCapabilities: { terminal: false, fs: { readTextFile: false, writeTextFile: false } },
-  });
-  onInitialized?.();
-  signal.throwIfAborted();
-  if (operation.type === 'providers-list') {
-    return {
-      kind: 'providers',
-      providers: await listSorbetAcpCustomProviders(connection, initialized.agentCapabilities),
-    };
-  }
-  if (operation.type === 'providers-create') {
-    return {
-      kind: 'provider',
-      provider: await createSorbetAcpCustomProvider(
-        connection,
-        initialized.agentCapabilities,
-        operation.provider
-      ),
-    };
-  }
-  await deleteSorbetAcpCustomProvider(
-    connection,
-    initialized.agentCapabilities,
-    operation.providerId
-  );
-  return { kind: 'none' };
-}
-
-/** A dedicated, bounded Sorbet process; no session, terminal, filesystem or MCP access. */
-export async function runLocalSorbetCredentials(
-  logger: Logger,
-  operation: SorbetAcpOperation,
-  requestSignal?: AbortSignal,
-  testOptions?: { spawnImpl?: NodeProcessApi['spawn'] }
-) {
-  const timeoutSignal = AbortSignal.timeout(25_000);
-  const signal = requestSignal ? AbortSignal.any([timeoutSignal, requestSignal]) : timeoutSignal;
-  signal.throwIfAborted();
-  const workdir = fs.mkdtempSync(path.join(os.tmpdir(), 'lody-sorbet-credentials-'));
-  let initialized = false;
-  try {
-    const started = await startLocalAcpProtocol(
-      {
-        cliType: 'builtin',
-        agentType: 'sorbet',
-        workdir,
-        logger,
-        signal,
-        spawnImpl: testOptions?.spawnImpl,
-        terminalEnabled: false,
-        terminalManager: {
-          createTerminal: async () => {
-            throw new Error('Terminal unavailable');
-          },
-          terminalOutput: async () => {
-            throw new Error('Terminal unavailable');
-          },
-          releaseTerminal: async () => {},
-          waitForTerminalExit: async () => ({ exitCode: null, signal: null }),
-          killTerminal: async () => {},
-        },
-        onUpdateMessage: () => {},
-        onRequestPermission: async () => ({ outcome: { outcome: 'cancelled' } }),
-      },
-      async ({ stream, startupAbort }) => {
-        return {
-          outcome: await Promise.race([
-            initializeAndRunSorbetOperation(stream, signal, operation, () => {
-              initialized = true;
-            }),
-            ...(startupAbort ? [startupAbort] : []),
-          ]),
-        };
-      },
-      true,
-      true,
-      () => !initialized && !signal.aborted
-    );
-    try {
-      await terminateAcpProcessTree(started.agentProcess, {
-        logger,
-        sessionLabel: 'sorbet-credentials',
-        exitTimeoutMs: 3000,
-      });
-    } catch (cause) {
-      throw new AcpQuotaCleanupError(started.agentProcess, cause);
-    }
-    signal.throwIfAborted();
-    return started.outcome;
-  } finally {
-    try {
-      fs.rmSync(workdir, { recursive: true, force: true });
-    } catch {
-      /* best effort */
-    }
-  }
-}
-
 /** Core queries and agy print-mode quota reads never start a model session. */
 export async function queryLocalAcpRateLimits(options: StartLocalAcpAgentOptions) {
   if (isAntigravityBuiltinAgent(options) || isAntigravityRegistryAgent(options)) {
@@ -623,6 +476,7 @@ export async function queryLocalAcpRateLimits(options: StartLocalAcpAgentOptions
         mergeLoginShellEnv(options.env ?? process.env, await getLoginShellEnvLegacy())
       )
     );
+    delete env.ELECTRON_RUN_AS_NODE;
     let quotaChild: ChildProcess | undefined;
     const output = await runPromiseSquashedLegacy(
       runCommandOk({
@@ -677,6 +531,82 @@ export async function queryLocalAcpRateLimits(options: StartLocalAcpAgentOptions
   return started.snapshot;
 }
 
+export type SessionArchiveResult = 'native' | 'title-marker' | 'unsupported' | 'superseded';
+
+/** Negotiates only Core, with no session creation, permissions, filesystem or MCP access. */
+export async function initializeAndSetAcpSessionArchived(
+  stream: Stream,
+  options: {
+    nativeSessionId: string;
+    archived: boolean;
+    shouldApply: () => Promise<boolean>;
+    signal?: AbortSignal;
+  }
+): Promise<SessionArchiveResult> {
+  const connection = new ClientSideConnection(
+    () => ({
+      requestPermission: async () => ({ outcome: { outcome: 'cancelled' as const } }),
+      sessionUpdate: async () => {},
+    }),
+    stream
+  );
+  const initialized = await connection.initialize({
+    protocolVersion: PROTOCOL_VERSION,
+    clientCapabilities: { terminal: false, fs: { readTextFile: false, writeTextFile: false } },
+  });
+  const capability = parseLodyExtensionCapabilities(
+    initialized.agentCapabilities?._meta
+  ).sessionArchive;
+  if (!capability) return 'unsupported';
+  if (!(await options.shouldApply())) return 'superseded';
+  options.signal?.throwIfAborted();
+  z.object({})
+    .strict()
+    .parse(
+      await connection.request(
+        options.archived
+          ? LODY_EXTENSION_METHODS.sessionArchive
+          : LODY_EXTENSION_METHODS.sessionUnarchive,
+        { sessionId: options.nativeSessionId }
+      )
+    );
+  return capability.mode;
+}
+
+export async function setLocalAcpSessionArchived(
+  options: Omit<LocalAcpProtocolOptions, 'workdir'> & {
+    nativeSessionId: string;
+    archived: boolean;
+    shouldApply: () => Promise<boolean>;
+  }
+): Promise<SessionArchiveResult> {
+  const signal = options.signal
+    ? AbortSignal.any([options.signal, AbortSignal.timeout(30_000)])
+    : AbortSignal.timeout(30_000);
+  signal.throwIfAborted();
+  const workdir = fs.mkdtempSync(path.join(os.tmpdir(), 'lody-session-archive-'));
+  try {
+    const started = await startLocalAcpProtocol(
+      { ...options, workdir, signal },
+      async ({ stream, startupAbort }) => ({
+        result: await Promise.race([
+          initializeAndSetAcpSessionArchived(stream, { ...options, signal }),
+          ...(startupAbort ? [startupAbort] : []),
+        ]),
+      }),
+      true
+    );
+    await terminateAcpProcessTree(started.agentProcess, {
+      logger: options.logger,
+      sessionLabel: 'session-archive',
+      exitTimeoutMs: 3000,
+    });
+    return started.result;
+  } finally {
+    fs.rmSync(workdir, { recursive: true, force: true });
+  }
+}
+
 /** Complete builtin DSH runtime selection after each caller's environment merge. */
 export async function prepareAcpProcessEnvironmentLegacy(
   launch: Omit<ResolvedACPProcessLaunch, 'env'> & { env?: NodeJS.ProcessEnv },
@@ -693,8 +623,8 @@ export async function prepareAcpProcessEnvironmentLegacy(
 }
 
 async function startLocalAcpProtocol<T>(
-  options: StartLocalAcpAgentOptions,
-  startClient: (options: CreateAcpClientOptions) => Promise<T>,
+  options: LocalAcpProtocolOptions,
+  startClient: (options: LocalAcpConnectionOptions) => Promise<T>,
   retainCleanupFailure = false,
   sensitiveOutput = false,
   safeOfflineBeforeInitialization?: () => boolean
@@ -773,6 +703,8 @@ async function startLocalAcpProtocol<T>(
     logger: options.logger,
     signal: options.signal,
   });
+  /** Desktop launches the CLI under ELECTRON_RUN_AS_NODE; probed/spawned agents are normal Node processes and must not inherit it. */
+  delete mergedStartupEnv.ELECTRON_RUN_AS_NODE;
   const envWithAcpStartup = isTitleAgentCodexRun
     ? withTitleAgentCodexConfig(mergedStartupEnv)
     : mergedStartupEnv;
@@ -956,23 +888,7 @@ async function startLocalAcpProtocol<T>(
       options.logger.debug('[acp-startup] creating ACP client');
       const started = await startClient({
         stream,
-        workdir: options.workdir,
-        logger: options.logger,
-        terminalManager: options.terminalManager,
-        agentConfig: {
-          cliType: options.cliType,
-          agentType: options.agentType,
-        },
         launcher,
-        terminalEnabled: options.terminalEnabled,
-        readOnlyFs: options.readOnlyFs,
-        disableReadTextFile: options.disableReadTextFile,
-        disableBuiltinMcp: options.disableBuiltinMcp,
-        discoverAuthenticationMethods: options.discoverAuthenticationMethods,
-        onUsageUpdate: options.onUsageUpdate,
-        onContextWindowUsageUpdate: options.onContextWindowUsageUpdate,
-        onUpdateMessage: options.onUpdateMessage,
-        onRequestPermission: options.onRequestPermission,
         startupTimeouts,
         startupAbort: signalAbort
           ? Promise.race([startupMonitor.abortPromise, signalAbort])
@@ -1077,6 +993,11 @@ export type ShutdownLocalAcpAgentOptions = {
   acpSessionId?: ACPSessionId | null;
   logger: Logger;
   sessionLabel: string;
+  /**
+   * The session is one-shot scratch work: remove it from the agent's history with
+   * `session/delete` when advertised, else close it as usual.
+   */
+  deleteSession?: boolean;
   closeSessionTimeoutMs?: number;
   exitTimeoutMs?: number;
   /** Test seam for the OS process table. */
@@ -1089,10 +1010,13 @@ export async function shutdownLocalAcpAgent(options: ShutdownLocalAcpAgentOption
 
   if (options.client && options.acpSessionId) {
     try {
-      await options.client.closeSession(options.acpSessionId, closeSessionTimeoutMs);
+      const deleted =
+        options.deleteSession === true &&
+        (await options.client.deleteSession(options.acpSessionId, closeSessionTimeoutMs));
+      if (!deleted) await options.client.closeSession(options.acpSessionId, closeSessionTimeoutMs);
     } catch (error) {
       options.logger.debug(
-        `[${options.sessionLabel}] ACP session close failed during local agent shutdown: ${
+        `[${options.sessionLabel}] ACP session ${options.deleteSession ? 'delete' : 'close'} failed during local agent shutdown: ${
           error instanceof Error ? error.message : String(error)
         }`
       );

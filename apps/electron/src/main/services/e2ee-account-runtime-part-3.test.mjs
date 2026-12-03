@@ -127,7 +127,7 @@ void test(
   async () => {
     // keyRound never settles until keyGate opens: the approval must not wait for it.
     const f = await memberApprovalFixture()
-    const approved = await f.ipc.approveMemberJoin('team', approvalRequest, 'automatic')
+    const approved = await f.ipc.approveMemberJoin('team', approvalRequest, 'explicit')
     assert.deepEqual(plain(approved), {
       admitted: true,
       keyPending: true,
@@ -367,7 +367,7 @@ void test(
     f.holdCloud()
     f.ipc.trackKeyDelivery('A', 'team', `account-device-${randomUUID()}`, approvalDevice)
     await f.cloudEntered.promise
-    const inFlight = f.ipc.keyDelivery.slots.get('A\nteam').running
+    const inFlight = f.ipc.keyDelivery.idle('A', 'team')
     await f.ipc
       .resetIdentity({ workspaceId: 'team', resetId: randomUUID(), confirm: true })
       .catch(() => {})
@@ -403,7 +403,7 @@ void test(
     f.holdCloud()
     f.ipc.trackKeyDelivery('A', 'team', `account-device-${randomUUID()}`, approvalDevice)
     await f.cloudEntered.promise
-    const inFlight = f.ipc.keyDelivery.slots.get('A\nteam').running
+    const inFlight = f.ipc.keyDelivery.idle('A', 'team')
     f.identity.userId = 'B'
     f.identity.generation++
     f.cloudGate.resolve()
@@ -424,7 +424,7 @@ void test(
     const f = await memberApprovalFixture(() => outcomes.shift() ?? Effect.die('unexpected round'))
     let now = 1_000
     f.ipc.keyDeliveryNow = () => now
-    const approved = await f.ipc.approveMemberJoin('team', approvalRequest, 'automatic')
+    const approved = await f.ipc.approveMemberJoin('team', approvalRequest, 'explicit')
     assert.equal(approved.admitted, true)
     await f.ipc.keyDeliveryIdle('A', 'team')
     const failed = [{ requestId: approvalRequest, state: 'failed', code: 'e2ee_management_retry' }]
@@ -435,7 +435,7 @@ void test(
     assert.deepEqual(plain((await f.ipc.memberKeyDeliveries('team')).items), failed)
     assert.equal(outcomes.length, 1)
     now += KEY_DELIVERY_RETRY_DELAYS[0]
-    // The email admission worker's next poll drives the due retry.
+    // The next member-requests poll drives the due retry.
     await f.ipc.memberJoinRequests('team')
     await f.ipc.keyDeliveryIdle('A', 'team')
     assert.deepEqual(plain((await f.ipc.memberKeyDeliveries('team')).items), [
@@ -461,7 +461,7 @@ void test(
     )
     let now = 1_000
     f.ipc.keyDeliveryNow = () => now
-    const approved = await f.ipc.approveMemberJoin('team', approvalRequest, 'automatic')
+    const approved = await f.ipc.approveMemberJoin('team', approvalRequest, 'explicit')
     assert.equal(approved.admitted, true)
     await f.ipc.keyDeliveryIdle('A', 'team')
     const lagging = plain((await f.ipc.memberKeyDeliveries('team')).items)
@@ -509,7 +509,7 @@ for (const [name, nested] of [
       )
       let now = 1_000
       f.ipc.keyDeliveryNow = () => now
-      await f.ipc.approveMemberJoin('team', approvalRequest, 'automatic')
+      await f.ipc.approveMemberJoin('team', approvalRequest, 'explicit')
       await f.ipc.keyDeliveryIdle('A', 'team')
       assert.deepEqual(plain((await f.ipc.memberKeyDeliveries('team')).items), [])
       now += 10 * 60_000
@@ -528,7 +528,7 @@ void test(
     const f = await memberApprovalFixture(() => Effect.void, ledger)
     let now = 1_000
     f.ipc.keyDeliveryNow = () => now
-    await f.ipc.approveMemberJoin('team', approvalRequest, 'automatic')
+    await f.ipc.approveMemberJoin('team', approvalRequest, 'explicit')
     await f.ipc.keyDeliveryIdle('A', 'team')
     assert.deepEqual(plain((await f.ipc.memberKeyDeliveries('team')).items), [
       { requestId: approvalRequest, state: 'failed', code: 'e2ee_key_not_sent' }
@@ -561,7 +561,7 @@ void test(
     const f = await memberApprovalFixture(() => outcomes.shift() ?? Effect.die('unexpected round'))
     let now = 1_000
     f.ipc.keyDeliveryNow = () => now
-    await f.ipc.approveMemberJoin('team', approvalRequest, 'automatic')
+    await f.ipc.approveMemberJoin('team', approvalRequest, 'explicit')
     await f.ipc.keyDeliveryIdle('A', 'team')
     const [closed] = plain((await f.ipc.memberKeyDeliveries('team')).items)
     assert.equal(closed.state, 'failed')
@@ -593,7 +593,7 @@ void test(
         throw new Error('synthetic log sink failure')
       }
     }
-    await f.ipc.approveMemberJoin('team', approvalRequest, 'automatic')
+    await f.ipc.approveMemberJoin('team', approvalRequest, 'explicit')
     await f.ipc.keyDeliveryIdle('A', 'team')
     assert.deepEqual(plain((await f.ipc.memberKeyDeliveries('team')).items), [
       { requestId: approvalRequest, state: 'failed', code: 'e2ee_key_delivery_interrupted' }
@@ -1059,7 +1059,7 @@ void test(
     await f.approver.open('team')
     const submitted = await f.submit()
     await f.approver.memberJoinRequests('team')
-    await f.approver.approveMemberJoin('team', submitted.requestId, 'automatic')
+    await f.approver.approveMemberJoin('team', submitted.requestId, 'explicit')
     await f.approver.keyDeliveryIdle('acc1', 'team')
     assert.equal((await f.joiner.claimMemberJoin('team', submitted.requestId)).ready, true)
     const trail = f.logs.map(([event, fields]) => `${event}:${fields.state}:${fields.phase ?? ''}`)
@@ -1075,7 +1075,7 @@ void test(
 )
 
 void test(
-  'a relay-forged email request is never admitted unattended and waits for explicit approval',
+  'email join requests always refuse unattended automatic mode and wait for explicit approval',
   { timeout: 30_000 },
   async (t) => {
     const f = await twoDeviceMemberJoin(t)
@@ -1085,22 +1085,21 @@ void test(
     const stored = f.requests.get(submitted.requestId)
     const genuine = stored.offer
     const before = f.records.length
-    // `source: 'email'` alone, an invitation signed by the relay's own key, and a genuine
-    // signature over different pins: none is an invitation this approver can verify.
-    for (const [forged, refusal] of [
-      [undefined, /e2ee_member_invitation_invalid/],
-      // Verifies under the relay's own key, which the ledger never admitted.
-      [relaySignedOffer(genuine), /e2ee_member_invitation_endorser_ineligible/],
-      [{ ...genuine, expiresAt: genuine.expiresAt - 1 }, /e2ee_member_invitation_invalid/]
+    // Neither forged invitations nor a genuine signed email offer can bypass explicit approval.
+    for (const candidate of [
+      undefined,
+      relaySignedOffer(genuine),
+      { ...genuine, expiresAt: genuine.expiresAt - 1 },
+      genuine
     ]) {
-      stored.offer = forged
+      stored.offer = candidate
       await assert.rejects(
         f.approver.approveMemberJoin('team', submitted.requestId, 'automatic'),
-        refusal
+        /e2ee_invalid-input/
       )
       assert.equal(f.records.length, before)
     }
-    // The applicant stays listed, and an administrator's explicit approval still admits it.
+    // The applicant stays listed, and an administrator's explicit approval admits it.
     assert.equal(
       JSON.stringify(
         (await f.approver.memberJoinRequests('team')).items.map((item) => item.requestId)
@@ -1116,14 +1115,14 @@ void test(
 )
 
 void test(
-  'an email invitation admits one applicant: another account presenting its token is refused as used',
+  'an email invitation admits one applicant: another account presenting its token is refused',
   { timeout: 30_000 },
   async (t) => {
     const f = await twoDeviceMemberJoin(t)
     await f.approver.open('team')
     const first = await f.submit()
     await f.approver.memberJoinRequests('team')
-    await f.approver.approveMemberJoin('team', first.requestId, 'automatic')
+    await f.approver.approveMemberJoin('team', first.requestId, 'explicit')
     await f.approver.keyDeliveryIdle('acc1', 'team')
     const before = f.records.length
     // The relay replays the same invitation for another account's keys.
@@ -1131,55 +1130,11 @@ void test(
     assert.equal(other.submitted.requestId, first.requestId)
     await assert.rejects(
       f.approver.approveMemberJoin('team', other.submitted.requestId, 'automatic'),
-      /e2ee_member_invitation_used/
+      /e2ee_invalid-input/
     )
-    assert.equal(f.records.length, before)
-  }
-)
-
-void test(
-  'invitations from an admin who was later demoted are no longer admitted unattended',
-  { timeout: 40_000 },
-  async (t) => {
-    const f = await twoDeviceMemberJoin(t)
-    await f.approver.open('team')
-    const admin = await f.submit()
-    await f.approver.memberJoinRequests('team')
-    await f.approver.approveMemberJoin('team', admin.requestId, 'automatic')
-    await f.approver.keyDeliveryIdle('acc1', 'team')
-    assert.equal((await f.joiner.claimMemberJoin('team', admin.requestId)).ready, true)
-    await f.joiner.memberSettleIdle('member', 'team')
-    await f.approver.setMemberRole('team', admin.requestId, 'admin')
-    await f.joiner.open('team')
-    await f.joiner.refresh('team', { keyMode: 'none' })
-    const mint = async () => {
-      const minted = await f.memberApi.withDesktopE2eeAccount(
-        (account) => account.host.memberOffer('team', 'email', 9_000_000_000_000),
-        'team',
-        false
-      )
-      f.offers.set(minted.token, minted)
-      return minted
-    }
-    const early = await mint()
-    const late = await mint()
-    // While the endorser is an admin its invitation is admitted unattended.
-    const accepted = await f.addMember('acc3', 3, early)
-    await f.approver.memberJoinRequests('team')
-    assert.equal(
-      (await f.approver.approveMemberJoin('team', accepted.submitted.requestId, 'automatic'))
-        .admitted,
-      true
-    )
-    await f.approver.keyDeliveryIdle('acc1', 'team')
-    await f.approver.setMemberRole('team', admin.requestId, 'member')
-    const waiting = await f.addMember('acc4', 4, late)
-    // Listed and pinned like any applicant: only the endorser's current role refuses it.
-    await f.approver.memberJoinRequests('team')
-    const before = f.records.length
     await assert.rejects(
-      f.approver.approveMemberJoin('team', waiting.submitted.requestId, 'automatic'),
-      /e2ee_member_invitation_endorser_ineligible/
+      f.approver.approveMemberJoin('team', other.submitted.requestId, 'explicit'),
+      /e2ee_conflict/
     )
     assert.equal(f.records.length, before)
   }
@@ -1378,7 +1333,7 @@ void test(
     held = deferredMember()
     reachedPut = deferredMember()
     const approvalStart = calls.owner.length
-    await f.approver.approveMemberJoin('team', submitted.requestId, 'automatic')
+    await f.approver.approveMemberJoin('team', submitted.requestId, 'explicit')
     await reachedPut.promise
     const approval = calls.owner.slice(approvalStart)
     const toPut = approval.length - approval.lastIndexOf('memberRead') - 1
@@ -1484,7 +1439,7 @@ void test(
     const submitted = await f.submit()
     await f.approver.memberJoinRequests('team')
     held = deferredMember()
-    await f.approver.approveMemberJoin('team', submitted.requestId, 'automatic')
+    await f.approver.approveMemberJoin('team', submitted.requestId, 'explicit')
     // Accepted locally while the epoch 0 envelope is still on its way.
     assert.equal((await f.joiner.claimMemberJoin('team', submitted.requestId)).ready, false)
     const release = held
@@ -1495,7 +1450,7 @@ void test(
     // required rotation publishes epoch 1.
     const other = await f.addMember('thr', 3)
     await f.approver.memberJoinRequests('team')
-    await f.approver.approveMemberJoin('team', other.submitted.requestId, 'automatic')
+    await f.approver.approveMemberJoin('team', other.submitted.requestId, 'explicit')
     await f.approver.keyDeliveryIdle('acc1', 'team')
     await f.approver.removeMember('team', other.submitted.requestId)
     await f.approver.updateKeys('team')
@@ -1557,7 +1512,7 @@ void test(
     const submitted = await f.submit()
     await f.approver.memberJoinRequests('team')
     held = deferredMember()
-    await f.approver.approveMemberJoin('team', submitted.requestId, 'automatic')
+    await f.approver.approveMemberJoin('team', submitted.requestId, 'explicit')
     assert.equal((await f.joiner.claimMemberJoin('team', submitted.requestId)).ready, false)
     held.resolve()
     held = undefined
@@ -1581,7 +1536,7 @@ void test(
     await f.approver.open('team')
     const submitted = await f.submit()
     await f.approver.memberJoinRequests('team')
-    await f.approver.approveMemberJoin('team', submitted.requestId, 'automatic')
+    await f.approver.approveMemberJoin('team', submitted.requestId, 'explicit')
     await f.approver.keyDeliveryIdle('acc1', 'team')
     assert.equal((await f.joiner.claimMemberJoin('team', submitted.requestId)).ready, true)
     await f.joiner.memberSettleIdle('member', 'team')
@@ -1626,7 +1581,7 @@ void test(
     await f.approver.open('team')
     const first = await f.submit()
     await f.approver.memberJoinRequests('team')
-    await f.approver.approveMemberJoin('team', first.requestId, 'automatic')
+    await f.approver.approveMemberJoin('team', first.requestId, 'explicit')
     await f.approver.keyDeliveryIdle('acc1', 'team')
     assert.equal((await f.joiner.claimMemberJoin('team', first.requestId)).ready, true)
     await f.joiner.memberSettleIdle('member', 'team')
@@ -1659,7 +1614,7 @@ void test(
     await f.approver.open('team')
     const first = await f.submit()
     await f.approver.memberJoinRequests('team')
-    await f.approver.approveMemberJoin('team', first.requestId, 'automatic')
+    await f.approver.approveMemberJoin('team', first.requestId, 'explicit')
     await f.approver.keyDeliveryIdle('acc1', 'team')
     assert.equal((await f.joiner.claimMemberJoin('team', first.requestId)).ready, true)
     await f.joiner.memberSettleIdle('member', 'team')
@@ -1695,7 +1650,7 @@ void test(
     await f.approver.open('team')
     const first = await f.submit()
     await f.approver.memberJoinRequests('team')
-    await f.approver.approveMemberJoin('team', first.requestId, 'automatic')
+    await f.approver.approveMemberJoin('team', first.requestId, 'explicit')
     await f.approver.keyDeliveryIdle('acc1', 'team')
     assert.equal((await f.joiner.claimMemberJoin('team', first.requestId)).ready, true)
     await f.joiner.memberSettleIdle('member', 'team')
@@ -1725,7 +1680,7 @@ void test(
     await f.approver.open('team')
     const first = await f.submit()
     await f.approver.memberJoinRequests('team')
-    await f.approver.approveMemberJoin('team', first.requestId, 'automatic')
+    await f.approver.approveMemberJoin('team', first.requestId, 'explicit')
     await f.approver.keyDeliveryIdle('acc1', 'team')
     assert.equal((await f.joiner.claimMemberJoin('team', first.requestId)).ready, true)
     await f.joiner.memberSettleIdle('member', 'team')
@@ -1860,4 +1815,279 @@ void test('after workspace creation (length 1, no prior cursor), ingesting inlin
   await f.ipc.refresh('team', { keyMode: 'none' })
   assert.equal(historyCalls.length, 2)
   assert.deepEqual(ingestedPages, [1, 2, 0, 0])
+})
+
+void test('approveMemberJoin surfaces allowlisted errors and masks unallowlisted ones when join is uncommitted', async () => {
+  let appendFailure = new BackendError({ service: 'E2eeCloud', reason: 'conflict' })
+  const f = await memberIpcFixture({
+    client: {
+      memberRead: () =>
+        Effect.succeed({
+          workspaceId: 'team',
+          requestId: approvalRequest,
+          state: 'pending',
+          keyPackageHex: 'aa'
+        }),
+      appendRecord: () => Effect.fail(appendFailure)
+    },
+    host: {
+      prepareMemberAdmission: () =>
+        Effect.succeed({ workspaceId: 'team', requestId: approvalRequest, recordHex: 'bb' })
+    }
+  })
+  await assert.rejects(
+    f.ipc.approveMemberJoin('team', approvalRequest, 'explicit'),
+    /^Error: e2ee_conflict$/
+  )
+  appendFailure = new Error('e2ee_internal_secret_detail')
+  await assert.rejects(
+    f.ipc.approveMemberJoin('team', approvalRequest, 'explicit'),
+    /^Error: e2ee_member_approval_failed$/
+  )
+})
+
+void test('WorkspaceReaderRegistry + senderEpoch prevents stale reload cleanup from dropping a reloaded page', async () => {
+  const { api } = await account()
+  const sender = Object.assign(new EventEmitter(), {
+    id: 43,
+    isDestroyed: () => false,
+    send: () => {}
+  })
+  const readers = new api.WorkspaceReaderRegistry()
+  const queuedReleases = []
+  const owner = {
+    accountId: 'A',
+    readers,
+    bootstrap: { removedReason: () => Effect.succeed(null) },
+    host: {
+      pendingClose: () => Effect.succeed(undefined),
+      open: () => Effect.succeed({ workspaceId: 'team', genesisHash: '11'.repeat(32) }),
+      status: () => Effect.succeed('ready'),
+      beginCloseWorkspace: () => Effect.succeed(Effect.void)
+    }
+  }
+  const { E2eeIpc } = await load(
+    '../ipc/services/e2ee-ipc.ts',
+    e2eeIpcDependencies(
+      {
+        withDesktopE2eeAccount: (work) => Effect.runPromise(work(owner)),
+        releaseDesktopE2eeReader: (senderId, maxEpoch) => {
+          queuedReleases.push(() => readers.releaseSender(senderId, maxEpoch))
+        }
+      },
+      sender
+    )
+  )
+  const ipc = new E2eeIpc()
+  await ipc.open('team')
+  sender.emit('did-start-navigation', {}, 'synthetic-reload', false, true)
+  await ipc.open('team')
+  for (const runRelease of queuedReleases) runRelease()
+  assert.equal(readers.count('team', 43), 1)
+  assert.equal(await ipc.status('team'), 'ready')
+})
+
+void test('navigation during in-flight host.open drains the newly opened entry outside the lock without leaving an orphan', async () => {
+  const sender = Object.assign(new EventEmitter(), {
+    id: 44,
+    isDestroyed: () => false,
+    send: () => {}
+  })
+  let inLock = false
+  let beginInLock = false
+  let drainInLock = null
+  const events = []
+  const openEntered = Promise.withResolvers()
+  const releaseOpen = Promise.withResolvers()
+  const owner = {
+    accountId: 'A',
+    readers: new Map(),
+    bootstrap: { removedReason: () => Effect.succeed(null) },
+    host: {
+      pendingClose: () => Effect.succeed(undefined),
+      open: () =>
+        Effect.promise(async () => {
+          openEntered.resolve()
+          await releaseOpen.promise
+          return { workspaceId: 'team', genesisHash: '11'.repeat(32) }
+        }),
+      beginCloseWorkspace: () =>
+        Effect.sync(() => {
+          beginInLock = inLock
+          events.push('begin')
+          return Effect.sync(() => {
+            drainInLock = inLock
+            events.push('drain')
+          })
+        })
+    }
+  }
+  const { E2eeIpc } = await load(
+    '../ipc/services/e2ee-ipc.ts',
+    e2eeIpcDependencies(
+      {
+        withDesktopE2eeAccount: async (work) => {
+          inLock = true
+          try {
+            return await Effect.runPromise(work(owner))
+          } finally {
+            inLock = false
+          }
+        },
+        releaseDesktopE2eeReader: () => {}
+      },
+      sender
+    )
+  )
+  const ipc = new E2eeIpc()
+  const opening = ipc.open('team')
+  await openEntered.promise
+  sender.emit('did-start-navigation', {}, 'synthetic-reload', false, true)
+  releaseOpen.resolve()
+  await assert.rejects(opening, /^Error: e2ee_closed$/)
+  assert.equal(owner.readers.size, 0)
+  assert.equal(beginInLock, true)
+  assert.equal(drainInLock, false)
+  assert.deepEqual(events, ['begin', 'drain'])
+})
+
+void test('keyDelivery.wake aborts pre-sleep hung round, retries in-fiber, and ignores standalone wake without sleep', async () => {
+  const { makeDesktopKeyDelivery } = await import('./e2ee-key-delivery.mts')
+  let now = 1_000
+  const clock = fakeKeyDeliveryTimers()
+  let attempts = 0
+  let roundInFlight = false
+  let overlappedRound = false
+  const firstHung = Promise.withResolvers()
+  const secondStarted = Promise.withResolvers()
+  const releaseSecond = Promise.withResolvers()
+  const windowReaders = new Map([['team', new Map([[99, 1]])]])
+  const networkAbort = new AbortController()
+  const delivery = makeDesktopKeyDelivery({
+    identity: () => ({ userId: 'A', generation: 1 }),
+    now: () => now,
+    timers: () => clock.timers,
+    remember: () => {},
+    code: () => 'e2ee_network',
+    scope: () => (work) =>
+      Effect.runPromise(
+        work({
+          accountId: 'A',
+          readers: windowReaders,
+          bootstrap: { deviceCredential: () => Effect.succeed('cred') },
+          host: {
+            open: () => Effect.void,
+            beginCloseWorkspace: () => Effect.succeed(Effect.void),
+            status: () => Effect.succeed({ hasCurrentKey: true, position: 'p1' }),
+            keyDeliveryTarget: () => Effect.succeed(true),
+            distributeKeys: (_ws, mailbox) =>
+              Effect.tryPromise({
+                try: async () => {
+                  if (roundInFlight) overlappedRound = true
+                  roundInFlight = true
+                  try {
+                    const attempt = ++attempts
+                    const box = mailbox(networkAbort.signal)
+                    if (attempt === 1) {
+                      firstHung.resolve()
+                      await box.waitForAbort()
+                      throw new Error('AbortError')
+                    }
+                    secondStarted.resolve()
+                    await Promise.race([
+                      releaseSecond.promise,
+                      box.waitForAbort().then(() => {
+                        throw new Error('healthy pass must not be aborted')
+                      })
+                    ])
+                  } finally {
+                    roundInFlight = false
+                  }
+                },
+                catch: (error) => error
+              }),
+            keyDeliveryEvidence: () => Effect.succeed('delivered')
+          }
+        })
+      ),
+    cloud: async () => ({
+      accountId: 'A',
+      client: {
+        mailbox: (_access, signal) => ({
+          waitForAbort: () =>
+            new Promise((resolve) => {
+              if (signal.aborted) resolve()
+              else signal.addEventListener('abort', () => resolve(), { once: true })
+            })
+        }),
+        staging: () => ({}),
+        history: () => Effect.succeed({ recordsHex: [], nextCursor: null })
+      }
+    }),
+    run: (_accountId, effect) => Effect.runPromise(effect)
+  })
+  delivery.track('A', 'team', approvalRequest, approvalDevice)
+  await firstHung.promise
+  // Standalone wake without prior sleep never aborts a healthy in-flight round.
+  delivery.wake(undefined)
+  assert.equal(attempts, 1)
+  // Sleep at t=1_500 then wake aborts pre-sleep pass #1 and retries pass #2 directly in-fiber.
+  const sleptAt = (now = 1_500)
+  now = 31_500
+  delivery.wake(sleptAt)
+  await secondStarted.promise
+  // A second wake with the old sleptAt does not abort pass #2 (started at 31_500 > 1_500).
+  delivery.wake(sleptAt)
+  releaseSecond.resolve()
+  await delivery.idle('A', 'team')
+  assert.equal(overlappedRound, false)
+  assert.equal(attempts, 2)
+  assert.equal(delivery.slots.get('A\nteam')?.requests.get(approvalRequest)?.state, 'delivered')
+})
+
+void test('makeDesktopIrohClient.reset closes stale pre-sleep endpoint so next prepare opens a fresh one', async () => {
+  const { makeDesktopIrohClient } = await import('./e2ee-iroh.mts')
+  let opened = 0
+  let closed = 0
+  const machineKey = 'ab'.repeat(32)
+  const fakeNative = {
+    openEndpoint: async () => {
+      const id = ++opened
+      return {
+        id,
+        online: async () => true,
+        hasConnection: async () => false,
+        warm: async () => {},
+        call: async () => ({ nextReply: async () => null, cancel: () => {} }),
+        close: async () => {
+          closed += 1
+        }
+      }
+    }
+  }
+  const fakeLedger = {
+    inspectState: () => ({
+      devices: new Map([[machineKey, { kind: 'machine', machineId: 'm1' }]])
+    })
+  }
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const client = yield* makeDesktopIrohClient({
+          native: fakeNative,
+          relays: { urls: ['https://relay.example.invalid'] },
+          withSeed: (open) => Effect.promise(() => open(new Uint8Array(32))),
+          ledger: () => Effect.succeed(fakeLedger)
+        })
+        yield* client.prepare('m1')
+        assert.equal(opened, 1)
+        assert.ok(yield* client.peek('m1'))
+        yield* client.reset()
+        assert.equal(yield* client.peek('m1'), undefined)
+        yield* client.prepare('m1')
+        assert.equal(opened, 2)
+      })
+    )
+  )
+  assert.equal(closed, 2)
 })

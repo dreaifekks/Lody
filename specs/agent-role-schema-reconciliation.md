@@ -1,7 +1,9 @@
 # Agent Role schema reconciliation on Save
 
 Status: draft
-Translation: pending
+Translation: current
+
+[中文](agent-role-schema-reconciliation.zh.md)
 
 Opening a workspace or Role catalog never rewrites saved Roles. The former automatic
 startup reconciliation hook is not mounted. The editor owns reconciliation on an
@@ -11,6 +13,11 @@ Only authoritative capabilities can change saved option selections. Failed or
 unavailable probes preserve the stored configuration. Model and permission pins
 remain visible when incompatible, preventing a silent change to runtime defaults.
 The editor filters sensitive options and checks the resulting values before saving.
+
+When migrating retired options on Save, preserve `collaboration_mode` (`default`/`plan`)
+or `interaction_mode: plan` into boolean `plan_mode` when advertised, and retain
+potentially model-dependent keys when the target model's support is not established by
+probed options, `observedModelConfigOptions`, or declared model controls.
 
 Only the Role owner may save. The editor receives the complete catalog Role so an
 edit to one target retains all other targets and their memory bindings. Effective

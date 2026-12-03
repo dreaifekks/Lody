@@ -15,7 +15,8 @@ export const IPC_INVOKE_SERVICE_GROUPS = [
   'storageGuard',
   'terminal',
   'updater',
-  'widgets'
+  'widgets',
+  'workspaceBundle'
 ] as const
 
 const INVOKE_SERVICE_GROUP_VALUES = new Set<string>(IPC_INVOKE_SERVICE_GROUPS)
@@ -96,6 +97,7 @@ export function isIpcInvokeChannel(channel: string): boolean {
       'inspectRecoveryFile',
       'recoveryReplacementPlan',
       'beginRecoveryReplacement',
+      'replaceRecoveryVault',
       'continueRecoveryReplacement',
       'abandonRecoveryReplacement',
       'recentAccountSecurityEvents',

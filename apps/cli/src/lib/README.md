@@ -148,6 +148,11 @@ settles. A lost response does not authorize repeating an uncertain execution.
   RPC wiring, local project control, session file upload/send, and the turn cloud
   side-effect gate. Turn execution itself lives in
   `../session/session-execution-service.ts`.
+  Context occupancy writes to workspace metadata show the first valid value
+  immediately, then at most once per 10 seconds when capacity changes or usage
+  differs from the last queued value by at least `max(1024 tokens, 1% of capacity)`.
+  Smaller changes remain buffered; permission wait and turn finalization flush
+  the exact latest value, including the completed-turn value used by idle compaction.
   Machine registration passes the daemon's `TZ` hint to `getDeviceTimeZone`:
   when Intl exposes no zone name, named zoneinfo paths and fixed whole-hour
   POSIX zones such as `HKT-8` are resolved before the legacy UTC fallback.
@@ -249,7 +254,14 @@ provides LocalProjects. See the [decision](../../../../.agents/notes/implemented
   assistant models through shallow scalar/count reads of already-open documents.
   It compares current catalog metadata on each reconciliation so stale overwrites
   are repaired on the next history change or flush.
-  Loro 1.17.0 and LoroRepo 0.24.0 preserve received remote updates that are still
+  At startup the daemon configures Loro's WASM-wide budget. Reclamation starts
+  at 200 MiB of live allocations and aims for 160 MiB. Loro checks a 512 MiB
+  hard limit on live allocations and a separate 2 GiB limit on linear memory,
+  which stays reserved until exit. The daemon logs both. Pressure and
+  global-budget rejections unload idle docs at once; past either hard limit a
+  supervised daemon drains turns and restarts, and foreground `lody start` keeps running degraded
+  ([memory pressure](../../../../.agents/docs/cli-lib-memory-pressure.md#loros-webassembly-heap)).
+  Loro and LoroRepo preserve received remote updates that are still
   waiting for causal dependencies through the existing SQLite journal. A durable
   save does not establish complete synchronization or advance another replica's
   cursor. See the [persistence decision](../../../../.agents/notes/implemented/bug-fix/2026-10-22-loro-pending-persistence.md).
@@ -268,6 +280,8 @@ provides LocalProjects. See the [decision](../../../../.agents/notes/implemented
   ([AGENTS.md](pr-poller/AGENTS.md)).
 - `analytics/`, `git/`, `notifications/`, `session-export/`, `usage/` — supporting
   services.
+- `workspace-bundle/` — lossless workspace export/import bundles
+  ([AGENTS.md](workspace-bundle/AGENTS.md)).
 
 ### Session active presence
 

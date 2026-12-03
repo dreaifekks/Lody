@@ -4,10 +4,12 @@ import {
   LODY_PRESENCE_BACKGROUND_TASK_COUNT_MAX,
   LODY_PRESENCE_TTL_MS,
   SessionStatusFactory,
+  collectMachinePresenceResourcesFromPresence,
   collectOnlineMachineIdsFromPresence,
   collectViewedSessionIdsFromPresence,
   findFreshMachinePresenceState,
   findFreshSessionPresenceState,
+  hasFreshDesktopForegroundPresence,
   getLodyMachinePresenceKey,
   getLodySessionPresenceKey,
   getLodySessionViewingPresenceKey,
@@ -595,5 +597,122 @@ describe('presence helpers', () => {
 
     const viewed = collectViewedSessionIdsFromPresence(states, nowMs);
     expect([...viewed]).toEqual([sessionId]);
+  });
+
+  it('suppresses a mobile push only for a fresh focused desktop of the same user, in any hosted workspace', () => {
+    const userId = 'Abcdef0123456789Abcdef0123456789';
+    const nowMs = 1_790_000_000_000;
+    const desktop = (forUser: string, updatedAt: number) => ({
+      kind: 'desktop-foreground',
+      userId: forUser,
+      instanceId,
+      updatedAt,
+    });
+    const workspaceA = parseLodyPresenceStates({
+      a: desktop('OtherUser0123456789Abcdef01234567', nowMs),
+    });
+    const workspaceB = parseLodyPresenceStates(
+      { b: desktop(userId, nowMs - 1_000) },
+      { minimal: true }
+    );
+    expect(hasFreshDesktopForegroundPresence([workspaceA], userId, nowMs)).toBe(false);
+    expect(hasFreshDesktopForegroundPresence([workspaceA, workspaceB], userId, nowMs)).toBe(true);
+    // A crashed desktop stops suppressing once its entry leaves the freshness window.
+    expect(
+      hasFreshDesktopForegroundPresence([workspaceB], userId, nowMs + LODY_PRESENCE_TTL_MS)
+    ).toBe(false);
+    // Encrypted workspaces never carry a non-identifier user string.
+    expect(
+      parseLodyPresenceStates({ c: desktop('User name /private/path', nowMs) }, { minimal: true })
+    ).toEqual({});
+  });
+
+  it('parses compact machine resources, tolerates null/malformed payloads, and strips them in minimal mode', () => {
+    const nowMs = 1_790_000_000_000;
+    const otherMachineId = '01020304-1111-4222-8333-010203040599' as MachineId;
+    const otherInstanceId = '01020304-1111-4222-8333-010203040598' as LodyPresenceInstanceId;
+
+    const states = parseLodyPresenceStates({
+      valid: {
+        kind: 'machine',
+        machineId,
+        instanceId,
+        updatedAt: nowMs - 1_000,
+        r: { cp: 800, cc: 16, mu: 184, mt: 360, df: 4120, dt: 10240 },
+      },
+      nullDisk: {
+        kind: 'machine',
+        machineId: otherMachineId,
+        instanceId,
+        updatedAt: nowMs - 2_000,
+        r: { cp: 24, cc: 8, mu: 64, mt: 160, df: null, dt: null },
+      },
+      malformed: {
+        kind: 'machine',
+        machineId: otherMachineId,
+        instanceId: otherInstanceId,
+        updatedAt: nowMs - 500,
+        r: { cp: 'bad', cc: 0 },
+      },
+      stale: {
+        kind: 'machine',
+        machineId: '01020304-1111-4222-8333-010203040588',
+        instanceId,
+        updatedAt: nowMs - LODY_PRESENCE_TTL_MS - 1,
+        r: { cp: 100, cc: 4, mu: 10, mt: 80 },
+      },
+    });
+
+    expect(states.valid).toEqual({
+      kind: 'machine',
+      machineId,
+      instanceId,
+      updatedAt: nowMs - 1_000,
+      r: { cp: 800, cc: 16, mu: 184, mt: 360, df: 4120, dt: 10240 },
+    });
+    expect(states.nullDisk).toEqual({
+      kind: 'machine',
+      machineId: otherMachineId,
+      instanceId,
+      updatedAt: nowMs - 2_000,
+      r: { cp: 24, cc: 8, mu: 64, mt: 160 },
+    });
+    expect(states.malformed).toEqual({
+      kind: 'machine',
+      machineId: otherMachineId,
+      instanceId: otherInstanceId,
+      updatedAt: nowMs - 500,
+    });
+
+    const resources = collectMachinePresenceResourcesFromPresence(states, nowMs);
+    expect(resources.get(machineId)).toEqual({
+      cp: 800,
+      cc: 16,
+      mu: 184,
+      mt: 360,
+      df: 4120,
+      dt: 10240,
+    });
+    expect(resources.get(otherMachineId)).toEqual({ cp: 24, cc: 8, mu: 64, mt: 160 });
+    expect(resources.size).toBe(2);
+
+    const minimal = parseLodyPresenceStates(
+      {
+        valid: {
+          kind: 'machine',
+          machineId,
+          instanceId,
+          updatedAt: nowMs - 1_000,
+          r: { cp: 800, cc: 16, mu: 184, mt: 360, df: 4120, dt: 10240 },
+        },
+      },
+      { minimal: true }
+    );
+    expect(minimal.valid).toEqual({
+      kind: 'machine',
+      machineId,
+      instanceId,
+      updatedAt: nowMs - 1_000,
+    });
   });
 });

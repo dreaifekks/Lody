@@ -54,7 +54,7 @@ async function foldsSpelling(
 
 function createService(args: {
   readonly workspaceRoot: string;
-  readonly extraRoots?: readonly string[];
+  readonly pathPolicy?: FilePreviewPathPolicyOptions;
   readonly limits?: Partial<typeof FILE_PREVIEW_V3_LIMITS>;
   readonly pathPolicy?: FilePreviewPathPolicyOptions;
   readonly canDownloadLargeFiles?: () => Promise<boolean>;
@@ -68,41 +68,107 @@ function createService(args: {
     resolveWorkspace,
     canDownloadLargeFiles: args.canDownloadLargeFiles,
     resolveLocalWorkspace: resolveWorkspace,
-    extraRoots: args.extraRoots ?? [],
+    ...(args.pathPolicy === undefined ? {} : { pathPolicy: args.pathPolicy }),
     ...(args.limits === undefined ? {} : { limits: args.limits }),
     ...(args.pathPolicy === undefined ? {} : { pathPolicy: args.pathPolicy }),
   });
 }
 
 describe('FilePreviewService', () => {
-  it('denies remote tmpdir, sibling chat, configured root and symlink reads while preserving local preview', async () => {
-    const data = await makeDir('preview-data-');
+  it('allows remote tmpdir and non-sensitive external reads as readonly while denying sensitive key and credential paths', async () => {
+    const homeDir = await makeDir('preview-home-');
+    const data = path.join(homeDir, '.lody');
     const workspaceRoot = path.join(data, 'chats', 'this-session');
-    const sibling = path.join(data, 'chats', 'other-session');
+    const siblingChat = path.join(data, 'chats', 'other-session');
     await mkdir(workspaceRoot, { recursive: true });
-    await mkdir(sibling, { recursive: true });
+    await mkdir(siblingChat, { recursive: true });
     const scratch = await makeDir('preview-temp-');
     vi.stubEnv('LODY_DATA_DIR', data);
-    vi.stubEnv('LODY_FILE_PREVIEW_EXTRA_ROOTS', scratch);
-    const outside = [path.join(scratch, 'secret.txt'), path.join(sibling, 'secret.txt')];
-    for (const file of outside) await writeFile(file, 'synthetic secret');
+
+    const scratchArtifact = path.join(scratch, 'report.md');
+    const siblingArtifact = path.join(siblingChat, 'notes.md');
+    const homeArtifact = path.join(homeDir, 'Documents', 'summary.txt');
+    await mkdir(path.dirname(homeArtifact), { recursive: true });
+    await writeFile(scratchArtifact, '# Scratch report');
+    await writeFile(siblingArtifact, '# Sibling chat output');
+    await writeFile(homeArtifact, 'Summary text');
+
     const ownFile = path.join(workspaceRoot, 'own.txt');
     await writeFile(ownFile, 'session output');
-    const link = path.join(workspaceRoot, 'escape.txt');
-    await symlink(outside[0], link);
+    const benignLink = path.join(workspaceRoot, 'tmp-report.md');
+    await symlink(scratchArtifact, benignLink);
+
+    const sshKey = path.join(homeDir, '.ssh', 'id_ed25519');
+    const awsCreds = path.join(homeDir, '.aws', 'credentials');
+    const lodyCreds = path.join(data, 'credentials.json');
+    const lodyBroker = path.join(data, 'broker.json');
+    const lodyDaemon = path.join(data, 'run', 'daemon.json');
+    for (const secretFile of [sshKey, awsCreds, lodyCreds, lodyBroker, lodyDaemon]) {
+      await mkdir(path.dirname(secretFile), { recursive: true });
+      await writeFile(secretFile, 'synthetic secret');
+    }
+    const secretLink = path.join(workspaceRoot, 'escape-secret');
+    await symlink(sshKey, secretLink);
+
     const resolveWorkspace: FilePreviewWorkspaceResolver = async () => ({
       ok: true,
       ownerSessionId: SESSION_ID,
       workspaceRoot,
     });
-    // Use production defaults, including the environment, rather than the test root override.
     const service = new FilePreviewService({
       resolveWorkspace,
       resolveLocalWorkspace: resolveWorkspace,
       canDownloadLargeFiles: async () => true,
+      pathPolicy: { homeDir },
     });
-    for (const requestedPath of [...outside, '../other-session/secret.txt', link]) {
-      const request = { v: 3 as const, sessionId: SESSION_ID, path: requestedPath };
+
+    for (const externalPath of [
+      scratchArtifact,
+      siblingArtifact,
+      homeArtifact,
+      '~/Documents/summary.txt',
+      '../other-session/notes.md',
+      benignLink,
+    ]) {
+      const preview = await service.previewFile({
+        v: 3,
+        sessionId: SESSION_ID,
+        path: externalPath,
+      });
+      expect(preview).toMatchObject({
+        status: 'ok',
+        kind: 'text',
+        external: true,
+        readonly: true,
+      });
+      expect(
+        await service.previewFile({
+          v: 3,
+          sessionId: SESSION_ID,
+          path: externalPath,
+          resolveMarkdownLink: true,
+        })
+      ).toMatchObject({ status: 'resolved-link' });
+      expect(
+        await service.downloadFileChunk({
+          sessionId: SESSION_ID,
+          path: externalPath,
+          offset: 0,
+        })
+      ).toMatchObject({ status: 'ok' });
+    }
+
+    for (const restrictedPath of [
+      sshKey,
+      '~/.ssh/id_ed25519',
+      awsCreds,
+      lodyCreds,
+      lodyBroker,
+      lodyDaemon,
+      '../../credentials.json',
+      secretLink,
+    ]) {
+      const request = { v: 3 as const, sessionId: SESSION_ID, path: restrictedPath };
       const forgedLocalRequest = { ...request, allowArbitraryPaths: true };
       expect(await service.previewFile(forgedLocalRequest)).toMatchObject({
         status: 'error',
@@ -115,7 +181,7 @@ describe('FilePreviewService', () => {
       expect(
         await service.downloadFileChunk({
           sessionId: SESSION_ID,
-          path: requestedPath,
+          path: restrictedPath,
           offset: 0,
         })
       ).toMatchObject({ status: 'error', code: 'path_not_allowed' });
@@ -124,18 +190,28 @@ describe('FilePreviewService', () => {
         external: true,
       });
     }
-    expect(await service.previewFile({ v: 3, sessionId: SESSION_ID, path: ownFile })).toMatchObject(
-      { status: 'ok', kind: 'text' }
-    );
+
+    const internalPreview = await service.previewFile({
+      v: 3,
+      sessionId: SESSION_ID,
+      path: ownFile,
+    });
+    expect(internalPreview).toMatchObject({ status: 'ok', kind: 'text', path: 'own.txt' });
+    expect('external' in internalPreview && internalPreview.external).not.toBe(true);
   });
 
-  it('previews registered additional roots as internal and rejects their escaping links', async () => {
+  it('previews registered additional roots as internal, non-sensitive external links as external, and sensitive links as denied', async () => {
+    const homeDir = await makeDir('preview-home-');
     const main = await makeDir('preview-main-');
     const docs = await makeDir('preview-member-');
     const outside = await makeDir('preview-outside-');
+    const sshDir = path.join(homeDir, '.ssh');
+    await mkdir(sshDir, { recursive: true });
     await writeFile(path.join(docs, 'a.txt'), 'member');
-    await writeFile(path.join(outside, 'secret.txt'), 'private');
-    await symlink(outside, path.join(docs, 'escape'), 'junction');
+    await writeFile(path.join(outside, 'note.txt'), 'external note');
+    await writeFile(path.join(sshDir, 'id_rsa'), 'synthetic key');
+    await symlink(outside, path.join(docs, 'external-link'), 'junction');
+    await symlink(sshDir, path.join(docs, 'secret-link'), 'junction');
     const roots = [
       { id: 'main', absolutePath: main },
       { id: 'member:docs', absolutePath: docs },
@@ -149,7 +225,7 @@ describe('FilePreviewService', () => {
     const service = new FilePreviewService({
       resolveWorkspace,
       resolveLocalWorkspace: resolveWorkspace,
-      extraRoots: [],
+      pathPolicy: { homeDir },
     });
     const result = await service.previewFile({
       v: 3,
@@ -174,7 +250,15 @@ describe('FilePreviewService', () => {
         v: 3,
         sessionId: SESSION_ID,
         rootId: 'member:docs',
-        path: 'escape/secret.txt',
+        path: 'external-link/note.txt',
+      })
+    ).toMatchObject({ status: 'ok', external: true, readonly: true });
+    expect(
+      await service.previewFile({
+        v: 3,
+        sessionId: SESSION_ID,
+        rootId: 'member:docs',
+        path: 'secret-link/id_rsa',
       })
     ).toMatchObject({ status: 'error', code: 'path_not_allowed' });
   });
@@ -197,8 +281,6 @@ describe('FilePreviewService', () => {
 
   it('returns a PNG as base64 bytes with its image MIME type', async () => {
     const workspaceRoot = await makeDir('preview-ws-');
-    // A real PNG signature, including the NUL bytes that made this a hard
-    // rejection before File Preview v3.
     const bytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00]);
     await writeFile(path.join(workspaceRoot, 'logo.png'), bytes);
     const service = createService({ workspaceRoot });
@@ -219,8 +301,6 @@ describe('FilePreviewService', () => {
   });
 
   it('keeps SVG on the text path so it retains its source view', async () => {
-    // SVG matches `getImageMimeTypeForPath` but is XML text. Sending it as base64
-    // would cost it the source view and the editing it has today.
     const workspaceRoot = await makeDir('preview-ws-');
     const svg = '<svg xmlns="http://www.w3.org/2000/svg"><rect width="1" height="1"/></svg>';
     await writeFile(path.join(workspaceRoot, 'icon.svg'), svg);
@@ -236,10 +316,6 @@ describe('FilePreviewService', () => {
   });
 
   it('reports a missing file as not found when its root is reached through a symlink', async () => {
-    // Reproduces macOS, where `os.tmpdir()` is `/var/folders/…` but really lives
-    // at `/private/var/folders/…`: comparing an unresolved lexical path against
-    // resolved roots alone never matches, so every missing temp file came back as
-    // "outside the workspace" instead of "not found".
     const realRoot = await makeDir('preview-real-');
     const linkParent = await makeDir('preview-link-');
     const linkedRoot = path.join(linkParent, 'ws-link');
@@ -261,8 +337,6 @@ describe('FilePreviewService', () => {
 
     const response = await service.previewFile({ v: 3, sessionId: SESSION_ID, path: 'a.ts' });
 
-    // Reported workspace-relative and NOT flagged external: the symlinked root is
-    // the same directory, so it must not read as an out-of-workspace file.
     expect(response).toMatchObject({ status: 'ok', kind: 'text', path: 'a.ts' });
     expect(response.status === 'ok' ? response.external : undefined).toBeUndefined();
   });
@@ -302,16 +376,17 @@ describe('FilePreviewService', () => {
     });
   });
 
-  it('rejects an absolute path outside every allowed root', async () => {
+  it('rejects a sensitive credential path outside the workspace', async () => {
     const workspaceRoot = await makeDir('preview-ws-');
-    const outside = await makeDir('preview-outside-');
-    await writeFile(path.join(outside, 'secret.txt'), 'secret');
-    const service = createService({ workspaceRoot });
+    const homeDir = await makeDir('preview-home-');
+    await mkdir(path.join(homeDir, '.ssh'), { recursive: true });
+    await writeFile(path.join(homeDir, '.ssh', 'id_rsa'), 'secret');
+    const service = createService({ workspaceRoot, pathPolicy: { homeDir } });
 
     const response = await service.previewFile({
       v: 3,
       sessionId: SESSION_ID,
-      path: path.join(outside, 'secret.txt'),
+      path: path.join(homeDir, '.ssh', 'id_rsa'),
     });
 
     expect(response).toMatchObject({ status: 'error', code: 'path_not_allowed' });
@@ -343,16 +418,20 @@ describe('FilePreviewService', () => {
 
   it('resolves a file for a read in parts under the boundary a preview has, whatever its size', async () => {
     const workspaceRoot = await makeDir('preview-ws-');
+    const homeDir = await makeDir('preview-home-');
     const outside = await makeDir('preview-outside-');
+    await mkdir(path.join(homeDir, '.ssh'), { recursive: true });
+    const sensitiveFile = path.join(homeDir, '.ssh', 'id_rsa');
+    await writeFile(sensitiveFile, Buffer.alloc(64, 9));
     await writeFile(path.join(workspaceRoot, 'clip.mp4'), Buffer.alloc(64, 1));
     await writeFile(path.join(outside, 'clip.mp4'), Buffer.alloc(64, 2));
-    await symlink(path.join(outside, 'clip.mp4'), path.join(workspaceRoot, 'link.mp4'));
+    await symlink(sensitiveFile, path.join(workspaceRoot, 'link-secret.key'));
     const limits = { maxBinaryBytes: 16, maxTextBytes: 16 };
-    const hosted = createService({ workspaceRoot, limits });
+    const hosted = createService({ workspaceRoot, limits, pathPolicy: { homeDir } });
     const local = createService({
       workspaceRoot,
       limits,
-      pathPolicy: { allowArbitraryPaths: true },
+      pathPolicy: { allowArbitraryPaths: true, homeDir },
     });
     const ask = async (service: FilePreviewService, requested: string) =>
       await service.resolveReadablePath({ sessionId: SESSION_ID, path: requested });
@@ -362,11 +441,15 @@ describe('FilePreviewService', () => {
       absolutePath: await realpath(path.join(workspaceRoot, 'clip.mp4')),
       sizeBytes: 64,
     });
-    for (const escaping of [path.join(outside, 'clip.mp4'), 'link.mp4', '../clip.mp4']) {
-      expect(await ask(hosted, escaping)).toMatchObject({ status: 'error' });
+    for (const sensitive of [sensitiveFile, 'link-secret.key']) {
+      expect(await ask(hosted, sensitive)).toMatchObject({
+        status: 'error',
+        code: 'path_not_allowed',
+      });
     }
     expect(await ask(hosted, path.join(outside, 'clip.mp4'))).toMatchObject({
-      code: 'path_not_allowed',
+      absolutePath: await realpath(path.join(outside, 'clip.mp4')),
+      external: true,
     });
     expect(await ask(local, path.join(outside, 'clip.mp4'))).toMatchObject({
       absolutePath: await realpath(path.join(outside, 'clip.mp4')),
@@ -404,9 +487,13 @@ describe('FilePreviewService', () => {
     });
   });
 
-  it('resolves workspace-external Markdown links for the local LAN user only', async () => {
+  it('resolves non-sensitive external Markdown links and blocks sensitive targets', async () => {
     const workspaceRoot = await makeDir('preview-ws-');
+    const homeDir = await makeDir('preview-home-');
     const outside = await makeDir('preview-outside-');
+    await mkdir(path.join(homeDir, '.ssh'), { recursive: true });
+    const sensitive = path.join(homeDir, '.ssh', 'id_rsa');
+    await writeFile(sensitive, 'PRIVATE KEY\n');
     const report = path.join(outside, 'report.md');
     await writeFile(report, '# Synthetic report');
     const request = {
@@ -416,16 +503,21 @@ describe('FilePreviewService', () => {
       resolveMarkdownLink: true,
     };
     expect(
-      await createService({ workspaceRoot, pathPolicy: { allowArbitraryPaths: true } }).previewFile(
-        request
-      )
+      await createService({
+        workspaceRoot,
+        pathPolicy: { allowArbitraryPaths: true, homeDir },
+      }).previewFile(request)
     ).toMatchObject({ status: 'resolved-link', candidates: [{ path: report }] });
-    expect(await createService({ workspaceRoot }).previewFile(request)).toMatchObject({
+    expect(
+      await createService({ workspaceRoot, pathPolicy: { homeDir } }).previewFile({
+        ...request,
+        path: sensitive,
+      })
+    ).toMatchObject({
       status: 'error',
       code: 'path_not_allowed',
     });
   });
-
   it('lets the same-machine Electron preview read an arbitrary external file as readonly', async () => {
     const workspaceRoot = await makeDir('preview-ws-');
     const outside = await makeDir('preview-outside-');
@@ -446,12 +538,12 @@ describe('FilePreviewService', () => {
     });
   });
 
-  it('reads an absolute path inside an allowed extra root and marks it external', async () => {
+  it('reads an external binary file in tmpdir and marks it external', async () => {
     const workspaceRoot = await makeDir('preview-ws-');
     const scratch = await makeDir('preview-scratch-');
     const filePath = path.join(scratch, 'plot.png');
     await writeFile(filePath, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00]));
-    const service = createService({ workspaceRoot, extraRoots: [scratch] });
+    const service = createService({ workspaceRoot });
 
     const response = await service.previewFile({
       v: 3,
@@ -462,26 +554,36 @@ describe('FilePreviewService', () => {
     expect(response).toMatchObject({ status: 'ok', kind: 'binary', external: true });
   });
 
-  it('rejects a `..` traversal out of the workspace', async () => {
-    const workspaceRoot = await makeDir('preview-ws-');
-    await mkdir(path.join(workspaceRoot, 'src'), { recursive: true });
-    const service = createService({ workspaceRoot });
+  it('rejects a `..` traversal into a sensitive path while allowing non-sensitive sibling paths', async () => {
+    const homeDir = await makeDir('preview-home-');
+    const workspaceRoot = path.join(homeDir, 'projects', 'app');
+    const siblingDir = path.join(homeDir, 'projects', 'shared');
+    const sshDir = path.join(homeDir, '.ssh');
+    await mkdir(workspaceRoot, { recursive: true });
+    await mkdir(siblingDir, { recursive: true });
+    await mkdir(sshDir, { recursive: true });
+    await writeFile(path.join(siblingDir, 'doc.md'), '# Shared doc\n');
+    await writeFile(path.join(sshDir, 'id_rsa'), 'PRIVATE KEY');
+    const service = createService({ workspaceRoot, pathPolicy: { homeDir } });
 
-    const response = await service.previewFile({
-      v: 3,
-      sessionId: SESSION_ID,
-      path: '../../etc/passwd',
-    });
+    expect(
+      await service.previewFile({
+        v: 3,
+        sessionId: SESSION_ID,
+        path: '../shared/doc.md',
+      })
+    ).toMatchObject({ status: 'ok', kind: 'text', external: true, readonly: true });
 
-    expect(response).toMatchObject({ status: 'error', code: 'path_not_allowed' });
+    expect(
+      await service.previewFile({
+        v: 3,
+        sessionId: SESSION_ID,
+        path: '../../.ssh/id_rsa',
+      })
+    ).toMatchObject({ status: 'error', code: 'path_not_allowed' });
   });
 
   it('reports the on-disk spelling of a name back, not the requested one', async () => {
-    // Passes on both volume kinds by a different route, which is the point: a
-    // case-insensitive volume corrects the spelling in `realpathSync.native`, a
-    // case-sensitive one corrects it in the tolerant walk. Either way the
-    // client must receive the real name, because it becomes the viewer tab
-    // identity and the argument a later save is made with.
     const workspaceRoot = await makeDir('preview-ws-');
     await writeFile(path.join(workspaceRoot, 'README.md'), '# hi\n');
     const service = createService({ workspaceRoot });
@@ -521,12 +623,14 @@ describe('FilePreviewService', () => {
     expect(response).toMatchObject({ status: 'ok', path: ' notes.md', kind: 'text' });
   });
 
-  it('does not let a differently-cased request follow a symlink out of the workspace', async () => {
+  it('does not let a differently-cased request follow a symlink into a sensitive path', async () => {
+    const homeDir = await makeDir('preview-home-');
     const workspaceRoot = await makeDir('preview-ws-');
-    const outside = await makeDir('preview-outside-');
-    await writeFile(path.join(outside, 'id_rsa'), 'PRIVATE KEY');
-    await symlink(outside, path.join(workspaceRoot, 'link'));
-    const service = createService({ workspaceRoot });
+    const sshDir = path.join(homeDir, '.ssh');
+    await mkdir(sshDir, { recursive: true });
+    await writeFile(path.join(sshDir, 'id_rsa'), 'PRIVATE KEY');
+    await symlink(sshDir, path.join(workspaceRoot, 'link'));
+    const service = createService({ workspaceRoot, pathPolicy: { homeDir } });
 
     const response = await service.previewFile({
       v: 3,
@@ -537,27 +641,23 @@ describe('FilePreviewService', () => {
     expect(response).toMatchObject({ status: 'error', code: 'path_not_allowed' });
   });
 
-  it('does not turn not-found vs not-allowed into an existence probe past the boundary', async () => {
-    // A leading space keeps the verbatim candidate relative, so it resolves
-    // INSIDE the workspace while the trimmed candidate is the absolute path
-    // that actually escaped. If the classification step accepts any candidate
-    // rather than requiring all of them, the two error codes then split on
-    // whether the out-of-workspace file exists — an oracle over the whole
-    // filesystem, which is exactly what this boundary exists to prevent.
+  it('does not turn not-found vs not-allowed into an existence probe for sensitive paths', async () => {
+    const homeDir = await makeDir('preview-home-');
     const workspaceRoot = await makeDir('preview-ws-');
-    const outside = await makeDir('preview-outside-');
-    await writeFile(path.join(outside, 'exists.txt'), 'SECRET');
-    const service = createService({ workspaceRoot });
+    const sshDir = path.join(homeDir, '.ssh');
+    await mkdir(sshDir, { recursive: true });
+    await writeFile(path.join(sshDir, 'exists_key'), 'SECRET');
+    const service = createService({ workspaceRoot, pathPolicy: { homeDir } });
 
     const probe = async (name: string) =>
       await service.previewFile({
         v: 3,
         sessionId: SESSION_ID,
-        path: ` ${path.join(outside, name)}`,
+        path: ` ${path.join(sshDir, name)}`,
       });
 
-    expect(await probe('exists.txt')).toMatchObject({ code: 'path_not_allowed' });
-    expect(await probe('never-existed.txt')).toMatchObject({ code: 'path_not_allowed' });
+    expect(await probe('exists_key')).toMatchObject({ code: 'path_not_allowed' });
+    expect(await probe('never_existed_key')).toMatchObject({ code: 'path_not_allowed' });
   });
 });
 
@@ -584,7 +684,6 @@ describe('paid file downloads', () => {
       revision = result.revision;
       chunks.push(Buffer.from(result.data, 'base64'));
     }
-    // Compare bytes natively rather than deep-walking millions of indexed properties.
     expect(Buffer.concat(chunks).equals(bytes)).toBe(true);
   });
 
@@ -654,16 +753,22 @@ describe('paid file downloads', () => {
     ).toEqual({ status: 'error', code: 'file_changed' });
   });
 
-  it('keeps path containment and requires a revision for subsequent ranges', async () => {
+  it('blocks sensitive-path symlink escapes and requires a revision for subsequent ranges', async () => {
+    const homeDir = await makeDir('download-home-');
     const workspaceRoot = await makeDir('download-inside-');
-    const outside = await makeDir('download-outside-');
-    await writeFile(path.join(outside, 'secret.bin'), 'secret');
-    await symlink(outside, path.join(workspaceRoot, 'escape'), 'junction');
-    const service = createService({ workspaceRoot, canDownloadLargeFiles: async () => true });
+    const sshDir = path.join(homeDir, '.ssh');
+    await mkdir(sshDir, { recursive: true });
+    await writeFile(path.join(sshDir, 'id_rsa'), 'secret');
+    await symlink(sshDir, path.join(workspaceRoot, 'escape'), 'junction');
+    const service = createService({
+      workspaceRoot,
+      pathPolicy: { homeDir },
+      canDownloadLargeFiles: async () => true,
+    });
     expect(
       await service.downloadFileChunk({
         sessionId: SESSION_ID,
-        path: 'escape/secret.bin',
+        path: 'escape/id_rsa',
         offset: 0,
       })
     ).toEqual({ status: 'error', code: 'path_not_allowed' });

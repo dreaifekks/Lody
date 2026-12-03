@@ -36,6 +36,7 @@ import * as machineFlock from '../src/hooks/use-machine-flock-rows';
 import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom } from '../src/atoms/workspace-context';
 import {
   AgentConfigDialog,
+  buildCreateFormFromLinkTarget,
   type AgentConfigDialogMode,
   type AgentConfigSubmitPayload,
   listAddableProviders,
@@ -1078,6 +1079,54 @@ describe('AgentConfigDialog', () => {
     expect(document.body.textContent).not.toContain('capability verification timed out');
   });
 
+  it('saves a default permission for new conversations and never offers Plan', async () => {
+    const saved: AgentConfigSubmitPayload[] = [];
+    const machine = createMachine('Workstation');
+    const capability = machine.acpCapabilities![getAcpCapabilityCacheKey(claudeConfigId)]!;
+    machine.acpCapabilities![getAcpCapabilityCacheKey(claudeConfigId)] = {
+      ...capability,
+      provenance: 'runtime',
+      modes: [
+        { id: 'default', name: 'Ask before edits' },
+        { id: 'bypassPermissions', name: 'Bypass permissions' },
+        { id: 'plan', name: 'Plan mode' },
+      ],
+    };
+    const config = createBuiltinConfig({
+      id: claudeConfigId,
+      name: 'Claude',
+      agentType: 'claude',
+      sessionDefaults: { modelId: 'opus', configOptionValues: {} },
+    });
+    await renderDialog(
+      { kind: 'edit', config },
+      machine,
+      vi.fn(async (payload: AgentConfigSubmitPayload) => {
+        saved.push(payload);
+      })
+    );
+
+    expect(document.body.textContent).toContain('Default permission');
+    const trigger = Array.from(document.body.querySelectorAll('button')).find(
+      (button) => button.textContent?.trim() === 'Last one I picked'
+    );
+    expect(trigger).toBeDefined();
+    await act(async () => trigger!.click());
+    const options = Array.from(document.body.querySelectorAll('[role="option"]'));
+    expect(options.some((option) => option.textContent?.includes('Plan mode'))).toBe(false);
+    await act(async () => {
+      getTitleModelOptionByText('Bypass permissions').dispatchEvent(
+        new MouseEvent('click', { bubbles: true })
+      );
+    });
+    await act(async () => getPrimaryAction('Save').click());
+    expect(saved.at(-1)?.sessionDefaults).toEqual({
+      modelId: 'opus',
+      modeId: 'bypassPermissions',
+      configOptionValues: {},
+    });
+  });
+
   it('leaves Lody Agent to its own settings page even while its beta is on', async () => {
     store.set(developerModeEnabledAtom, true);
     store.set(lodyAgentBetaEnabledAtom, true);
@@ -1091,6 +1140,44 @@ describe('AgentConfigDialog', () => {
     expect(
       listAddableProviders(i18next.t).some((provider) => provider.agentType === 'sorbet')
     ).toBe(false);
+  });
+
+  it('pre-selects deep-linked builtin, preset, and custom targets while rejecting unknown registry ids', async () => {
+    const codexForm = buildCreateFormFromLinkTarget(
+      { kind: 'builtin', agentType: 'codex' },
+      i18next.t
+    );
+    expect(codexForm).toMatchObject({ cliType: 'builtin', agentType: 'codex', name: 'Codex' });
+    await renderDialog(
+      { kind: 'create', initialForm: codexForm ?? undefined },
+      createMachine('Workstation', { providerSetup: PROVIDER_SETUP_PROTOCOL_VERSION })
+    );
+    expect(getSelectedOption()?.textContent).toContain('Codex');
+
+    const glmForm = buildCreateFormFromLinkTarget(
+      { kind: 'preset', presetId: 'glm-over-claude-code' },
+      i18next.t
+    );
+    await renderDialog(
+      { kind: 'create', initialForm: glmForm ?? undefined },
+      createMachine('Workstation', { providerSetup: PROVIDER_SETUP_PROTOCOL_VERSION })
+    );
+    expect(getSelectedOption()?.textContent).toContain('GLM over Claude Code');
+
+    const customForm = buildCreateFormFromLinkTarget({ kind: 'custom' }, i18next.t);
+    await renderDialog(
+      { kind: 'create', initialForm: customForm ?? undefined },
+      createMachine('Workstation', { providerSetup: PROVIDER_SETUP_PROTOCOL_VERSION })
+    );
+    expect(getSelectedOption()?.textContent).toContain('Custom command');
+    expect(document.body.querySelector('#custom-acp-command')).not.toBeNull();
+
+    expect(
+      buildCreateFormFromLinkTarget(
+        { kind: 'registry', agentType: 'nonexistent-registry-agent' },
+        i18next.t
+      )
+    ).toBeNull();
   });
 
   it('queues Lody Agent creation and requires provider setup support', async () => {
@@ -1379,7 +1466,7 @@ describe('AgentConfigDialog', () => {
     expect(onManagedRuntimeSelected).not.toHaveBeenCalled();
     expect(onCheckBinaryStatus).not.toHaveBeenCalled();
     expect(getTabByName('DeepSeek official').getAttribute('aria-selected')).toBe('true');
-    expect(getTabByName('Custom Endpoint').getAttribute('aria-selected')).toBe('false');
+    expect(getTabByName('Custom endpoint').getAttribute('aria-selected')).toBe('false');
     expect(getVisibleDeepSeekEndpointInput()).toBeNull();
     expect(document.body.querySelector('label[for="deepseek-api-key"]')?.textContent).toBe(
       'DeepSeek API Key'
@@ -1467,8 +1554,8 @@ describe('AgentConfigDialog', () => {
     const onSubmit = vi.fn(async (_payload: AgentConfigSubmitPayload) => {});
     await renderDeepSeekCreate(onSubmit);
 
-    await selectTab('Custom Endpoint');
-    expect(getTabByName('Custom Endpoint').getAttribute('aria-selected')).toBe('true');
+    await selectTab('Custom endpoint');
+    expect(getTabByName('Custom endpoint').getAttribute('aria-selected')).toBe('true');
     expect(document.body.querySelector('label[for="deepseek-api-key"]')?.textContent).toBe(
       'API Key'
     );
@@ -1596,7 +1683,7 @@ describe('AgentConfigDialog', () => {
       'sk-updated'
     );
 
-    await selectTab('Custom Endpoint');
+    await selectTab('Custom endpoint');
     expect(getVisibleDeepSeekEndpointInput()?.value).toBe('https://llm.example.com/open/v1');
 
     await selectTab('DeepSeek official');

@@ -125,10 +125,6 @@ export const selectAgentRoleMentionCandidates = (
   return [...rank(true), ...rank(false)].slice(0, limit);
 };
 
-// ---------------------------------------------------------------------------
-// Items
-// ---------------------------------------------------------------------------
-
 /**
  * The composer's entries, then every instance of their groups again as a
  * pinned entry, which names its machine even when it is this one.
@@ -205,7 +201,6 @@ const findMentionTarget = (
 // ---------------------------------------------------------------------------
 // Text: hydration and before-send expansion
 // ---------------------------------------------------------------------------
-
 /**
  * The reference the current agent receives in place of the chip. It names the
  * Role, not an action: the user's own words say what to do with it.

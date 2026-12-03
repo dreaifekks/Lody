@@ -50,7 +50,6 @@ export function isAntigravityBuiltinAgent(agent: { cliType: string; agentType: s
   return agent.cliType === 'builtin' && agent.agentType === 'antigravity';
 }
 
-/** Lody owns these query readers even when the official runtime advertises no Core extension. */
 export function getAntigravityQuotaCapability(agent?: {
   cliType: string;
   agentType: string;

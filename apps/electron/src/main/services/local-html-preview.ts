@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto'
 import { createReadStream } from 'node:fs'
 import { realpath, stat } from 'node:fs/promises'
-import { basename, dirname, extname, isAbsolute, join, relative, sep } from 'node:path'
+import { extname, isAbsolute, join, parse, relative, sep } from 'node:path'
 import { Readable } from 'node:stream'
 import { z } from 'zod'
 import { resolveFilePreviewPath } from '@lody/shared/node/file-preview-path-policy'
@@ -82,10 +82,10 @@ const MIME_TYPES: Readonly<Record<string, string>> = {
 }
 
 /**
- * Serves a local HTML file and its sibling resources from a per-preview origin
+ * Serves a local HTML file and local regular files from a per-preview origin
  * (`lody-html-preview://<random token>/`). The token is the only capability:
- * it never encodes a filesystem path, only reaches files under the HTML file's
- * own directory, and dies with the renderer document that requested it.
+ * it isolates the preview from the renderer and dies with the renderer document
+ * that requested it.
  */
 export class LocalHtmlPreviewSites {
   private readonly sites = new Map<string, Site>()
@@ -99,8 +99,17 @@ export class LocalHtmlPreviewSites {
     const owned = [...this.sites].filter(([, site]) => site.owner === owner)
     if (owned.length >= MAX_SITES_PER_OWNER) this.sites.delete(owned[0][0])
     const token = randomBytes(16).toString('hex')
-    this.sites.set(token, { owner, root: dirname(absolutePath), allowScripts })
-    return `${HTML_PREVIEW_SCHEME}://${token}/${encodeURIComponent(basename(absolutePath))}`
+    const root = parse(absolutePath).root
+    this.sites.set(token, { owner, root, allowScripts })
+    const encodedRest = relative(root, absolutePath)
+      .split(sep)
+      .filter(Boolean)
+      .map(encodeURIComponent)
+      .join('/')
+    const urlPath = /^[A-Za-z]:[\\/]$/u.test(root)
+      ? `${root.slice(0, 2)}/${encodedRest}`
+      : encodedRest
+    return `${HTML_PREVIEW_SCHEME}://${token}/${urlPath}`
   }
 
   async respond(request: Request): Promise<Response> {
@@ -139,22 +148,19 @@ async function resolveSiteFile(root: string, pathname: string) {
     } catch {
       return null
     }
-    // Dot segments are traversal or hidden files (`.env`, `.git`); neither is page content.
-    if (segment.startsWith('.') || /[\\/\0]/u.test(segment)) return null
+    if (segment === '.' || segment === '..' || /[\\/\0]/u.test(segment)) return null
     segments.push(segment)
   }
   if (segments.length === 0) return null
+  let candidate: string
+  if (/^[A-Za-z]:[\\/]$/u.test(root) && /^[A-Za-z]:$/u.test(segments[0])) {
+    if (segments.length === 1) return null
+    candidate = join(`${segments[0]}\\`, ...segments.slice(1))
+  } else {
+    candidate = join(root, ...segments)
+  }
   try {
-    const realRoot = await realpath(root)
-    const resolved = await realpath(join(realRoot, ...segments))
-    if (!resolved.startsWith(realRoot.endsWith(sep) ? realRoot : realRoot + sep)) return null
-    // A visible symlink (`config.txt -> .env`) must not reach a hidden file either.
-    if (
-      relative(realRoot, resolved)
-        .split(sep)
-        .some((part) => part.startsWith('.'))
-    )
-      return null
+    const resolved = await realpath(candidate)
     const info = await stat(resolved)
     return info.isFile() ? { path: resolved, size: info.size } : null
   } catch {

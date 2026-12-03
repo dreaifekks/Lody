@@ -658,3 +658,103 @@ describe('builtin agent static contracts', () => {
     ).toBeUndefined();
   });
 });
+
+describe('multi-tier speed options', () => {
+  const capability = {
+    cliType: 'builtin' as const,
+    agentType: 'codex',
+    modes: [{ id: 'agent', name: 'Agent' }],
+    models: [
+      { modelId: 'gpt-6.2-sol', name: '6.2 Sol' },
+      { modelId: 'gpt-6.2-astra', name: '6.2 Astra' },
+      { modelId: 'slow-model', name: 'Slow' },
+    ],
+    configOptions: [
+      {
+        id: 'model',
+        name: 'Model',
+        category: 'model',
+        type: 'select' as const,
+        currentValue: 'gpt-6.2-sol',
+        options: [
+          { value: 'gpt-6.2-sol', name: '6.2 Sol' },
+          { value: 'gpt-6.2-astra', name: '6.2 Astra' },
+          { value: 'slow-model', name: 'Slow' },
+        ],
+      },
+      {
+        id: 'fast-mode',
+        name: 'Speed',
+        category: 'model_config',
+        type: 'select' as const,
+        currentValue: 'off',
+        options: [
+          { value: 'off', name: 'Standard' },
+          { value: 'fast', name: 'Fast' },
+          { value: 'ultrafast', name: 'Ultrafast' },
+        ],
+      },
+    ],
+    declaredModelControls: {
+      'gpt-6.2-sol': { fastMode: true, speedTiers: ['fast', 'ultrafast'] },
+      'gpt-6.2-astra': { fastMode: true },
+      'slow-model': { fastMode: false },
+    },
+  };
+
+  it('maps semantic fastMode boolean onto a multi-tier speed select', () => {
+    expect(
+      resolveAgentRunConfigSelection({ modelId: 'gpt-6.2-sol', fastMode: true }, capability)
+        .configOptionValues
+    ).toEqual({ 'fast-mode': 'fast' });
+    expect(
+      resolveAgentRunConfigSelection({ modelId: 'gpt-6.2-sol', fastMode: false }, capability)
+        .configOptionValues
+    ).toEqual({ 'fast-mode': 'off' });
+    expect(() =>
+      resolveAgentRunConfigSelection({ modelId: 'slow-model', fastMode: true }, capability)
+    ).toThrow('Model slow-model does not offer fast mode.');
+  });
+
+  it('maps normal, fast, and ultrafast speedTier selections and validates per model', () => {
+    expect(
+      resolveAgentRunConfigSelection({ modelId: 'gpt-6.2-sol', speedTier: 'ultrafast' }, capability)
+    ).toEqual({
+      modelId: 'gpt-6.2-sol',
+      configOptionValues: { 'fast-mode': 'ultrafast' },
+      validatedConfigIds: ['fast-mode'],
+    });
+    expect(
+      resolveAgentRunConfigSelection({ modelId: 'gpt-6.2-sol', speedTier: 'normal' }, capability)
+        .configOptionValues
+    ).toEqual({ 'fast-mode': 'off' });
+    expect(() =>
+      resolveAgentRunConfigSelection(
+        { modelId: 'gpt-6.2-astra', speedTier: 'ultrafast' },
+        capability
+      )
+    ).toThrow(
+      'Model gpt-6.2-astra does not offer speed tier ultrafast. Allowed values: normal, fast.'
+    );
+    expect(() =>
+      resolveAgentRunConfigSelection({ modelId: 'slow-model', speedTier: 'fast' }, capability)
+    ).toThrow('Model slow-model does not offer fast speed tier.');
+    expect(() =>
+      resolveAgentRunConfigSelection(
+        { modelId: 'gpt-6.2-sol', fastMode: false, speedTier: 'ultrafast' },
+        capability
+      )
+    ).toThrow(/Conflicting fastMode/);
+    expect(() =>
+      resolveAgentRunConfigSelection({ modelId: 'gpt-6.2-sol', speedTier: 'warp' }, capability)
+    ).toThrow(/Invalid speed tier: warp/);
+
+    const summary = summarizeAgentRunConfigCapabilities(capability);
+    expect(summary.speedTiers).toEqual(['fast', 'ultrafast']);
+    expect(summary.models).toEqual([
+      { id: 'gpt-6.2-sol', name: '6.2 Sol', speedTiers: ['fast', 'ultrafast'] },
+      { id: 'gpt-6.2-astra', name: '6.2 Astra', speedTiers: ['fast'] },
+      { id: 'slow-model', name: 'Slow', speedTiers: [] },
+    ]);
+  });
+});

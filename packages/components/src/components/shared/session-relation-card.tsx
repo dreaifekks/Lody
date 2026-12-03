@@ -74,6 +74,7 @@ export function SessionRelationCard({
   icon: Icon = GitBranchPlus,
   actionIcon: ActionIcon = ArrowUpRight,
   className,
+  xstyle,
   relation,
   status,
   detail,
@@ -85,6 +86,7 @@ export function SessionRelationCard({
   icon?: ElementType<{ className?: string }>;
   actionIcon?: ElementType<{ className?: string }>;
   className?: string;
+  xstyle?: stylex.StyleXStyles;
   /** Also reused by other one-line in-stream records, such as a plan review. */
   relation: 'opened' | 'opened-by' | 'plan-review';
   status?: ReactNode;
@@ -96,7 +98,7 @@ export function SessionRelationCard({
   return (
     <div
       data-session-relation-card={relation}
-      {...withClassName(stylex.props(styles.root), className)}
+      {...withClassName(stylex.props(styles.root, xstyle), className)}
     >
       <button
         type="button"

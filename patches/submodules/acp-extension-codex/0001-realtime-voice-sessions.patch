@@ -1,8 +1,8 @@
 diff --git a/src/AcpAgentRouter.ts b/src/AcpAgentRouter.ts
-index 960cab2..d1adc51 100644
+index 4fc9c49..da5e26e 100644
 --- a/src/AcpAgentRouter.ts
 +++ b/src/AcpAgentRouter.ts
-@@ -1,6 +1,7 @@
+@@ -2,6 +2,7 @@ import {LODY_EXTENSION_METHODS} from "acp-extension-core";
  import * as acp from "@agentclientprotocol/sdk/unstable";
  import * as acpV2 from "@agentclientprotocol/sdk/experimental/v2/unstable";
  import {z} from "zod";
@@ -10,7 +10,7 @@ index 960cab2..d1adc51 100644
  import type {CodexAcpServer} from "./CodexAcpServer";
  import {type AcpClientConnection, AcpV2Connection} from "./ACPSessionConnection";
  import packageJson from "../package.json";
-@@ -263,5 +264,7 @@ function createRouter(
+@@ -268,5 +269,7 @@ function createRouter(
          .onRequest(SESSION_LIST_SUBSCRIBE_METHOD, sessionListSubscriptionParamsParser, (ctx) => getAgent().sessionIndex.subscribeList(ctx.params))
          .onRequest(SESSION_LIST_UNSUBSCRIBE_METHOD, sessionListSubscriptionParamsParser, (ctx) => getAgent().sessionIndex.unsubscribeList(ctx.params));
  
@@ -20,19 +20,19 @@ index 960cab2..d1adc51 100644
 +        .withV2(registerVoiceRequests(v2Agent, getAgent));
  }
 diff --git a/src/AcpExtensions.ts b/src/AcpExtensions.ts
-index 8dc4375..d17bbb8 100644
+index 0c507cb..13baed0 100644
 --- a/src/AcpExtensions.ts
 +++ b/src/AcpExtensions.ts
-@@ -86,6 +86,7 @@ export const CODEX_LODY_CAPABILITIES = {
-     compaction: {version: 1},
+@@ -87,6 +87,7 @@ export const CODEX_LODY_CAPABILITIES = {
      sessionHistory: {version: 1},
+     sessionArchive: {version: 1, mode: "native"},
      worktreeProject: {version: 1},
 +    voice: {version: 1, modes: ["conversation", "dictation"], voices: true},
  } as const satisfies LodyExtensionCapabilities;
  export function getLodyForkTurnId(meta: unknown): string | null {
      if (typeof meta !== "object" || meta === null) return null;
 diff --git a/src/CodexAcpServer.ts b/src/CodexAcpServer.ts
-index 95e8557..d123545 100644
+index 737b4f0..d8a0551 100644
 --- a/src/CodexAcpServer.ts
 +++ b/src/CodexAcpServer.ts
 @@ -1,3 +1,4 @@
@@ -40,7 +40,7 @@ index 95e8557..d123545 100644
  import {publishLodySessionMetadata} from "./AcpExtensions";
  import {clientSupportsNotices} from "./SessionNotice";
  import {GOAL_EXTENSION_VERSION, GOAL_CONTROL_ACTIONS} from "./GoalExtension";
-@@ -520,6 +521,7 @@ export interface CodexProcessState {
+@@ -525,6 +526,7 @@ export interface CodexProcessState {
  
  export class CodexAcpServer {
      private codexAcpClient: CodexAcpClient;
@@ -48,7 +48,7 @@ index 95e8557..d123545 100644
      private readonly connection: AcpClientConnection;
      private readonly mcpServerSignIn: McpServerSignIn;
      private readonly clientDelivery: AcpClientDelivery;
-@@ -659,6 +661,10 @@ export class CodexAcpServer {
+@@ -664,6 +666,10 @@ export class CodexAcpServer {
              (sessionId) => this.sessions.has(sessionId) && !this.sessionIsClosing(sessionId),
              (sessionId, signal) => this.clientDelivery.waitForSessionSetup(sessionId, signal),
          );
@@ -59,7 +59,7 @@ index 95e8557..d123545 100644
          this.defaultAuthRequest = defaultAuthRequest ?? null;
          this.codexProcessState = codexProcessState ?? null;
          this.captureStderr();
-@@ -2502,6 +2508,7 @@ export class CodexAcpServer {
+@@ -2511,6 +2517,7 @@ export class CodexAcpServer {
                  session.asyncTasks.prepareForAppServerReplacement();
              }
              await this.finishAllAsyncTasks("stopped", "before the provider restart");

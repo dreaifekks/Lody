@@ -54,6 +54,7 @@ import type {
 export type RoostSessionBackendServices = {
   readonly sessionData: RoostSessionData;
   readonly readHistoryInspection?: SessionBackend['readHistoryInspection'];
+  readonly readHistoryCatchup?: SessionBackend['readHistoryCatchup'];
   readonly readHistoryReplay?: SessionBackend['readHistoryReplay'];
   readonly readHistoryTranscript?: SessionBackend['readHistoryTranscript'];
   readonly readHistoryEntry?: SessionBackend['readHistoryEntry'];
@@ -75,6 +76,7 @@ export type RoostSessionBackendServices = {
   ) => Promise<SessionHistoryInput[]>;
   readonly readLatestUserId?: () => Promise<string | undefined>;
   readonly agentWrites: SessionAgentWrites;
+  readonly adoptPermissionOutcome?: SessionBackend['adoptPermissionOutcome'];
   readonly setPlan: (entries: readonly SessionPlanEntry[]) => Promise<void>;
   readonly readDispatchHistory?: (
     includeTurnIds: readonly string[]
@@ -127,6 +129,10 @@ export class RoostSessionBackend implements SessionBackend {
 
   get readHistoryInspection() {
     return this.services.readHistoryInspection;
+  }
+
+  get readHistoryCatchup() {
+    return this.services.readHistoryCatchup;
   }
 
   get readHistoryReplay() {
@@ -337,6 +343,12 @@ export class RoostSessionBackend implements SessionBackend {
     return Promise.resolve(this.sessionDoc.applyAcpRuntimeConfigPatch(basedOnUserTurnId, patch));
   }
 
+  applyAcpRuntimeConfigPatchToCurrentSnapshot(
+    patch: SessionAcpRuntimeConfigPatch
+  ): Promise<boolean> {
+    return Promise.resolve(this.sessionDoc.applyAcpRuntimeConfigPatchToCurrentSnapshot(patch));
+  }
+
   replaceEditableTail(input: ReplaceEditableTailInput): Promise<SessionEditableTailResult> {
     return this.services.sessionData.commands.replaceEditableTail(input);
   }
@@ -351,6 +363,16 @@ export class RoostSessionBackend implements SessionBackend {
     options?: { readonly turnId?: string }
   ): Promise<boolean> {
     return this.services.sessionData.commands.respondPermission(requestId, outcome, options);
+  }
+
+  adoptPermissionOutcome(
+    requestId: string,
+    outcome: PermissionOutcome,
+    options?: { readonly turnId?: string }
+  ): Promise<boolean> {
+    return this.services.adoptPermissionOutcome
+      ? this.services.adoptPermissionOutcome(requestId, outcome, options)
+      : Promise.resolve(false);
   }
 
   applyAgentBatch(input: SessionAgentBatchInput): Promise<void> {

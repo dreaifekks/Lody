@@ -19,6 +19,7 @@ import path from 'node:path';
 import { InboxSqlite } from './inbox/sqlite';
 import type { InboxBatch, InboxScope } from './inbox/model';
 import { cancelManuallyStoppedTargets } from './inbox/rules';
+import { reboundOutputPreview } from './output-preview';
 
 import type Database from 'better-sqlite3';
 import { z } from 'zod';
@@ -26,6 +27,7 @@ import { OrchestrationConnection } from './platform/database';
 
 import { discoveryCursor, DiscoveryPageShape } from '@/lib/discovery-query';
 import {
+  describeLodyChainBudget,
   LODY_OPERATION_COMMAND_MAX_BYTES,
   LODY_OPERATION_COMPLETION_MAX_BYTES,
   LodyOperationIdSchema,
@@ -298,6 +300,15 @@ const boundCompletionFreeText = (
         };
       }
       if (item.status === 'succeeded' && item.output) {
+        const rebounded = reboundOutputPreview(item.output, maxBytesPerText, {
+          sessionId: item.target.sessionId,
+          turnId: item.assistantTurnId,
+        });
+        if (rebounded) {
+          omittedBytes +=
+            Buffer.byteLength(item.output.text, 'utf8') - Buffer.byteLength(rebounded.text, 'utf8');
+          return { ...item, ...(label !== undefined ? { label } : {}), output: rebounded };
+        }
         const boundedOutput = truncateUtf8(item.output.text, maxBytesPerText);
         omittedBytes += boundedOutput.omittedBytes;
         const outputOmittedBytes = (item.output.omittedBytes ?? 0) + boundedOutput.omittedBytes;
@@ -856,7 +867,7 @@ export class LodyOperationStore {
       .prepare(
         `SELECT operations.* FROM operations
       WHERE workspace_id = ? AND owner_machine_id = ? AND state = 'finished'
-        AND kind IN ('session_create', 'session_create_many')
+        AND kind IN ('session_create', 'session_create_many', 'session_chat', 'session_chat_many')
         AND NOT EXISTS (SELECT 1 FROM operation_progress_settlements p
           WHERE p.requester_session_id = operations.requester_session_id
             AND p.operation_id = operations.operation_id)
@@ -874,7 +885,7 @@ export class LodyOperationStore {
         (requester_session_id, operation_id)
         SELECT requester_session_id, operation_id FROM operations
         WHERE requester_session_id = ? AND operation_id = ? AND state = 'finished'
-          AND kind IN ('session_create', 'session_create_many')`
+          AND kind IN ('session_create', 'session_create_many', 'session_chat', 'session_chat_many')`
         )
         .run(requesterSessionId, operationId);
     }).immediate();
@@ -886,16 +897,45 @@ export class LodyOperationStore {
     items: LodyOperationItemResult[]
   ): StoredLodyOperation {
     z.array(OperationItemSchema).parse(items);
-    const result = this.db
-      .prepare(
-        `UPDATE operations SET items_json = ?
-         WHERE requester_session_id = ? AND operation_id = ? AND state = 'active'`
-      )
-      .run(JSON.stringify(items), requesterSessionId, operationId);
-    if (result.changes === 0) {
+    return this.transaction(() => {
+      const current = this.get(requesterSessionId, operationId);
+      if (current.state !== 'active') return current;
+      const merged = items.map((item, index) => {
+        const existing = current.items[index];
+        if (
+          item.status === 'active' &&
+          !item.inputDurable &&
+          existing?.status === 'active' &&
+          existing.inputDurable
+        ) {
+          return { ...item, inputDurable: true };
+        }
+        return item;
+      });
+      this.db
+        .prepare(
+          `UPDATE operations SET items_json = ?
+           WHERE requester_session_id = ? AND operation_id = ? AND state = 'active'`
+        )
+        .run(JSON.stringify(merged), requesterSessionId, operationId);
       return this.get(requesterSessionId, operationId);
-    }
-    return this.get(requesterSessionId, operationId);
+    }).immediate();
+  }
+
+  releaseItemMaterializationClaim(
+    requesterSessionId: SessionId,
+    operationId: string,
+    itemIndex: number,
+    claimToken: string
+  ): void {
+    this.transaction(() => {
+      this.db
+        .prepare(
+          `DELETE FROM operation_item_materializations
+           WHERE requester_session_id = ? AND operation_id = ? AND item_index = ? AND claim_token = ?`
+        )
+        .run(requesterSessionId, operationId, itemIndex, claimToken);
+    }).immediate();
   }
 
   claimItemMaterialization(
@@ -1075,6 +1115,7 @@ export class LodyOperationStore {
   }
 
   snapshot(operation: StoredLodyOperation): LodyOperationSnapshot {
+    const chainBudget = describeLodyChainBudget(operation.initiatorChainDepth);
     if (operation.state === 'finished') {
       if (!operation.completion || !operation.finishedAt) {
         throw new Error('Finished Operation is missing completion fields.');
@@ -1087,6 +1128,7 @@ export class LodyOperationStore {
         deadlineAt: operation.deadlineAt,
         finishedAt: operation.finishedAt,
         completion: operation.completion,
+        ...(chainBudget ? { chainBudget } : {}),
       };
     }
     const totalItems = operation.items.length;
@@ -1099,6 +1141,7 @@ export class LodyOperationStore {
       deadlineAt: operation.deadlineAt,
       ...(totalItems > 1 ? { progress: { totalItems, terminalItems } } : {}),
       items: operation.items,
+      ...(chainBudget ? { chainBudget } : {}),
     };
   }
 
@@ -1300,7 +1343,7 @@ export class LodyOperationStore {
         .prepare(
           `DELETE FROM operations
            WHERE state = 'finished'
-             AND (kind NOT IN ('session_create', 'session_create_many') OR EXISTS (
+             AND (kind NOT IN ('session_create', 'session_create_many', 'session_chat', 'session_chat_many') OR EXISTS (
                SELECT 1 FROM operation_progress_settlements p
                WHERE p.requester_session_id = operations.requester_session_id
                  AND p.operation_id = operations.operation_id
@@ -1335,6 +1378,15 @@ export class LodyOperationStore {
         ).map((r) => r.name)
       );
       const hasInbox = tables.has('inbox_sessions');
+      const storedVersion = tables.has('orchestration_meta')
+        ? (
+            this.db
+              .prepare("SELECT value FROM orchestration_meta WHERE key='schema_version'")
+              .get() as { value: string } | undefined
+          )?.value
+        : undefined;
+      const needsV2InboxCleanup =
+        storedVersion !== '2' || tables.has('deliveries') || tables.has('delivery_execution_state');
       let sequence = 0;
       if (tables.has('sqlite_sequence')) {
         sequence =
@@ -1439,9 +1491,11 @@ export class LodyOperationStore {
       );
     `);
       if (hasInbox) {
-        // Passive upgrade copies with no batch are legacy backlog, not new work.
-        this.db.exec(`DELETE FROM inbox_results WHERE automatic_eligible=0
-            AND NOT EXISTS(SELECT 1 FROM inbox_members m WHERE m.sequence=inbox_results.sequence);`);
+        if (needsV2InboxCleanup) {
+          // Passive upgrade copies with no batch are legacy backlog, not new work.
+          this.db.exec(`DELETE FROM inbox_results WHERE automatic_eligible=0
+              AND NOT EXISTS(SELECT 1 FROM inbox_members m WHERE m.sequence=inbox_results.sequence);`);
+        }
         sequence = Math.max(
           sequence,
           (
@@ -1450,6 +1504,25 @@ export class LodyOperationStore {
               .get() as { value: number }
           ).value
         );
+      }
+      const chatProgressBackfilled = this.db
+        .prepare(
+          "SELECT value FROM orchestration_meta WHERE key='chat_progress_settlements_backfilled'"
+        )
+        .get() as { value: string } | undefined;
+      if (chatProgressBackfilled?.value !== '1') {
+        this.db.exec(`
+          INSERT OR IGNORE INTO operation_progress_settlements
+            (requester_session_id, operation_id)
+          SELECT requester_session_id, operation_id FROM operations
+          WHERE state = 'finished'
+            AND kind IN ('session_chat', 'session_chat_many');
+        `);
+        this.db
+          .prepare(
+            "INSERT INTO orchestration_meta VALUES('chat_progress_settlements_backfilled','1') ON CONFLICT(key) DO UPDATE SET value=excluded.value"
+          )
+          .run();
       }
       this.db
         .prepare(
@@ -1499,8 +1572,14 @@ export class LodyOperationStore {
       .prepare("SELECT value FROM orchestration_meta WHERE key='schema_version'")
       .get() as { value: string } | undefined;
     if (version && Number(version.value) > 2) throw new Error('INBOX_SCHEMA_UNSUPPORTED');
+    const chatProgressBackfilled = this.db
+      .prepare(
+        "SELECT value FROM orchestration_meta WHERE key='chat_progress_settlements_backfilled'"
+      )
+      .get() as { value: string } | undefined;
     return (
       version?.value !== '2' ||
+      chatProgressBackfilled?.value !== '1' ||
       existingObjects.some(
         ({ name }) => name === 'deliveries' || name === 'delivery_execution_state'
       )

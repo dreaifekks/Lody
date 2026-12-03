@@ -44,9 +44,9 @@ import { LanMachinesView } from './lan-machines';
 import { LanMachineProcesses } from './lan-machine-processes';
 import { SettingsPageActions, SettingsPageLead, useSettingsPane } from './settings-page-header';
 import {
-  SETTINGS_EDITOR_DIALOG_LAYOUT,
   SETTINGS_EDITOR_DIALOG_WIDTH,
   settingsCatalog as catalog,
+  settingsEditorDialogStyles,
   settingsSurface as surface,
 } from './surface';
 
@@ -386,7 +386,7 @@ export function LanSettingView({
         <Dialog.Content
           width={SETTINGS_EDITOR_DIALOG_WIDTH}
           centerOn={settingsPane}
-          className={SETTINGS_EDITOR_DIALOG_LAYOUT}
+          xstyle={settingsEditorDialogStyles.panel}
         >
           <Dialog.Header>
             <Dialog.Title>

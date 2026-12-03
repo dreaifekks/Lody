@@ -9,7 +9,7 @@ import {
   loadStatsSettingsComponent,
   loadProjectSettingsComponent,
   loadMachineAgentSettings,
-  loadLodyAgentSetting,
+  loadHarness,
   loadIntegrationsSettingsComponent,
   loadKeyboardShortcutsSetting,
   loadAboutSettingsComponent,
@@ -17,11 +17,9 @@ import {
   loadPromptShortcutsSetting,
   loadMcpSetting,
   loadShareManagementSetting,
+  loadWorkspaceDataSetting,
   preloadSettingsPanel,
 } from './settings-code';
-const WorkspaceSettings = lazy(loadWorkspaceSettings);
-import { useWorkspaceFeature } from '@/hooks/use-workspace-feature';
-const MemorySetting = lazy(loadMemorySetting);
 import { text as uiText } from '@lody/ui/tokens/scales.stylex';
 import {
   lazy,
@@ -63,6 +61,8 @@ import {
 } from './settings-tabs';
 import { SettingsAccountEntry } from './settings-account-entry';
 const LanSetting = lazy(loadLanSetting);
+const WorkspaceSettings = lazy(loadWorkspaceSettings);
+const MemorySetting = lazy(loadMemorySetting);
 const GeneralSettingsComponent = lazy(loadGeneralSettingsComponent);
 const AppearanceSettingsComponent = lazy(loadAppearanceSettingsComponent);
 const AccountSettingsComponent = lazy(loadAccountSettingsComponent);
@@ -70,7 +70,7 @@ const BillingSettingsComponent = lazy(loadBillingSettingsComponent);
 const StatsSettingsComponent = lazy(loadStatsSettingsComponent);
 const ProjectSettingsComponent = lazy(loadProjectSettingsComponent);
 const MachineAgentSettings = lazy(loadMachineAgentSettings);
-const LodyAgentSetting = lazy(loadLodyAgentSetting);
+const Harness = lazy(loadHarness);
 const IntegrationsSettingsComponent = lazy(loadIntegrationsSettingsComponent);
 const KeyboardShortcutsSetting = lazy(loadKeyboardShortcutsSetting);
 const AboutSettingsComponent = lazy(loadAboutSettingsComponent);
@@ -78,6 +78,7 @@ const AgentRolesSetting = lazy(loadAgentRolesSetting);
 const PromptShortcutsSetting = lazy(loadPromptShortcutsSetting);
 const McpSetting = lazy(loadMcpSetting);
 const ShareManagementSetting = lazy(loadShareManagementSetting);
+const WorkspaceDataSetting = lazy(loadWorkspaceDataSetting);
 import { FocusScope, useListKeyboardNavigation } from '@/ui/focus-scope';
 import { productDarkPalette, productLightPalette } from '@/lib/vscode-theme/lody-ui-palette.stylex';
 import { useResolvedTheme } from '@/theme-provider';
@@ -119,6 +120,38 @@ const styles = stylex.create({
     clipPath: 'inset(50%)',
     whiteSpace: 'nowrap',
     borderWidth: 0,
+  },
+  breadcrumbRow: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: space[1.5],
+    minWidth: 0,
+    maxWidth: '100%',
+  },
+  breadcrumbParent: {
+    margin: 0,
+    padding: 0,
+    borderWidth: 0,
+    backgroundColor: 'transparent',
+    fontFamily: 'inherit',
+    color: {
+      default: colors.secondaryLabel,
+      ':hover': colors.label,
+    },
+    cursor: 'pointer',
+    flexShrink: 0,
+  },
+  breadcrumbSep: {
+    flexShrink: 0,
+    width: '15px',
+    height: '15px',
+    color: colors.tertiaryLabel,
+  },
+  breadcrumbCurrent: {
+    minWidth: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
   },
   body: {
     display: 'flex',
@@ -284,12 +317,7 @@ function SettingsModalBody() {
   const canReportBug = useAppCapability('bugReport');
   const { data: session } = useStableSession();
   const resolvedTheme = useResolvedTheme();
-  const shortcutsAllowed = useWorkspaceFeature('shortcuts');
-  const sharingAllowed = useWorkspaceFeature('sharing');
-  const platformTabs = useVisibleSettingsTabs().filter(
-    (tab) =>
-      (tab.id !== 'prompt-shortcuts' || shortcutsAllowed) && (tab.id !== 'shares' || sharingAllowed)
-  );
+  const platformTabs = useVisibleSettingsTabs();
   const visibleTabs = isNativeAppShell()
     ? platformTabs.filter((tab) => tab.id !== 'billing')
     : platformTabs;
@@ -368,9 +396,19 @@ function SettingsModalBody() {
   const [actionsSlot, setActionsSlot] = useState<HTMLElement | null>(null);
   const [leadSlot, setLeadSlot] = useState<HTMLElement | null>(null);
   const [pane, setPane] = useState<HTMLElement | null>(null);
+  const [breadcrumbSlot, setBreadcrumbSlot] = useState<HTMLElement | null>(null);
+  const [breadcrumbActive, setBreadcrumbActive] = useState(false);
+  const activeTabLabel = t(activeTabConfig.labelKey);
   const headerSlots = useMemo(
-    () => ({ actions: actionsSlot, lead: leadSlot, pane }),
-    [actionsSlot, leadSlot, pane]
+    () => ({
+      actions: actionsSlot,
+      lead: leadSlot,
+      pane,
+      breadcrumb: breadcrumbSlot,
+      parentLabel: activeTabLabel,
+      setBreadcrumbActive,
+    }),
+    [actionsSlot, activeTabLabel, breadcrumbSlot, leadSlot, pane]
   );
 
   return (
@@ -550,9 +588,13 @@ function SettingsModalBody() {
                     <div {...stylex.props(styles.headerRow)}>
                       {/* The inner box keeps page-title sizing from competing with dialog styles. */}
                       <Dialog.Title {...stylex.props(styles.headerTitle)}>
-                        <span {...stylex.props(surface.pageTitle)}>
-                          {t(activeTabConfig.labelKey)}
-                        </span>
+                        <span
+                          ref={setBreadcrumbSlot}
+                          style={breadcrumbActive ? undefined : { display: 'none' }}
+                        />
+                        {!breadcrumbActive ? (
+                          <span {...stylex.props(surface.pageTitle)}>{activeTabLabel}</span>
+                        ) : null}
                       </Dialog.Title>
                       <div ref={setActionsSlot} {...stylex.props(styles.headerActions)} />
                     </div>
@@ -606,7 +648,7 @@ function SettingsTabContent({ tabId }: { tabId: SettingsTabId }) {
     case 'workspace':
       return <WorkspaceSettings />;
     case 'people':
-      return <AccountSettingsComponent surface="workspace" />;
+      return <WorkspaceSettings />;
     case 'billing':
       return <BillingSettingsComponent />;
     case 'ai-usage':
@@ -622,7 +664,7 @@ function SettingsTabContent({ tabId }: { tabId: SettingsTabId }) {
         />
       );
     case 'lody-agent':
-      return <LodyAgentSetting />;
+      return <Harness />;
     case 'memory':
       return <MemorySetting />;
     case 'agent-roles':
@@ -635,6 +677,8 @@ function SettingsTabContent({ tabId }: { tabId: SettingsTabId }) {
       return <LanSetting />;
     case 'shares':
       return <ShareManagementSetting />;
+    case 'data':
+      return <WorkspaceDataSetting />;
     case 'machines':
       return (
         <MachineAgentSettings

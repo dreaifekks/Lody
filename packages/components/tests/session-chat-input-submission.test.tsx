@@ -1,7 +1,8 @@
-import { getAgentRoleTargets } from '@lody/shared';
 // @vitest-environment jsdom
+import { getAgentRoleTargets } from '@lody/shared';
+import { ScheduleRepository } from '@lody/shared/schedule-repository';
 import { LoroDoc } from 'loro-crdt';
-import { ScheduleRepository, type MachineMeta, type ScheduleRepositoryPort } from '@lody/shared';
+import { type MachineMeta, type ScheduleRepositoryPort } from '@lody/shared';
 import { userAtom } from '../src/atoms';
 
 import {
@@ -17,6 +18,7 @@ import {
 } from 'react';
 import { getDefaultStore } from 'jotai';
 import { createSessionSendResources } from '../src/lib/session-send-resources';
+import { readAgentStartDefaults } from '../src/lib/local-storage-cache';
 import { selectedMessageMarkdown } from '../src/components/ai-gui/message-quote-markdown';
 import { authTokenAtom, runtimeAtom } from '../src/atoms/runtime';
 import { localProbeResultAtom } from '../src/atoms/local-probe';
@@ -38,6 +40,7 @@ import type {
   AgentRoleId,
   MachineId,
   SessionMeta,
+  SessionHistory,
   SessionInputBlock,
 } from '@lody/shared';
 import { composerItemsOf, singleMachineRole } from './agent-role-fixture';
@@ -64,7 +67,7 @@ const sessionAgentRoleState = vi.hoisted(() => ({
   },
 }));
 
-vi.mock('@posthog/react', () => ({ usePostHog: () => null }));
+vi.mock('@/lib/posthog-context', () => ({ usePostHog: () => null }));
 vi.mock('../src/lib/electron-session-file-sender', () => ({
   canUseElectronLocalFileSend: vi.fn(() => false),
   sendSessionFileToLocalRuntime: vi.fn(async () => null),
@@ -162,10 +165,13 @@ import {
 } from '../src/components/sessions/session-chat-input-area';
 import { initI18n } from '../src/i18n';
 import { PASTED_TEXT_FILE_MIN_CHAR_COUNT } from '../src/lib/pasted-text-draft';
+import { queueTask } from '../src/components/sessions/message-queue/queue-task';
 import { toast } from '@/lib/toast';
 import { formatMessageQuote, getSessionRoomId } from '@lody/shared';
 import { conversationQuoteDraftKey } from '../src/lib/conversation-quote-draft';
-import { composerIn } from './composer-test-utils';
+import { composerIn, type ComposerTestHandle } from './composer-test-utils';
+import { createConversationViewFromHistory } from '../src/lib/conversation-view/create-conversation-view-from-history';
+import type { ConversationView } from '../src/lib/conversation-view/types';
 
 (
   globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }
@@ -397,6 +403,96 @@ describe('SessionChatInputArea submission feedback', () => {
     return composerIn(container!);
   }
 
+  it('edits a queued message in the composer and hands the stashed draft back', async () => {
+    const composerRef = createRef<SessionChatInputAreaHandle>();
+    const submitted: SessionInputBlock[][] = [];
+    let cancelled = 0;
+    const queueEdit = { position: 2, keptBlocks: [], onRemoveKeptBlock: () => undefined };
+    const props = (editing: boolean) => ({
+      composerRef,
+      onSendMessage: async (blocks: SessionInputBlock[]) => {
+        submitted.push(blocks);
+        return true;
+      },
+      overrides: {
+        initialInputText: 'My own unsent draft',
+        queueEdit: editing ? queueEdit : null,
+        onQueueEditCancel: () => {
+          cancelled += 1;
+        },
+      },
+    });
+    const sessionId = 'queue-edit-composer';
+    let textarea = await renderComposer({ sessionId, ...props(false) });
+    expect(textarea.value).toBe('My own unsent draft');
+
+    // Start: the draft steps aside, the row's text arrives, Send becomes Save + Cancel.
+    await act(async () => composerRef.current!.beginQueueEdit('Queued text to fix'));
+    textarea = await renderComposer({ sessionId, ...props(true) });
+    expect(textarea.value).toBe('Queued text to fix');
+    expect(container!.querySelector('[data-queue-edit-banner]')?.textContent).toContain(
+      'Editing queued message 2'
+    );
+    expect(container!.querySelector('button[aria-label="Send"]')).toBeNull();
+    expect(container!.querySelector('[data-testid="composer-queue-edit-save"]')).toBeTruthy();
+
+    // Escape cancels without sending and restores the draft.
+    await act(async () => {
+      textarea.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+      );
+    });
+    expect(cancelled).toBe(1);
+    expect(submitted).toEqual([]);
+    textarea = await renderComposer({ sessionId, ...props(false) });
+    expect(textarea.value).toBe('My own unsent draft');
+
+    // Save: the edited text goes to the host, then the draft comes back.
+    await act(async () => composerRef.current!.beginQueueEdit('Queued text to fix'));
+    textarea = await renderComposer({ sessionId, ...props(true) });
+    await act(async () => textarea.edit('Queued text, fixed', 'Queued text, fixed'.length));
+    await act(async () => {
+      container!
+        .querySelector<HTMLButtonElement>('[data-testid="composer-queue-edit-save"]')!
+        .click();
+    });
+    expect(submitted).toEqual([
+      [expect.objectContaining({ type: 'text', text: 'Queued text, fixed' })],
+    ]);
+    textarea = await renderComposer({ sessionId, ...props(false) });
+    expect(textarea.value).toBe('My own unsent draft');
+  });
+
+  it('closes an open menu before Escape ends a queued edit', async () => {
+    const composerRef = createRef<SessionChatInputAreaHandle>();
+    let cancelled = 0;
+    const textarea = await renderComposer({
+      composerRef,
+      onSendMessage: async () => true,
+      overrides: {
+        initialInputText: '',
+        queueEdit: { position: 1, keptBlocks: [], onRemoveKeptBlock: () => undefined },
+        onQueueEditCancel: () => {
+          cancelled += 1;
+        },
+      },
+    });
+    const claimed = new KeyboardEvent('keydown', {
+      key: 'Escape',
+      bubbles: true,
+      cancelable: true,
+    });
+    claimed.preventDefault();
+    await act(async () => textarea.dispatchEvent(claimed));
+    expect(cancelled).toBe(0);
+    await act(async () => {
+      textarea.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+      );
+    });
+    expect(cancelled).toBe(1);
+  });
+
   it('retires the shown prompt suggestion once a sent message is accepted', async () => {
     const store = getDefaultStore();
     let publish: ((text: string | null) => void) | undefined;
@@ -462,6 +558,57 @@ describe('SessionChatInputArea submission feedback', () => {
     expect(hint()).toBeNull();
     await act(async () => publish?.('Open a PR'));
     expect(hint()?.textContent).toContain('Open a PR');
+  });
+
+  it('makes a permission picked inside a conversation the next new conversation default', async () => {
+    const send = async (sessionId: string, modeId: string) => {
+      const textarea = await renderComposer({
+        sessionId,
+        onSendMessage: async () => true,
+        overrides: {
+          session: {
+            id: sessionId,
+            userId: 'user-1',
+            machineId: 'machine-1',
+            agentConfigId: 'agent-learn',
+            cliType: 'builtin',
+            agentType: 'claude',
+            status: { type: 'idle' },
+            isArchived: false,
+            createdAt: '2026-11-26T00:00:00.000Z',
+          } as SessionMeta,
+          selectedModeId: modeId,
+          modeOptions: [
+            { value: 'default', label: 'Ask' },
+            { value: 'bypassPermissions', label: 'Full access' },
+            { value: 'plan', label: 'Plan' },
+          ],
+        },
+      });
+      await act(async () => {
+        textarea.dispatchEvent(
+          new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
+        );
+      });
+    };
+    const startMode = () => readAgentStartDefaults({ id: 'agent-learn' as never })?.modeId;
+
+    await send('learn-full-access', 'bypassPermissions');
+    expect(startMode()).toBe('bypassPermissions');
+
+    // Plan is a one-turn choice and keeps the permission learned before it.
+    await send('learn-plan', 'plan');
+    expect(startMode()).toBe('bypassPermissions');
+
+    // A Role's values belong to the Role, not to the person's own defaults.
+    sessionAgentRoleState.control = {
+      items: [],
+      selectedRoleId: null,
+      onSelect: () => undefined,
+      turnSelection: { agentRoleId: 'role-1' as AgentRoleId, agentRoleRevision: 1 },
+    };
+    await send('learn-role', 'default');
+    expect(startMode()).toBe('bypassPermissions');
   });
 
   it('restores an archived conversation from the composer without losing its draft', async () => {
@@ -1989,6 +2136,7 @@ describe('SessionChatInputArea submission feedback', () => {
       const pastedText = character.repeat(50_000);
       const submissions: Parameters<SessionChatInputAreaProps['onSendMessage']>[] = [];
       const textarea = await renderComposer({
+        overrides: { initialInputText: '' },
         onSendMessage: async (...args) => {
           submissions.push(args);
           return true;
@@ -2001,13 +2149,14 @@ describe('SessionChatInputArea submission feedback', () => {
       });
 
       expect(event.defaultPrevented).toBe(true);
-      expect(textarea.value).toBe('focus regression draft');
+      expect(textarea.value).toBe('');
       expect(container!.textContent).toContain('pasted-text.txt');
       expect(errorToast).not.toHaveBeenCalled();
 
       await submit('keyboard');
 
-      const attachment = submissions[0]?.[2]?.attachments?.[0];
+      const [blocks, , options] = submissions[0]!;
+      const attachment = options?.attachments?.[0];
       expect(attachment).toMatchObject({
         kind: 'file',
         name: 'pasted-text.txt',
@@ -2017,6 +2166,7 @@ describe('SessionChatInputArea submission feedback', () => {
       expect(attachment?.source ? await readBlobAsText(attachment.source) : undefined).toBe(
         pastedText
       );
+      expect(queueTask(blocks, options?.attachments)).toBe('pasted-text.txt');
     });
 
     it('merges the generated file with real clipboard files', async () => {
@@ -2331,5 +2481,257 @@ describe('SessionChatInputArea submission feedback', () => {
     } finally {
       getDefaultStore().set(articleAnnotationsAtom, []);
     }
+  });
+
+  describe('message history recall', () => {
+    const userTurn = (id: string, text: string, extra: Partial<SessionHistory> = {}) =>
+      ({
+        id,
+        role: 'user',
+        author: { v: 1, kind: 'human', userId: 'user-1' },
+        timestamp: '2026-11-22T00:00:00.000Z',
+        items: text ? [{ type: 'text', text }] : [{ type: 'image', text: undefined }],
+        ...extra,
+      }) as unknown as SessionHistory;
+    const assistantTurn = (id: string, text: string) =>
+      ({
+        id,
+        role: 'assistant',
+        timestamp: '2026-11-22T00:00:00.000Z',
+        finished: true,
+        items: [{ type: 'text', text }],
+      }) as unknown as SessionHistory;
+    const HISTORY: SessionHistory[] = [
+      userTurn('u1', 'first question'),
+      assistantTurn('a1', 'first answer'),
+      userTurn('u2', 'second\nmultiline question'),
+      assistantTurn('a2', 'second answer'),
+      userTurn('u3', ''),
+      userTurn('u4', 'delegated prompt', {
+        author: { v: 1, kind: 'agent' } as unknown as SessionHistory['author'],
+      }),
+      assistantTurn('a3', 'third answer'),
+      userTurn('u5', 'latest question'),
+      assistantTurn('a5', 'latest answer'),
+    ];
+    const historyView = (history: readonly SessionHistory[] = HISTORY) =>
+      createConversationViewFromHistory({
+        sessionId: 'recall-session' as SessionMeta['id'],
+        getHistory: () => history,
+        subscribe: () => () => undefined,
+      });
+    const press = async (
+      composer: ComposerTestHandle,
+      key: string,
+      init: KeyboardEventInit = {}
+    ): Promise<KeyboardEvent> => {
+      const event = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...init });
+      await act(async () => {
+        composer.dispatchEvent(event);
+      });
+      return event;
+    };
+    const renderRecall = (
+      messageHistory: ConversationView = historyView(),
+      initialInputText = ''
+    ) =>
+      renderComposer({
+        sessionId: `recall-${++nextSession}`,
+        onSendMessage: async () => true,
+        overrides: { initialInputText, messageHistory },
+      });
+
+    it('steps through sent text from an empty composer with the caret kept at the end', async () => {
+      const composer = await renderRecall();
+      composer.focus();
+
+      const first = await press(composer, 'ArrowUp');
+      expect(first.defaultPrevented).toBe(true);
+      expect(composer.value).toBe('latest question');
+      expect(composer.selectionStart).toBe('latest question'.length);
+
+      // Attachment-only and agent-authored turns have no text of the user's to recall.
+      expect((await press(composer, 'ArrowUp')).defaultPrevented).toBe(true);
+      expect(composer.value).toBe('second\nmultiline question');
+      expect(composer.selectionStart).toBe('second\nmultiline question'.length);
+
+      await press(composer, 'ArrowUp');
+      expect(composer.value).toBe('first question');
+      // The oldest message stays put rather than handing the key to the editor.
+      expect((await press(composer, 'ArrowUp')).defaultPrevented).toBe(true);
+      expect(composer.value).toBe('first question');
+
+      expect((await press(composer, 'ArrowDown')).defaultPrevented).toBe(true);
+      expect(composer.value).toBe('second\nmultiline question');
+      expect(composer.selectionEnd).toBe('second\nmultiline question'.length);
+      await press(composer, 'ArrowDown');
+      expect(composer.value).toBe('latest question');
+      await press(composer, 'ArrowDown');
+      expect(composer.value).toBe('');
+      // Past the newest message the composer is an ordinary empty one again.
+      expect((await press(composer, 'ArrowDown')).defaultPrevented).toBe(false);
+    });
+
+    it('leaves arrow keys to the editor when the composer already holds a draft', async () => {
+      const composer = await renderRecall(historyView(), 'my own draft');
+      composer.focus();
+      const event = await press(composer, 'ArrowUp');
+      expect(event.defaultPrevented).toBe(false);
+      expect(composer.value).toBe('my own draft');
+    });
+
+    it('does not start recall on a modified arrow key', async () => {
+      const composer = await renderRecall();
+      composer.focus();
+      expect((await press(composer, 'ArrowUp', { shiftKey: true })).defaultPrevented).toBe(false);
+      expect((await press(composer, 'ArrowUp', { altKey: true })).defaultPrevented).toBe(false);
+      expect(composer.value).toBe('');
+    });
+
+    it('returns to editing once the user types, keeping the edited text as the draft', async () => {
+      const composer = await renderRecall();
+      composer.focus();
+      await press(composer, 'ArrowUp');
+      composer.type(' again');
+      expect(composer.value).toBe('latest question again');
+      expect((await press(composer, 'ArrowUp')).defaultPrevented).toBe(false);
+      expect(composer.value).toBe('latest question again');
+    });
+
+    it('returns to editing on a horizontal caret move', async () => {
+      const composer = await renderRecall();
+      composer.focus();
+      await press(composer, 'ArrowUp');
+      await press(composer, 'ArrowLeft');
+      expect((await press(composer, 'ArrowUp')).defaultPrevented).toBe(false);
+      expect(composer.value).toBe('latest question');
+    });
+
+    it('returns to editing when the user clicks into the text', async () => {
+      const composer = await renderRecall();
+      composer.focus();
+      await press(composer, 'ArrowUp');
+      await act(async () => {
+        composer.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, cancelable: true }));
+      });
+      expect((await press(composer, 'ArrowUp')).defaultPrevented).toBe(false);
+      expect(composer.value).toBe('latest question');
+    });
+
+    const lazyHistoryView = () => {
+      const base = historyView();
+      const loaded = new Set<number>([7, 8]);
+      const load = { finish: () => undefined as void };
+      const view: ConversationView = {
+        ...base,
+        get turnCount() {
+          return base.turnCount;
+        },
+        isHydrated: (i) => loaded.has(i),
+        turn: (i) => (loaded.has(i) ? base.turn(i) : undefined),
+        acquireRange: (from, to) => ({
+          ready: new Promise<void>((resolve) => {
+            load.finish = () => {
+              for (let i = from; i < to; i += 1) loaded.add(i);
+              resolve();
+            };
+          }),
+          release: () => undefined,
+        }),
+      };
+      return { view, load };
+    };
+
+    it('loads an older message that is not hydrated yet before showing it', async () => {
+      const { view, load } = lazyHistoryView();
+      const composer = await renderRecall(view);
+      composer.focus();
+      await press(composer, 'ArrowUp');
+      expect(composer.value).toBe('latest question');
+      expect((await press(composer, 'ArrowUp')).defaultPrevented).toBe(true);
+      expect(composer.value).toBe('latest question');
+      await act(async () => load.finish());
+      expect(composer.value).toBe('second\nmultiline question');
+      expect(composer.selectionStart).toBe('second\nmultiline question'.length);
+    });
+
+    it('keeps text that reaches the composer while an older message is loading', async () => {
+      const { view, load } = lazyHistoryView();
+      const composerRef = createRef<SessionChatInputAreaHandle>();
+      const composer = await renderComposer({
+        sessionId: `recall-${++nextSession}`,
+        composerRef,
+        onSendMessage: async () => true,
+        overrides: { initialInputText: '', messageHistory: view },
+      });
+      composer.focus();
+      await press(composer, 'ArrowUp');
+      await press(composer, 'ArrowUp');
+      await act(async () => composerRef.current!.setInputText('set from elsewhere'));
+      await act(async () => load.finish());
+      expect(composer.value).toBe('set from elsewhere');
+    });
+
+    it('stops message recall at loadedFrom instead of walking unloaded sentinel slots', async () => {
+      const base = historyView();
+      const loadedFrom = 5;
+      const hydrated = new Set<number>([8]);
+      const probed: number[] = [];
+      const acquired: Array<[number, number]> = [];
+      const pagedView: ConversationView = {
+        ...base,
+        get turnCount() {
+          return base.turnCount;
+        },
+        get loadedFrom() {
+          return loadedFrom;
+        },
+        get hasMoreOlder() {
+          return true;
+        },
+        index: (i) => {
+          probed.push(i);
+          if (i < loadedFrom) {
+            return {
+              id: `__unloaded__:${i}`,
+              role: 'user',
+              timestamp: '',
+              itemCount: 0,
+            };
+          }
+          return base.index(i);
+        },
+        isHydrated: (i) => hydrated.has(i),
+        turn: (i) => (hydrated.has(i) ? base.turn(i) : undefined),
+        acquireRange: (from, to) => {
+          acquired.push([from, to]);
+          for (let i = from; i < to; i += 1) hydrated.add(i);
+          return { ready: Promise.resolve(), release: () => undefined };
+        },
+      };
+      const composer = await renderRecall(pagedView);
+      composer.focus();
+
+      expect((await press(composer, 'ArrowUp')).defaultPrevented).toBe(true);
+      expect(composer.value).toBe('latest question');
+      expect(acquired).toEqual([[loadedFrom, 8]]);
+      expect((await press(composer, 'ArrowUp')).defaultPrevented).toBe(true);
+      expect(composer.value).toBe('latest question');
+      expect(probed.every((i) => i >= loadedFrom)).toBe(true);
+      expect(acquired.every(([from]) => from >= loadedFrom)).toBe(true);
+
+      const tailOnlyAssistant: ConversationView = {
+        ...pagedView,
+        get loadedFrom() {
+          return 8;
+        },
+      };
+      probed.length = 0;
+      const emptyComposer = await renderRecall(tailOnlyAssistant);
+      emptyComposer.focus();
+      expect((await press(emptyComposer, 'ArrowUp')).defaultPrevented).toBe(true);
+      expect(emptyComposer.value).toBe('');
+      expect(probed.every((i) => i >= 8)).toBe(true);
+    });
   });
 });

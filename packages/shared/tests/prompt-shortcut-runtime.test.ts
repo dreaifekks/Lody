@@ -1,8 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { LoroRepo } from 'loro-repo';
 import {
-  getShortcutBodyStreamId,
-  getShortcutIndexStreamId,
+  getShortcutResourceStreamId,
   type ShortcutResource,
 } from '../src/prompt-shortcuts/access';
 import {
@@ -30,7 +29,6 @@ function shortcut(id: string): PromptShortcut {
     id,
     workspaceId,
     ownerUserId: userId,
-    visibility: 'workspace',
     name: `Shortcut ${id}`,
     slug: id,
     prompt: `Prompt ${id}`,
@@ -54,8 +52,8 @@ function createGateway() {
   const indexes = new Map<string, Awaited<ReturnType<Flock['exportJson']>>>();
   const live = new Map<string, Set<() => Promise<void>>>();
   const merge = async (repo: LoroRepo, resource: ShortcutResource, upload: boolean) => {
-    if (resource.kind === 'body') {
-      const id = getShortcutBodyStreamId(resource.bodyDocId);
+    const id = getShortcutResourceStreamId(resource);
+    if (resource.kind === 'body' || resource.kind === 'workspace-body') {
       const lease = await repo.acquireDoc(id);
       try {
         const remote = bodies.get(id);
@@ -67,7 +65,6 @@ function createGateway() {
       }
       return id;
     }
-    const id = getShortcutIndexStreamId(resource.domain);
     const lease = await repo.acquireFlockDoc(id);
     try {
       const remote = indexes.get(id);
@@ -157,10 +154,7 @@ describe('Prompt Shortcuts through a single-user gateway', () => {
 
   const names = (runtime: PromptShortcutRuntime) =>
     runtime.getSnapshot().entries.map((entry) => entry.name);
-  const privateShortcut = (id: string): PromptShortcut => ({
-    ...shortcut(id),
-    visibility: 'private',
-  });
+  const privateShortcut = (id: string): PromptShortcut => shortcut(id);
 
   it('shows what one desktop saves, edits and deletes on the other', async () => {
     const [first, second] = await openTwoDesktops(createGateway());

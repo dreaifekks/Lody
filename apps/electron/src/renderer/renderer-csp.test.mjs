@@ -77,8 +77,30 @@ void test('renderer entries allow exactly the current inline boot shell script',
 void test('renderer entries may frame direct HTML previews but never load them as code or data', () => {
   for (const html of [rendererHtml, devbarHtml]) {
     assert.ok(getDirectiveSources(html, 'frame-src').includes('lody-html-preview:'))
-    for (const directive of ['default-src', 'script-src', 'connect-src', 'img-src']) {
+    for (const directive of ['default-src', 'script-src', 'connect-src', 'img-src', 'media-src']) {
       assert.ok(!getDirectiveSources(html, directive).includes('lody-html-preview:'), directive)
+    }
+  }
+})
+
+void test('renderer entries allow local resource and blob media without opening arbitrary remote media', () => {
+  for (const html of [rendererHtml, devbarHtml]) {
+    const mediaSources = getDirectiveSources(html, 'media-src')
+    assert.ok(mediaSources.includes("'self'"))
+    assert.ok(mediaSources.includes('lody-resource:'))
+    assert.ok(mediaSources.includes('blob:'))
+    assert.ok(!mediaSources.includes('https:'))
+  }
+})
+
+void test('renderer entries frame Today embeds from exactly the YouTube and X players', () => {
+  for (const html of [rendererHtml, devbarHtml]) {
+    const frames = getDirectiveSources(html, 'frame-src')
+    assert.ok(frames.includes('https://www.youtube-nocookie.com'))
+    assert.ok(frames.includes('https://platform.twitter.com'))
+    assert.ok(!frames.some((source) => /^https:(\/\/\*)?$/.test(source)))
+    for (const directive of ['script-src', 'connect-src', 'img-src']) {
+      assert.ok(!getDirectiveSources(html, directive).includes('https://platform.twitter.com'))
     }
   }
 })

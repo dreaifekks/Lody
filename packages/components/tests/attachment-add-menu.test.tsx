@@ -87,10 +87,10 @@ describe('AttachmentAddMenu', () => {
             onSelectedIdsChange: (ids) => {
               selected = ids;
             },
-            workspaceDefaults: {
-              following: selected === undefined,
-              onFollowingChange: (following) => {
-                selected = following ? undefined : ['mail'];
+            followDefault: {
+              active: selected === undefined,
+              onSelect: () => {
+                selected = undefined;
               },
             },
           }}
@@ -99,7 +99,7 @@ describe('AttachmentAddMenu', () => {
     await act(async () => render());
     await act(async () => {
       container
-        .querySelector('button[aria-label="Add attachment"]')!
+        .querySelector('button[aria-label="MCP servers"]')!
         .dispatchEvent(
           new TestPointerEvent('mousedown', { bubbles: true, button: 0, pointerType: 'mouse' })
         );
@@ -110,18 +110,52 @@ describe('AttachmentAddMenu', () => {
       [...document.body.querySelectorAll<HTMLElement>('[role="menuitemcheckbox"]')].find((item) =>
         item.textContent?.includes(name)
       )!;
-    expect(option('Follow workspace defaults').getAttribute('aria-checked')).toBe('false');
+    expect(option('Follow default').getAttribute('aria-checked')).toBe('false');
     expect(option('Search').getAttribute('aria-checked')).toBe('true');
 
-    await act(async () => option('Follow workspace defaults').click());
+    await act(async () => option('Follow default').click());
     expect(selected).toBeUndefined();
     await act(async () => render());
-    expect(option('Follow workspace defaults').getAttribute('aria-checked')).toBe('true');
+    expect(option('Follow default').getAttribute('aria-checked')).toBe('true');
     expect(option('Mail').getAttribute('aria-checked')).toBe('true');
 
     // Picking a server pins the list.
     await act(async () => option('Search').click());
     expect(selected).toEqual(['mail', 'search']);
+  });
+
+  // iOS dismisses the file picker the moment focus returns to the prompt (the
+  // keyboard comes back instead), so choosing the picker must not refocus it.
+  it('leaves composer focus alone when the file picker is opened', async () => {
+    const onAddAttachment = vi.fn();
+    await act(async () => {
+      root.render(
+        <>
+          <textarea data-keyboard-nav="composer" aria-label="Prompt" />
+          <AttachmentAddMenu isMobile onAddAttachment={onAddAttachment} />
+        </>
+      );
+    });
+    const composer = container.querySelector('textarea')!;
+    const trigger = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Add attachment"]'
+    )!;
+    await act(async () => {
+      trigger.dispatchEvent(
+        new TestPointerEvent('mousedown', { bubbles: true, button: 0, pointerType: 'touch' })
+      );
+      await vi.advanceTimersByTimeAsync(40);
+    });
+    const item = document.body.querySelector<HTMLElement>('[role="menuitem"]')!;
+    await act(async () => {
+      item.focus();
+      item.click();
+      await vi.advanceTimersByTimeAsync(400);
+    });
+
+    expect(onAddAttachment).toHaveBeenCalledOnce();
+    expect(document.body.querySelector('[role="menuitem"]')).toBeNull();
+    expect(document.activeElement).not.toBe(composer);
   });
   it.each([false, true])(
     'permits encrypted attachments and schedule send (mobile %s)',

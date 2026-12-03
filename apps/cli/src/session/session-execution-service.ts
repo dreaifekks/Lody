@@ -163,6 +163,7 @@ import {
 } from '@/agent/managed-agent-runtime';
 import { discoverManagedPiExtensions } from '@/agent/pi-extensions';
 import { getAcpCapabilitySourceVersion, resolveACPProcessLaunch } from '@/agent/setting';
+import { sessionMcpAuthRevisionsChanged } from '@/agent/session-mcp-resolver';
 import { captureCli } from '@/lib/analytics/posthog';
 import { ConcurrentQueue } from '@/lib/concurrent-queue';
 import {
@@ -181,11 +182,6 @@ import { SYNC_CONFIRMATION_TIMEOUT_MS, withTimeout } from '@/lib/loro/timeout-ut
 import type { MemoryPressureEvictionResult } from '@/lib/session-gc-manager';
 import type { OperationInboxLegacy } from '@/orchestration/inbox/legacy';
 import { InboxExecutionRejected } from '@/orchestration/inbox/admission-failure';
-import {
-  resolveDispatchAcpSessionId,
-  resolveResumableAcpSessionId,
-} from './session-dispatch-logic';
-import { resolveSessionLaunchConfig } from './session-launch-config-resolver';
 import { catchUpNativeTurns } from './native-session-catch-up';
 import type { MachineAccessVerification } from './session-access-retry';
 import {
@@ -234,6 +230,8 @@ import {
   localProjectsLegacy,
 } from '@lody/shared/node/local-project';
 import { findProgressMessageId } from '@lody/shared/session-data';
+import { stat } from 'node:fs/promises';
+import { join as joinPath } from 'node:path';
 import { getCodexProfileStore, type ResolvedCodexProfile } from '../agent/codex-profile-store';
 import {
   getACPErrorUserMessage,
@@ -248,8 +246,19 @@ import {
   withOAuthRefreshRetryCount,
 } from './acp-error-classification';
 import { createSessionBackend, getSteerOperationId, type SessionBackend } from './session-backend';
+import {
+  interruptedTurnContinuationId,
+  isTurnInterruptedByProcessEnd,
+  planInterruptedTurnContinuation,
+} from './interrupted-turn-continuation';
+import {
+  findLastHistoryEntry,
+  isActivationAwaitingHistory,
+  resolveDispatchAcpSessionId,
+  resolveResumableAcpSessionId,
+} from './session-dispatch-logic';
 import { buildPrompt, withBoardCoordinatorAgentEnv } from './session-execution-helpers';
-import { findLastHistoryEntry, isActivationAwaitingHistory } from './session-dispatch-logic';
+import { resolveSessionLaunchConfig } from './session-launch-config-resolver';
 import type { ISession, SessionManager } from './session-manager';
 import { readLodyDataDiskInfo } from '@/lib/machine-disk';
 import type { SessionConfig } from './types';
@@ -315,6 +324,8 @@ function encryptedRefusalMessage(
 const TURN_FINALIZATION_STAGE_WARN_MS = 5_000;
 /** Trailing history rows searched for the last assistant turn and its user input. */
 const DEAD_TURN_SCAN_ROWS = 64;
+const automationCancelKey = (sessionId: SessionId, turnId: string): string =>
+  `${sessionId}\0${turnId}`;
 // Renderer, local IPC, and Machine RPC wait at most 300s for the complete
 // authentication workflow. Keep the post-login capability proof inside that
 // envelope and leave a small delivery margin for the final response.
@@ -485,6 +496,12 @@ type TurnRuntimeState = {
   /** Start step in progress; cleared once a Session is bound, so later failures name none. */
   startStage?: SessionStartStage;
   cancelRequested: boolean;
+  /**
+   * Shutdown interrupted this input's running prompt; the user did not stop it. Its
+   * cancellation keeps the dispatch claim in Session metadata, exactly as a crash
+   * leaves it, so the next start continues the Turn once.
+   */
+  interruptedByProcessEnd?: boolean;
   pendingInputOnCancel: PendingInputCancellationPolicy;
   releaseFailure?: unknown;
   releaseParentAdmission?: () => void;
@@ -696,7 +713,7 @@ export type PreparedSessionDispatchOptions = {
   dispatchSource: SessionDispatchSource;
   accessPromise: Promise<MachineAccessVerification>;
   requestPromise: Promise<PreparedSessionDispatchRequest>;
-  onExecutionDeferred?: () => void | Promise<void>;
+  onExecutionDeferred?: (wait?: 'automation-admission') => void | Promise<void>;
   onAccessAllowed: () => void | Promise<void>;
   onAccessDenied: (
     reason: MachineAccessVerification & { outcome: 'denied' }
@@ -1061,6 +1078,7 @@ type ResolvedMachineAcpCapabilitiesRefreshRequest = MachineAcpCapabilitiesRefres
     | 'magpieGatewayUrl'
     | 'env'
     | 'codexAuth'
+    | 'sessionDefaults'
   >;
 
 const summarizeAcpAuthMethod = (method: unknown): MachineAcpAuthMethodSummary => {
@@ -1352,7 +1370,46 @@ export class SessionExecutionService {
       return result.success;
     }
     await this.abandonInboxInput(sessionId, turnId);
+    const releaseConflict = this.tryAcquireSessionRewriteConflictLease(sessionId);
+    if (!releaseConflict) {
+      this.automationCancelRequests.add(automationCancelKey(sessionId, turnId));
+      return true;
+    }
+    try {
+      await this.cancelUnstartedAutomationTurn(sessionId, turnId);
+    } finally {
+      releaseConflict();
+    }
     return true;
+  }
+
+  /** True once this input drives the session's active runtime turn. */
+  automationInputStarted(sessionId: SessionId, turnId: string): boolean {
+    return this.turnRuntimeBySession.get(sessionId)?.invocation?.sourceTurnId === turnId;
+  }
+  /** Withdraws one queued input without touching an active runtime that already owns it. */
+  async withdrawAutomationInput(sessionId: SessionId, turnId: string): Promise<void> {
+    if (this.automationInputStarted(sessionId, turnId)) return;
+    await this.operationInbox?.abandonInput(this.deps.workspaceId, sessionId, turnId, true);
+  }
+
+  private readonly automationCancelRequests = new Set<string>();
+
+  private async cancelUnstartedAutomationTurn(sessionId: SessionId, turnId: string): Promise<void> {
+    this.automationCancelRequests.delete(automationCancelKey(sessionId, turnId));
+    const sessionDoc = await this.deps.workspaceDocument.getOrCreateSessionDoc(sessionId);
+    const read = await (await createSessionBackend(sessionDoc)).readTurn(turnId);
+    if (read.state !== 'ready' || read.turn.role !== 'user') return;
+    if (read.turn.status === 'pending' || read.turn.status === 'seen')
+      await this.setTerminalUserTurnStatus(sessionId, sessionDoc, turnId, 'canceled');
+    else if (read.turn.status !== 'canceled') return;
+    if (this.liveTurnId(sessionId) != null) return;
+    const meta = await this.getSessionMeta(sessionId);
+    if (meta?.processingUserMsgId === turnId || meta?.latestUserMsgId === turnId)
+      await this.upsertSessionMeta(sessionId, {
+        lastHandledUserMsgId: turnId,
+        ...(meta.processingUserMsgId === turnId ? { processingUserMsgId: undefined } : {}),
+      });
   }
 
   async acceptAutomationInput(args: {
@@ -1432,9 +1489,16 @@ export class SessionExecutionService {
   isInboxInputCanceled(sessionId: SessionId, inputId: string): boolean {
     return this.operationInbox?.inputCanceled(this.deps.workspaceId, sessionId, inputId) ?? false;
   }
+  /** True once the input finished or was canceled; begin never admits it again. */
+  isInboxInputEnded(sessionId: SessionId, inputId: string): boolean {
+    return this.operationInbox?.inputEnded(this.deps.workspaceId, sessionId, inputId) ?? false;
+  }
   quiesceInboxExecutions(): void {
     this.shutdownAbort.abort();
     for (const runtime of this.turnRuntimeBySession.values()) {
+      // A Turn whose prompt already ended is only finishing bookkeeping: not continued.
+      if (runtime.inboxOwner?.input && runtime.promptInFlight && !runtime.cancelRequested)
+        runtime.interruptedByProcessEnd = true;
       runtime.cancelRequested = true;
       runtime.pendingInputOnCancel = 'preserve';
       runtime.terminateSessionOnCancel = true;
@@ -2366,8 +2430,6 @@ export class SessionExecutionService {
           ...this.baseSessionAnalyticsProps(sessionId),
           turn_id: turnId,
           ...(typeof totalTurnMs === 'number' ? { total_turn_ms: totalTurnMs } : {}),
-          // TODO(analytics): permission_wait_ms is accumulated in MessageHandler's
-          // SessionTransientStore (state.permissionWaitMs); plumb it here to populate it.
           pr_detected: prDetected,
           diff_file_count: diffFileCount,
           ...(analytics?.dispatchMode ? { dispatch_mode: analytics.dispatchMode } : {}),
@@ -2916,7 +2978,10 @@ export class SessionExecutionService {
       ? await this.boardPromptContext(sessionId, meta)
       : undefined;
     const prompt = boardContext
-      ? buildPrompt(request.prompt, undefined, undefined, undefined, { boardContext })
+      ? buildPrompt(request.prompt, undefined, undefined, undefined, {
+          boardContext,
+          firstAcpTurn: request.freshAgentSession,
+        })
       : request.prompt;
     const resume = request.freshAgentSession ? undefined : resolveDispatchAcpSessionId(meta);
     // The driving turn's run configuration, without its own input or delivery marker,
@@ -3259,11 +3324,11 @@ export class SessionExecutionService {
     if (!agentClient || !acpSessionId || !steerCapability) {
       return await rejectAndPromote('unsupported');
     }
-    if (mcpSelectionChanged(runtime.session, options.inputConfig)) {
-      return await rejectAndPromote('unsupported', 'MCP selection requires a new turn.');
-    }
     if (steerCapability.configPolicy === 'active') {
-      const mismatch = agentClient.findSteerConfigMismatch(options.inputConfig);
+      const mismatch = agentClient.findSteerConfigMismatch(
+        options.inputConfig,
+        runtime.invocation?.inputConfig
+      );
       if (mismatch) {
         return await rejectAndPromote(
           'unsupported',
@@ -3280,6 +3345,19 @@ export class SessionExecutionService {
         preparedDoc ??
         (await wait(this.deps.workspaceDocument.getOrCreateSessionDoc(options.sessionId)));
       preparedDoc = sessionDoc;
+      if (
+        await wait(
+          this.hasMcpConfigurationChanged(runtime.session, options.inputConfig, options.userId)
+        )
+      ) {
+        return (
+          (await rejectBeforeProviderSubmission()) ??
+          (await rejectAndPromote(
+            'unsupported',
+            'The MCP selection or configuration changed, so this message needs a new turn.'
+          ))
+        );
+      }
       const queuedRejection = await rejectBeforeProviderSubmission();
       if (queuedRejection) return queuedRejection;
       const inputBlocks = resolveSessionExecutionInputBlocks(options.inputConfig);
@@ -3487,6 +3565,21 @@ export class SessionExecutionService {
 
         // The provider has accepted this steer and may execute tools before
         // history/finalization catches up. Switch causal identity first.
+        const previousInputConfig = runtime.invocation?.inputConfig;
+        const effectiveSteerInputConfig: SessionTurnInputConfig = {
+          ...options.inputConfig,
+          ...(options.inputConfig.modelId === undefined &&
+          previousInputConfig?.modelId !== undefined
+            ? { modelId: previousInputConfig.modelId }
+            : {}),
+          ...(options.inputConfig.modeId === undefined && previousInputConfig?.modeId !== undefined
+            ? { modeId: previousInputConfig.modeId }
+            : {}),
+          ...(options.inputConfig.configOptionValues === undefined &&
+          previousInputConfig?.configOptionValues !== undefined
+            ? { configOptionValues: previousInputConfig.configOptionValues }
+            : {}),
+        };
         const switchInvocation = () => {
           runtime.notificationOutcome = undefined;
           // A steered input carries no verified principal of its own here.
@@ -3495,7 +3588,7 @@ export class SessionExecutionService {
           runtime.invocation = {
             sourceTurnId: options.userTurnId,
             requesterUserId: options.userId,
-            inputConfig: options.inputConfig,
+            inputConfig: effectiveSteerInputConfig,
           };
         };
         if (runtime.inboxOwner?.input && this.operationInbox) {
@@ -3512,7 +3605,7 @@ export class SessionExecutionService {
                 },
                 options.userTurnId
               ) ?? 'task',
-            config: options.inputConfig,
+            config: effectiveSteerInputConfig,
           };
           try {
             await runtime.inboxOwner!.adopt(next, switchInvocation);
@@ -4051,9 +4144,9 @@ export class SessionExecutionService {
             return undefined;
           })
       );
-      if (visibleOutcome === 'execution-deferred') {
-        await options.onExecutionDeferred?.();
-      }
+      if (visibleOutcome === 'execution-deferred') await options.onExecutionDeferred?.();
+      if (visibleOutcome === 'automation-admission-blocked')
+        await options.onExecutionDeferred?.('automation-admission');
       if (
         outcome === 'unknown' ||
         visibleOutcome === 'duplicate' ||
@@ -4072,6 +4165,43 @@ export class SessionExecutionService {
     } finally {
       span.end({ outcome });
     }
+  }
+
+  /**
+   * MCP servers mount at ACP start, so a selected server whose catalog row or
+   * local credentials changed needs the same retirement as a changed selection.
+   */
+  private async hasMcpConfigurationChanged(
+    session: ISession,
+    input: SessionTurnInputConfig,
+    requesterUserId: string
+  ): Promise<boolean> {
+    if (mcpSelectionChanged(session, input)) return true;
+    const selectedIds = input.mcpServerIds ?? [];
+    if (selectedIds.length === 0) return false;
+    const sessionManager = this.deps.sessionManager;
+    if (
+      typeof session.getMcpMount !== 'function' ||
+      typeof sessionManager.readMcpConfigurationFingerprint !== 'function' ||
+      typeof sessionManager.readMcpAuthRevisions !== 'function'
+    )
+      return false;
+    if (!session.agentClient?.isCreated() || !session.acpSessionId) return false;
+    const mounted = session.getMcpMount();
+    if (
+      mounted?.fingerprint !== undefined &&
+      sessionMcpAuthRevisionsChanged(
+        mounted,
+        sessionManager.readMcpAuthRevisions(selectedIds, requesterUserId)
+      )
+    )
+      return true;
+    const current = await sessionManager.readMcpConfigurationFingerprint(
+      selectedIds,
+      requesterUserId
+    );
+    if (current === undefined) return false;
+    return mounted?.fingerprint !== current;
   }
 
   private async evictForTurnStart(sessionId: SessionId): Promise<MemoryPressureEvictionResult> {
@@ -4691,11 +4821,18 @@ export class SessionExecutionService {
 
       const sessionToTerminate = options.session ?? null;
       if (options.terminateSession && !sessionToTerminate && options.pendingSession) {
-        self.terminatePendingSessionWhenReady({
-          sessionId: options.sessionId,
-          turnId: options.turnId,
-          pendingSession: options.pendingSession,
-        });
+        const abandoned =
+          self.deps.sessionManager.abandonPendingSessionCreate?.(
+            options.sessionId,
+            'turn-cancelled'
+          ) ?? false;
+        if (!abandoned) {
+          self.terminatePendingSessionWhenReady({
+            sessionId: options.sessionId,
+            turnId: options.turnId,
+            pendingSession: options.pendingSession,
+          });
+        }
       }
 
       if (options.terminateSession && sessionToTerminate) {
@@ -4726,13 +4863,16 @@ export class SessionExecutionService {
       // assistant as success unless the user turn already carries a stronger
       // failed/cancelled outcome, so reversing these writes creates a window
       // where a cancelled turn can be durably folded as succeeded.
-      yield* self.ignoreWithWarning(
-        options.sessionId,
-        'Failed to mark dispatch cancelled',
-        self.tryPromise(() =>
-          self.markDispatchCancelled(options.sessionId, options.sessionDoc, options.userTurnId)
-        )
-      );
+      // A shutdown interruption leaves the same trace as a crash: the input stays
+      // `processing` and claimed in metadata until the next start continues it.
+      if (!runtime?.interruptedByProcessEnd && (!runtime || options.userTurnId))
+        yield* self.ignoreWithWarning(
+          options.sessionId,
+          'Failed to mark dispatch cancelled',
+          self.tryPromise(() =>
+            self.markDispatchCancelled(options.sessionId, options.sessionDoc, options.userTurnId)
+          )
+        );
 
       if (options.reportTurnError) {
         yield* self.ignoreWithWarning(
@@ -5063,6 +5203,49 @@ export class SessionExecutionService {
     }
     await options.sessionDoc.setStatus(SessionStatusFactory.idle());
     this.captureStatusChanged(options.sessionId, 'idle', undefined, 'turn_failed');
+  }
+
+  /**
+   * Restart dispatch of an input a process end interrupted (its metadata claim survived
+   * on this Machine). The input itself is never replayed: it settles as stopped, and
+   * one new Lody-authored `continue` input follows unless the user already moved on.
+   * Returns false when the input was not interrupted, so the caller fails it as before.
+   * Spec: `specs/interrupted-turn-continuation.md`.
+   */
+  async continueInterruptedTurn(
+    sessionId: SessionId,
+    sessionDoc: SessionDocument,
+    userTurnId: string
+  ): Promise<boolean> {
+    // Encrypted starts run only signed input; Lody cannot sign for the requester.
+    if (this.deps.encryptedExecution) return false;
+    const raw = await this.deps.workspaceDocument.repo.getDocMeta(getSessionRoomId(sessionId));
+    const meta = raw?.meta as SessionMeta | undefined;
+    if (!isTurnInterruptedByProcessEnd(meta, this.deps.machineId, userTurnId)) return false;
+    const backend = await createSessionBackend(sessionDoc);
+    const [interrupted, existing, queue] = await Promise.all([
+      backend.readTurn(userTurnId),
+      backend.readTurn(interruptedTurnContinuationId(userTurnId)),
+      backend.getMessageQueue(),
+    ]);
+    const plan = planInterruptedTurnContinuation({
+      interruptedTurnId: userTurnId,
+      interruptedTurn: interrupted.state === 'ready' ? interrupted.turn : undefined,
+      meta: raw && !isLoroRepoDocDeleted(raw) ? meta : undefined,
+      queuedInputCount: queue.length,
+      continuationExists: existing.state !== 'missing',
+      timestamp: new Date(getServerNow()).toISOString(),
+    });
+    await this.markDispatchCancelled(sessionId, sessionDoc, userTurnId);
+    await sessionDoc.setStatus(SessionStatusFactory.idle());
+    this.deps.logger.info(
+      `[${sessionId}] Interrupted Turn ${userTurnId}: ${plan.kind === 'continue' ? 'continuing' : `not continued (${plan.reason})`}`
+    );
+    if (plan.kind === 'continue') {
+      await backend.appendUserTurn(plan.entry);
+      this.onInboxReleased?.(sessionId);
+    }
+    return true;
   }
 
   /**
@@ -5530,6 +5713,14 @@ export class SessionExecutionService {
     );
     await sessionDoc.waitUntilSynced();
     await sessionDoc.setStatus(SessionStatusFactory.idle());
+    const requesterUserId = this.turnRuntimeBySession.get(sessionId)?.invocation?.requesterUserId;
+    if (requesterUserId) {
+      this.scheduleLiveActivitySummarySync(requesterUserId, {
+        sessionId,
+        triggerReason: 'turn_error',
+        status: 'idle',
+      });
+    }
   }
 
   private refreshCodeCollabSharedStateAfterTurn(sessionId: SessionId): void {
@@ -5728,6 +5919,14 @@ export class SessionExecutionService {
       // unpublished work behind a PR that looks current.
       await this.syncWorkspaceGitStateOnce(sessionId, turnId, session, signal);
       await sessionDoc.setStatus(SessionStatusFactory.idle());
+      const requesterUserId = this.getTurnRuntime(sessionId, turnId)?.invocation?.requesterUserId;
+      if (requesterUserId) {
+        this.scheduleLiveActivitySummarySync(requesterUserId, {
+          sessionId,
+          triggerReason: 'turn_cancelled',
+          status: 'idle',
+        });
+      }
       this.deps.touchSession(sessionId);
       return true;
     };
@@ -5900,16 +6099,28 @@ export class SessionExecutionService {
           return 'execution-deferred';
         }
         // Unverified input never reaches a rule; the start claim refuses it visibly.
-        if (
-          evidence === 'verified' &&
-          (!invocation.requesterUserId ||
-            !(await this.acceptAutomationInput({
+        const admitted =
+          evidence !== 'verified' ||
+          (!!invocation.requesterUserId &&
+            (await this.acceptAutomationInput({
               sessionId,
               turnId: invocation.sourceTurnId,
               userId: invocation.requesterUserId,
               config: invocation.inputConfig,
-            })))
+            })));
+        if (
+          this.automationCancelRequests.has(automationCancelKey(sessionId, invocation.sourceTurnId))
         ) {
+          try {
+            await this.abandonInboxInput(sessionId, invocation.sourceTurnId);
+            await this.cancelUnstartedAutomationTurn(sessionId, invocation.sourceTurnId);
+          } finally {
+            releaseConflict();
+          }
+          span.end({ outcome: 'automation-input-cancelled' });
+          return 'automation-input-cancelled';
+        }
+        if (!admitted) {
           releaseConflict();
           span.end({ outcome: 'automation-admission-blocked' });
           return 'automation-admission-blocked';
@@ -6024,19 +6235,7 @@ export class SessionExecutionService {
         }
         this.liveInboxExecutionIds.add(runtime.inboxOwner.id);
         inboxBatch = runtime.inboxOwner.batch;
-        if (inboxBatch) {
-          try {
-            runtime.inboxNotificationWork = {
-              userId: inboxBatch.userId,
-              originTurnIds: this.notificationWork?.originsForBatch(inboxBatch) ?? [],
-            };
-          } catch (error) {
-            // Missing notification provenance must not prevent actual work.
-            this.deps.logger.warn(
-              `[${sessionId}] Cannot read notification origins: ${formatErrorMessage(error)}`
-            );
-          }
-        }
+        if (inboxBatch) this.trackInboxNotificationWork(sessionId, runtime, inboxBatch);
       }
     } catch (cause) {
       // Both pre-prompt exits below settle the user input without running it,
@@ -6069,6 +6268,22 @@ export class SessionExecutionService {
         !options.inboxBatch &&
         inbox!.inputEnded(this.deps.workspaceId, sessionId, inboxInput.inputId)
       ) {
+        // A process end interrupted this input: settle it like Stop and continue once.
+        const continued = await this.continueInterruptedTurn(
+          sessionId,
+          sessionDoc,
+          userTurnId
+        ).catch((continueCause: unknown) => {
+          this.deps.logger.warn(
+            `[${sessionId}] Cannot continue interrupted input ${userTurnId}: ${formatErrorMessage(continueCause)}`
+          );
+          return false;
+        });
+        if (continued) {
+          await closeLeftoverEntry();
+          span.end({ outcome: 'inbox-input-interrupted' });
+          return 'inbox-input-ended';
+        }
         // An ended input is never admitted again (no replay), so leaving its user
         // turn pending would make dispatch select it ahead of every later message.
         await this.retireEndedInboxInputTurn(sessionId, sessionDoc, userTurnId).catch(
@@ -6641,7 +6856,10 @@ export class SessionExecutionService {
               const gate = self.deps.encryptedExecution;
               if (!gate && !self.deps.encryptedWorkspace) return undefined;
               yield* abortIfCancelled();
-              const authorized = gate && userTurnId ? yield* self.tryPromise(scope) : [];
+              const continuation =
+                !userTurnId && runtime.inboxOwner?.batch ? runtime.inboxOwner : undefined;
+              const authorized =
+                gate && (userTurnId || continuation) ? yield* self.tryPromise(scope) : [];
               const result =
                 gate && userTurnId
                   ? yield* gate.claim({
@@ -6652,7 +6870,17 @@ export class SessionExecutionService {
                       requesterUserId: options.invocation?.requesterUserId,
                       inputConfig: options.invocation?.inputConfig,
                     })
-                  : { state: 'denied' as const };
+                  : gate && continuation
+                    ? yield* self.claimInboxContinuation(gate, continuation, {
+                        sessionId,
+                        localProjectIds: authorized,
+                      })
+                    : { state: 'denied' as const };
+              if (continuation) {
+                inboxBatch = continuation.batch;
+                if (inboxBatch && runtime.inboxNotificationWork)
+                  self.trackInboxNotificationWork(sessionId, runtime, inboxBatch);
+              }
               if (result.state === 'pending-evidence') {
                 runtime.withdrawInboxExecution = true;
                 return yield* Effect.fail(new SessionTurnExecutionDeferred());
@@ -6711,7 +6939,7 @@ export class SessionExecutionService {
                 userTurnId,
                 reason: 'turn_pre_prompt_failed',
                 message:
-                  result.state === 'completed'
+                  result.state === 'completed' || (continuation && result.state === 'uncertain')
                     ? 'This encrypted turn already finished and will not be started again.'
                     : result.state === 'denied' && result.reason
                       ? encryptedRefusalMessage(result.reason)
@@ -7767,9 +7995,8 @@ export class SessionExecutionService {
     sessionDoc: SessionDocument,
     userTurnId?: string
   ): Promise<void> {
-    const existingMeta = await this.getSessionMeta(sessionId);
     const cancelledUserMsgId =
-      userTurnId ?? existingMeta?.processingUserMsgId ?? existingMeta?.latestUserMsgId;
+      userTurnId ?? (await this.getSessionMeta(sessionId))?.processingUserMsgId;
     if (cancelledUserMsgId) {
       await this.setTerminalUserTurnStatus(sessionId, sessionDoc, cancelledUserMsgId, 'canceled');
       await this.upsertSessionMeta(sessionId, {
@@ -8030,6 +8257,64 @@ export class SessionExecutionService {
     }
     const branch = this.resolveGitHubProjectBranch(meta, preferredBranch);
     return { kind: 'github', repoFullName, branch };
+  }
+
+  private trackInboxNotificationWork(
+    sessionId: SessionId,
+    runtime: TurnRuntimeState,
+    batch: InboxBatch
+  ): void {
+    try {
+      runtime.inboxNotificationWork = {
+        userId: batch.userId,
+        originTurnIds: this.notificationWork?.originsForBatch(batch) ?? [],
+      };
+    } catch (error) {
+      // Missing notification provenance must not prevent actual work.
+      this.deps.logger.warn(
+        `[${sessionId}] Cannot read notification origins: ${formatErrorMessage(error)}`
+      );
+    }
+  }
+
+  private claimInboxContinuation(
+    gate: EncryptedAgentExecution,
+    owner: InboxExecutionHandle,
+    input: { sessionId: SessionId; localProjectIds: readonly LocalProjectId[] }
+  ): Effect.Effect<import('@/lib/e2ee/agent-execution').EncryptedExecutionClaim, unknown> {
+    const self = this;
+    const pending = { state: 'pending-evidence' as const };
+    return Effect.gen(function* () {
+      for (;;) {
+        const batch = owner.batch;
+        if (!batch) return { state: 'denied' as const };
+        const members = yield* self.tryPromise(() => owner.sources());
+        const sourceTurnIds = [...new Set(members.flatMap((member) => member.sourceTurnId ?? []))];
+        if (!sourceTurnIds.length) return { state: 'denied' as const };
+        let refused = new Set<string | undefined>(
+          members.some((member) => !member.sourceTurnId) ? [undefined] : []
+        );
+        if (!refused.size) {
+          const result = yield* gate.claimContinuation({
+            workspaceId: self.deps.workspaceId,
+            sessionId: input.sessionId,
+            inputId: batch.inputId,
+            requesterUserId: batch.userId,
+            sourceTurnIds,
+            localProjectIds: [...input.localProjectIds],
+          });
+          if (result.state !== 'partial') return result;
+          refused = new Set(result.denied);
+        }
+        const drop = members
+          .filter((member) => refused.has(member.sourceTurnId))
+          .map((member) => member.sequence);
+        self.deps.logger.info(
+          `[${input.sessionId}] Encrypted continuation keeps ${drop.length} unauthorized result(s) queued`
+        );
+        if (!(yield* self.tryPromise(() => owner.narrow(drop)))) return pending;
+      }
+    });
   }
 
   /** Encrypted starts run as the verified signer; a row's `userId` stays display data. */
@@ -8608,19 +8893,25 @@ export class SessionExecutionService {
       let staleAcpPromptRecoveryAttempted = false;
 
       // A requester switch re-derives commit identity for this turn only;
-      // the bounded policy lookup falls back to owner rules on failure.
+      // failures fall back to default owner/requester rules without blocking the turn.
+      let readyWorkdir: string | undefined;
+      try {
+        readyWorkdir = readySession.getWorkdir();
+      } catch {
+        readyWorkdir = undefined;
+      }
       const gitIdentityOptions = yield* self.tryPromise(async (signal) => {
         try {
           return await self.deps.sessionManager.resolveGitIdentityOptions(
             message.userId,
             signal,
-            sessionId
+            sessionId,
+            readyWorkdir
           );
         } catch {
           signal.throwIfAborted();
           return {
             preferMachineIdentity: message.userId === self.deps.userId,
-            personalIdentityEnabled: false,
           };
         }
       });
@@ -8744,7 +9035,7 @@ export class SessionExecutionService {
 
       const applyPromptConfig = (
         targetSession: ISession,
-        triggerReason: 'initial' | 'stale_acp_recovery'
+        triggerReason: 'initial' | 'stale_acp_recovery' | 'owner_change'
       ): Effect.Effect<void, unknown, never> =>
         self.tryPromise((signal) =>
           traceAsync(
@@ -8772,21 +9063,34 @@ export class SessionExecutionService {
           )
         );
 
-      const validatePromptCredentials = Effect.fnUntraced(function* (
+      const validatePromptCredentials = (
         targetSession: ISession,
-        triggerReason: 'initial' | 'stale_acp_recovery'
-      ): Effect.fn.Return<void, unknown, never> {
-        // Validate this runtime's owner-bound authority before submitting a turn.
-        yield* self.tryPromise(() =>
+        triggerReason: 'initial' | 'stale_acp_recovery' | 'owner_change'
+      ) =>
+        self.tryPromise(() =>
           traceAsync(
             self.deps.logger,
             'execution.validate_credentials',
             { sessionId, turnId, triggerReason },
-            async () =>
-              await self.deps.sessionManager.validateSessionCredentials(targetSession, userId)
+            () =>
+              self.deps.sessionManager.validateSessionCredentials(
+                targetSession,
+                userId,
+                triggerReason === 'initial' ? 'replace-before-prompt' : undefined
+              )
           )
         );
-        return undefined;
+
+      const restoreRetiredSession = Effect.fnUntraced(function* () {
+        runtime.cancellationDrain = undefined;
+        session = null;
+        runtime.session = undefined;
+        runtime.pendingSession = undefined;
+        yield* abortIfCancelled();
+        const replacement = yield* restoreMissingSession(ctx);
+        bindReadySession(replacement);
+        yield* acpReplaySuppression.release;
+        return replacement;
       });
 
       // Inbox has already crossed its durable start fence before prompt submission.
@@ -8834,14 +9138,15 @@ export class SessionExecutionService {
                 self.deps.sessionManager.retireSessionForReconfiguration(activeSession)
               );
               runtime.disconnectedTransport = false;
-              runtime.cancellationDrain = undefined;
-              session = null;
-              runtime.session = undefined;
-              runtime.pendingSession = undefined;
-
-              const restoredSession = yield* restoreMissingSession(ctx);
-              bindReadySession(restoredSession);
-              yield* acpReplaySuppression.release;
+              const restoredSession = yield* restoreRetiredSession();
+              self.deps.setSessionActivePresencePhase(sessionId, 'thinking');
+              yield* self.tryPromise(() => sessionDoc.setStatus(SessionStatusFactory.running()));
+              self.captureStatusChanged(sessionId, 'running', undefined, 'stale_acp_recovery');
+              self.scheduleLiveActivitySummarySync(userId, {
+                sessionId,
+                triggerReason: 'stale_acp_recovery',
+                status: 'running',
+              });
               yield* applyPromptConfig(restoredSession, 'stale_acp_recovery');
               yield* maybeRecordHistoryReplayNotice();
               yield* validatePromptCredentials(restoredSession, 'stale_acp_recovery');
@@ -8903,11 +9208,19 @@ export class SessionExecutionService {
 
       yield* abortIfCancelled();
 
-      const promptBlocks = yield* self.tryPromise(() => promptBlocksPromise);
+      let promptBlocks = yield* self.tryPromise(() => promptBlocksPromise);
 
       yield* abortIfCancelled();
 
-      yield* validatePromptCredentials(activeSession, 'initial');
+      const ownerChanged =
+        (yield* validatePromptCredentials(activeSession, 'initial')) === 'retired';
+      if (ownerChanged) {
+        const replacement = yield* restoreRetiredSession();
+        yield* applyPromptConfig(replacement, 'owner_change');
+        yield* maybeRecordHistoryReplayNotice();
+        promptBlocks = yield* self.tryPromise(buildPromptBlocksForCurrentResumeState);
+        yield* validatePromptCredentials(replacement, 'owner_change');
+      }
       runtime.project = project;
 
       yield* abortIfCancelled();
@@ -8962,7 +9275,9 @@ export class SessionExecutionService {
         });
       }
 
-      yield* promptWithStaleACPRecovery(promptBlocks);
+      // The owner handoff permits one submission. A disconnect after that handoff
+      // cannot establish that the replacement did not consume the prompt.
+      yield* ownerChanged ? prompt(promptBlocks) : promptWithStaleACPRecovery(promptBlocks);
       const promptCompletedNormally = !runtime.promptFailed;
 
       const completedTurnId = runtime.turnId;
@@ -9678,6 +9993,7 @@ export class SessionExecutionService {
                       ...(projectRun ? { projectRun } : {}),
                       ...(projectFileRoots ? { projectFileRoots } : {}),
                       ...(boardContext ? { boardContext } : {}),
+                      firstAcpTurn: true,
                     }
                   );
 
@@ -10009,22 +10325,27 @@ export class SessionExecutionService {
           let readySession = session;
           // MCP servers are mounted at ACP startup. Replace between prompts so the
           // driving turn's selection takes effect without hot-loading a busy agent.
-          if (
-            readySession &&
-            (freshAgentSession ||
-              mcpSelectionChanged(readySession, acpSessionConfig) ||
-              JSON.stringify(readySession.getMemoryBinding?.() ?? null) !==
-                JSON.stringify(acpSessionConfig.memory ?? null) ||
-              antigravityYoloChanged(
-                readySession.getModeSelection?.() ?? { agentType: acpSessionConfig.agentType },
-                acpSessionConfig
-              ))
-          ) {
-            yield* ctx.abortIfCancelled();
-            const previousSession = readySession;
-            yield* self.tryPromise(() =>
-              self.deps.sessionManager.retireSessionForReconfiguration(previousSession)
-            );
+          const retireIfReconfigured = (mounted: ISession) =>
+            Effect.gen(function* () {
+              const reconfigure =
+                freshAgentSession ||
+                JSON.stringify(mounted.getMemoryBinding?.() ?? null) !==
+                  JSON.stringify(acpSessionConfig.memory ?? null) ||
+                antigravityYoloChanged(
+                  mounted.getModeSelection?.() ?? { agentType: acpSessionConfig.agentType },
+                  acpSessionConfig
+                ) ||
+                (yield* self.tryPromise(() =>
+                  self.hasMcpConfigurationChanged(mounted, acpSessionConfig, userId)
+                ));
+              if (!reconfigure) return false;
+              yield* ctx.abortIfCancelled();
+              yield* self.tryPromise(() =>
+                self.deps.sessionManager.retireSessionForReconfiguration(mounted)
+              );
+              return true;
+            });
+          if (readySession && (yield* retireIfReconfigured(readySession))) {
             readySession = null;
             session = null;
           }
@@ -10073,6 +10394,10 @@ export class SessionExecutionService {
               session = readySession;
               self.publishCodeCollabSharedStateOnSessionStart(sessionId);
               yield* ctx.abortIfCancelled();
+              if (yield* retireIfReconfigured(readySession)) {
+                readySession = null;
+                session = null;
+              }
             }
           }
 
@@ -10435,6 +10760,9 @@ export class SessionExecutionService {
                   workdir,
                   branch: requestedBranch,
                   onBaseRefResolved: async (baseRef) => {
+                    // Worktree creation records the start ref it actually used; a retried
+                    // start must not reset it to the selection.
+                    if (project.useWorktree === true && existingMeta?.baseBranch?.trim()) return;
                     await self.upsertSessionMeta(sessionId, { baseBranch: baseRef });
                     await self.deps.workspaceDocument.persistPendingChanges(
                       'session-local-base-ref'
@@ -10504,6 +10832,14 @@ export class SessionExecutionService {
                   (id) => self.deps.sessionManager.resolveLocalProjectRootPath(id)
                 )
               : undefined;
+            // A file stat, not a git process: `.git` is a directory in a clone and a file in
+            // a worktree. Failure only omits the PR-link sentence.
+            const gitRepository =
+              project?.kind === 'github' ||
+              (await stat(joinPath(session.getWorkdir(), '.git')).then(
+                () => true,
+                () => false
+              ));
             const sessionInputBlocks = resolveSessionExecutionInputBlocks({
               ...agentConfig,
               prompt: buildPrompt(
@@ -10516,6 +10852,10 @@ export class SessionExecutionService {
                   boardContext,
                   projectRun,
                   projectFileRoots,
+                  gitRepository,
+                  // The same fact that puts the shim on PATH: managed broker credentials.
+                  managedGhShim: session.getGitHubCredentials().mode === 'managed',
+                  firstAcpTurn: !hasPriorAcpSession,
                 }
               ),
             });
@@ -10558,7 +10898,10 @@ export class SessionExecutionService {
             yield* self.tryPromise(() => self.assertEncryptedScopeWithin(allowed, scopeInputs()));
             sessionConfig.authorizeExecutionInputs = self.encryptedInputGuard(allowed);
           }
-          const session = yield* self.startWithTransientRetry({
+          // Session creation enriches its config with the acquired credential environment.
+          // Preserve launch inputs for a replacement before handing them to the manager.
+          const replacementConfig = { ...sessionConfig, resume: true };
+          let session = yield* self.startWithTransientRetry({
             sessionId,
             runtime,
             config: sessionConfig,
@@ -10628,26 +10971,29 @@ export class SessionExecutionService {
           self.deps.logger.debug(
             `[${sessionId}] session ready (workdir=${session.getWorkdir()} acpSessionId=${session.acpSessionId ?? 'null'})`
           );
-          yield* self.tryPromise((signal) =>
-            traceAsync(
-              self.deps.logger,
-              'execution.apply_acp_mode_model',
-              { sessionId, turnId },
-              async () =>
-                await self.deps.applyAcpModeAndModel(
-                  session,
-                  {
-                    ...agentConfig,
-                    configOptionValues: agentConfig.configOptionValues,
-                  },
-                  {
-                    sessionDoc,
-                    basedOnUserTurnId: userTurnId,
-                    signal,
-                  }
-                )
-            )
-          );
+          const configurePrompt = (target: ISession) =>
+            self.tryPromise((signal) =>
+              traceAsync(
+                self.deps.logger,
+                'execution.apply_acp_mode_model',
+                { sessionId, turnId },
+                async () =>
+                  await self.deps.applyAcpModeAndModel(
+                    target,
+                    {
+                      ...agentConfig,
+                      configOptionValues: agentConfig.configOptionValues,
+                    },
+                    {
+                      sessionDoc,
+                      basedOnUserTurnId: userTurnId,
+                      signal,
+                    }
+                  )
+              )
+            );
+
+          yield* configurePrompt(session);
 
           yield* abortIfCancelled();
 
@@ -10657,13 +11003,37 @@ export class SessionExecutionService {
 
           yield* openAssistantEntry();
 
-          const promptBlocks = yield* self.tryPromise(() => promptBlocksPromise);
-          yield* self.tryPromise(() =>
+          let promptBlocks = yield* self.tryPromise(() => promptBlocksPromise);
+          const validation = yield* self.tryPromise(() =>
             self.deps.sessionManager.validateSessionCredentials(
               session,
-              sessionConfig.requesterUserId
+              sessionConfig.requesterUserId,
+              'replace-before-prompt'
             )
           );
+          if (validation === 'retired') {
+            runtime.session = undefined;
+            yield* abortIfCancelled();
+            if (authorizedIds) {
+              yield* self.tryPromise(() =>
+                self.assertEncryptedScopeWithin(authorizedIds, scopeInputs())
+              );
+            }
+            session = yield* trackPendingSession(
+              () => self.deps.sessionManager.createSession(replacementConfig),
+              { terminateOnCancel: true }
+            );
+            bindSession(session);
+            yield* abortIfCancelled({ terminateSession: true });
+            yield* configurePrompt(session);
+            promptBlocks = yield* self.tryPromise(() => startPromptBlocksBuild(session));
+            yield* self.tryPromise(() =>
+              self.deps.sessionManager.validateSessionCredentials(
+                session,
+                sessionConfig.requesterUserId
+              )
+            );
+          }
           yield* abortIfCancelled();
 
           if (!isHiddenSystemDispatchSource(dispatchOptions?.dispatchSource) && existingMeta) {
@@ -10910,6 +11280,35 @@ export class SessionExecutionService {
     ];
   }
 
+  private async pauseQueuedDrafts(sessionId: SessionId): Promise<void> {
+    // Stop must not wait for a document join or a stalled preparation read.
+    // The renderer also pauses its drafts before publishing the durable Stop marker.
+    const doc = this.deps.workspaceDocument.sessions?.get(sessionId);
+    if (!doc) return;
+    const queue = await doc.getMessageQueue();
+    const cids = queue.filter((item) => !item.paused).map((item) => item.$cid);
+    if (cids.length) await doc.pauseMessageQueueItems(cids);
+  }
+
+  private async retainStoppedQueue(sessionId: SessionId): Promise<void> {
+    try {
+      const doc = this.deps.workspaceDocument.sessions?.get(sessionId);
+      if (!doc) return;
+      const queue = await doc.getMessageQueue();
+      const stopped = queue.filter(
+        (item) =>
+          !item.paused &&
+          this.isInboxInputCanceled(sessionId, item.userTurnId?.trim() || `queued-${item.$cid}`)
+      );
+      if (stopped.length) await doc.pauseMessageQueueItems(stopped.map((item) => item.$cid));
+    } catch (error) {
+      // SQLite already prevents dispatch; the watcher repairs the display marker.
+      this.deps.logger.warn(
+        `[${sessionId}] Could not retain stopped queue: ${formatErrorMessage(error)}`
+      );
+    }
+  }
+
   private liveTurnId(sessionId: SessionId): string | undefined {
     return (
       this.deps.getActiveTurnId(sessionId) ??
@@ -10934,10 +11333,13 @@ export class SessionExecutionService {
     try {
       const sessionDoc = await this.deps.workspaceDocument.getOrCreateSessionDoc(sessionId);
       const backend = await createSessionBackend(sessionDoc);
-      const count = await backend.readHistoryCount();
-      const rows = (
-        await backend.readHistoryDirectory(Math.max(0, count - DEAD_TURN_SCAN_ROWS), count)
-      ).flatMap((row) => (row.scalars ? [row.scalars] : []));
+      const rawRows = backend.history.readLatestDirectoryPage
+        ? (await backend.history.readLatestDirectoryPage(DEAD_TURN_SCAN_ROWS)).rows
+        : await (async () => {
+            const count = await backend.readHistoryCount();
+            return backend.readHistoryDirectory(Math.max(0, count - DEAD_TURN_SCAN_ROWS), count);
+          })();
+      const rows = rawRows.flatMap((row) => (row.scalars ? [row.scalars] : []));
       const turnId = resolveActiveAssistantTurnId(rows);
       if (
         turnId === undefined ||
@@ -11046,6 +11448,7 @@ export class SessionExecutionService {
           message.cancelId
         );
         if (paused) {
+          await this.retainStoppedQueue(sessionId);
           const successor = this.turnRuntimeBySession.get(sessionId);
           if (successor?.inboxOwner?.input?.inputId === `inbox:${target.executionId}`)
             return this.cancelSession({ ...message, turnId: successor.turnId }, options);
@@ -11055,6 +11458,8 @@ export class SessionExecutionService {
       // Stop always ends the turn the user sees: with no execution here, the
       // unfinished entry is closed instead of ignored.
       if (await this.closeDeadAssistantTurn(sessionId, { turnId, requireSettledUserTurn: false })) {
+        if (options.pauseInbox !== false && message.pauseInbox !== false)
+          await this.pauseQueuedDrafts(sessionId);
         this.refreshCodeCollabSharedStateAfterTurn(sessionId);
       } else {
         this.deps.logger.debug(
@@ -11067,6 +11472,16 @@ export class SessionExecutionService {
     }
 
     const stoppedRuntime = this.turnRuntimeBySession.get(sessionId);
+    // Legacy and degraded hosts still retain ordinary queued drafts on Stop.
+    // Interrupt-and-send and Edit & Resend opt out explicitly.
+    if (
+      (!this.operationInbox || !pauseInbox) &&
+      options.pauseInbox !== false &&
+      message.pauseInbox !== false &&
+      !stoppedRuntime?.maintenance
+    ) {
+      await this.pauseQueuedDrafts(sessionId);
+    }
     // A maintenance turn owns no Inbox execution to pause: Stop cancels just the turn.
     if (
       this.operationInbox &&
@@ -11088,6 +11503,7 @@ export class SessionExecutionService {
           message.cancelId
         );
         if (!paused) return { success: false, error: 'Execution changed before Stop.' };
+        await this.retainStoppedQueue(sessionId);
         const successor = this.turnRuntimeBySession.get(sessionId);
         if (
           successor &&
@@ -11629,6 +12045,7 @@ export class SessionExecutionService {
         magpieGatewayUrl: config.magpieGatewayUrl,
         env: config.env,
         codexAuth: config.codexAuth,
+        sessionDefaults: config.sessionDefaults,
       },
       options
     );
@@ -11859,6 +12276,7 @@ export class SessionExecutionService {
         {
           agentConfigId: message.configId,
           magpieGatewayUrl: message.magpieGatewayUrl,
+          sessionDefaults: message.sessionDefaults,
           signal: options.signal,
           codexProfile: codexProfile ? { profile: codexProfile } : undefined,
           onManagedRuntimeProgress: (event) => {
@@ -12381,6 +12799,7 @@ const fingerprintAcpLaunchInputs = (inputs: {
   customAcp?: CustomAcpLaunchSpec;
   runtimeOverrides?: BuiltinRuntimeOverrides;
   magpieGatewayUrl?: string;
+  sessionDefaults?: AgentConfigMeta['sessionDefaults'];
 }): string =>
   createHash('sha256')
     .update(
@@ -12394,6 +12813,8 @@ const fingerprintAcpLaunchInputs = (inputs: {
         inputs.magpieGatewayUrl
       )
     )
+    // The probe applies these, so a cached probe taken under other defaults is stale.
+    .update(`\x00${JSON.stringify(inputs.sessionDefaults ?? null)}`)
     .digest('hex');
 
 const computeAcpRefreshDedupeKey = (

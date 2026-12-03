@@ -4,14 +4,16 @@ Edit `AGENTS.md`; `CLAUDE.md` symlinks here.
 Root rules apply. For `src/**`, read module, IPC and window contracts in
 [`src/AGENTS.md`](src/AGENTS.md).
 
-## Local OSS composition
+## Build composition
 
-- Public desktop is local-only: never discover deployment env files, initialize
-  authenticated product-cloud behavior or enable telemetry.
-- The build-time `mainPlatformKind` is the source of truth for data directories,
-  sockets, run/lock files, host leases, and workspace catalogs. Pass it explicitly;
-  never infer it from an inherited `LODY_PLATFORM` value.
-- `electron.vite.config.ts` maps Vite `oss` to `VITE_LODY_PLATFORM=local`; clear
+- The default desktop composition is local-only and ignores deployment values and telemetry.
+  Explicit `VITE_LODY_PLATFORM=cloud` requires caller cloud endpoints; it never discovers env files.
+- Resolve Streams WebSocket once in the Cloud build; main passes the resolved value to the
+  bundled daemon even when disabled, overriding the login shell.
+- Build-time `mainPlatformKind` is the source of truth for data directories, sockets,
+  run/lock files, host leases, and workspace catalogs. Pass it explicitly; never infer it
+  from an inherited `LODY_PLATFORM` value.
+- `electron.vite.config.ts` maps Vite `oss` to `VITE_LODY_PLATFORM=local` and clears
   caller-provided `VITE_*` before injecting audited local constants.
 - Run desktop development from the repository root with `pnpm start:local`. It must
   rebuild the embedded CLI and local renderer before launching the bundled CLI; do

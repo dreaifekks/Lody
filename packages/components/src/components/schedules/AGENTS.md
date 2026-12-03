@@ -27,7 +27,7 @@ Read the [surface guide](README.md).
   Mobile uses `ScheduleDetailPage` with Back. Both share `ScheduleDetailFrame`,
   its kind/name/status header, enable Switch or manual Run, delete menu and
   Settings/Run history tabs. New schedules and messages have no tabs. Keep the
-  form footer sticky. Electron headers use `useWindowDragRegionClass` with
+  form footer sticky. Electron headers use `useWindowDragRegionStyle` with
   `WINDOW_DRAG_EXEMPT_CLASS` controls; hidden macOS nav expands at 96px.
 - Run history: a new chat per run lists Sessions with `SessionMeta.scheduleId`;
   a schedule that posts into one chat leads with that chat and reads its runs
@@ -38,22 +38,21 @@ Read the [surface guide](README.md).
   sessions and the coordinator. Provenance and proposal links enter its Board's
   Schedules tab through `useOpenSchedule`, never the global detail page.
 - Board panels stack list/editor with compact rows, no duplicate title and destination-neutral empty copy.
-- Reuse composer parts: one box holds name, a hairline, the
-  prompt and, along its bottom, the composer's Agent controls
-  (`ScheduleAgentControls` = `DesktopRunConfigMenu` + `DesktopPermissionModeButton`).
+- Reuse composer parts: one box holds name, a hairline, the prompt, the "+" MCP
+  menu (`AttachmentAddMenu` + `buildScheduleMcpMenu`), and `ScheduleAgentControls`
+  (`DesktopRunConfigMenu` + `DesktopPermissionModeButton`).
   Roles: [rules](../../../../../apps/cli/src/lib/schedules/AGENTS.md).
   Preserve ACP value types through save; never stringify option values.
-  Under the box are the chat landing's context pills — `DesktopMachineMenu`, the
-  project chip, the worktree checkbox. Destination and trigger share one card;
-  timed/manual is a row (`Tabs`) in it. The name is larger and semibold and
-  autofocuses on a new schedule. Do not fork look-alikes of
-  these controls; pass props to the shared ones.
+  Under the box are the landing context pills (`DesktopMachineMenu`, project chip,
+  worktree checkbox). Destination and trigger share one card; timed/manual is a
+  `Tabs` row. The name is larger and semibold and autofocuses on new schedules.
+  Do not fork look-alikes; pass props to shared controls.
 - Offer owned machines with agents. Seed via `pickScheduleAgent`,
   `readChatLandingDefaults` and `seedScheduleAgentRunRef`; restore model/options/
   advertised permissions from `agentDefaultsCache`. Reseed on target changes,
   without credentials.
-- `collectScheduleSaveIssues` assigns blockers to form/machine/agent/destination
-  and missing/invalid. Put `FieldIssueMark` beside the control; show missing after
+- `collectScheduleSaveIssues` assigns blockers to `form | machine | agent | destination | mcp`
+  and `missing | invalid`. Put `FieldIssueMark` beside the control; show missing after
   Save, invalid immediately. Only form errors disable Save; other errors mark and
   focus the first empty field. Never mark optional projects as required.
 - Date/time are typed, with native picker buttons hidden. Prompts grow from
@@ -80,6 +79,10 @@ Read the [surface guide](README.md).
   proposing conversation; a named Role/Agent/machine/project overrides only that
   part; a named Agent without a Role gets the builtin default mode. Same save
   rule, same gate, trigger on the target machine's clock.
+- A change to an existing schedule is a separate `schedule_edit_proposal` notice
+  (`ScheduleEditProposalNotice`), never a field on `schedule_proposal`. Apply
+  saves `applyScheduleEditProposal` over the live schedule and refuses once its
+  content revision moved; pause, resume and manual runs do not move it.
 - Owner-only pause/delete stays possible when the machine is gone or outdated;
   create/edit/resume/run require the machine's protocol capability. Never fall
   back to a different Agent.
@@ -96,7 +99,7 @@ Read the [surface guide](README.md).
   (`RotateCcw`, never `Play`) for a timed one, Delete for a finished message;
   it is visible by default and hidden only behind `@media (hover: hover)`.
   "Clear finished" deletes every finished scheduled message after one confirm.
-  Run from the list starts at once with a toast.
+  Run from the list confirms busy or unknown bound chats; otherwise it starts immediately.
 - Chrome: every control is an `@lody/ui` primitive (Button, Input, Select,
   Combobox, Menu, Popover, Switch, Tabs, Tooltip, ContextMenu, Skeleton,
   `@/ui/dialog`); `className` carries

@@ -8,19 +8,31 @@ Exact deletion bypasses discovery: [relations](../../specs/session-relations.md)
 
 Snapshot compression is available only through `@lody/shared/streams-snapshot-codec`. Keep its runtime imports out of the shared root so Convex isolate bundles can use protocol helpers without loading Node compression dependencies.
 
+Meta/Flock catch-up keeps replica-bound checkpoints and merges into the live replica.
+[Streams catch-up](../../.agents/docs/workspace-catalog-durability.md#streams-catch-up)
+explains size selection and cursor-only timeout recovery.
+
+Every workspace-owned Loro Streams stream ID must start with `{workspaceId}:` before any
+feature discriminator; before adding or changing stream IDs, buckets, or token scopes,
+read [Loro Streams UserSpace](../../.agents/docs/loro-streams-user-space.md).
+
+Cloud auth callbacks reject credential failures; undefined permits anonymous transport requests.
+
 ## Session history
 
 - `createSessionMirror` owns renderer/CLI history through one `HistoryWriter`, including
-  legacy callbacks. Read flags never change ownership; raw writes and second writers
-  are forbidden. UI/CLI business uses `SessionData`; follow its [scope](src/session-data/AGENTS.md).
+  legacy callbacks. No raw history writes or second writer; read flags never change ownership.
+  UI/CLI business uses `SessionData`; follow its [scope](src/session-data/AGENTS.md).
+- Writer and Loro reader id lookups (`locate`, `updateCopies`, progress cards, `readTurn`)
+  use the per-document index in `history-id-index.ts`; never add a per-write full-list scan.
 - Validate new turns and changed known fields before mutation. Invalid commands leave
   old values intact and throw content-free diagnostics. Preserve unknown string item
   types, stored extensions and unchanged opaque content without rewriting on open.
 - Shared parsers retain JSON extension dictionaries, not arbitrary objects. `schema.ts`
   defines insertion layout: metadata strings stay primitive and only streaming fields
   use `LoroText`, including nested fields. Stored representations remain unchanged.
-- Parser tests cover nested discriminators and correlated metadata. Fork regressions
-  cross SessionDocument/HistoryWriter; mocked history updates are insufficient.
+- Parser tests cover nested discriminators (`system_notice.name`) and correlated metadata.
+  Fork regressions cross SessionDocument/HistoryWriter; mocked history updates are insufficient.
 - Stored copies require writer-captured snapshots. Parse authored changes and new notices;
   external ACP imports are new input. Prepend without replacing initialization containers
   and reject colliding ids. Rollback covers only changed ranges, preserves other rows,
@@ -45,9 +57,11 @@ Snapshot compression is available only through `@lody/shared/streams-snapshot-co
 Missing-history acknowledgements are exact-ID receipts; only the serialized host watcher adds them. `isMissingHistoryUserTurn`
 reads the retained map and legacy scalar; new activation must not clear old acknowledgements.
 
+Stopped queue rows retain paused drafts; explicit resends use new input identities.
+
 ## Machine protocol negotiation
 
-- Sorbet credential metadata and per-provider logout use local Machine RPC or signed E2EE owned execution, gated remotely by `sorbetCredentialsRemote`. The target verifies the signing device belongs to its owner's membership; shared members and plaintext fallback are forbidden. Metadata does not imply credential validity or account identity.
+- Sorbet management uses local RPC, owner-verified E2EE in encrypted workspaces, or the closed `machine/sorbet-control` allowlist in ordinary shared workspaces. Never forward arbitrary methods or credential values.
 
 - Ask Question consumers must preserve Core note/replacement semantics and validate
   associations per the [notes contract](../../specs/ask-question-answer-notes.md).
@@ -61,7 +75,8 @@ reads the retained map and legacy scalar; new activation must not clear old ackn
 - Before changing Code Collab diff methods or generation rows, read the
   [file-index contracts](src/AGENTS.md#code-collab).
 - Daemon workflows gate on `MachineMeta.protocolCapabilities`, never CLI version.
-  Missing means unsupported. Full-message schedules require v3 and `messageVersion: 1`.
+  Missing means unsupported. Full-message schedules require v3 and `messageVersion: 1`;
+  explicit per-schedule `definition.mcpServerIds` requires v4.
 - An ACP capability entry may carry the agent's advertised `authMethods`; absence means no probe
   has asked, and an empty list records that the agent advertises none. The same list is returned
   by a capability refresh. `methodId` on an authenticate `start` request is negotiated by
@@ -70,6 +85,10 @@ reads the retained map and legacy scalar; new activation must not clear old ackn
 - ACP `cacheVersion` gates freshness, not readability. Preserve understood fields across
   versions and runtime-override matching; omit known-incompatible fields. Pre-v11 commands
   can contain project data: Machine Flock owns probe previews, Sessions own actual lists.
+- Machine Flock retains complete `acpCapability` rows for older readers. Same-source
+  option structures retain their stored current values; session selections live in Sessions.
+  Per-model option rows may share a same-source shape across different current values.
+  Quota deduplication compares reset jitter with the persisted baseline, never the last notification.
 - Quota: share `src/subscription-quota.ts`; key `agentConfigId + limitId`.
   Bound Providers ignore legacy; delete scoped rows.
 

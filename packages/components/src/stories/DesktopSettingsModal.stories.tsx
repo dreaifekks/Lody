@@ -11,6 +11,7 @@ import {
   currentWorkspaceSlugAtom,
 } from '@/atoms';
 import { runtimeAtom, type WorkspaceRuntime } from '@/atoms/runtime';
+import { developerModeEnabledAtom, lodyAgentBetaEnabledAtom } from '@/atoms/settings';
 import { installCloudHttpPort } from '@/lib/cloud-http-port';
 import {
   AGENT_ROLE_VERSION,
@@ -40,6 +41,12 @@ import {
 import type { SettingsTabId } from '@/components/settings/settings-tabs';
 import { DesktopSettingsModal } from '@/components/settings/desktop-settings-modal';
 import { RoutedStory, SettingsStoryProviders } from './settings-story-shell';
+import { PromptShortcutRuntimeProvider } from '@/providers/prompt-shortcut-provider';
+import type {
+  PromptShortcut,
+  PromptShortcutIndexEntry,
+  PromptShortcutRuntime,
+} from '@lody/shared/prompt-shortcuts';
 
 /**
  * Desktop settings modal — the overlay that replaces the full-page settings route on
@@ -111,6 +118,86 @@ function RolesCatalogFixture({
   return <>{children}</>;
 }
 
+const storyPrompt = (patch: Partial<PromptShortcut>): PromptShortcut => ({
+  v: 1,
+  id: `story-prompt-${patch.slug ?? 'review-pr'}`,
+  workspaceId: 'settings-story-workspace',
+  ownerUserId: storyRole.ownerUserId,
+  name: 'Review PR',
+  slug: 'review-pr',
+  description: 'Review the current diff as a pull request.',
+  prompt: 'Review the current diff. Report correctness issues first, then style.',
+  mentions: [],
+  scope: {},
+  revision: 'rev-1',
+  createdAt: 0,
+  updatedAt: 0,
+  ...patch,
+});
+
+const storyPrompts: PromptShortcut[] = [
+  storyPrompt({}),
+  storyPrompt({
+    name: 'Release notes',
+    slug: 'release-notes',
+    description: 'Draft release notes from merged PRs since the last tag.',
+    scope: { project: { kind: 'github', repository: 'lodyai/lody' } },
+  }),
+  storyPrompt({ name: 'Fix lint', slug: 'fix-lint', description: undefined }),
+  storyPrompt({
+    name: 'Team standup summary',
+    slug: 'standup',
+    ownerUserId: 'settings-story-teammate',
+    description: 'Summarize yesterday’s merged work for the standup.',
+  }),
+  storyPrompt({
+    name: 'Translate copy to Chinese',
+    slug: 'translate-zh',
+    description: 'Translate the selected UI strings, keeping product names in English.',
+  }),
+];
+
+/**
+ * The catalog boundary only: the real Prompts page, its list, the editor
+ * dialog and the read-only view render on top of these entries.
+ */
+function PromptsCatalogFixture({
+  prompts,
+  children,
+}: {
+  prompts: readonly PromptShortcut[];
+  children: ReactNode;
+}) {
+  useHydrateAtoms([
+    [userAtom, { id: storyRole.ownerUserId, name: 'Example user', email: 'user@example.com' }],
+  ]);
+  const runtime = useMemo(() => {
+    const entries: PromptShortcutIndexEntry[] = prompts.map(
+      ({ prompt: _prompt, mentions: _mentions, ...entry }) => ({
+        ...entry,
+        bodyDocId: entry.id,
+        dependencySummary: [],
+      })
+    );
+    const snapshot = { entries, pendingIds: [], errors: {}, loading: false };
+    return {
+      workspaceId: 'settings-story-workspace',
+      userId: storyRole.ownerUserId,
+      subscribe: () => () => {},
+      getSnapshot: () => snapshot,
+      read: async (entry: PromptShortcutIndexEntry) =>
+        prompts.find((prompt) => prompt.id === entry.id)!,
+      save: async () => {},
+      remove: async () => {},
+      retry: async () => {},
+      prefetch: async () => {},
+    } as unknown as PromptShortcutRuntime;
+  }, [prompts]);
+  return (
+    <PromptShortcutRuntimeProvider runtime={runtime}>{children}</PromptShortcutRuntimeProvider>
+  );
+}
+
 // Only data/transport boundaries are synthetic. The modal, navigation, machines
 // page, accordion, monitor, recovery form and nested dialog are production components.
 const previewWorkspaceId = 'settings-story-workspace' as WorkspaceId;
@@ -143,12 +230,30 @@ const previewMachines: MachineMeta[] = [
     sessions: [],
   },
 ];
-const previewAccess = previewMachines.map((machine) => ({
-  machineId: machine.id,
-  ownerUserId: previewOwnerId,
-  sharedWithTeam: machine.id !== 'windows-daemon-retired',
-  updatedAt: 1,
-}));
+/** A teammate's shared machine, so the fleet list's Owner column names someone else. */
+const previewTeammateId = 'settings-story-teammate';
+const previewTeammateMachine: MachineMeta = {
+  id: 'linux-build-server' as MachineId,
+  name: 'Linux 构建服务器',
+  ownerUserId: previewTeammateId,
+  os: 'Ubuntu 24.04',
+  cliVersion: '0.104.0',
+  sessions: [],
+};
+const previewAccess = [
+  ...previewMachines.map((machine) => ({
+    machineId: machine.id,
+    ownerUserId: previewOwnerId,
+    sharedWithTeam: machine.id !== 'windows-daemon-retired',
+    updatedAt: 1,
+  })),
+  {
+    machineId: previewTeammateMachine.id,
+    ownerUserId: previewTeammateId,
+    sharedWithTeam: true,
+    updatedAt: 1,
+  },
+];
 const previewQueries: Record<string, unknown> = {
   'machines:listVisibleMachines': previewAccess,
   'localProjects:listVisibleLocalProjects': [],
@@ -158,10 +263,9 @@ const previewQueries: Record<string, unknown> = {
 /** Nothing is shared: every machine is the owner's private machine. */
 const privatePreviewQueries: Record<string, unknown> = {
   ...previewQueries,
-  'machines:listVisibleMachines': previewAccess.map((access) => ({
-    ...access,
-    sharedWithTeam: false,
-  })),
+  'machines:listVisibleMachines': previewAccess
+    .filter((access) => access.ownerUserId === previewOwnerId)
+    .map((access) => ({ ...access, sharedWithTeam: false })),
 };
 const createPreviewCloudApi = (queries: Record<string, unknown>): CloudApi => ({
   useQuery: (operation, args) => (args === 'skip' ? undefined : (queries[operation.name] as never)),
@@ -175,7 +279,13 @@ const createPreviewCloudApi = (queries: Record<string, unknown>): CloudApi => ({
 const previewCloudApi = createPreviewCloudApi(previewQueries);
 const privatePreviewCloudApi = createPreviewCloudApi(privatePreviewQueries);
 
-function MachinesCatalogFixture({ allPrivate = false }: { allPrivate?: boolean }) {
+function MachinesCatalogFixture({
+  allPrivate = false,
+  initialSelectedMachineId = previewSourceId,
+}: {
+  allPrivate?: boolean;
+  initialSelectedMachineId?: MachineId | null;
+}) {
   useLayoutEffect(() => {
     const originalFetch = window.fetch;
     const previewFetch: typeof fetch = (input, init) => {
@@ -313,25 +423,32 @@ function MachinesCatalogFixture({ allPrivate = false }: { allPrivate?: boolean }
     next.set(userAtom, { id: previewOwnerId, name: '示例用户', email: 'preview@example.com' });
     next.set(settingsDialogOpenAtom, true);
     next.set(settingsActiveTabAtom, 'machines');
-    next.set(settingsSelectedMachineIdAtom, previewSourceId);
+    next.set(settingsSelectedMachineIdAtom, initialSelectedMachineId);
     next.set(
       machineMetaCacheAtom,
-      Object.fromEntries(previewMachines.map((machine) => [getMachineRoomId(machine.id), machine]))
+      Object.fromEntries(
+        [...previewMachines, ...(allPrivate ? [] : [previewTeammateMachine])].map((machine) => [
+          getMachineRoomId(machine.id),
+          machine,
+        ])
+      )
     );
     next.set(lodyPresenceSyncStateAtom, 'synced');
     next.set(lodyPresenceNowMsAtom, getServerNow());
     next.set(
       lodyPresenceStatesAtom,
       Object.fromEntries(
-        [previewSourceId, 'macbook-development' as MachineId].map((machineId) => [
-          getLodyMachinePresenceKey(machineId, 'preview' as LodyPresenceInstanceId),
-          {
-            kind: 'machine',
-            machineId,
-            instanceId: 'preview' as LodyPresenceInstanceId,
-            updatedAt: getServerNow(),
-          },
-        ])
+        [previewSourceId, 'macbook-development' as MachineId, previewTeammateMachine.id].map(
+          (machineId) => [
+            getLodyMachinePresenceKey(machineId, 'preview' as LodyPresenceInstanceId),
+            {
+              kind: 'machine',
+              machineId,
+              instanceId: 'preview' as LodyPresenceInstanceId,
+              updatedAt: getServerNow(),
+            },
+          ]
+        )
       )
     );
     return next;
@@ -345,18 +462,32 @@ function MachinesCatalogFixture({ allPrivate = false }: { allPrivate?: boolean }
   );
 }
 
+/** The Lody Agent page only exists while the Lody Agent feature is on. */
+function LodyAgentEnabled({ children }: { children: ReactNode }) {
+  useHydrateAtoms([
+    [developerModeEnabledAtom, true],
+    [lodyAgentBetaEnabledAtom, true],
+  ]);
+  return <>{children}</>;
+}
+
 function SettingsModalStory({
   tab,
   roles = [storyRole],
+  prompts = storyPrompts,
   solo = false,
   noneShared = false,
+  machinesListOnly = false,
 }: {
   tab: SettingsTabId;
   roles?: readonly AgentRole[];
+  prompts?: readonly PromptShortcut[];
   /** The workspace has no other members. */
   solo?: boolean;
   /** No machine is shared with the workspace. */
   noneShared?: boolean;
+  /** Start on the Machines fleet list instead of opening a specific machine detail. */
+  machinesListOnly?: boolean;
 }) {
   return (
     <SettingsStoryProviders
@@ -367,7 +498,10 @@ function SettingsModalStory({
     >
       <RoutedStory>
         {tab === 'machines' ? (
-          <MachinesCatalogFixture allPrivate={solo || noneShared} />
+          <MachinesCatalogFixture
+            allPrivate={solo || noneShared}
+            initialSelectedMachineId={machinesListOnly ? null : previewSourceId}
+          />
         ) : (
           <Provider>
             <OpenModalAt tab={tab}>
@@ -375,6 +509,14 @@ function SettingsModalStory({
                 <RolesCatalogFixture roles={roles}>
                   <DesktopSettingsModal />
                 </RolesCatalogFixture>
+              ) : tab === 'prompt-shortcuts' ? (
+                <PromptsCatalogFixture prompts={prompts}>
+                  <DesktopSettingsModal />
+                </PromptsCatalogFixture>
+              ) : tab === 'lody-agent' ? (
+                <LodyAgentEnabled>
+                  <DesktopSettingsModal />
+                </LodyAgentEnabled>
               ) : (
                 <DesktopSettingsModal />
               )}
@@ -424,12 +566,22 @@ export const AgentRolesEmptyTab: Story = {
   render: () => <SettingsModalStory tab="agent-roles" roles={[]} />,
 };
 
+/** Settings → Lody Agent, drawn with the Harness controls. */
+export const LodyAgentTab: Story = {
+  render: () => <SettingsModalStory tab="lody-agent" />,
+};
+
 export const DarkModePreferencesTab: Story = {
   render: () => (
     <div className="dark">
       <SettingsModalStory tab="preferences" />
     </div>
   ),
+};
+
+/** Full production modal on the Machines fleet list (Option B). */
+export const MachinesFleetList: Story = {
+  render: () => <SettingsModalStory tab="machines" machinesListOnly />,
 };
 
 /** Full production modal with synthetic data; run Storybook with VITE_LODY_PLATFORM=cloud. */
@@ -447,4 +599,12 @@ export const MachinesSoloWorkspace: Story = {
  * than claiming no machine is connected. */
 export const MachinesNoneShared: Story = {
   render: () => <SettingsModalStory tab="machines" noneShared />,
+};
+
+export const PromptsTab: Story = {
+  render: () => <SettingsModalStory tab="prompt-shortcuts" />,
+};
+
+export const PromptsEmptyTab: Story = {
+  render: () => <SettingsModalStory tab="prompt-shortcuts" prompts={[]} />,
 };

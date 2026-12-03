@@ -1,5 +1,5 @@
 import { anchorOfRow, deriveAnchor, resolveAnchor } from './anchor';
-import { Geometry, type SavedSizes } from './geometry';
+import { Geometry } from './geometry';
 import {
   FIXED_ROW_KINDS,
   type CycleDiagnostic,
@@ -8,6 +8,7 @@ import {
   type MovementClass,
   type ReadingAnchor,
   type ReadingPosition,
+  type SavedScrollState,
   type ScrollSnapshot,
   type StickyMode,
 } from './types';
@@ -79,7 +80,7 @@ export interface ScrollHost {
   readPaddingBottom(): number;
   /** Current heights of the given mounted rows; undefined for a row not in the DOM. */
   measure(keys: readonly string[]): ReadonlyArray<number | undefined>;
-  /** Positive-only origin shift; hosts opt in only with reliable native scrollend. */
+  /** Signed origin shift (up for growth, down for shrinkage); needs reliable native scrollend. */
   setContentShift?(px: number): void;
   setExtent(px: number): void;
   setReplyRoom(px: number): void;
@@ -180,8 +181,7 @@ interface Observed {
 export interface ControllerOptions {
   host: ScrollHost;
   callbacks?: ControllerCallbacks;
-  initialIntent?: Extract<Intent, { kind: 'follow' | 'read' }>;
-  savedSizes?: SavedSizes | null;
+  savedState?: SavedScrollState | null;
   layoutVersion?: string;
   /** Viewport height to plan the very first render with, before the viewport is mounted. */
   initialViewportHeight?: number;
@@ -244,8 +244,22 @@ export class ScrollController {
     this.callbacks = options.callbacks ?? {};
     this.overscan = options.overscanPx ?? ENGINE_OVERSCAN_PX;
     this.minRow = options.minRowPx ?? ENGINE_MIN_ROW_PX;
-    this.geometry = new Geometry(options.layoutVersion ?? '', options.savedSizes);
-    this.intent = options.initialIntent ?? { kind: 'follow' };
+    const saved = options.savedState ?? null;
+    this.geometry = new Geometry(
+      options.layoutVersion ?? saved?.sizes?.layoutVersion ?? '',
+      saved?.sizes ?? null
+    );
+    if (saved?.intent.kind === 'read') {
+      const { anchor, screenY, replyRoom, disclosureSpace } = saved.intent;
+      this.intent = { kind: 'read', anchor, screenY };
+      this.replyRoom =
+        typeof replyRoom === 'number' && Number.isFinite(replyRoom) && replyRoom > 0
+          ? replyRoom
+          : 0;
+      this.disclosureSpace = disclosureSpace === true;
+    } else {
+      this.intent = { kind: 'follow' };
+    }
     this.viewportHeight = options.initialViewportHeight ?? 800;
     this.sticky = this.intent.kind !== 'read';
   }
@@ -304,6 +318,7 @@ export class ScrollController {
       this.cancelGlide();
     } else {
       this.reshown = true;
+      this.geometry.invalidateLiveMeasurements();
     }
   }
 
@@ -408,6 +423,11 @@ export class ScrollController {
     // keyboard/composer clamp cannot look like downward reader movement.
     this.sampleViewportHeight();
     const scrollTop = this.readScrollTop();
+    const inBounds = Math.abs(this.host.readScrollTop() - scrollTop) < 0.5;
+    if (this.contentShift !== 0 && inBounds && !this.momentum && !this.touchActive) {
+      this.run('origin-settle', true);
+      return;
+    }
     const last = this.lastObserved;
     // Our own write's event reports the offset we accepted: not movement.
     if (last && Math.abs(scrollTop - last.scrollTop) < 0.5 && !this.pendingExternalMove) return;
@@ -430,7 +450,7 @@ export class ScrollController {
       // near-edge snapping and stale-range recovery wait for scrollend.
       this.setIntent({ kind: 'follow' }, true);
     }
-    if (this.contentShift > 0 && scrollTop <= 0.5) {
+    if (inBounds && this.shiftGapNear(scrollTop, this.contentShift)) {
       this.run('origin-boundary', true);
       return;
     }
@@ -530,7 +550,7 @@ export class ScrollController {
       this.compensationPendingCheck = false;
       this.momentumStats = { compensations: 0, interruptions: 0 };
     }
-    if (!active && !continuesAfterRelease && this.contentShift > 0) {
+    if (!active && !continuesAfterRelease && this.contentShift !== 0) {
       this.run('origin-settle', true);
     }
   }
@@ -548,22 +568,31 @@ export class ScrollController {
     this.compensationPendingCheck = false;
     this.momentumStats = { compensations: 0, interruptions: 0 };
     this.rearmAtGestureBottom();
-    if (this.contentShift > 0) this.run('origin-settle', true);
+    if (this.contentShift !== 0) this.run('origin-settle', true);
   }
 
   // ---- Commands -----------------------------------------------------------
 
-  /** Hold a disclosure header in place before its body changes the layout. */
-  preserveDisclosure(rowKey: string, offsetPx: number, revealOffsetPx?: number): void {
+  /** Hold a disclosure header in place (or at `targetScreenY` for a sticky header) before its body changes the layout. */
+  preserveDisclosure(
+    rowKey: string,
+    offsetPx: number,
+    revealOffsetPx?: number,
+    targetScreenY?: number
+  ): void {
     if (this.disposed || this.hidden) return;
     const index = this.geometry.indexOfKey(rowKey);
     const row = this.rows[index];
     if (!row) return;
     this.refreshViewport();
     const rowY = this.contentTop + this.geometry.offset(index) - this.readScrollTop();
-    let screenY = rowY + offsetPx;
+    let screenY = targetScreenY ?? rowY + offsetPx;
     // Mobile only asks for a preview when none of the details would be visible.
-    if (revealOffsetPx !== undefined && rowY + revealOffsetPx >= this.viewportHeight - 0.5) {
+    if (
+      targetScreenY === undefined &&
+      revealOffsetPx !== undefined &&
+      rowY + revealOffsetPx >= this.viewportHeight - 0.5
+    ) {
       screenY -=
         rowY + revealOffsetPx - this.viewportHeight + Math.min(96, this.viewportHeight / 4);
     }
@@ -750,6 +779,22 @@ export class ScrollController {
     return this.intent.kind === 'read' ? this.intent : { kind: 'follow' };
   }
 
+  savedState(): SavedScrollState {
+    const sizes = this.geometry.snapshot();
+    if (this.intent.kind !== 'read') {
+      return { formatVersion: 1, intent: { kind: 'follow' }, sizes };
+    }
+    return {
+      formatVersion: 1,
+      intent: {
+        ...this.intent,
+        ...(this.replyRoom > 0 ? { replyRoom: this.replyRoom } : {}),
+        ...(this.disclosureSpace ? { disclosureSpace: true } : {}),
+      },
+      sizes,
+    };
+  }
+
   // ---- Internals ----------------------------------------------------------
 
   private checkSynchronousCommitBudget(): void {
@@ -877,13 +922,8 @@ export class ScrollController {
     }
     if (this.intent.kind === 'follow') room = 0;
     if (this.intent.kind === 'read' && this.disclosureSpace) {
-      const resolved = resolveAnchor(this.rows, this.intent.anchor, this.geometry);
-      if (resolved) {
-        const position =
-          this.contentTop +
-          this.geometry.offset(resolved.index) +
-          resolved.offsetPx -
-          this.intent.screenY;
+      const position = this.readTargetScrollTop(this.intent);
+      if (position !== null) {
         // A collapse near the end must not let the browser clamp away the header.
         // One viewport bounds this space; scrolling shrinks it like sent reply room.
         room = Math.min(
@@ -910,31 +950,47 @@ export class ScrollController {
     this.recordBottom(Math.max(0, this.host.readScrollHeight() - this.viewportHeight));
     this.host.setExtent(Math.max(extentBefore, total));
     this.host.setReplyRoom(Math.max(roomBefore, room));
-    // Growing history above a touch reader must not write the native offset:
-    // WebKit ends its fling on compensation. Move only the content origin up,
-    // keeping every logical row at the same screen line. A positive shift never
-    // opens a leading hole. Shrinkage still compensates immediately.
+    // Layout changes above a touch reader must not write the native offset:
+    // WebKit ends its fling on compensation and discards writes while
+    // overscrolled. Shift the content origin instead until the gesture ends in
+    // bounds; a shrink's gap above the first row stays an overscan away.
     const nativeTouch = this.momentum || this.touchActive;
-    if (this.contentShift > 0 && (!nativeTouch || !tx.relative || tx.logicalSampled <= 0.5)) {
+    const elastic = Math.abs(tx.sampled - tx.logicalSampled) >= 0.5;
+    const keepable =
+      tx.relative ||
+      (this.intent.kind === 'follow' && !this.glide && !NAVIGATION_REASONS.has(tx.reason));
+    let releasedShift = false;
+    const absorbShift = () => {
       this.contentTop += this.contentShift;
+      // Removing a shrink's gap shrinks the scroll range: write first.
+      if (this.contentShift < 0) releasedShift = true;
+      else this.host.setContentShift?.(0);
       this.contentShift = 0;
-      this.host.setContentShift?.(0);
       target = this.targetScrollTop();
+    };
+    if (
+      this.contentShift !== 0 &&
+      (!keepable ||
+        (!elastic && (!nativeTouch || this.shiftGapNear(tx.logicalSampled, this.contentShift))))
+    ) {
+      absorbShift();
     }
     if (
       this.host.setContentShift &&
-      nativeTouch &&
-      (this.gesture !== null || this.contentShift > 0) &&
+      (nativeTouch || elastic) &&
+      (this.gesture !== null || this.contentShift !== 0 || elastic) &&
       tx.relative &&
-      tx.logicalSampled > 0.5 &&
-      target > tx.logicalSampled &&
-      Math.abs(tx.sampled - tx.logicalSampled) < 0.5
+      Math.abs(target - tx.logicalSampled) >= 0.5
     ) {
-      const growth = target - tx.logicalSampled;
-      this.contentShift += growth;
-      this.contentTop -= growth;
-      this.host.setContentShift(this.contentShift);
-      target = this.targetScrollTop();
+      const change = target - tx.logicalSampled;
+      if (!elastic && this.shiftGapNear(tx.logicalSampled, this.contentShift + change)) {
+        if (this.contentShift !== 0) absorbShift();
+      } else {
+        this.contentShift += change;
+        this.contentTop -= change;
+        this.host.setContentShift(this.contentShift);
+        target = this.targetScrollTop();
+      }
     }
     let expected: number;
     if (tx.relative) {
@@ -956,6 +1012,7 @@ export class ScrollController {
       expected = target;
       if (Math.abs(this.readScrollTop() - target) >= 0.5) this.host.writeScrollTop(target);
     }
+    if (releasedShift && this.contentShift === 0) this.host.setContentShift?.(0);
     this.host.setExtent(total);
     this.host.setReplyRoom(room);
     this.extent = total;
@@ -1071,6 +1128,13 @@ export class ScrollController {
     return true;
   }
 
+  /** Whether a negative `shift` leaves its gap above row 0 within an overscan of `scrollTop`. */
+  private shiftGapNear(scrollTop: number, shift: number): boolean {
+    if (shift >= 0) return false;
+    const shiftedTop = this.contentTop + this.contentShift - shift;
+    return scrollTop - this.overscan < shiftedTop;
+  }
+
   private reportScroll(physicalOffset: number): void {
     const offset = physicalOffset + this.contentShift;
     if (this.lastReportedScroll !== null && Math.abs(this.lastReportedScroll - offset) < 0.5) {
@@ -1146,6 +1210,13 @@ export class ScrollController {
     return Math.max(0, this.geometry.offset(index) - SENT_CONTEXT_PX);
   }
 
+  private readTargetScrollTop(intent: Extract<Intent, { kind: 'read' }>): number | null {
+    const resolved = resolveAnchor(this.rows, intent.anchor, this.geometry);
+    if (!resolved) return null;
+    const screenY = resolved.fellBack ? 0 : intent.screenY;
+    return this.contentTop + this.geometry.offset(resolved.index) + resolved.offsetPx - screenY;
+  }
+
   /** The scroll position the current intent (or glide frame) resolves to. */
   private targetScrollTop(): number {
     const max = this.maxScrollTop();
@@ -1170,14 +1241,8 @@ export class ScrollController {
         return clamp(this.sentScrollTop(index));
       }
       case 'read': {
-        const resolved = resolveAnchor(this.rows, this.intent.anchor, this.geometry);
-        if (!resolved) return clamp(this.lastObserved?.scrollTop ?? 0);
-        return clamp(
-          this.contentTop +
-            this.geometry.offset(resolved.index) +
-            resolved.offsetPx -
-            this.intent.screenY
-        );
+        const position = this.readTargetScrollTop(this.intent);
+        return clamp(position ?? this.lastObserved?.scrollTop ?? 0);
       }
     }
     return max;

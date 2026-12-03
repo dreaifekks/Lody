@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'react';
 
 import { cn } from '@/lib/utils';
+import * as stylex from '@stylexjs/stylex';
+import { themeSpace } from '../style/theme-scale.stylex';
 
 import { WorkingGrid } from './working-grid';
 import { WorkingGridCollapse } from './working-grid-collapse';
@@ -39,6 +41,15 @@ export function BackgroundStatusMark({ still = false, className }: BackgroundSta
   );
 }
 
+const styles = stylex.create({
+  unread: {
+    height: themeSpace[2],
+    width: themeSpace[2],
+    borderRadius: 'calc(infinity * 1px)',
+    backgroundColor: 'currentColor',
+  },
+});
+
 export type WorkingStatusMarkProps = {
   /** The session's agent is running. */
   working: boolean;
@@ -52,6 +63,7 @@ export type WorkingStatusMarkProps = {
   still?: boolean;
   /** Text colour class for the grid, transition and dot. */
   className?: string;
+  xstyle?: stylex.StyleXStyles;
 };
 
 /**
@@ -79,6 +91,7 @@ export function WorkingStatusMark({
   doneTransition = true,
   still = false,
   className,
+  xstyle,
 }: WorkingStatusMarkProps) {
   const [wasWorking, setWasWorking] = useState(working);
   const [finishing, setFinishing] = useState(false);
@@ -93,6 +106,7 @@ export function WorkingStatusMark({
         data-session-working-indicator={still ? 'still' : ''}
         still={still}
         className={className}
+        xstyle={xstyle}
       />
     );
   }
@@ -104,17 +118,14 @@ export function WorkingStatusMark({
       <WorkingGridCollapse
         data-session-done-transition=""
         className={className}
+        xstyle={xstyle}
         onDone={() => setFinishing(false)}
       />
     );
   }
   if (unread) {
-    return (
-      <span
-        data-session-unread-dot=""
-        className={cn('h-2 w-2 rounded-full bg-current', className)}
-      />
-    );
+    const sx = stylex.props(styles.unread, xstyle);
+    return <span data-session-unread-dot="" {...sx} className={cn(sx.className, className)} />;
   }
   return null;
 }

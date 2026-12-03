@@ -384,7 +384,7 @@ describe('local platform zero-cloud integration', () => {
         runWithSessionCommandEnvironment(environment, () =>
           executeDaemonSessionTool(context, name, args)
         );
-      const discovery = await call('lody_agent_role_list', {});
+      const discovery = await call('lody_catalog', { action: 'agent_roles' });
       expect(discovery.isError).not.toBe(true);
       expect(discovery.content[0]?.text).toContain('reviewer');
       const input = {
@@ -663,7 +663,7 @@ describe('local platform zero-cloud integration', () => {
       expect((await doc.sessionData.history.readAll()).at(-1)?.inputConfig?.mcpServerIds).toEqual(
         []
       );
-      const batch = await call('lody_session_chat_many', {
+      const batch = await call('lody_session_chat', {
         operationId: 'batch-preserves-opt-out',
         items: [{ sessionId: targetId, prompt: 'Still without tools.' }],
       });
@@ -688,8 +688,8 @@ describe('local platform zero-cloud integration', () => {
         runWithSessionCommandEnvironment(environment, () =>
           executeDaemonSessionTool(
             { ...context, workspaceId: 'wrong-workspace' },
-            'lody_agent_role_list',
-            {}
+            'lody_catalog',
+            { action: 'agent_roles' }
           )
         )
       ).rejects.toThrow('scope mismatch');
@@ -718,7 +718,7 @@ describe('local platform zero-cloud integration', () => {
         connection: { transport: 'stdio', command: 'docs-mcp' },
       });
       expect(configured.isError, JSON.stringify(configured)).not.toBe(true);
-      const mcpServers = await call('lody_mcp_list', {});
+      const mcpServers = await call('lody_catalog', { action: 'mcp_servers' });
       expect(mcpServers.content[0]?.text).toContain('Docs');
       expect(cloudConnectionAttempts).toBe(0);
     } finally {
@@ -1080,7 +1080,10 @@ describe('local platform zero-cloud integration', () => {
       ).rejects.toBeInstanceOf(WorkspaceSyncUnavailableError);
       // Daemon discovery reads the owned catalog after its baseline, without a new
       // network dependency. The explicit terminal configuration lookup above still syncs.
-      const projects = await call('lody_project_list', { kind: 'local' });
+      const projects = await call('lody_catalog', {
+        action: 'projects',
+        arguments: { kind: 'local' },
+      });
       expect(projects.isError).not.toBe(true);
       expect(JSON.parse((projects.content as Array<{ text: string }>)[0]!.text)).toMatchObject({
         ok: true,
@@ -1148,10 +1151,10 @@ describe('local platform zero-cloud integration', () => {
       expect(
         payload(await call('lody_session_status_many', { sessionIds: [sessionId] })).items
       ).toEqual([expect.objectContaining({ sessionId, ok: true })]);
-      expect(payload(await call('lody_agent_config_list', {})).items).toEqual([
-        expect.objectContaining({ id: configId, machineId }),
-      ]);
-      expect(payload(await call('lody_machine_list', {})).items).toEqual([
+      expect(
+        payload(await call('lody_catalog', { action: 'agent_configs' })).items
+      ).toEqual([expect.objectContaining({ id: configId, machineId })]);
+      expect(payload(await call('lody_catalog', { action: 'machines' })).items).toEqual([
         expect.objectContaining({ id: machineId, name: 'Desk' }),
       ]);
 
@@ -1291,8 +1294,8 @@ describe('local platform zero-cloud integration', () => {
             localControlSocketPath: undefined,
             workdir: tempDir,
           },
-          'lody_session_archive',
-          { sessionId }
+          'lody_session_manage',
+          { action: 'archive', arguments: { sessionId } }
         )
       );
       expect(archived.isError, JSON.stringify(archived)).not.toBe(true);
@@ -1355,8 +1358,9 @@ describe('local platform zero-cloud integration', () => {
       });
       // Agents find the same repositories; the local platform keeps no registry of them.
       const githubProjects = await runWithSessionCommandEnvironment(environment, () =>
-        executeDaemonTerminalTool({ machineId, workspaceId }, 'lody_project_list', {
-          kind: 'github',
+        executeDaemonTerminalTool({ machineId, workspaceId }, 'lody_catalog', {
+          action: 'projects',
+          arguments: { kind: 'github' },
         })
       );
       expect(githubProjects.content[0]?.text).toContain('acme/tool');

@@ -1,5 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import * as stylex from '@stylexjs/stylex';
+import { themeColors } from '../../style/theme-colors.stylex';
+import {
+  themeFontSize,
+  themeFontWeight,
+  themeLineHeight,
+  themeRadius,
+  themeSpace,
+} from '../../style/theme-scale.stylex';
 import { Button } from '@lody/ui/button';
 import { Popover } from '@lody/ui/popover';
 import { ScrollArea } from '@lody/ui/scroll-area';
@@ -8,7 +16,7 @@ import { space, text } from '@lody/ui/tokens/scales.stylex';
 import { useSessionActions } from '@/hooks/use-session-actions';
 import { useAtomValue } from 'jotai';
 import { selectAtom } from 'jotai/utils';
-import { MessagesSquare } from 'lucide-react';
+import { CircleStop, MessagesSquare } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { getSessionLaunchConfigLegacyFields, type SessionId, type SessionMeta } from '@lody/shared';
 
@@ -25,37 +33,141 @@ import {
   hasSessionRelations,
   type SessionRelationTreeNode,
 } from '@/lib/session-relation-tree';
-import { cn } from '@/lib/utils';
 import { observeResizeOnAnimationFrame } from '@/lib/resize-observer';
 import { useWorkingHandOver } from '@/ui/working-status-mark';
 import { PopoverActionChip } from './info-chip';
 
+// Branches meet a 28px pill's centre (2px gap + 2px row inset + 14px); the
+// trunk runs under the parent's agent icon (2px inset + 8px padding + 7px).
+const ROW_CENTER = '18px';
+const TRUNK_INSET = '17px';
+
 const styles = stylex.create({
+  relationRow: { display: 'flex', minWidth: 0, gap: themeSpace[1] },
+  children: { marginLeft: TRUNK_INSET },
+  child: { position: 'relative', paddingLeft: themeSpace[4], paddingTop: '2px' },
+  trunk: {
+    position: 'absolute',
+    left: 0,
+    top: 0,
+    bottom: 0,
+    width: '1px',
+    backgroundColor: themeColors.border,
+  },
+  branch: {
+    position: 'absolute',
+    left: 0,
+    top: ROW_CENTER,
+    height: '1px',
+    width: themeSpace[3],
+    backgroundColor: themeColors.border,
+  },
+  /** The last child turns the trunk into a rounded elbow instead of a T. */
+  elbow: {
+    position: 'absolute',
+    left: 0,
+    top: 0,
+    height: ROW_CENTER,
+    width: themeSpace[3],
+    borderLeftWidth: '1px',
+    borderBottomWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: themeColors.border,
+    borderTopWidth: 0,
+    borderRightWidth: 0,
+    borderBottomLeftRadius: '6px',
+  },
+  pill: {
+    display: 'flex',
+    height: themeSpace[7],
+    minWidth: '18ch',
+    flex: '1 1 0%',
+    alignItems: 'center',
+    gap: themeSpace[2],
+    borderRadius: themeRadius.md,
+    borderWidth: 0,
+    paddingInline: themeSpace[2],
+    textAlign: 'left',
+    fontSize: themeFontSize.xs,
+    lineHeight: themeLineHeight.xs,
+    color: themeColors.mutedForeground,
+    outlineOffset: '-1px',
+    transitionProperty: 'color, background-color',
+    transitionDuration: '150ms',
+    transitionTimingFunction: 'cubic-bezier(0.4, 0, 0.2, 1)',
+  },
+  current: {
+    backgroundColor: 'hsl(var(--foreground) / 0.1)',
+    color: themeColors.foreground,
+    fontWeight: themeFontWeight.medium,
+  },
+  other: {
+    backgroundColor: {
+      default: 'hsl(var(--muted-foreground) / 0.04)',
+      '@media (hover: hover)': { ':hover': 'hsl(var(--muted-foreground) / 0.12)' },
+    },
+    color: {
+      default: themeColors.mutedForeground,
+      '@media (hover: hover)': { ':hover': themeColors.foreground },
+    },
+  },
+  agent: {
+    height: themeSpace[3.5],
+    width: themeSpace[3.5],
+    flexShrink: 0,
+    color: themeColors.mutedForeground,
+  },
+  title: {
+    minWidth: 0,
+    width: 0,
+    flexGrow: 1,
+    flexShrink: 1,
+    flexBasis: '0%',
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  },
   header: {
     display: 'flex',
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: space[2],
-    padding: space[2],
+    minHeight: themeSpace[9],
+    paddingBlock: space[1],
+    paddingInlineStart: space[4],
+    paddingInlineEnd: space[1.5],
     flexWrap: 'wrap',
-    borderBottom: `1px solid ${colors.separator}`,
   },
   label: { fontSize: text.footnoteSize, color: colors.secondaryLabel },
+  /** Muted until reached for; the confirmation carries the warning. */
+  stop: {
+    gap: space[1],
+    // Button's `xstyle` accepts only flat conditions, not nested `@media`.
+    color: { default: colors.secondaryLabel, ':hover': colors.destructive },
+  },
+  stopIcon: { width: 12, height: 12, flexShrink: 0 },
   confirmation: { display: 'flex', flexDirection: 'column', gap: space[3], maxWidth: 320 },
   actions: { display: 'flex', justifyContent: 'flex-end', gap: space[2] },
-  status: { padding: space[2], fontSize: text.footnoteSize, color: colors.secondaryLabel },
+  status: {
+    marginInline: space[2],
+    marginBottom: space[1],
+    paddingBlock: space[1.5],
+    paddingInline: space[2],
+    borderRadius: themeRadius.md,
+    backgroundColor: 'hsl(var(--muted-foreground) / 0.08)',
+    fontSize: text.footnoteSize,
+    color: colors.secondaryLabel,
+  },
   error: { padding: space[2], fontSize: text.footnoteSize, color: colors.destructive },
-  tree: { maxHeight: 320, overflowY: 'auto', padding: space[1.5] },
+  tree: {
+    maxHeight: 320,
+    overflowY: 'auto',
+    paddingInline: space[1.5],
+    paddingBottom: space[1.5],
+  },
   scroll: { minWidth: 0, width: '100%' },
   hiddenTrack: { display: 'none' },
-  // Pills share the row's width equally and only overflow into the
-  // horizontal scroll once they reach `pill.minWidth`.
-  row: { display: 'flex', gap: space[1], padding: `calc(${space[1]} / 2)` },
-  pill: { flex: '1 1 0', minWidth: '18ch' },
-  // A zero intrinsic width keeps long titles from widening the scroll
-  // content (`fit-content`); the title still grows into the pill and truncates.
-  title: { width: 0 },
-  current: { backgroundColor: colors.selectedFill },
+  row: { display: 'flex', gap: space[1], padding: '2px' },
   fade: (left: string, right: string) => ({
     maskImage: `linear-gradient(to right, transparent, black ${left}, black calc(100% - ${right}), transparent)`,
   }),
@@ -172,8 +284,9 @@ export function SessionRelationsChip({
                   }}
                 >
                   <Popover.Trigger
-                    render={<Button size="mini" variant="ghost" tone="destructive" />}
+                    render={<Button size="mini" variant="ghost" xstyle={styles.stop} />}
                   >
+                    <CircleStop aria-hidden="true" {...stylex.props(styles.stopIcon)} />
                     {t(
                       'sessions.relations.stopCollaboration',
                       'Stop all conversation collaboration'
@@ -312,7 +425,7 @@ function RelationTreeRow({
         viewportStyle={fadeProps.style}
         scrollbarClassName={stylex.props(styles.hiddenTrack).className}
       >
-        <div ref={contentRef} {...stylex.props(styles.row)}>
+        <div ref={contentRef} {...stylex.props(styles.relationRow, styles.row)}>
           <RelationPill
             session={node.session}
             target={{ sessionId: rootId }}
@@ -332,17 +445,17 @@ function RelationTreeRow({
       </ScrollArea>
       {node.children.length > 0 ? (
         // The trunk sits under the parent row's agent icon.
-        <div className="ml-[14px]">
+        <div {...stylex.props(styles.children)}>
           {node.children.map((child, index) => (
-            <div key={child.session.id} className="relative pl-4 pt-1">
-              <span
-                aria-hidden="true"
-                className={cn(
-                  'absolute left-0 top-0 w-px bg-border',
-                  index === node.children.length - 1 ? 'h-[18px]' : 'bottom-0'
-                )}
-              />
-              <span aria-hidden="true" className="absolute left-0 top-[18px] h-px w-3 bg-border" />
+            <div key={child.session.id} {...stylex.props(styles.child)}>
+              {index === node.children.length - 1 ? (
+                <span aria-hidden="true" {...stylex.props(styles.elbow)} />
+              ) : (
+                <>
+                  <span aria-hidden="true" {...stylex.props(styles.trunk)} />
+                  <span aria-hidden="true" {...stylex.props(styles.branch)} />
+                </>
+              )}
               <RelationTreeRow
                 node={child}
                 currentSessionId={currentSessionId}
@@ -381,26 +494,15 @@ function RelationPill({
       aria-current={isCurrent ? 'page' : undefined}
       data-session-relation-row={session.id}
       onClick={() => onOpenSession(target)}
-      className={cn(
-        'flex h-7 items-center gap-2 rounded-md border border-border/60 px-2 text-left text-xs transition-colors',
-        stylex.props(styles.pill, isCurrent && styles.current).className,
-        !isCurrent && 'hover:bg-muted-foreground/10'
-      )}
+      {...stylex.props(styles.pill, isCurrent ? styles.current : styles.other)}
     >
       <AgentIcon
         cliType={session.cliType}
         agentType={session.agentType}
         env={agentConfig?.env ?? getSessionLaunchConfigLegacyFields(session)?.env}
-        className="h-3.5 w-3.5 shrink-0 text-muted-foreground"
+        {...stylex.props(styles.agent)}
       />
-      <span
-        className={cn(
-          'min-w-0 flex-1 truncate text-foreground',
-          stylex.props(styles.title).className
-        )}
-      >
-        {title}
-      </span>
+      <span {...stylex.props(styles.title)}>{title}</span>
       {/* `waiting > working > unread`, tested in that order. */}
       <SessionRowStatusIndicator
         isWaitingPermission={liveStatus?.type === 'requestPermission'}

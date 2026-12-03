@@ -18,8 +18,9 @@ export function formatUnknownError(error: unknown): string {
 // tg: is the Telegram client's deep-link scheme, used by message links in
 // Markdown reports.
 const EXTERNAL_URL_PROTOCOLS = new Set(['http:', 'https:', 'tg:'])
+const EXTERNAL_HTTP_URL_PROTOCOLS = new Set(['http:', 'https:'])
 
-export function normalizeExternalUrl(value: unknown): string | null {
+function normalizeUrlWithProtocols(value: unknown, protocols: ReadonlySet<string>): string | null {
   if (typeof value !== 'string') {
     return null
   }
@@ -31,11 +32,19 @@ export function normalizeExternalUrl(value: unknown): string | null {
 
   try {
     const url = new URL(trimmed)
-    if (!EXTERNAL_URL_PROTOCOLS.has(url.protocol)) {
+    if (!protocols.has(url.protocol)) {
       return null
     }
     return url.toString()
   } catch {
     return null
   }
+}
+
+export function normalizeExternalUrl(value: unknown): string | null {
+  return normalizeUrlWithProtocols(value, EXTERNAL_URL_PROTOCOLS)
+}
+
+export function normalizeExternalHttpUrl(value: unknown): string | null {
+  return normalizeUrlWithProtocols(value, EXTERNAL_HTTP_URL_PROTOCOLS)
 }

@@ -18,12 +18,45 @@ describe('session execution prompt helpers', () => {
     setLanSessionCommand(null);
   });
 
-  it('requires command-specific help before executing Lody commands', () => {
-    const prompt = buildPrompt('inspect the UI');
+  it('states the help and file-path rules once, in the first turn of an ACP session', () => {
+    expect(
+      buildPrompt('inspect the UI', undefined, undefined, undefined, { firstAcpTurn: true })
+    ).toBe(`inspect the UI${SESSION_REMINDERS}`);
+    expect(
+      buildPrompt('inspect the UI', undefined, undefined, undefined, { firstAcpTurn: true })
+    ).toContain(
+      'Before first using lody_session_create, lody_session_chat or lody_automation in this conversation, read its lody_help({command}); for other Lody commands, read help when their rules are unclear or a call fails, and add detail:"full" for the complete signature.'
+    );
+    for (const gitRepository of [true, false])
+      expect(
+        buildPrompt('inspect the UI', undefined, undefined, undefined, { gitRepository })
+      ).toBe('inspect the UI');
+  });
 
-    expect(prompt).toBe(`inspect the UI${SESSION_REMINDERS}`);
-    expect(prompt).not.toContain('lody_upload_images');
-    expect(prompt).not.toContain('lody_session_create');
+  describe('approved PR-link sentence', () => {
+    const tail = 'add detail:"full" for the complete signature.';
+    const build = (options: { gitRepository?: boolean; managedGhShim?: boolean }) =>
+      buildPrompt('fix it', undefined, undefined, undefined, { ...options, firstAcpTurn: true });
+
+    it('excludes gh pr create, which already links, when the managed gh shim is on PATH', () => {
+      expect(build({ gitRepository: true, managedGhShim: true })).toContain(
+        `${tail} A pull or merge request this Session opened without gh pr create is linked to it with lody_session_manage action pr_link.`
+      );
+    });
+
+    it('covers every pull or merge request when the Session has no gh shim', () => {
+      expect(build({ gitRepository: true, managedGhShim: false })).toContain(
+        `${tail} A pull or merge request this Session opens is linked to it with lody_session_manage action pr_link.`
+      );
+    });
+
+    it('adds no sentence when the working directory is not a git repository', () => {
+      for (const managedGhShim of [true, false])
+        expect(build({ gitRepository: false, managedGhShim })).not.toContain('pr_link');
+      expect(
+        buildPrompt('fix it', undefined, undefined, undefined, { firstAcpTurn: true })
+      ).not.toContain('pr_link');
+    });
   });
 
   it('injects the frozen project group instructions and ordered member directories', () => {
@@ -79,11 +112,13 @@ describe('session execution prompt helpers', () => {
   });
 
   it('keeps GitHub guidance without opting into first-task branch naming', () => {
-    const prompt = buildPrompt('fix the bug', {
-      kind: 'github',
-      repoFullName: 'owner/repo',
-      branch: 'feature',
-    });
+    const prompt = buildPrompt(
+      'fix the bug',
+      { kind: 'github', repoFullName: 'owner/repo', branch: 'feature' },
+      undefined,
+      undefined,
+      { firstAcpTurn: true }
+    );
 
     expect(prompt).toContain("use GitHub's branch rename flow");
     expect(prompt).toContain('Use the available Lody MCP tools when relevant');
@@ -120,23 +155,31 @@ describe('session execution prompt helpers', () => {
   });
 
   it('adds nothing where no agent service offers the LAN command, as on the hosted platform', () => {
-    expect(buildPrompt('ship the patch')).toBe(`ship the patch${SESSION_REMINDERS}`);
+    expect(
+      buildPrompt('ship the patch', undefined, undefined, undefined, { firstAcpTurn: true })
+    ).toBe(`ship the patch${SESSION_REMINDERS}`);
   });
 
   it('adds nothing on a machine that belongs to no LAN', () => {
     setLanSessionCommand({ binDir: '/data/session-bin', env: {}, isLanMember: () => false });
 
-    expect(buildPrompt('ship the patch')).toBe(`ship the patch${SESSION_REMINDERS}`);
+    expect(
+      buildPrompt('ship the patch', undefined, undefined, undefined, { firstAcpTurn: true })
+    ).toBe(`ship the patch${SESSION_REMINDERS}`);
   });
 
   it('tells the agent of a LAN member how to reach the other machines, from the turn it joined', () => {
     let hubs = 0;
     setLanSessionCommand({ binDir: '/data/session-bin', env: {}, isLanMember: () => hubs > 0 });
-    const before = buildPrompt('ship the patch');
+    const before = buildPrompt('ship the patch', undefined, undefined, undefined, {
+      firstAcpTurn: true,
+    });
     hubs = 1;
 
     expect(before).toBe(`ship the patch${SESSION_REMINDERS}`);
-    expect(buildPrompt('ship the patch')).toBe(
+    expect(
+      buildPrompt('ship the patch', undefined, undefined, undefined, { firstAcpTurn: true })
+    ).toBe(
       `ship the patch${SESSION_REMINDERS}\n\n` +
         'This machine is a member of a Lody LAN. `lody-lan lan machines` lists the other machines, ' +
         '`lody-lan lan shell <machine> -- <command>` runs a command on one, ' +
@@ -162,6 +205,7 @@ it('adds role-specific Board instructions while retaining the task and existing 
   const coordinator = buildPrompt('My task', undefined, undefined, undefined, {
     boardContext: { board, role: 'coordinator' },
     branchToRename: 'lody/test',
+    firstAcpTurn: true,
   });
   expect(coordinator).toMatch(/^My task/);
   expect(coordinator).toContain(SESSION_REMINDERS);

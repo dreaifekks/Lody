@@ -27,7 +27,7 @@ import {
 const localProjectsOf = (rows: MachineFlockRowMap | undefined) =>
   rows ? getMachineFlockLocalProjects(rows) : undefined;
 import { useSessionActions } from '@/hooks/use-session-actions';
-import { useArchiveSessionWithConfirmation } from '../sessions/session-archive-confirmation';
+import { useArchiveSessionWithConfirmation } from '../sessions/session-sub-conversation-confirmation';
 import { buildSessionLink } from '@lody/shared/session-link';
 import {
   RenameSessionDialogView,

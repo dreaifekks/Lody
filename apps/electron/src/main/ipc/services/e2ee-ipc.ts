@@ -29,6 +29,7 @@ import {
 } from '../../services/e2ee-bootstrap.mjs'
 import {
   releaseDesktopE2eeReader,
+  resetDesktopE2eeIrohOnWake,
   resetDesktopE2eeIdentity,
   recordDesktopE2eeCreated,
   prepareDesktopE2eeCreation,
@@ -40,8 +41,18 @@ import {
   publicAccessLoss,
   desktopAccountPairingDatabase,
   desktopE2eeHasWorkspaceIdentity,
-  desktopE2eeRecoveryJournalPath
+  desktopE2eeRecoveryJournalPath,
+  detachWorkspaceIfEmpty,
+  openWithDrain
 } from '../../services/e2ee-account-runtime'
+import { subscribePowerLifecycle } from '../../power-state-broadcast'
+import {
+  E2EE_PAIRING_REFUSAL_CODES,
+  E2EE_PUBLIC_FAILURE_CODES,
+  decodeE2eeIpcError,
+  encodeE2eeIpcError
+} from '@lody/shared/e2ee-ipc-error'
+import { normalizeHttpsOrigin } from '@lody/shared/e2ee-remote-pairing'
 import {
   makeDesktopAccountPairingHost,
   type AccountPairingCloud,
@@ -68,6 +79,8 @@ import {
   adoptRecoveredWorkspace,
   recoveryVaultEnabled,
   recoveryVaultFailure,
+  recoveryVaultLocator,
+  replaceAccountRecoveryVault,
   restoreAccountWorkspaces,
   saveAccountRecoveryFile,
   saveRecoveryFile,
@@ -76,7 +89,9 @@ import {
   setupWorkspacesRecovery,
   type RecoveryUnlock,
   type RecoveryVaultReplacement,
-  type RecoveryWorkspaceTarget
+  type RecoveryWorkspaceTarget,
+  type VaultReplacementCreate,
+  type VaultReplacementUnlock
 } from '../../services/e2ee-recovery-vault.mjs'
 
 type RecoveryUnlockMethod = 'file' | 'passkey' | 'password'
@@ -163,6 +178,8 @@ const observedSenders = new WeakSet<Electron.WebContents>()
 /** Windows that may hold readers; they get a re-read hint when main records a loss. */
 const readerWindows = new Map<number, Electron.WebContents>()
 const readerLifetimes = new WeakMap<Electron.WebContents, object>()
+/** Monotonic reload/crash epoch per WebContents so stale cleanup never drops a new page's reader. */
+const senderEpochs = new WeakMap<Electron.WebContents, number>()
 function pairingSession(value: string) {
   if (typeof value !== 'string' || !/^[0-9a-f]{32}$/.test(value))
     throw new Error('e2ee_invalid-input')
@@ -231,17 +248,6 @@ function liveAccountPairingCloud(accountId: string): AccountPairingCloud {
     pairingClaim: (request) => Effect.flatMap(current, (client) => client.pairingClaim(request))
   }
 }
-const PAIRING_REFUSALS = new Set([
-  'pairing-elsewhere',
-  'pairing-tampered',
-  'pairing-expired',
-  'pairing-used',
-  // Relay refusals the new device explains: switched off on this deployment, or
-  // too many new requests this hour.
-  'pairing-unavailable',
-  'pairing-rate-limited',
-  'invalid-input'
-])
 /** Resolves an iroh route under the account lock; no network wait happens here. */
 /** How long an iroh call may wait for the account lock before Streams takes it. */
 const IROH_ROUTE_BUDGET_MS = 250
@@ -271,11 +277,14 @@ function sender() {
   if (isLocalPlatform()) throw new Error('e2ee_unavailable')
   if (!observedSenders.has(event.sender)) {
     observedSenders.add(event.sender)
+    senderEpochs.set(event.sender, 1)
     const id = event.sender.id
     readerWindows.set(id, event.sender)
     const release = () => {
+      const epoch = senderEpochs.get(event.sender) ?? 1
+      senderEpochs.set(event.sender, epoch + 1)
       readerLifetimes.delete(event.sender)
-      releaseDesktopE2eeReader(id)
+      releaseDesktopE2eeReader(id, epoch)
     }
     event.sender.once('destroyed', () => {
       readerWindows.delete(id)
@@ -421,6 +430,16 @@ export class E2eeIpc extends ProductWindowIpcService {
     cloud: desktopE2eeCloudClient,
     run: runDesktopE2eeOperation
   })
+  /** Wires E2EE wake recovery to the single power-lifecycle coalescer; caller owns disposal. */
+  bindPowerLifecycle(): () => void {
+    return (
+      subscribePowerLifecycle?.((event) => {
+        if (event.kind !== 'wake') return
+        this.keyDelivery.wake(event.sleptAt)
+        resetDesktopE2eeIrohOnWake?.()
+      }) ?? (() => {})
+    )
+  }
   private readonly agentPairing = makeDesktopAgentPairing({
     withAccount: withDesktopE2eeAccount,
     cloud: desktopE2eeCloudClient,
@@ -434,10 +453,11 @@ export class E2eeIpc extends ProductWindowIpcService {
     status: (workspaceId) => this.status(workspaceId),
     retainInlineHistory: (workspaceId, page) => this.retainInlineHistory(workspaceId, page),
     refresh: (workspaceId, options) => this.refresh(workspaceId, options),
-    remoteMachineEndpoints: () => ({
-      deploymentUrl: new URL(import.meta.env.VITE_CONVEX_DEPLOY_URL ?? '').origin,
-      ingressUrl: new URL(import.meta.env.VITE_SERVER_URL ?? '').origin
-    })
+    remoteMachineEndpoints: () => {
+      const deploymentUrl = normalizeHttpsOrigin(import.meta.env.VITE_CONVEX_DEPLOY_URL)
+      const ingressUrl = normalizeHttpsOrigin(import.meta.env.VITE_SERVER_URL)
+      return deploymentUrl && ingressUrl ? { deploymentUrl, ingressUrl } : null
+    }
   })
   private trackKeyDelivery(
     accountId: string,
@@ -844,7 +864,7 @@ export class E2eeIpc extends ProductWindowIpcService {
   async approveMemberJoin(workspaceId: string, requestId: string, mode: 'automatic' | 'explicit') {
     const id = sender()
     const scope = this.memberScope(workspaceId)
-    if (mode !== 'automatic' && mode !== 'explicit') throw new Error('e2ee_invalid-input')
+    if (mode !== 'explicit') throw new Error('e2ee_invalid-input')
     const access = await this.memberAccess(workspaceId, id, scope)
     const cloud = await desktopE2eeCloudClient()
     if (cloud.accountId !== access.accountId) throw new Error('e2ee_account_mismatch')
@@ -854,15 +874,9 @@ export class E2eeIpc extends ProductWindowIpcService {
     )
     if (material.workspaceId !== workspaceId || material.requestId !== requestId)
       throw new Error('e2ee_conflict')
-    // `source` is a relay label: automatic admission is decided by the host, which verifies
-    // the invitation's endorsement against its own ledger before signing.
     const pending = await scope((owner) =>
       owner.accountId === access.accountId && owner.readers.get(workspaceId)?.has(id)
-        ? owner.host.prepareMemberAdmission(
-            workspaceId,
-            material.keyPackageHex,
-            mode === 'automatic' ? { offer: material.offer, now: Date.now() } : undefined
-          )
+        ? owner.host.prepareMemberAdmission(workspaceId, material.keyPackageHex)
         : Effect.fail(new Error('e2ee_account_mismatch'))
     )
     let primary: unknown
@@ -888,7 +902,27 @@ export class E2eeIpc extends ProductWindowIpcService {
       cloud.client.memberRead({ ...access, requestId })
     )
     if (result.state !== 'committed') {
-      this.pairingFailure = primary
+      if (primary !== undefined) {
+        this.pairingFailure = primary
+        const decoded = decodeE2eeIpcError(primary)
+        if (decoded && E2EE_PUBLIC_FAILURE_CODES.has(decoded.code as never)) {
+          throw new Error(encodeE2eeIpcError(decoded))
+        }
+        const reason =
+          primary &&
+          typeof primary === 'object' &&
+          'reason' in primary &&
+          typeof primary.reason === 'string'
+            ? primary.reason
+            : undefined
+        throw new Error(
+          reason === 'conflict'
+            ? 'e2ee_conflict'
+            : reason === 'unauthorized'
+              ? 'e2ee_unauthorized'
+              : 'e2ee_member_approval_failed'
+        )
+      }
       return { admitted: false, keyPending: true }
     }
     // Delivery continues in main and cannot undo admission; its state is readable below.
@@ -1620,8 +1654,24 @@ export class E2eeIpc extends ProductWindowIpcService {
       const code =
         error && typeof error === 'object' && 'code' in error ? String(error.code) : undefined
       // Raw causes stay in main; the IPC decorator logs rejected Errors.
-      // eslint-disable-next-line preserve-caught-error
-      if (code && PAIRING_REFUSALS.has(code)) throw new Error(`e2ee_${code}`)
+      if (code && E2EE_PAIRING_REFUSAL_CODES.has(code as never)) {
+        const attemptsLeft =
+          code === 'pairing-code-mismatch' &&
+          error &&
+          typeof error === 'object' &&
+          'attemptsLeft' in error &&
+          typeof error.attemptsLeft === 'number' &&
+          Number.isSafeInteger(error.attemptsLeft) &&
+          error.attemptsLeft >= 0
+            ? error.attemptsLeft
+            : undefined
+        // eslint-disable-next-line preserve-caught-error
+        throw new Error(
+          code === 'pairing-code-mismatch'
+            ? encodeE2eeIpcError({ kind: 'pairing-code-mismatch', code, attemptsLeft })
+            : encodeE2eeIpcError({ kind: 'code', code })
+        )
+      }
       // eslint-disable-next-line preserve-caught-error
       throw new Error('e2ee_host_operation_failed')
     }
@@ -2623,77 +2673,74 @@ export class E2eeIpc extends ProductWindowIpcService {
         : getIpcServiceDeps().authService.getCachedSessionIdentity()
     if (expectedAccountId !== undefined && identity?.userId !== expectedAccountId)
       throw new Error('e2ee_account_mismatch')
+    const window = readerWindows.get(id)
+    const epoch = window ? (senderEpochs.get(window) ?? 1) : 1
     let accountId: string | undefined
     let proofIdentity: typeof identity
-    // Join at most one drain of a reader this account just released for this
-    // workspace (e.g. the workspace runtime closing as its control page opens).
-    let drained = false
-    const acquire = (proof?: readonly E2eeWorkspaceHistoryPage[]) =>
-      withDesktopE2eeAccount(
-        (owner) =>
-          Effect.gen(
-            function* (this: E2eeIpc) {
-              if (accountId !== undefined && owner.accountId !== accountId)
-                return yield* Effect.fail(new Error('e2ee_account_mismatch'))
-              if (proofIdentity) {
-                const current = getIpcServiceDeps().authService.getCachedSessionIdentity()
+    const openLocal = (proof?: readonly E2eeWorkspaceHistoryPage[]) =>
+      openWithDrain((drained) =>
+        withDesktopE2eeAccount(
+          (owner) =>
+            Effect.gen(
+              function* (this: E2eeIpc) {
+                if (accountId !== undefined && owner.accountId !== accountId)
+                  return yield* Effect.fail(new Error('e2ee_account_mismatch'))
+                if (proofIdentity) {
+                  const current = getIpcServiceDeps().authService.getCachedSessionIdentity()
+                  if (
+                    current.userId !== proofIdentity.userId ||
+                    current.generation !== proofIdentity.generation
+                  )
+                    return yield* Effect.fail(new Error('e2ee_account_mismatch'))
+                }
+                accountId = owner.accountId
+                if (!drained) {
+                  const closing = yield* owner.host.pendingClose(workspaceId)
+                  if (closing) return { kind: 'closing', closing } as const
+                }
+                if (window && (window.isDestroyed() || (senderEpochs.get(window) ?? 1) !== epoch))
+                  return yield* Effect.fail(new Error('e2ee_closed'))
+                const status = yield* owner.host.open(workspaceId, observed, proof)
+                const latest =
+                  expectedAccountId === undefined && !proofIdentity
+                    ? undefined
+                    : getIpcServiceDeps().authService.getCachedSessionIdentity()
                 if (
-                  current.userId !== proofIdentity.userId ||
-                  current.generation !== proofIdentity.generation
+                  expectedAccountId !== undefined &&
+                  (latest?.userId !== expectedAccountId ||
+                    latest?.generation !== identity?.generation)
                 )
                   return yield* Effect.fail(new Error('e2ee_account_mismatch'))
-              }
-              accountId = owner.accountId
-              if (!drained) {
-                const closing = yield* owner.host.pendingClose(workspaceId)
-                if (closing) return { kind: 'closing', closing } as const
-              }
-              const status = yield* owner.host.open(workspaceId, observed, proof)
-              const latest =
-                expectedAccountId === undefined && !proofIdentity
-                  ? undefined
-                  : getIpcServiceDeps().authService.getCachedSessionIdentity()
-              if (
-                expectedAccountId !== undefined &&
-                (latest?.userId !== expectedAccountId ||
-                  latest?.generation !== identity?.generation)
-              )
-                return yield* Effect.fail(new Error('e2ee_account_mismatch'))
-              if (
-                proofIdentity &&
-                (latest?.userId !== proofIdentity.userId ||
-                  latest?.generation !== proofIdentity.generation)
-              )
-                return yield* Effect.fail(new Error('e2ee_account_mismatch'))
-              const readers = owner.readers.get(workspaceId) ?? new Map<number, number>()
-              readers.set(id, (readers.get(id) ?? 0) + 1)
-              owner.readers.set(workspaceId, readers)
-              return {
-                kind: 'opened',
-                opened:
-                  expectedAccountId === undefined
-                    ? status
-                    : { ...status, readerOwner: this.readerOwner(owner) }
-              } as const
-            }.bind(this)
-          ),
-        workspaceId,
-        false
-      )
-    // The drain runs outside the account lock, exactly like the releasing close.
-    const openLocal = async (proof?: readonly E2eeWorkspaceHistoryPage[]) => {
-      const first = await acquire(proof)
-      if (first.kind === 'opened') return first.opened
-      drained = true
-      await Effect.runPromise(first.closing).catch(() => {
-        throw new Error(
-          'e2ee_restart-required: Restart Lody to finish releasing encrypted resources.'
+                if (
+                  proofIdentity &&
+                  (latest?.userId !== proofIdentity.userId ||
+                    latest?.generation !== proofIdentity.generation)
+                )
+                  return yield* Effect.fail(new Error('e2ee_account_mismatch'))
+                if (window && (window.isDestroyed() || (senderEpochs.get(window) ?? 1) !== epoch)) {
+                  const drain = yield* detachWorkspaceIfEmpty(owner, workspaceId)
+                  return { kind: 'aborted', drain } as const
+                }
+                if (typeof owner.readers.acquire === 'function') {
+                  owner.readers.acquire(workspaceId, id, epoch)
+                } else {
+                  const readers = owner.readers.get(workspaceId) ?? new Map<number, number>()
+                  readers.set(id, (readers.get(id) ?? 0) + 1)
+                  owner.readers.set(workspaceId, readers)
+                }
+                return {
+                  kind: 'done',
+                  value:
+                    expectedAccountId === undefined
+                      ? status
+                      : { ...status, readerOwner: this.readerOwner(owner) }
+                } as const
+              }.bind(this)
+            ),
+          workspaceId,
+          false
         )
-      })
-      const second = await acquire(proof)
-      if (second.kind === 'opened') return second.opened
-      throw new Error('e2ee_closed')
-    }
+      )
     // Only a missing pre-snapshot proof requests history. A known conflict never retries.
     // Network work stays outside the native account lock and grants no reader on failure.
     return openLocal()
@@ -2755,6 +2802,12 @@ export class E2eeIpc extends ProductWindowIpcService {
             return Effect.void
           if (!ownsReader(owner)) return Effect.void
           const readers = owner.readers.get(workspaceId)
+          if (typeof owner.readers.release === 'function') {
+            const { removedSender, empty } = owner.readers.release(workspaceId, id)
+            if (removedSender && readers && window) readerTokens.get(readers)?.delete(window)
+            if (empty) return yield* owner.host.beginCloseWorkspace(workspaceId)
+            return Effect.void
+          }
           const count = readers?.get(id) ?? 0
           if (count > 1) readers!.set(id, count - 1)
           else {
@@ -2784,24 +2837,31 @@ export class E2eeIpc extends ProductWindowIpcService {
     if (!input || typeof input.accountId !== 'string' || typeof input.workspaceId !== 'string')
       throw new Error('e2ee_invalid-input')
     const { accountId, workspaceId } = input
-    const captured = await withDesktopE2eeAccount(
-      (owner) =>
-        Effect.gen(function* () {
-          if (owner.accountId !== accountId)
-            return yield* Effect.fail(new Error('e2ee_account_mismatch'))
-          const status = yield* owner.host.open(workspaceId)
-          // The account lock protects this temporary read. Existing window readers
-          // keep their host; otherwise detach here and drain outside that lock.
-          const cleanup = owner.readers.get(workspaceId)?.size
-            ? Effect.void
-            : yield* owner.host.beginCloseWorkspace(workspaceId)
-          return {
-            identity: { workspaceId: status.workspaceId, genesisHash: status.genesisHash },
-            cleanup
-          }
-        }),
-      workspaceId,
-      false
+    const captured = await openWithDrain((drained) =>
+      withDesktopE2eeAccount(
+        (owner) =>
+          Effect.gen(function* () {
+            if (owner.accountId !== accountId)
+              return yield* Effect.fail(new Error('e2ee_account_mismatch'))
+            if (!drained) {
+              const closing = yield* owner.host.pendingClose(workspaceId)
+              if (closing) return { kind: 'closing' as const, closing }
+            }
+            const status = yield* owner.host.open(workspaceId)
+            // The account lock protects this temporary read. Existing window readers
+            // keep their host; otherwise detach here and drain outside that lock.
+            const cleanup = yield* detachWorkspaceIfEmpty(owner, workspaceId)
+            return {
+              kind: 'done' as const,
+              value: {
+                identity: { workspaceId: status.workspaceId, genesisHash: status.genesisHash },
+                cleanup
+              }
+            }
+          }),
+        workspaceId,
+        false
+      )
     )
     await Effect.runPromise(captured.cleanup).catch(() => {
       throw new Error('e2ee_cleanup_failed')
@@ -3008,7 +3068,7 @@ export class E2eeIpc extends ProductWindowIpcService {
     if (await this.recoveryOperation(({ exists }) => exists))
       throw new Error('e2ee_recovery_exists')
     const method = input?.method ?? 'file'
-    const locator = import.meta.env.VITE_CONVEX_DEPLOY_URL ?? ''
+    const locator = recoveryVaultLocator(import.meta.env.VITE_SITE_URL)
     if (method === 'passkey') {
       const label = passkeyLabel(
         input?.label ??
@@ -3082,6 +3142,7 @@ export class E2eeIpc extends ProductWindowIpcService {
       throw new Error('e2ee_recovery_invalid-input')
     if (method !== 'file' && method !== 'passkey' && method !== 'password')
       throw new Error('e2ee_recovery_invalid-input')
+    recoveryVaultLocator(import.meta.env.VITE_SITE_URL)
     const owner = BrowserWindow.fromWebContents(getIpcContext().event.sender)
     const dialogOptions = {
       defaultPath: 'lody-recovery.lodyrecovery',
@@ -3171,12 +3232,12 @@ export class E2eeIpc extends ProductWindowIpcService {
   async recentAccountSecurityEvents() {
     sender()
     if (!recoveryVaultEnabled()) throw new Error('e2ee_recovery_disabled')
-    const { client } = await desktopE2eeCloudClient()
-    return Effect.runPromise(recentAccountSecurityEvents(client.accountSecurityEvents())).catch(
-      (error) => {
-        throw recoveryVaultFailure(error)
-      }
-    )
+    try {
+      const { client } = await desktopE2eeCloudClient()
+      return await Effect.runPromise(recentAccountSecurityEvents(client.accountSecurityEvents()))
+    } catch (error) {
+      throw recoveryVaultFailure(error)
+    }
   }
   /** What replacing the recovery vault would cover from this device, plus active methods. */
   @IpcMethod()
@@ -3199,6 +3260,7 @@ export class E2eeIpc extends ProductWindowIpcService {
   async beginRecoveryReplacement() {
     sender()
     if (!recoveryVaultEnabled()) throw new Error('e2ee_recovery_disabled')
+    const locator = recoveryVaultLocator(import.meta.env.VITE_SITE_URL)
     const owner = BrowserWindow.fromWebContents(getIpcContext().event.sender)
     const options = {
       defaultPath: 'lody-recovery.lodyrecovery',
@@ -3214,7 +3276,7 @@ export class E2eeIpc extends ProductWindowIpcService {
         store,
         journalPath,
         replacement,
-        locator: import.meta.env.VITE_CONVEX_DEPLOY_URL ?? '',
+        locator,
         persist: (file) =>
           Effect.tryPromise(async () => {
             await saveRecoveryFile(path, file)
@@ -3241,21 +3303,15 @@ export class E2eeIpc extends ProductWindowIpcService {
     method: RecoveryUnlockMethod,
     options?: RecoveryUnlockOptions
   ): Promise<RecoveryUnlock | null> {
-    if (method === 'passkey')
-      return {
-        passkey: this.passkeyPort(),
-        locator: import.meta.env.VITE_CONVEX_DEPLOY_URL ?? ''
-      }
+    const locator = recoveryVaultLocator(import.meta.env.VITE_SITE_URL)
+    if (method === 'passkey') return { passkey: this.passkeyPort(), locator }
     if (method === 'password') {
       if (typeof options?.password !== 'string') throw new Error('e2ee_recovery_invalid-input')
-      return {
-        password: options.password,
-        locator: import.meta.env.VITE_CONVEX_DEPLOY_URL ?? ''
-      }
+      return { password: options.password, locator }
     }
     if (method !== 'file') throw new Error('e2ee_recovery_invalid-input')
     const file = await this.chooseRecoveryFile()
-    return file ? { file } : null
+    return file ? { file, locator } : null
   }
   private bindRecoveryUnlock(
     unlock: RecoveryUnlock,
@@ -3295,20 +3351,28 @@ export class E2eeIpc extends ProductWindowIpcService {
   private async recoveryTargets(
     accountId: string,
     client: Awaited<ReturnType<typeof desktopE2eeCloudClient>>['client'],
-    workspaces: readonly { readonly id: string; readonly name: string }[]
+    workspaces: readonly { readonly id: string; readonly name: string }[],
+    skipAccessLoss = false
   ) {
     const targets: RecoveryWorkspaceTarget[] = []
     for (const { id, name } of workspaces) {
       if (!(await desktopE2eeHasWorkspaceIdentity(accountId, id))) continue
-      const { host, credential } = await withDesktopE2eeAccount(
-        (owner) =>
-          Effect.map(owner.bootstrap.deviceCredential(id), (credential) => ({
-            host: owner.host,
-            credential
-          })),
-        id,
-        false
-      )
+      let opened: { host: Owner['host']; credential: string }
+      try {
+        opened = await withDesktopE2eeAccount(
+          (owner) =>
+            Effect.map(owner.bootstrap.deviceCredential(id), (credential) => ({
+              host: owner.host,
+              credential
+            })),
+          id,
+          false
+        )
+      } catch (error) {
+        if (skipAccessLoss && accessLoss(error) !== null) continue
+        throw error
+      }
+      const { host, credential } = opened
       targets.push({
         id,
         name,
@@ -3330,35 +3394,123 @@ export class E2eeIpc extends ProductWindowIpcService {
     }
     return targets
   }
-  /** From the new file, prove every workspace, revoke old Rs and retire the
-   * old vault. A suspected leak revokes first. The file never reaches the renderer. */
+  /** One-step whole-vault replacement with a new password, passkey or recovery file. */
   @IpcMethod()
-  async continueRecoveryReplacement(input: { compromised: boolean }) {
+  async replaceRecoveryVault(input: {
+    readonly method: RecoveryUnlockMethod
+    readonly compromised: boolean
+    readonly password?: string
+    readonly label?: string
+  }) {
     sender()
     if (!recoveryVaultEnabled()) throw new Error('e2ee_recovery_disabled')
     const compromised = input?.compromised === true
-    const file = await this.chooseRecoveryFile()
-    if (!file) return { outcome: 'cancelled' as const }
+    const method = input?.method
+    const locator = recoveryVaultLocator(import.meta.env.VITE_SITE_URL)
+    let create: VaultReplacementCreate
+    if (method === 'password') {
+      if (typeof input?.password !== 'string') throw new Error('e2ee_recovery_invalid-input')
+      create = { method: 'password', password: input.password }
+    } else if (method === 'passkey') {
+      const label = passkeyLabel(
+        input?.label ??
+          defaultPasskeyLabel({
+            platform: process.platform,
+            systemVersion: process.getSystemVersion()
+          })
+      )
+      create = { method: 'passkey', port: this.passkeyPort(), label }
+    } else if (method === 'file') {
+      const owner = BrowserWindow.fromWebContents(getIpcContext().event.sender)
+      const options = {
+        defaultPath: 'lody-recovery.lodyrecovery',
+        filters: [{ name: 'Lody recovery file', extensions: ['lodyrecovery'] }]
+      }
+      const target = owner
+        ? await dialog.showSaveDialog(owner, options)
+        : await dialog.showSaveDialog(options)
+      if (target.canceled || !target.filePath) return { outcome: 'cancelled' as const }
+      const path = target.filePath
+      create = {
+        method: 'file',
+        persist: (file) =>
+          Effect.tryPromise(async () => {
+            await saveRecoveryFile(path, file)
+            return new Uint8Array(await readFile(path))
+          })
+      }
+    } else {
+      throw new Error('e2ee_recovery_invalid-input')
+    }
+    return this.recoveryOperation(
+      ({ accountId, client, store, journalPath, replacement, accountWorkspaces }) =>
+        Effect.flatMap(accountWorkspaces, (rows) =>
+          Effect.flatMap(
+            Effect.tryPromise(() => this.recoveryTargets(accountId, client, rows, true)),
+            (workspaces) =>
+              replaceAccountRecoveryVault({
+                store,
+                journalPath,
+                replacement,
+                workspaces,
+                create,
+                locator,
+                compromised
+              })
+          )
+        )
+    )
+  }
+  /** From the new file, passkey or password, prove every workspace, revoke old Rs and retire
+   * the old vault. A suspected leak revokes first. Secrets never reach the renderer. */
+  @IpcMethod()
+  async continueRecoveryReplacement(input: {
+    readonly compromised: boolean
+    readonly method?: RecoveryUnlockMethod
+    readonly options?: RecoveryUnlockOptions
+  }) {
+    sender()
+    if (!recoveryVaultEnabled()) throw new Error('e2ee_recovery_disabled')
+    const compromised = input?.compromised === true
+    const method: RecoveryUnlockMethod = input?.method ?? 'file'
+    const locator = recoveryVaultLocator(import.meta.env.VITE_SITE_URL)
+    let unlock: VaultReplacementUnlock
+    let fileToWipe: Uint8Array | undefined
+    if (method === 'passkey') {
+      unlock = { method: 'passkey', port: this.passkeyPort() }
+    } else if (method === 'password') {
+      if (typeof input?.options?.password !== 'string')
+        throw new Error('e2ee_recovery_invalid-input')
+      unlock = { method: 'password', password: input.options.password }
+    } else if (method === 'file') {
+      const file = await this.chooseRecoveryFile()
+      if (!file) return { outcome: 'cancelled' as const }
+      fileToWipe = file
+      unlock = { method: 'file', file }
+    } else {
+      throw new Error('e2ee_recovery_invalid-input')
+    }
     try {
       return await this.recoveryOperation(
         ({ accountId, client, store, journalPath, replacement, accountWorkspaces }) =>
           Effect.flatMap(accountWorkspaces, (rows) =>
             Effect.flatMap(
-              Effect.promise(() => this.recoveryTargets(accountId, client, rows)),
+              Effect.tryPromise(() => this.recoveryTargets(accountId, client, rows, true)),
               (workspaces) =>
                 continueAccountVaultReplacement({
                   store,
                   journalPath,
                   replacement,
                   workspaces,
-                  file,
+                  unlock,
+                  locator,
                   compromised
                 })
             )
           )
       )
     } finally {
-      file.fill(0)
+      fileToWipe?.fill(0)
     }
   }
   /** Set up recovery for one workspace from the account's recovery vault. */
@@ -3671,7 +3823,7 @@ export class E2eeIpc extends ProductWindowIpcService {
       ({ accountId, client, store, journalPath, replacement, accountWorkspaces }) =>
         Effect.flatMap(accountWorkspaces, (rows) =>
           Effect.flatMap(
-            Effect.promise(() => this.recoveryTargets(accountId, client, rows)),
+            Effect.tryPromise(() => this.recoveryTargets(accountId, client, rows, true)),
             (workspaces) =>
               abandonAccountVaultReplacement({ store, journalPath, replacement, workspaces })
           )
@@ -3684,6 +3836,7 @@ export class E2eeIpc extends ProductWindowIpcService {
   async inspectRecoveryFile() {
     sender()
     if (!recoveryVaultEnabled()) throw new Error('e2ee_recovery_disabled')
+    const locator = recoveryVaultLocator(import.meta.env.VITE_SITE_URL)
     const owner = BrowserWindow.fromWebContents(getIpcContext().event.sender)
     const options = {
       properties: ['openFile' as const],
@@ -3697,11 +3850,24 @@ export class E2eeIpc extends ProductWindowIpcService {
     const file = await this.readRecoveryFile(path)
     try {
       const inspected = await this.recoveryOperation(({ store, journalPath }) =>
-        inspectRecoveryFile({ store, journalPath, file })
+        inspectRecoveryFile({ store, journalPath, file, locator })
       )
       return { outcome: 'opened' as const, ...inspected }
     } finally {
       file.fill(0)
     }
+  }
+}
+
+let disposeE2eePowerLifecycle: (() => void) | undefined
+
+/** Registers E2EE wake recovery once at IPC service registration; replaces any prior binding. */
+export function installE2eePowerLifecycle(service: E2eeIpc): () => void {
+  disposeE2eePowerLifecycle?.()
+  const dispose = service.bindPowerLifecycle()
+  disposeE2eePowerLifecycle = dispose
+  return () => {
+    if (disposeE2eePowerLifecycle === dispose) disposeE2eePowerLifecycle = undefined
+    dispose()
   }
 }

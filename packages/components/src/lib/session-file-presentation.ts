@@ -133,6 +133,10 @@ export const isHtmlSessionFile = (
   return extension === 'html' || extension === 'htm' || mimeType === 'text/html';
 };
 
+export const isVideoSessionFile = (
+  file: Pick<SessionFilePayload, 'fileName' | 'mimeType'>
+): boolean => getSessionFileKind(file.fileName, file.mimeType) === 'video';
+
 /** Pick a coarse file kind from the name (then MIME) for icon selection. */
 export const getSessionFileKind = (fileName: string, mimeType?: string): SessionFileKind => {
   if (getAudioMimeTypeForPath(fileName)) return 'audio';
@@ -193,5 +197,5 @@ export const getSessionFileDisplayState = (
 ): SessionFileDisplayState => {
   if (file.transport === 'local') return uploads ? 'pending' : 'kept';
   if (isSessionFileExpired(file, now)) return 'expired';
-  return file.textPreview ? 'previewable' : 'downloadable';
+  return file.textPreview || isVideoSessionFile(file) ? 'previewable' : 'downloadable';
 };

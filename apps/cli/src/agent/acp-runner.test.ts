@@ -1,14 +1,13 @@
+import { isPidAliveSyncLegacy } from '@lody/shared/node/process';
 import { AgentSideConnection, PROTOCOL_VERSION, type Stream } from '@agentclientprotocol/sdk';
 import {
+  initializeAndSetAcpSessionArchived,
   initializeAndReadAcpRateLimits,
-  initializeAndRunSorbetCredentials,
   queryLocalAcpRateLimits,
-  runLocalSorbetCredentials,
 } from './acp-runner';
 import { spawn } from 'node:child_process';
 import * as loginShell from './login-shell-env';
 import * as setting from './setting';
-import { getLodyNpmCacheDir } from './npx-cache';
 import { EventEmitter } from 'events';
 import type { ChildProcess } from 'child_process';
 import fs from 'node:fs';
@@ -18,6 +17,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
   __test__,
+  setLocalAcpSessionArchived,
+  createAcpClient,
   prepareAcpProcessEnvironmentLegacy,
   shutdownLocalAcpAgent,
   spawnAcpProcess,
@@ -161,33 +162,100 @@ describe('shutdownLocalAcpAgent', () => {
   const spawnAgent = (table: FakeProcessTable): ChildProcess =>
     table.api.spawn('agent', [], { detached: true });
 
-  it('closes the ACP session before terminating the agent process group', async () => {
-    const table = new FakeProcessTable('linux');
-    const child = spawnAgent(table);
-    const leader = child.pid ?? -1;
-    const descendant = table.addDescendant(leader);
-    const signalsAtClose: unknown[] = [];
-    const client = {
-      closeSession: vi.fn(async () => {
-        signalsAtClose.push(...table.delivered);
-        return true;
+  /** A real AgentClient session against an in-memory agent that stores its sessions. */
+  const startStoredSession = async (deletion: 'none' | 'advertised' | 'failing') => {
+    const outbound = new TransformStream();
+    const inbound = new TransformStream();
+    const stored = new Set<string>();
+    const requests: string[] = [];
+    let onRequest = () => {};
+    const _agent = new AgentSideConnection(
+      () => ({
+        initialize: async () => ({
+          protocolVersion: PROTOCOL_VERSION,
+          agentCapabilities: {
+            sessionCapabilities: { close: {}, ...(deletion === 'none' ? {} : { delete: {} }) },
+          },
+        }),
+        newSession: async () => {
+          stored.add('scratch-session');
+          return { sessionId: 'scratch-session' };
+        },
+        closeSession: async () => {
+          requests.push('close');
+          onRequest();
+          return {};
+        },
+        deleteSession: async (params) => {
+          requests.push('delete');
+          onRequest();
+          if (deletion === 'failing') throw new Error('Synthetic delete failure');
+          stored.delete(params.sessionId);
+          return {};
+        },
+        authenticate: async () => ({}),
+        prompt: async () => ({ stopReason: 'end_turn' as const }),
+        cancel: async () => {},
       }),
-    };
-
-    await shutdownLocalAcpAgent({
-      agentProcess: child,
-      client: client as never,
-      acpSessionId: 'acp-1' as never,
+      { readable: outbound.readable, writable: inbound.writable } as Stream
+    );
+    const { client, acpSessionId } = await createAcpClient({
+      stream: { readable: inbound.readable, writable: outbound.writable } as Stream,
+      workdir: os.tmpdir(),
       logger: createSilentLogger(),
-      sessionLabel: 'test-local-agent',
-      nodeProcess: table.api,
+      terminalManager: {} as never,
+      onUpdateMessage: () => {},
+      onRequestPermission: async () => ({ outcome: { outcome: 'cancelled' } }),
     });
+    return {
+      client,
+      acpSessionId,
+      stored,
+      requests,
+      observeRequests: (callback: () => void) => {
+        onRequest = callback;
+      },
+    };
+  };
 
-    expect(client.closeSession).toHaveBeenCalledWith('acp-1', 5000);
-    expect(signalsAtClose).toEqual([]);
-    expect(table.delivered).toEqual([{ target: -leader, signal: 'SIGTERM' }]);
-    expect(table.isAlive(descendant)).toBe(false);
-  });
+  it.each([
+    { deletion: 'advertised', deleteSession: true, requests: ['delete'], kept: [] },
+    { deletion: 'none', deleteSession: true, requests: ['close'], kept: ['scratch-session'] },
+    {
+      deletion: 'advertised',
+      deleteSession: false,
+      requests: ['close'],
+      kept: ['scratch-session'],
+    },
+    { deletion: 'failing', deleteSession: true, requests: ['delete'], kept: ['scratch-session'] },
+  ] as const)(
+    'ends a $deletion-delete session with $requests (deleteSession=$deleteSession) before terminating the process group',
+    async ({ deletion, deleteSession, requests, kept }) => {
+      const table = new FakeProcessTable('linux');
+      const child = spawnAgent(table);
+      const leader = child.pid ?? -1;
+      const descendant = table.addDescendant(leader);
+      const session = await startStoredSession(deletion);
+      const signalsAtRequest: unknown[] = [];
+      session.observeRequests(() => signalsAtRequest.push(...table.delivered));
+
+      await shutdownLocalAcpAgent({
+        agentProcess: child,
+        client: session.client,
+        acpSessionId: session.acpSessionId,
+        deleteSession,
+        logger: createSilentLogger(),
+        sessionLabel: 'test-local-agent',
+        nodeProcess: table.api,
+      });
+
+      expect(session.requests).toEqual(requests);
+      expect([...session.stored]).toEqual(kept);
+      expect(signalsAtRequest).toEqual([]);
+      expect(table.delivered).toEqual([{ target: -leader, signal: 'SIGTERM' }]);
+      expect(table.isAlive(descendant)).toBe(false);
+    }
+  );
 
   it('escalates to SIGKILL when the agent ignores SIGTERM', async () => {
     vi.useFakeTimers();
@@ -306,152 +374,6 @@ describe('read-only quota ACP handshake', () => {
   );
 });
 
-describe('Sorbet credentials ACP handshake', () => {
-  it('recovers a failed npm startup before running logout exactly once', async () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'lody-sorbet-credentials-offline-'));
-    vi.stubEnv('LODY_DATA_DIR', root);
-    vi.spyOn(loginShell, 'getLoginShellEnvLegacy').mockResolvedValue({});
-    const install = path.join(getLodyNpmCacheDir(), '_npx', 'aa11');
-    const pkg = path.join(install, 'node_modules', '@sorbetai', 'acp');
-    fs.mkdirSync(pkg, { recursive: true });
-    fs.writeFileSync(
-      path.join(install, 'package.json'),
-      JSON.stringify({ _npx: { packages: ['@sorbetai/acp@alpha'] } })
-    );
-    fs.writeFileSync(
-      path.join(pkg, 'package.json'),
-      JSON.stringify({ version: '0.1.0', bin: 'index.js' })
-    );
-    fs.writeFileSync(path.join(pkg, 'index.js'), '');
-    const marker = path.join(root, 'logout');
-    const attempts: string[][] = [];
-    const script = `
-      const readline = require('node:readline');
-      const fs = require('node:fs');
-      readline.createInterface({ input: process.stdin }).on('line', line => {
-        const request = JSON.parse(line);
-        if (request.method === 'initialize') {
-          process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: request.id, result: { protocolVersion: 1, agentCapabilities: { _meta: { 'sorbet.dev': { credentials: { version: 1 } } } } } }) + '\\n');
-        } else if (request.method === '_sorbet/auth/credentials/logout') {
-          fs.appendFileSync(process.env.TEST_MARKER, 'logout\\n');
-          process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: request.id, result: {} }) + '\\n');
-        }
-      });`;
-    try {
-      const result = await runLocalSorbetCredentials(
-        createSilentLogger(),
-        { type: 'logout', providerId: 'example' },
-        undefined,
-        {
-          spawnImpl: ((_command: string, args: string[], options: { env?: NodeJS.ProcessEnv }) => {
-            attempts.push([...args]);
-            const code =
-              attempts.length === 1
-                ? "console.error('npm error code ENOTFOUND'); process.exit(1)"
-                : script;
-            return spawn(process.execPath, ['-e', code], {
-              ...options,
-              env: { ...options.env, TEST_MARKER: marker },
-            });
-          }) as never,
-        }
-      );
-      expect(result).toEqual({ kind: 'credentials', credentials: [] });
-      expect(attempts).toHaveLength(2);
-      expect(attempts[1]).toContain('--offline');
-      expect(fs.readFileSync(marker, 'utf8')).toBe('logout\n');
-      attempts.length = 0;
-      const failingScript = script.replace(
-        "process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: request.id, result: {} })",
-        "console.error('npm error code ENOTFOUND'); process.exit(1); process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: request.id, result: {} })"
-      );
-      await expect(
-        runLocalSorbetCredentials(
-          createSilentLogger(),
-          { type: 'logout', providerId: 'example' },
-          undefined,
-          {
-            spawnImpl: ((
-              _command: string,
-              args: string[],
-              options: { env?: NodeJS.ProcessEnv }
-            ) => {
-              attempts.push([...args]);
-              return spawn(process.execPath, ['-e', failingScript], {
-                ...options,
-                env: { ...options.env, TEST_MARKER: marker },
-              });
-            }) as never,
-          }
-        )
-      ).rejects.toThrow();
-      expect(attempts).toHaveLength(1);
-      expect(fs.readFileSync(marker, 'utf8')).toBe('logout\nlogout\n');
-    } finally {
-      vi.restoreAllMocks();
-      vi.unstubAllEnvs();
-      fs.rmSync(root, { recursive: true, force: true });
-    }
-  });
-
-  it.each(['list', 'logout'] as const)(
-    'initializes without session capabilities and executes %s',
-    async (operation) => {
-      const outbound = new TransformStream();
-      const inbound = new TransformStream();
-      let initialization: unknown;
-      const received: Array<{ method: string; params: unknown }> = [];
-      const server = new AgentSideConnection(
-        () => ({
-          initialize: async (params) => {
-            initialization = params.clientCapabilities;
-            return {
-              protocolVersion: PROTOCOL_VERSION,
-              agentCapabilities: { _meta: { 'sorbet.dev': { credentials: { version: 1 } } } },
-            };
-          },
-          newSession: async () => {
-            throw new Error('Unexpected session');
-          },
-          authenticate: async () => {
-            throw new Error('Unexpected authentication');
-          },
-          prompt: async () => {
-            throw new Error('Unexpected prompt');
-          },
-          cancel: async () => {},
-          extMethod: async (method, params) => {
-            received.push({ method, params });
-            return method.endsWith('/list')
-              ? { credentials: [{ providerId: 'example', type: 'oauth' }] }
-              : {};
-          },
-        }),
-        { readable: outbound.readable, writable: inbound.writable } as Stream
-      );
-      void server;
-      const result = await initializeAndRunSorbetCredentials(
-        { readable: inbound.readable, writable: outbound.writable } as Stream,
-        new AbortController().signal,
-        operation === 'list' ? { type: 'list' } : { type: 'logout', providerId: 'example' }
-      );
-      expect(initialization).toMatchObject({
-        terminal: false,
-        fs: { readTextFile: false, writeTextFile: false },
-      });
-      expect(received).toEqual([
-        {
-          method: `_sorbet/auth/credentials/${operation}`,
-          params: operation === 'list' ? {} : { providerId: 'example' },
-        },
-      ]);
-      expect(result).toEqual(
-        operation === 'list' ? [{ providerId: 'example', type: 'oauth' }] : []
-      );
-    }
-  );
-});
-
 describe('ACP system Node prerequisites', () => {
   it('leaves other launch environments unchanged even if inherited fields resemble DSH', async () => {
     const env = { PATH: '', ELECTRON_RUN_AS_NODE: '1', LODY_DSH_NODE_ARGS: 'inherited' };
@@ -466,6 +388,169 @@ describe('ACP system Node prerequisites', () => {
       '[DSH_NODE_NOT_FOUND]'
     );
   });
+});
+
+describe('ACP archive synchronization (#1537)', () => {
+  it.each([
+    [{ version: 1, mode: 'native' }, 'native'],
+    [{ version: 1, mode: 'title-marker' }, 'title-marker'],
+    [undefined, 'unsupported'],
+    [{ version: 2, mode: 'native' }, 'unsupported'],
+    [{ version: 1, mode: 'unknown' }, 'unsupported'],
+  ] as const)('distinguishes negotiated support %j', async (capability, result) => {
+    const inbound = new TransformStream();
+    const outbound = new TransformStream();
+    const requests: unknown[] = [];
+    const unexpected = async () => {
+      throw new Error('Archive must never activate an agent');
+    };
+    const _server = new AgentSideConnection(
+      () => ({
+        initialize: async (params) => {
+          expect(params.clientCapabilities).toMatchObject({
+            terminal: false,
+            fs: { readTextFile: false, writeTextFile: false },
+          });
+          return {
+            protocolVersion: PROTOCOL_VERSION,
+            agentCapabilities: {
+              _meta: { lody: { sessionArchive: capability } },
+            },
+          };
+        },
+        newSession: unexpected,
+        loadSession: unexpected,
+        authenticate: unexpected,
+        prompt: unexpected,
+        cancel: unexpected,
+        extMethod: async (method, params) => {
+          requests.push({ method, params });
+          return {};
+        },
+      }),
+      { readable: outbound.readable, writable: inbound.writable } as Stream
+    );
+    const stream = { readable: inbound.readable, writable: outbound.writable } as Stream;
+    const archived = result !== 'title-marker';
+    {
+      await expect(
+        initializeAndSetAcpSessionArchived(stream, {
+          nativeSessionId: 'exact-native-id',
+          archived,
+          shouldApply: async () => true,
+        })
+      ).resolves.toBe(result);
+    }
+    expect(requests).toEqual(
+      result === 'unsupported'
+        ? []
+        : [
+            {
+              method: archived ? '_lody/session/archive' : '_lody/session/unarchive',
+              params: { sessionId: 'exact-native-id' },
+            },
+          ]
+    );
+  });
+
+  it.each([true, false])('checks current metadata before applying archive=%s', async (archived) => {
+    const inbound = new TransformStream();
+    const outbound = new TransformStream();
+    const mutations: unknown[] = [];
+    const unexpected = async () => {
+      throw new Error('Unexpected activation');
+    };
+    const _server = new AgentSideConnection(
+      () => ({
+        initialize: async () => ({
+          protocolVersion: PROTOCOL_VERSION,
+          agentCapabilities: {
+            _meta: { lody: { sessionArchive: { version: 1, mode: 'native' } } },
+          },
+        }),
+        newSession: unexpected,
+        authenticate: unexpected,
+        prompt: unexpected,
+        cancel: unexpected,
+        extMethod: async (method, params) => {
+          mutations.push({ method, params });
+          return {};
+        },
+      }),
+      { readable: outbound.readable, writable: inbound.writable } as Stream
+    );
+    await expect(
+      initializeAndSetAcpSessionArchived(
+        { readable: inbound.readable, writable: outbound.writable } as Stream,
+        {
+          nativeSessionId: 'old-native-id',
+          archived,
+          shouldApply: async () => false,
+        }
+      )
+    ).resolves.toBe('superseded');
+    expect(mutations).toEqual([]);
+  });
+});
+
+describe('archive ACP process ownership', () => {
+  it.each([false, true])(
+    'releases a real custom ACP process on cancelled=%s',
+    async (cancelled) => {
+      vi.stubEnv('LODY_DISABLE_SHELL_ENV', '1');
+      const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'lody-archive-process-'));
+      const script = path.join(directory, 'agent.cjs');
+      const resultFile = path.join(directory, 'state.json');
+      const pidFile = path.join(directory, 'pid');
+      fs.writeFileSync(
+        script,
+        `
+const fs = require('node:fs');
+fs.writeFileSync(process.env.PID_FILE, String(process.pid));
+require('node:readline').createInterface({input: process.stdin}).on('line', line => {
+ const {id, method, params} = JSON.parse(line);
+ if (id === undefined) return;
+ let result;
+ if (method === 'initialize') result = {protocolVersion: 1, agentCapabilities: {_meta: {lody: {sessionArchive: {version: 1, mode: 'native'}}}}};
+ else if (method === '_lody/session/archive') { fs.writeFileSync(process.env.RESULT_FILE, JSON.stringify(params)); result = {}; }
+ else throw new Error('Unexpected method');
+ console.log(JSON.stringify({jsonrpc:'2.0', id, result}));
+});
+`
+      );
+      const controller = new AbortController();
+      try {
+        const operation = setLocalAcpSessionArchived({
+          cliType: 'custom',
+          agentType: 'fixture',
+          customAcp: { command: process.execPath, args: [script] },
+          env: { ...process.env, PID_FILE: pidFile, RESULT_FILE: resultFile },
+          nativeSessionId: 'exact-native-id',
+          archived: true,
+          logger: createSilentLogger(),
+          signal: controller.signal,
+          shouldApply: async () => {
+            if (cancelled) {
+              controller.abort();
+              return new Promise<boolean>(() => {});
+            }
+            return true;
+          },
+        });
+        if (cancelled) await expect(operation).rejects.toThrow();
+        else await expect(operation).resolves.toBe('native');
+        const pid = Number(fs.readFileSync(pidFile, 'utf8'));
+        expect(isPidAliveSyncLegacy(pid)).toBe(false);
+        expect(fs.existsSync(resultFile)).toBe(!cancelled);
+        if (!cancelled)
+          expect(JSON.parse(fs.readFileSync(resultFile, 'utf8'))).toEqual({
+            sessionId: 'exact-native-id',
+          });
+      } finally {
+        fs.rmSync(directory, { recursive: true, force: true });
+      }
+    }
+  );
 });
 
 describe('builtin agy quota command', () => {
@@ -511,7 +596,7 @@ describe('builtin agy quota command', () => {
         cliType,
         agentType,
         workdir: os.tmpdir(),
-        env: { AGY_TEST_ACCOUNT: 'chosen' },
+        env: { AGY_TEST_ACCOUNT: 'chosen', ELECTRON_RUN_AS_NODE: '1' },
         logger: createSilentLogger(),
         terminalManager: {} as never,
         onUpdateMessage: () => {},
@@ -522,7 +607,7 @@ describe('builtin agy quota command', () => {
             [
               '-e',
               `
-          if (${JSON.stringify('/selected/agy')} !== ${JSON.stringify(command)} || process.env.AGY_TEST_ACCOUNT !== 'chosen' || process.env.AGY_CLI_DISABLE_AUTO_UPDATE !== 'true') process.exit(2);
+          if (${JSON.stringify('/selected/agy')} !== ${JSON.stringify(command)} || process.env.AGY_TEST_ACCOUNT !== 'chosen' || process.env.AGY_CLI_DISABLE_AUTO_UPDATE !== 'true' || process.env.ELECTRON_RUN_AS_NODE !== undefined) process.exit(2);
           if (JSON.stringify(process.argv.slice(1)) !== JSON.stringify(['--print','/usage','--output-format','json'])) process.exit(3);
           console.log(${JSON.stringify(JSON.stringify(quota))});
         `,
@@ -656,5 +741,47 @@ describe('agy quota failure isolation', () => {
     } finally {
       vi.restoreAllMocks();
     }
+  });
+});
+
+describe('spawnAcpProcess ELECTRON_RUN_AS_NODE handling', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it('preserves ELECTRON_RUN_AS_NODE when spawning process.execPath and strips it for other commands', () => {
+    vi.stubEnv('ELECTRON_RUN_AS_NODE', '1');
+    const captured: Array<{ command: string; env: NodeJS.ProcessEnv | undefined }> = [];
+    const spawnImpl = ((
+      command: string,
+      _args: readonly string[],
+      options?: { env?: NodeJS.ProcessEnv }
+    ) => {
+      captured.push({ command, env: options?.env ? { ...options.env } : undefined });
+      return new EventEmitter() as unknown as ChildProcess;
+    }) as NonNullable<Parameters<typeof spawnAcpProcess>[0]['spawnImpl']>;
+
+    spawnAcpProcess({
+      cliType: 'builtin',
+      agentType: 'codex',
+      workdir: os.tmpdir(),
+      env: {},
+      command: process.execPath,
+      args: ['codex-acp.js'],
+      spawnImpl,
+    });
+    spawnAcpProcess({
+      cliType: 'builtin',
+      agentType: 'antigravity',
+      workdir: os.tmpdir(),
+      env: { ELECTRON_RUN_AS_NODE: '1' },
+      command: '/selected/agy',
+      args: ['acp'],
+      spawnImpl,
+    });
+
+    expect(captured).toHaveLength(2);
+    expect(captured[0]?.env?.ELECTRON_RUN_AS_NODE).toBe('1');
+    expect(captured[1]?.env?.ELECTRON_RUN_AS_NODE).toBeUndefined();
   });
 });

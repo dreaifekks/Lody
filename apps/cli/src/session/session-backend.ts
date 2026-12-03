@@ -55,6 +55,10 @@ export interface SessionBackend {
   readonly readHistoryInspection?: (
     query: import('@lody/shared').SessionHistoryInspectionQuery
   ) => Promise<import('@lody/shared').SessionHistoryReadResponse>;
+  readonly readHistoryCatchup?: (
+    query: import('./roost-history-catchup').RoostCatchupQuery,
+    signal?: AbortSignal
+  ) => Promise<import('@lody/shared').SessionHistoryReadResponse | undefined>;
   readonly readHistoryReplay?: (
     excludeTurnId?: string
   ) => Promise<import('@lody/shared').ReplayPromptResult>;
@@ -106,9 +110,23 @@ export interface SessionBackend {
     basedOnUserTurnId: string,
     patch: SessionAcpRuntimeConfigPatch
   ): Promise<boolean>;
+  /** Patches the current snapshot only while it belongs to `patch.acpSessionId`. */
+  applyAcpRuntimeConfigPatchToCurrentSnapshot(
+    patch: SessionAcpRuntimeConfigPatch
+  ): Promise<boolean>;
   replaceEditableTail(input: ReplaceEditableTailInput): Promise<SessionEditableTailResult>;
   openAssistantTurn(input: OpenAssistantTurnInput): Promise<void>;
   respondPermission(
+    requestId: string,
+    outcome: import('@lody/shared').PermissionOutcome,
+    options?: { readonly turnId?: string }
+  ): Promise<boolean>;
+  /**
+   * Execution-machine authoritative permission persistence (Roost multi-writer):
+   * writes the adopted outcome directly onto the assistant turn body (if
+   * unsealed) or its state record (if sealed) so all replicas converge.
+   */
+  adoptPermissionOutcome?(
     requestId: string,
     outcome: import('@lody/shared').PermissionOutcome,
     options?: { readonly turnId?: string }
@@ -389,6 +407,12 @@ class LoroSessionBackend implements SessionBackend {
     return this.sessionDoc.applyAcpRuntimeConfigPatch(basedOnUserTurnId, patch);
   }
 
+  applyAcpRuntimeConfigPatchToCurrentSnapshot(
+    patch: SessionAcpRuntimeConfigPatch
+  ): Promise<boolean> {
+    return this.sessionDoc.applyAcpRuntimeConfigPatchToCurrentSnapshot(patch);
+  }
+
   replaceEditableTail(input: ReplaceEditableTailInput): Promise<SessionEditableTailResult> {
     return this.sessionDoc.sessionData.commands.replaceEditableTail(input);
   }
@@ -520,7 +544,9 @@ class LoroSessionBackend implements SessionBackend {
   peekReadyMessageQueue(): Promise<MessageQueueItem | null> {
     if (this.queuePort.peekReadyMessageQueue) return this.queuePort.peekReadyMessageQueue();
     return (
-      this.queuePort.getMessageQueue?.().then((queue) => queue[0] ?? null) ?? Promise.resolve(null)
+      this.queuePort
+        .getMessageQueue?.()
+        .then((queue) => queue.find((item) => !item.paused) ?? null) ?? Promise.resolve(null)
     );
   }
 

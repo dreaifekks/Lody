@@ -1,4 +1,4 @@
-import { normalizeMcpServerIdSelection } from '@lody/shared';
+import { ScheduleRepository } from '@lody/shared/schedule-repository';
 import { notificationLabel } from '@lody/shared/notifications';
 import type { RepoRoomSubscription } from 'loro-repo';
 import type { CloudNotificationsPort } from '@lody/platform';
@@ -10,7 +10,7 @@ import {
   getSessionRoomId,
   getWorkspaceFlockDocId,
   isLoroRepoDocDeleted,
-  ScheduleRepository,
+  isScheduleImportFenced,
   ScheduledMessageSchema,
   scheduleDefinitionFingerprint,
   scheduleRegistryKeys,
@@ -35,14 +35,15 @@ import { createSessionBackend } from '@/session/session-backend';
 import { lanAlertProjectId } from '../lan/lan-push-protocol';
 import { streamsRoomBinding } from '../loro/streams-room-binding';
 import {
-  resolveScheduleMcpSelection,
   buildScheduleRunPrompt,
   buildScheduleRunTarget,
   withScheduledMessageInput,
   resolveScheduleAgentRunConfig,
   resolveScheduleRunRole,
+  resolveScheduleRunMcpServerIds,
   buildScheduleSessionCreateOptions,
   destinationSessionProblem,
+  mapSchedulePrepareError,
   resolveScheduleDestinationSession,
   readScheduleBoard,
   type DestinationSessionState,
@@ -222,6 +223,12 @@ export async function createScheduleWorkspace(args: {
     encrypted: workspace.contentMode === 'e2ee',
     authorize: args.authorize,
     list: () => repository.list(),
+    importFenced: async (row) =>
+      isScheduleImportFenced(
+        (await manager.repo.getDocMeta(getScheduleRoomId(row.scheduleId)))?.meta,
+        workspaceId,
+        row.activationId
+      ),
     read: async (id) => {
       if (!args.localOnly)
         await manager.syncDocOrThrow(getScheduleRoomId(id), {
@@ -252,47 +259,52 @@ export async function createScheduleWorkspace(args: {
         auth.machineId,
         role?.agent ?? run.definition.agent
       );
-      let prepared = await prepareSessionInput(
-        auth,
-        workspace,
+      const mcpServerIds = await resolveScheduleRunMcpServerIds({
         manager,
-        buildScheduleRunPrompt({ prompt: run.prompt, role, createsSession }),
-        {
-          ...buildScheduleSessionCreateOptions({
-            sessionId,
-            userTurnId: run.userTurnId,
-            agentConfigId: agent.agentConfigId,
-            title: run.definition.title,
-            boardId: run.definition.boardId,
-            project: run.definition.project,
-            role,
-          }),
-          ...(run.message
-            ? {
-                agentRoleId: run.message.agentRoleId ?? undefined,
-                agentRoleRevision: run.message.agentRoleRevision,
-                agentRoleSnapshot: run.message.agentRoleSnapshot,
-                agentRolePromptPrefix: run.message.rolePromptPrefix,
-              }
-            : {}),
-        },
-        {
-          ...resolveTurnDispatchConfig({}),
-          ...agent,
-          inheritSessionDefaults: false,
-          mcpServerIds:
-            normalizeMcpServerIdSelection(run.message?.mcpServerIds) ??
-            (await resolveScheduleMcpSelection({
-              manager,
-              workspaceId,
-              localOnly: args.localOnly,
-              definition: run.definition,
-              machineId: auth.machineId,
+        workspaceId,
+        machineId: auth.machineId,
+        definition: run.definition,
+        message: run.message,
+        sessionId,
+        localOnly: args.localOnly,
+      });
+      let prepared: PreparedSessionInput;
+      try {
+        prepared = await prepareSessionInput(
+          auth,
+          workspace,
+          manager,
+          buildScheduleRunPrompt({ prompt: run.prompt, role, createsSession }),
+          {
+            ...buildScheduleSessionCreateOptions({
               sessionId,
-            })),
-        },
-        target
-      );
+              userTurnId: run.userTurnId,
+              agentConfigId: agent.agentConfigId,
+              title: run.definition.title,
+              boardId: run.definition.boardId,
+              project: run.definition.project,
+              role,
+            }),
+            ...(run.message
+              ? {
+                  agentRoleId: run.message.agentRoleId ?? undefined,
+                  agentRoleRevision: run.message.agentRoleRevision,
+                  agentRoleSnapshot: run.message.agentRoleSnapshot,
+                  agentRolePromptPrefix: run.message.rolePromptPrefix,
+                }
+              : {}),
+          },
+          {
+            ...resolveTurnDispatchConfig({}),
+            ...agent,
+            inheritSessionDefaults: false,
+            mcpServerIds,
+          },
+          target
+        );
+      } catch (error) {
+        throw mapSchedulePrepareError(error);
+      }
       if (run.message) {
         const inputBlocks = run.message.inputBlocks;
         if (

@@ -30,6 +30,17 @@ PR review Markdown offers per-image HTTPS loading; automatic loading is a
 device-local preference, off by default. The isolated desktop image document
 keeps the main renderer's image policy unchanged. [Decision](../../../../../.agents/notes/implemented/feature/2026-11-02-pr-remote-images.md).
 
+## Helper text and info buttons
+
+A visible helper under a row, field or form section is reserved for what the
+reader must see to act: current state, errors, and consequences such as an
+unencrypted export or a project share that also shares its machine. Optional
+background (what a switch affects, syntax notes, troubleshooting) goes behind
+the `info` prop of `CompactRow`, `Field` or `Section`, which renders
+`settings-info.tsx`: an "i" button opening a popover on hover or click. Copy
+that only restates the label is removed. A page lead stays one short sentence,
+and an empty state does not repeat it.
+
 ## Ordinary member approval
 
 The join-request subscription and Better Auth's member cache have different owners.
@@ -70,7 +81,59 @@ the selected method against the agent before requesting credentials.
 Connection management uses the target machine’s local capabilities for same-machine
 IPC and its remote capabilities for encrypted workspace RPC. A remote machine in a
 plaintext workspace can use the existing ACP sign-in flow, but cannot manage Sorbet
-custom endpoints through the encrypted-only Provider API.
+custom endpoints through the encrypted-only Provider API. Every remote `sorbet/*`
+request requires the verified signer context, as credential requests already did.
+A custom endpoint row lists the models Sorbet discovered for it (`sorbet/models-list`),
+refreshes discovery for that endpoint alone, and edits its name, protocol and base URL
+through `sorbet/providers-update` (Providers protocol v3). The daemon applies an edit
+over the stored definition, so discovered models and catalog references survive.
+
+A machine's daemon also mirrors what it read from its own Sorbet store into the
+machine Flock (`sorbetStore` rows: credential descriptors, custom endpoints, the model
+catalog), so a client that cannot ask the machine can still draw its Providers,
+endpoints and models. Those rows carry descriptors only — never a secret — and stay a
+mirror of Sorbet's store, written only by the daemon that read it and replaced whole
+on every read, so a removed endpoint cannot leave a row behind. The page reads them
+exactly when the RPC store is out of reach (`mirrored`), states how old that read is,
+and disables every write, including sign-in: a mirrored list says what the machine
+holds, not what it would accept. `machine/acp-authenticate` answers on the plaintext
+channel, but nothing there can re-read the store to confirm a stored credential, so
+the page offers sign-in only where it can see the result. With RPC available its answer
+always wins; the rows are never merged with it.
+
+### Session defaults
+
+The Models and Permissions pages write the Sorbet Provider's `sessionDefaults`
+(`AgentConfigMeta`), keyed by Sorbet's own config ids: `model`, `thought_level` and
+`permission_mode` (`ask`, `auto`, `full-access`). They take effect in three places:
+the capability probe sets them on its session, so the advertised `currentValue` is
+the default; `readAgentStartDefaults` lets them win over the device's last-used run
+configuration when a conversation starts; and the daemon fills whatever a turn leaves
+unset from them, which covers CLI and MCP sessions. A write re-probes each written
+machine. Controls Sorbet has no setting for (subagent model, fallback, file access,
+network, guarded actions) stay visible and disabled. The Plugins page toggles the
+workspace MCP servers' `enabledByDefault`, which is workspace-wide, and lists Sorbet's
+built-in plugins, which Sorbet configures per conversation.
+
+## MCP server rows
+
+Every MCP row, official or custom, shows the same three things: which of the
+viewer's machines loaded the server (`MachineStack`), this machine's next step
+(`LocalAction`) and the quick actions. An official entry only swaps its
+transport and address for the template's logo and description; the first
+entry made from each template is the one shown as that service.
+
+- `mcp-row-state.ts` is the one place that decides a row's state. What this
+  window saw from its own daemon (a sign-in in progress, a tool listing, a
+  status reply) wins over the machine's published `mcpReadiness` row, which
+  can predate a sign-in made since. Its unit test pins that order.
+- `use-local-mcp-probes.ts` owns those daemon replies. They are keyed by entry
+  and connection fingerprint, so editing a connection starts from nothing, and
+  a change of runtime, machine or user drops them and fences replies in flight.
+  Each entry that signs in on this machine has its status asked once on mount.
+- The editor decides once, when the form mounts, whether sign-in or a token goes
+  first (`mcpEditorAccess`). Recomputing it while an authorization runs would
+  move the sign-in section, remount it and cancel the attempt.
 
 ## Usage range transitions
 
@@ -143,3 +206,5 @@ user's live member-workspace list. It selects an active workspace only from that
 list, otherwise using the existing member-list preference. Unsigned callback
 parameters never select the workspace or a desktop target. Anonymous returns use
 the existing login flow; retry capabilities are never placed in its redirect query.
+
+Ordinary and encrypted ownership-transfer dialogs map active auto-renewing subscriptions and unpaid balances to localized Billing advice. Native adapters retain only the two allowlisted billing refusal codes; unknown submission outcomes keep their original signed record for reconciliation.

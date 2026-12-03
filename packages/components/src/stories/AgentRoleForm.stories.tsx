@@ -1,3 +1,4 @@
+import * as stylex from '@stylexjs/stylex';
 import { useState, type ReactNode } from 'react';
 import type { Meta, StoryObj } from '@storybook/react';
 import type { AgentConfigId, AgentRoleInstanceId, MachineId } from '@lody/shared';
@@ -6,8 +7,13 @@ import {
   type AgentRoleFormProps,
   type AgentRoleInstanceRowModel,
 } from '@/components/settings/agent-role-form';
+import { SettingsEditorDialogFrame } from './settings-editor-dialog-frame';
 import type { AcpSelectorOptions } from '@/components/shared/acp-selector-options';
 import { EMPTY_AGENT_ROLE_FORM_VALUE, type AgentRoleFormValue } from '@lody/shared';
+
+const storyLayout = stylex.create({
+  form: { minHeight: 0, flex: '1 1 0%' },
+});
 
 const selectorOptions: AcpSelectorOptions = {
   capabilityAuthority: 'authoritative',
@@ -168,6 +174,7 @@ const meta = {
   title: 'Settings/AgentRoleForm',
   component: StatefulAgentRoleForm,
   args: {
+    xstyle: storyLayout.form,
     value: configured,
     onChange: () => undefined,
     machines,
@@ -180,16 +187,17 @@ const meta = {
     errors: [],
     onSubmit: () => undefined,
     onCancel: () => undefined,
-    className: 'min-h-0 flex-1',
   },
+  parameters: { layout: 'fullscreen' },
   decorators: [
-    // Mirrors the settings dialog that hosts the form: a fixed-height panel the
-    // form's own scroll body and sticky footer size themselves against. The
-    // panel pads its content; the form has no padding of its own.
-    (Story) => (
-      <div className="mx-auto flex h-[900px] w-full max-w-[620px] flex-col gap-4 overflow-hidden rounded-lg border bg-background p-4">
+    (Story, { args }) => (
+      <SettingsEditorDialogFrame
+        title={args.isEditing ? 'Edit Agent Role' : 'New Agent Role'}
+        description="A Role never stores API keys or MCP selections."
+        height="min(680px, 88dvh)"
+      >
         <Story />
-      </div>
+      </SettingsEditorDialogFrame>
     ),
   ],
 } satisfies Meta<typeof StatefulAgentRoleForm>;
@@ -260,4 +268,12 @@ export const SharedWithWorkspace: Story = {
 
 export const DuplicateName: Story = {
   args: { errors: ['name_taken'], isEditing: true },
+};
+
+export const SavedLocallyNotSynced: Story = {
+  args: {
+    isEditing: true,
+    error:
+      'Saved on this device but not yet synced to the workspace (offline). Other members cannot see it yet.',
+  },
 };

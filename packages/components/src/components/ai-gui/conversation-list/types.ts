@@ -46,6 +46,8 @@ export interface ConversationListHandle {
   readingPosition(): ReadingPosition;
   /** Fork: go back to a position from `readingPosition()`. */
   restoreReadingPosition(position: ReadingPosition, options: { smooth: boolean }): void;
+  /** Hold a disclosure header at `targetScreenY` before its body changes the layout. */
+  preserveDisclosure(rowKey: string, offsetPx: number, targetScreenY?: number): void;
 }
 
 export interface ConversationScrollerState {

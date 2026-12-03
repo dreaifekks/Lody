@@ -18,10 +18,11 @@ export const scheduleDocSchema = schema({
     overlapPolicy: schema.String<ScheduleDefinition['overlapPolicy']>(),
     agent: schema.Any<ScheduleDefinition['agent']>(),
     agentRole: schema.Any({ required: false }),
-    mcpServerIds: schema.Any({ required: false }),
     // Absent for chat-only schedules; `schema.Any` carries no value generic,
     // so the read path is what re-establishes the `ProjectRef` type.
     project: schema.Any({ required: false }),
+    // Absent inherits defaults; `[]` explicitly disables external MCP servers.
+    mcpServerIds: schema.Any({ required: false }),
     // Older documents predate destinations; the Zod default supplies one.
     destination: schema.Any({ required: false }),
     retryPolicy: schema.Any<ScheduleDefinition['retryPolicy']>(),

@@ -1,8 +1,22 @@
+import * as stylex from '@stylexjs/stylex';
 import type { Meta, StoryObj } from '@storybook/react';
-import type { SessionHistoryParsed, SessionId } from '@lody/shared';
+import type { CSSProperties } from 'react';
+import {
+  LOCAL_WORKTREE_BASE_WARNING_SOURCES,
+  type SessionHistoryParsed,
+  type SessionId,
+} from '@lody/shared';
 
 import { MessageRowView } from '@/components/ai-gui/view';
 import { ConversationColumn } from '@/components/shared/conversation-column';
+const storyLayout = stylex.create({
+  frame: {
+    width: '720px',
+    'max-width': '100vw',
+    'background-color': 'hsl(var(--background) / 1)',
+    'padding-block': 'calc(var(--spacing) * 4)',
+  },
+});
 
 /**
  * The `agent_warning` system notice, rendered through the real `MessageRowView`
@@ -21,7 +35,7 @@ const meta = {
   tags: ['autodocs'],
   decorators: [
     (Story) => (
-      <div className="w-[720px] max-w-[100vw] bg-background py-4">
+      <div {...stylex.props(storyLayout.frame)}>
         <ConversationColumn>
           <Story />
         </ConversationColumn>
@@ -101,12 +115,131 @@ export const MultiLine: Story = {
   },
 };
 
+export const ScopedPalette: StoryObj = {
+  render: () => (
+    <div
+      data-warning-palette=""
+      style={
+        {
+          '--color-amber-600': 'rgb(111 47 189)',
+          '--color-amber-400': 'rgb(20 142 107)',
+        } as CSSProperties
+      }
+    >
+      <div className="dark-scope" data-warning-scope="dark">
+        <MessageRowView message={warningMessage('Scoped warning text.')} sessionId={sessionId} />
+      </div>
+      <div className="dark-scope">
+        <div className="light-scope" data-warning-scope="light">
+          <MessageRowView message={warningMessage('Scoped warning text.')} sessionId={sessionId} />
+        </div>
+      </div>
+    </div>
+  ),
+};
+
+export const Neutral: Story = {
+  args: {
+    sessionId,
+    message: {
+      ...warningMessage('Provider is currently at capacity.'),
+      items: [
+        {
+          type: 'system_notice',
+          name: 'chat_failed',
+          meta: {
+            reason: 'acp_provider_overloaded',
+            message: 'Provider is currently at capacity.',
+          },
+        },
+      ],
+    },
+  },
+};
+
 /** The agent process ended while it still reported background work after its Turn. */
 export const NativeWorkInterrupted: Story = {
   args: {
     message: warningMessage(
       'The agent process ended while it still reported background work.',
       'nativeWorkInterrupted'
+    ),
+    sessionId,
+  },
+};
+
+/** Delegated results past the chain cap wait for the human's next message. */
+export const DelegationChainResultsHeld: Story = {
+  args: {
+    message: warningMessage(
+      'The delegation chain reached its limit of 16 hops, so 2 delegated results were not handed to the agent automatically. They will be included with your next message.',
+      'delegationChainResultsHeld'
+    ),
+    sessionId,
+  },
+};
+
+/** A Turn at the chain cap tried to create a Session or send a chat. */
+export const DelegationChainDispatchRejected: Story = {
+  args: {
+    message: warningMessage(
+      'This turn reached the delegation chain limit of 16 hops, so the agent could not create Sessions or send chats from it. A new message from you starts a fresh chain.',
+      'delegationChainDispatchRejected'
+    ),
+    sessionId,
+  },
+};
+
+/** A fresh local worktree started from the remote because the local branch was behind. */
+export const LocalWorktreeBaseFromRemote: Story = {
+  args: {
+    message: warningMessage(
+      'Local release is 3 commits behind origin/release. The worktree starts from origin/release.',
+      LOCAL_WORKTREE_BASE_WARNING_SOURCES.remoteAhead
+    ),
+    sessionId,
+  },
+};
+
+/** The local branch has unpushed commits, so the worktree starts from it. */
+export const LocalWorktreeBaseLocalAhead: Story = {
+  args: {
+    message: warningMessage(
+      'Local release is 2 commits ahead of origin/release. The worktree starts from local release.',
+      LOCAL_WORKTREE_BASE_WARNING_SOURCES.localAhead
+    ),
+    sessionId,
+  },
+};
+
+/** Local and remote both moved; the worktree keeps the local branch. */
+export const LocalWorktreeBaseDiverged: Story = {
+  args: {
+    message: warningMessage(
+      'Local release has 1 commit not on origin/release, which has 4 commits not on local. The worktree starts from local release.',
+      LOCAL_WORKTREE_BASE_WARNING_SOURCES.diverged
+    ),
+    sessionId,
+  },
+};
+
+/** The remote could not be fetched, so the worktree uses the branch already on the machine. */
+export const LocalWorktreeBaseFetchFailed: Story = {
+  args: {
+    message: warningMessage(
+      'Fetching origin/release timed out. The worktree starts from the branch state already on this machine.',
+      LOCAL_WORKTREE_BASE_WARNING_SOURCES.fetchFailed
+    ),
+    sessionId,
+  },
+};
+
+/** The selected remote branch was used; the same-named local branch has commits it lacks. */
+export const LocalWorktreeBaseLocalUnused: Story = {
+  args: {
+    message: warningMessage(
+      'Local release has 2 commits not on origin/release. The worktree starts from origin/release as selected, without them.',
+      LOCAL_WORKTREE_BASE_WARNING_SOURCES.localUnused
     ),
     sessionId,
   },

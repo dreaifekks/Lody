@@ -9,9 +9,11 @@ import {
 } from '@/lib/workspace-mcp-store';
 import {
   getDaemonWorkspace,
-  readBoundDaemonOwnerAccess,
   readEncryptedMachineAccess,
+  resolveDaemonTarget,
+  type DaemonTargetResolution,
 } from '@/lib/session-command-environment';
+import { FlockSyncUnavailableError } from '@/lib/loro/flock-sync-errors';
 import type { SessionSteerResponse } from '@lody/shared';
 import {
   isBoardMaintenanceEntry,
@@ -30,10 +32,21 @@ import {
 } from '@lody/shared';
 import {
   assertMachineFlockCacheSufficient,
+  getSyncRetryability,
+  SessionRunConfigValidationError,
   validateWithMachineFlockFreshness,
   type MachineFlockFreshness,
 } from './session-catalog-read';
-export { MachineFlockReadUnavailableError } from './session-catalog-read';
+export {
+  MachineFlockReadUnavailableError,
+  SessionRunConfigValidationError,
+} from './session-catalog-read';
+import {
+  formatDidYouMeanSuffix,
+  resolveMcpAgentConfigSelection,
+  resolveMcpLocalProjectSelection,
+  resolveMcpMachineSelection,
+} from '@/mcp/entity-selector';
 import {
   MachineOfflineError,
   readMachinePresence,
@@ -56,6 +69,7 @@ import {
   getDeclaredModelControls,
   getAcpModelEffortChoices,
   getAcpModelFastSupport,
+  getAcpModelSpeedTiers,
   withAcpConfigOptionsForModel,
   machineSupportsPreparedSessionInputProtocol,
   machineSupportsMemoryProviders,
@@ -113,8 +127,12 @@ import {
   hasAgentRunConfigSelection,
   ACP_CONFIG_OPTION_OFF_VALUE,
   ACP_CONFIG_OPTION_ON_VALUE,
+  ACP_FAST_MODE_VALUE_FAST,
+  ACP_FAST_MODE_VALUE_ULTRAFAST,
   isAcpFastModeConfigId,
+  isAcpNormalSpeedAlias,
   isAcpThoughtLevelConfigOption,
+  reconcileAgentRoleRunConfig,
   resolveAgentRunConfigSelection,
   resolveBaseBranchPreference,
   resolveProjectGitHubRepo,
@@ -127,6 +145,7 @@ import {
   type AgentRoleInstanceId,
   type LocalProjectGitState,
   type LocalProjectId,
+  type LocalProjectMeta,
   type MachineId,
   type MachineMeta,
   type ProjectRef,
@@ -554,25 +573,23 @@ function selectUniqueAgentConfigByIdOrName(
     throw new Error('Missing agent config selector.');
   }
 
-  const idMatch = configs.find((config) => config.id === normalizedSelector);
-  if (idMatch) {
-    return idMatch;
-  }
-
-  const nameMatches = configs.filter(
-    (config) => normalizeCliValue(config.name) === normalizedSelector
-  );
-  if (nameMatches.length === 1) {
-    return nameMatches[0]!;
-  }
-  if (nameMatches.length > 1) {
+  try {
+    const resolved = resolveMcpAgentConfigSelection(normalizedSelector, configs);
+    if (resolved) {
+      return resolved;
+    }
+  } catch {
     throw new Error(
       `Agent config selector is ambiguous: ${normalizedSelector}. Use an id instead. Candidates: ${formatAgentConfigCandidates(configs)}`
     );
   }
 
+  const hints = formatDidYouMeanSuffix(
+    normalizedSelector,
+    configs.map((config) => ({ id: config.id, name: config.name }))
+  );
   throw new Error(
-    `Agent config not found: ${normalizedSelector}. Candidates: ${formatAgentConfigCandidates(configs)}`
+    `Agent config not found: ${normalizedSelector}. Candidates: ${formatAgentConfigCandidates(configs)}${hints}`
   );
 }
 
@@ -1196,7 +1213,7 @@ export async function assertSessionManagementAccess(args: {
   delegatedRequester?: DelegatedSessionRequester;
 }): Promise<SessionMeta> {
   const session = await resolveSessionMetaOrThrow(args.manager, args.sessionId);
-  const nativeOwner = await readBoundDaemonOwnerAccess({
+  const { nativeOwnerAccess: nativeOwner } = await resolveDaemonTarget({
     auth: args.auth,
     manager: args.manager,
     workspaceId: args.workspace.id as WorkspaceId,
@@ -1268,6 +1285,16 @@ async function syncMachineFlockDocsForRead(
   const logger = getLogger('session');
   const results = await Promise.all(
     Array.from(new Set(machineIds)).map(async (machineId): Promise<MachineFlockFreshness> => {
+      const daemonTarget = await resolveDaemonTarget({ manager, workspaceId, machineId });
+      if (!daemonTarget.isLocalEnvironment && daemonTarget.sameReplica) {
+        return {
+          confirmed: false,
+          error: new FlockSyncUnavailableError({
+            message: `Machine Flock read used the local daemon replica without remote confirmation (${reason}:${machineId})`,
+            reason: 'local-replica-unconfirmed',
+          }),
+        };
+      }
       try {
         await manager.syncFlockDocOrThrow(getMachineFlockDocId(workspaceId, machineId), {
           reason: `${reason}:${machineId}`,
@@ -1288,6 +1315,40 @@ async function syncMachineFlockDocsForRead(
     : { confirmed: true };
 }
 
+async function confirmSameReplicaMachineFlockOnMiss(
+  manager: LoroDocumentManager,
+  workspaceId: WorkspaceId,
+  machineId: MachineId,
+  currentFreshness: MachineFlockFreshness,
+  reason: string
+): Promise<{ retried: boolean; freshness: MachineFlockFreshness }> {
+  if (currentFreshness.confirmed) {
+    return { retried: false, freshness: currentFreshness };
+  }
+  const daemonTarget = await resolveDaemonTarget({ manager, workspaceId, machineId });
+  if (daemonTarget.isLocalEnvironment || !daemonTarget.sameReplica) {
+    return { retried: false, freshness: currentFreshness };
+  }
+  try {
+    await manager.syncFlockDocOrThrow(getMachineFlockDocId(workspaceId, machineId), {
+      reason: `${reason}:${machineId}`,
+      requireRemoteConfirmation: true,
+    });
+    return { retried: true, freshness: { confirmed: true } };
+  } catch (error) {
+    getLogger('session').warn(
+      `Machine Flock same-replica miss sync was not confirmed (${reason}:${machineId}): ${formatErrorMessage(error)}`
+    );
+    return {
+      retried: false,
+      freshness: {
+        confirmed: false,
+        error: getSyncRetryability(error) === false ? error : currentFreshness.error,
+      },
+    };
+  }
+}
+
 export async function resolveLocalProjectRefOrThrow(
   manager: LoroDocumentManager,
   workspaceId: WorkspaceId,
@@ -1300,15 +1361,33 @@ export async function resolveLocalProjectRefOrThrow(
   if (!normalizedSelector) {
     throw new Error('Missing local project selector.');
   }
-  const freshness = await syncMachineFlockDocsForRead(
+  let freshness = await syncMachineFlockDocsForRead(
     manager,
     workspaceId,
     [machineId],
     'session.local-projects'
   );
-  const localProjects = Object.values(
+  let localProjects = Object.values(
     await readMachineLocalProjects(manager.repo, workspaceId, machineId)
   );
+  if (
+    localProjects.length === 0 ||
+    selectLocalProjectsBySelector(localProjects, normalizedSelector).length === 0
+  ) {
+    const confirmedMiss = await confirmSameReplicaMachineFlockOnMiss(
+      manager,
+      workspaceId,
+      machineId,
+      freshness,
+      'session.local-projects'
+    );
+    freshness = confirmedMiss.freshness;
+    if (confirmedMiss.retried) {
+      localProjects = Object.values(
+        await readMachineLocalProjects(manager.repo, workspaceId, machineId)
+      );
+    }
+  }
   if (localProjects.length === 0) {
     assertMachineFlockCacheSufficient(freshness, 'Local project catalog is unavailable.', {
       kind: 'project',
@@ -2021,14 +2100,22 @@ export function validateTurnConfigOptionValues(
         `ACP config option is absent from the local replica: ${id}.`,
         { kind: 'ACP option', id }
       );
-      throw new Error(`Unknown ACP config option for the selected agent: ${id}.`);
+      throw new SessionRunConfigValidationError(
+        `Unknown ACP config option for the selected agent: ${id}.`,
+        'agent_config'
+      );
     }
     const error = validateConfigOptionValue(option, value);
     if (error) {
       if (option.type === 'select' && typeof value === 'string') {
         assertMachineFlockCacheSufficient(freshness, error, { kind: 'ACP option', id });
       }
-      throw new Error(error);
+      throw new SessionRunConfigValidationError(
+        error,
+        option.category === 'mode' || option.category === '_permission'
+          ? 'permission'
+          : 'agent_config'
+      );
     }
   }
 }
@@ -2051,11 +2138,15 @@ function validateModelDependentTurnConfigOptionValues(
     ])
   );
   const efforts = getAcpModelEffortChoices(capability, targetModelId);
+  const declaredSpeedTiers = getAcpModelSpeedTiers(capability, targetModelId);
   const declaredFast = getAcpModelFastSupport(capability, targetModelId);
   for (const [id, value] of Object.entries(values)) {
-    if (isTurnEffortEntry(optionsById, id)) {
+    if (isTurnEffortEntry(optionsById, id, capability)) {
       if (typeof value !== 'string') {
-        throw new Error(`Config option "${id}" expects a select value.`);
+        throw new SessionRunConfigValidationError(
+          `Config option "${id}" expects a select value.`,
+          'agent_config'
+        );
       }
       if (efforts !== undefined) {
         if (!efforts.includes(value)) {
@@ -2064,8 +2155,11 @@ function validateModelDependentTurnConfigOptionValues(
             `Reasoning effort is absent from the local replica for model ${targetModelId}.`,
             { kind: 'ACP option', id }
           );
-          throw new Error(
-            `Invalid reasoning effort for model ${targetModelId}: ${String(value)}. Allowed values: ${efforts.join(', ')}.`
+          throw new SessionRunConfigValidationError(
+            efforts.length === 0
+              ? `Model ${targetModelId} does not offer a reasoning effort option.`
+              : `Invalid reasoning effort for model ${targetModelId}: ${String(value)}. Allowed values: ${efforts.join(', ')}.`,
+            'agent_config'
           );
         }
         validatedIds.add(id);
@@ -2074,24 +2168,77 @@ function validateModelDependentTurnConfigOptionValues(
       }
     } else if (isAcpFastModeConfigId(id)) {
       const option = optionsById.get(id);
+      const isNamedSpeedTier =
+        value === ACP_FAST_MODE_VALUE_FAST || value === ACP_FAST_MODE_VALUE_ULTRAFAST;
+      if (isNamedSpeedTier) {
+        if (declaredSpeedTiers !== undefined) {
+          if (!declaredSpeedTiers.includes(value)) {
+            assertMachineFlockCacheSufficient(
+              freshness,
+              `Speed tier ${value} is unavailable in the local replica for model ${targetModelId}.`,
+              { kind: 'ACP option', id }
+            );
+            throw new SessionRunConfigValidationError(
+              declaredSpeedTiers.length === 0
+                ? `Model ${targetModelId} does not offer fast mode.`
+                : `Invalid speed tier for model ${targetModelId}: ${value}. Allowed values: ${[ACP_CONFIG_OPTION_OFF_VALUE, ...declaredSpeedTiers].join(', ')}.`,
+              'agent_config'
+            );
+          }
+          validatedIds.add(id);
+          continue;
+        }
+        if (targetModelId !== probedModelId) {
+          validatedIds.add(id);
+          continue;
+        }
+      }
       if (option?.type === 'boolean' && typeof value !== 'boolean') {
-        throw new Error(`Config option "${id}" expects a boolean value.`);
+        throw new SessionRunConfigValidationError(
+          `Config option "${id}" expects a boolean value.`,
+          'agent_config'
+        );
       }
       if (option?.type === 'select') {
-        if (typeof value !== 'string') {
-          throw new Error(`Config option "${id}" expects a select value.`);
+        if (typeof value !== 'string' && typeof value !== 'boolean') {
+          throw new SessionRunConfigValidationError(
+            `Config option "${id}" expects a select value.`,
+            'agent_config'
+          );
+        }
+        if (typeof value === 'boolean') {
+          if (declaredFast === false && value === true) {
+            assertMachineFlockCacheSufficient(
+              freshness,
+              `Fast mode is unavailable in the local replica for model ${targetModelId}.`,
+              { kind: 'ACP option', id }
+            );
+            throw new SessionRunConfigValidationError(
+              `Model ${targetModelId} does not offer fast mode.`,
+              'agent_config'
+            );
+          }
+          validatedIds.add(id);
+          continue;
+        }
+        if (isAcpNormalSpeedAlias(value)) {
+          validatedIds.add(id);
+          continue;
         }
         // A custom raw select value has no model-independent toggle meaning.
         // Leave its membership validation to the ordinary catalog validator.
-        if (value !== ACP_CONFIG_OPTION_ON_VALUE && value !== ACP_CONFIG_OPTION_OFF_VALUE) {
+        if (value !== ACP_CONFIG_OPTION_ON_VALUE) {
           continue;
         }
       } else if (
         typeof value !== 'boolean' &&
         value !== ACP_CONFIG_OPTION_ON_VALUE &&
-        value !== ACP_CONFIG_OPTION_OFF_VALUE
+        !isAcpNormalSpeedAlias(value)
       ) {
-        throw new Error(`Config option "${id}" expects a boolean or on/off value.`);
+        throw new SessionRunConfigValidationError(
+          `Config option "${id}" expects a boolean or on/off value.`,
+          'agent_config'
+        );
       }
       // Off on a model without Fast is already the case; on cannot happen.
       if (declaredFast === false && (value === true || value === ACP_CONFIG_OPTION_ON_VALUE)) {
@@ -2100,7 +2247,10 @@ function validateModelDependentTurnConfigOptionValues(
           `Fast mode is unavailable in the local replica for model ${targetModelId}.`,
           { kind: 'ACP option', id }
         );
-        throw new Error(`Model ${targetModelId} does not offer fast mode.`);
+        throw new SessionRunConfigValidationError(
+          `Model ${targetModelId} does not offer fast mode.`,
+          'agent_config'
+        );
       }
       // The probe's snapshot says nothing about the target model's Fast; a
       // declared Fast, or an unknown one, is left to the agent at dispatch.
@@ -2139,9 +2289,16 @@ export function validateCreateTurnConfigOptionValues(
 
 function isTurnEffortEntry(
   optionsById: ReadonlyMap<string, AcpConfigOptionSummary>,
-  id: string
+  id: string,
+  capability?: AcpCapabilityCacheEntry
 ): boolean {
-  return isAcpThoughtLevelConfigOption(optionsById.get(id) ?? { id }) || id === 'effort';
+  const knownOption =
+    optionsById.get(id) ?? capability?.configOptions?.find((option) => option.id === id);
+  return (
+    isAcpThoughtLevelConfigOption(knownOption ?? { id }) ||
+    id === 'effort' ||
+    id === 'thought_level'
+  );
 }
 
 export function filterCompatibleTurnConfigOptionValues(
@@ -2160,6 +2317,7 @@ export function filterCompatibleTurnConfigOptionValues(
   );
   const probedModelId = findTurnConfigOptionByCategory(capability, 'model')?.currentValue;
   const efforts = getAcpModelEffortChoices(capability, targetModelId);
+  const speedTiers = getAcpModelSpeedTiers(capability, targetModelId);
   const fastSupport = getAcpModelFastSupport(capability, targetModelId);
   // A different (or unknown) probe model cannot invalidate the target's
   // recorded controls. Without per-model data, preserve them for runtime.
@@ -2169,17 +2327,31 @@ export function filterCompatibleTurnConfigOptionValues(
   const compatible = Object.fromEntries(
     Object.entries(values).filter(([id, value]) => {
       if (targetModelId) {
-        if (isTurnEffortEntry(optionsById, id)) {
+        if (isTurnEffortEntry(optionsById, id, capability)) {
           if (efforts !== undefined) return typeof value === 'string' && efforts.includes(value);
           if (keepUnverified) return typeof value === 'string';
         } else if (isAcpFastModeConfigId(id)) {
+          if (speedTiers !== undefined) {
+            if (speedTiers.length === 0) return false;
+            if (value === ACP_FAST_MODE_VALUE_ULTRAFAST) {
+              return speedTiers.includes(ACP_FAST_MODE_VALUE_ULTRAFAST);
+            }
+            if (value === ACP_FAST_MODE_VALUE_FAST) {
+              return speedTiers.includes(ACP_FAST_MODE_VALUE_FAST);
+            }
+            if (isAcpNormalSpeedAlias(value)) {
+              return true;
+            }
+          }
           // A model known without Fast has nothing to carry a Fast value to.
           if (fastSupport === false) return false;
           if (keepUnverified) {
             return (
               typeof value === 'boolean' ||
               value === ACP_CONFIG_OPTION_ON_VALUE ||
-              value === ACP_CONFIG_OPTION_OFF_VALUE
+              isAcpNormalSpeedAlias(value) ||
+              value === ACP_FAST_MODE_VALUE_FAST ||
+              value === ACP_FAST_MODE_VALUE_ULTRAFAST
             );
           }
         }
@@ -2224,7 +2396,9 @@ export function validateTurnModeAndModel(
       `ACP mode is absent from the local replica: ${config.modeId}.`,
       { kind: 'ACP mode', id: config.modeId }
     );
-    throw new Error(`Unsupported ACP mode for the selected agent: ${config.modeId}.`);
+    const message = `Unsupported ACP mode for the selected agent: ${config.modeId}.`;
+    if (capability) throw new SessionRunConfigValidationError(message, 'permission');
+    throw new Error(message);
   }
   if (config.modelId && !getSupportedTurnSelectorIds(capability, 'model').has(config.modelId)) {
     assertMachineFlockCacheSufficient(
@@ -2232,7 +2406,9 @@ export function validateTurnModeAndModel(
       `ACP model is absent from the local replica: ${config.modelId}.`,
       { kind: 'ACP model', id: config.modelId }
     );
-    throw new Error(`Unsupported ACP model for the selected agent: ${config.modelId}.`);
+    const message = `Unsupported ACP model for the selected agent: ${config.modelId}.`;
+    if (capability) throw new SessionRunConfigValidationError(message, 'agent_config');
+    throw new Error(message);
   }
 }
 
@@ -2323,21 +2499,12 @@ type AgentAcpCapabilityReadArgs = {
   localOnly?: boolean;
 };
 
-async function readAgentAcpCapabilitySnapshot(args: AgentAcpCapabilityReadArgs): Promise<{
-  capability: AcpCapabilityCacheEntry | undefined;
-  freshness: MachineFlockFreshness;
-}> {
+async function readAgentAcpCapabilityFromRepo(
+  args: AgentAcpCapabilityReadArgs
+): Promise<AcpCapabilityCacheEntry | undefined> {
   if (!args.agentConfigId) {
-    return { capability: undefined, freshness: { confirmed: true } };
+    return undefined;
   }
-  const freshness = args.localOnly
-    ? { confirmed: true as const }
-    : await syncMachineFlockDocsForRead(
-        args.manager,
-        args.workspaceId,
-        [args.machineId],
-        'session.acp-capabilities'
-      );
   const handle = await args.manager.repo.openFlockDoc(
     getMachineFlockDocId(args.workspaceId, args.machineId)
   );
@@ -2347,11 +2514,65 @@ async function readAgentAcpCapabilitySnapshot(args: AgentAcpCapabilityReadArgs):
     })
   );
   const cached = capabilities[getAcpCapabilityCacheKey(args.agentConfigId)];
-  const capability =
-    'runtimeOverrides' in args
-      ? getReadableAcpCapabilityCacheEntryForRuntimeOverrides(cached, args.runtimeOverrides)
-      : getReadableAcpCapabilityCacheEntry(cached);
-  return { capability, freshness };
+  return 'runtimeOverrides' in args
+    ? getReadableAcpCapabilityCacheEntryForRuntimeOverrides(cached, args.runtimeOverrides)
+    : getReadableAcpCapabilityCacheEntry(cached);
+}
+
+async function readAgentAcpCapabilitySnapshot(args: AgentAcpCapabilityReadArgs): Promise<{
+  capability: AcpCapabilityCacheEntry | undefined;
+  freshness: MachineFlockFreshness;
+}> {
+  if (!args.agentConfigId) {
+    return { capability: undefined, freshness: { confirmed: true } };
+  }
+  if (args.localOnly) {
+    return {
+      capability: await readAgentAcpCapabilityFromRepo(args),
+      freshness: { confirmed: true },
+    };
+  }
+  const daemonTarget = await resolveDaemonTarget({
+    manager: args.manager,
+    workspaceId: args.workspaceId,
+    machineId: args.machineId,
+  });
+  if (!daemonTarget.isLocalEnvironment && daemonTarget.sameReplica) {
+    const localCapability = await readAgentAcpCapabilityFromRepo(args);
+    if (localCapability !== undefined) {
+      return { capability: localCapability, freshness: { confirmed: true } };
+    }
+    const unconfirmed: MachineFlockFreshness = {
+      confirmed: false,
+      error: new FlockSyncUnavailableError({
+        message: `Machine Flock read used the local daemon replica without remote confirmation (session.acp-capabilities:${args.machineId})`,
+        reason: 'local-replica-unconfirmed',
+      }),
+    };
+    const confirmedMiss = await confirmSameReplicaMachineFlockOnMiss(
+      args.manager,
+      args.workspaceId,
+      args.machineId,
+      unconfirmed,
+      'session.acp-capabilities'
+    );
+    return {
+      capability: confirmedMiss.retried
+        ? await readAgentAcpCapabilityFromRepo(args)
+        : localCapability,
+      freshness: confirmedMiss.freshness,
+    };
+  }
+  const freshness = await syncMachineFlockDocsForRead(
+    args.manager,
+    args.workspaceId,
+    [args.machineId],
+    'session.acp-capabilities'
+  );
+  return {
+    capability: await readAgentAcpCapabilityFromRepo(args),
+    freshness,
+  };
 }
 
 export async function readAgentAcpCapability(
@@ -2659,19 +2880,33 @@ export async function ensureTargetMachineNotOffline(args: {
   machineId: MachineId;
   manager: Pick<LoroDocumentManager, 'getMachinePresenceView'>;
 }): Promise<MachinePresence> {
-  const environment = getSessionCommandEnvironment();
-  if (environment) {
-    if (args.workspaceId !== environment.workspace.id)
+  const target = await resolveDaemonTarget({
+    auth: args.auth,
+    manager: args.manager,
+    workspaceId: args.workspaceId,
+    machineId: args.machineId,
+  });
+  if (target.isLocalEnvironment) {
+    if (target.sameReplica) {
+      return 'online';
+    }
+    const environment = getSessionCommandEnvironment();
+    const remote =
+      environment && args.workspaceId === environment.workspace.id
+        ? environment.host.remote
+        : undefined;
+    if (!remote) {
       throw new Error('Target machine is unavailable in this workspace');
-    if (args.machineId === environment.auth.machineId) return 'online';
-    const remote = environment.host.remote;
-    if (!remote) throw new Error('Target machine is unavailable in this workspace');
+    }
     // A hub that cannot say leaves it to the session document, which waits for the machine.
     const online = await remote.isOnline(args.machineId);
     if (online === false) throw new MachineOfflineError({ machineId: args.machineId });
     return online === true ? 'online' : 'unknown';
   }
   if (args.machineId === args.auth.machineId) {
+    if (target.sameReplica) {
+      return 'online';
+    }
     await ensureLocalRuntimeAvailable(args.machineId, args.workspaceId);
     return 'online';
   }
@@ -2759,6 +2994,7 @@ async function readResolvedSessionMachineAccess(args: {
   machineId: MachineId;
   requester: ResolvedSessionRequester;
   localProjectId?: string;
+  manager?: LoroDocumentManager;
 }): Promise<MachineAccessCheckResult> {
   const encrypted = await readEncryptedMachineAccess({
     machineId: args.machineId,
@@ -2775,6 +3011,19 @@ async function readResolvedSessionMachineAccess(args: {
       requesterUserId: args.requester.userId,
       localProjectId: args.localProjectId,
     });
+  }
+  const daemonManager = args.manager ?? getDaemonWorkspace()?.manager;
+  if (daemonManager) {
+    const { nativeOwnerAccess: nativeOwner } = await resolveDaemonTarget({
+      auth: args.auth,
+      manager: daemonManager,
+      workspaceId: args.workspaceId,
+      machineId: args.machineId,
+      requesterUserId: args.requester.userId,
+    });
+    if (nativeOwner !== undefined) {
+      return nativeOwner ? { allowed: true } : { allowed: false, reason: 'requester_not_member' };
+    }
   }
   const target = {
     token: args.auth.token,
@@ -2803,6 +3052,7 @@ async function assertMachineAccess(args: {
   machineId: MachineId;
   requester: ResolvedSessionRequester;
   localProjectId?: string;
+  manager?: LoroDocumentManager;
 }): Promise<void> {
   const access = await readResolvedSessionMachineAccess(args);
   if (!access.allowed) {
@@ -2812,6 +3062,7 @@ async function assertMachineAccess(args: {
 
 async function dispatchTurnFastPath(args: {
   auth: AuthContext;
+  manager: LoroDocumentManager;
   workspaceId: WorkspaceId;
   machineId: MachineId;
   sessionId: SessionId;
@@ -2821,9 +3072,14 @@ async function dispatchTurnFastPath(args: {
   inputOrigin: 'human' | 'agent';
   inputConfig: SessionTurnInputConfig | undefined;
 }): Promise<void> {
-  const environment = getSessionCommandEnvironment();
-  if (environment && args.machineId === environment.auth.machineId) {
-    await environment.host.dispatchSession(
+  const { localHost } = await resolveDaemonTarget({
+    auth: args.auth,
+    manager: args.manager,
+    workspaceId: args.workspaceId,
+    machineId: args.machineId,
+  });
+  if (localHost) {
+    await localHost.dispatchSession(
       args.sessionId,
       args.inputConfig
         ? {
@@ -2839,6 +3095,7 @@ async function dispatchTurnFastPath(args: {
   if (!args.inputConfig) {
     return;
   }
+  const environment = getSessionCommandEnvironment();
   if (environment) {
     // Another machine of the LAN picks the turn up from the session document;
     // the request only spares it the wait.
@@ -2852,6 +3109,7 @@ async function dispatchTurnFastPath(args: {
             userTurnId: args.userTurnId,
             userId: args.userId,
             timestamp: args.timestamp,
+            inputOrigin: args.inputOrigin,
             inputConfig,
             timeoutMs: 15_000,
           })
@@ -2893,6 +3151,23 @@ async function writeDispatchPointer(args: {
   await args.manager.repo.upsertDocMeta(getSessionRoomId(args.sessionId), {
     latestUserMsgId: args.userTurnId,
   } satisfies Partial<SessionMeta>);
+}
+
+async function persistDispatchedSessionWrite(args: {
+  sameReplica: boolean;
+  manager: LoroDocumentManager;
+  sessionDoc: SessionDocument;
+  reason: string;
+}): Promise<void> {
+  if (args.sameReplica) {
+    if (typeof args.manager.repo.flush === 'function') await args.manager.repo.flush();
+    return;
+  }
+  await confirmDispatchSyncedBestEffort({
+    manager: args.manager,
+    sessionDoc: args.sessionDoc,
+    reason: args.reason,
+  });
 }
 
 /**
@@ -2958,23 +3233,22 @@ function selectUniqueMachineByIdOrName(machines: MachineMeta[], selector: string
   if (!normalizedSelector) {
     throw new Error('Missing machine selector.');
   }
-  const idMatch = machines.find((machine) => machine.id === normalizedSelector);
-  if (idMatch) {
-    return idMatch;
-  }
-  const nameMatches = machines.filter(
-    (machine) => normalizeCliValue(machine.name) === normalizedSelector
-  );
-  if (nameMatches.length === 1) {
-    return nameMatches[0]!;
-  }
-  if (nameMatches.length > 1) {
+  try {
+    const resolved = resolveMcpMachineSelection(normalizedSelector, machines);
+    if (resolved) {
+      return resolved;
+    }
+  } catch {
     throw new Error(
-      `Machine selector is ambiguous: ${normalizedSelector}. Use a machine id. Candidates: ${formatMachineCandidates(nameMatches)}`
+      `Machine selector is ambiguous: ${normalizedSelector}. Use a machine id. Candidates: ${formatMachineCandidates(machines)}`
     );
   }
+  const hints = formatDidYouMeanSuffix(
+    normalizedSelector,
+    machines.map((machine) => ({ id: machine.id, name: machine.name }))
+  );
   throw new Error(
-    `Machine not found: ${normalizedSelector}. Candidates: ${formatMachineCandidates(machines)}`
+    `Machine not found: ${normalizedSelector}. Candidates: ${formatMachineCandidates(machines)}${hints}`
   );
 }
 
@@ -3113,6 +3387,26 @@ async function resolveTargetMachineForCreate(args: {
   if (machines.length === 0) {
     throw new Error('No machines are registered in this workspace.');
   }
+  const parent = args.parentSessionId
+    ? await resolveSessionMetaOrThrow(args.manager, args.parentSessionId)
+    : undefined;
+  const effectiveSelector =
+    normalizeCliValue(args.machineSelector) ??
+    parent?.machineId ??
+    normalizeCliValue(args.defaultMachineId) ??
+    args.auth.machineId;
+  const exactMachine = machines.find((machine) => machine.id === effectiveSelector);
+  if (exactMachine && (!parent || exactMachine.id === parent.machineId)) {
+    const exactAccess = await readResolvedSessionMachineAccess({
+      auth: args.auth,
+      workspaceId: args.workspaceId,
+      machineId: exactMachine.id,
+      requester: args.requester,
+    });
+    if (exactAccess.allowed) {
+      return exactMachine;
+    }
+  }
   const authorizedMachines = await listAuthorizedMachineMetasForCreate({
     auth: args.auth,
     workspaceId: args.workspaceId,
@@ -3122,9 +3416,6 @@ async function resolveTargetMachineForCreate(args: {
   if (authorizedMachines.length === 0) {
     throw new Error('No authorized machines are available in this workspace.');
   }
-  const parent = args.parentSessionId
-    ? await resolveSessionMetaOrThrow(args.manager, args.parentSessionId)
-    : undefined;
   return selectTargetMachineForCreate({
     authorizedMachines,
     authMachineId: args.auth.machineId,
@@ -3145,7 +3436,9 @@ async function listAgentConfigsForMachine(
     [machineId],
     'session.agent-configs'
   );
-  const configs = await listMergedAgentConfigs(manager.repo, workspaceId, [machineId]);
+  const configs = (await listMergedAgentConfigs(manager.repo, workspaceId, [machineId])).filter(
+    (config) => config.machineId === machineId
+  );
   configs.sort((left, right) => {
     const nameCompare = left.name.localeCompare(right.name);
     if (nameCompare !== 0) {
@@ -3179,6 +3472,17 @@ export function selectDefaultAgentConfigForCreate(
   return configs.length === 1 ? configs[0] : undefined;
 }
 
+function sortAgentConfigsForCreate(configs: AgentConfigMeta[]): AgentConfigMeta[] {
+  configs.sort((left, right) => {
+    const nameCompare = left.name.localeCompare(right.name);
+    if (nameCompare !== 0) {
+      return nameCompare;
+    }
+    return left.id.localeCompare(right.id);
+  });
+  return configs;
+}
+
 async function resolveAgentConfigForCreate(args: {
   manager: LoroDocumentManager;
   workspaceId: WorkspaceId;
@@ -3186,11 +3490,38 @@ async function resolveAgentConfigForCreate(args: {
   selector?: string;
   currentSession?: SessionMeta;
 }): Promise<AgentConfigMeta> {
-  const { configs, freshness } = await listAgentConfigsForMachine(
+  let { configs, freshness } = await listAgentConfigsForMachine(
     args.manager,
     args.workspaceId,
     args.machineId
   );
+  const selector =
+    normalizeCliValue(args.selector) ?? normalizeCliValue(process.env.LODY_AGENT_CONFIG_ID);
+  const matchesConfigSelector = (candidates: readonly AgentConfigMeta[], raw: string): boolean => {
+    try {
+      return resolveMcpAgentConfigSelection(raw, candidates) !== undefined;
+    } catch {
+      return true;
+    }
+  };
+  const isSelectorMissing = Boolean(selector) && !matchesConfigSelector(configs, selector!);
+  if (configs.length === 0 || isSelectorMissing) {
+    const confirmedMiss = await confirmSameReplicaMachineFlockOnMiss(
+      args.manager,
+      args.workspaceId,
+      args.machineId,
+      freshness,
+      'session.agent-configs'
+    );
+    freshness = confirmedMiss.freshness;
+    if (confirmedMiss.retried) {
+      configs = sortAgentConfigsForCreate(
+        (
+          await listMergedAgentConfigs(args.manager.repo, args.workspaceId, [args.machineId])
+        ).filter((config) => config.machineId === args.machineId)
+      );
+    }
+  }
   if (configs.length === 0) {
     assertMachineFlockCacheSufficient(freshness, 'Agent config catalog is unavailable.', {
       kind: 'agent config',
@@ -3198,14 +3529,8 @@ async function resolveAgentConfigForCreate(args: {
     });
     throw new Error(`No agent config exists on machine ${args.machineId}.`);
   }
-  const selector =
-    normalizeCliValue(args.selector) ?? normalizeCliValue(process.env.LODY_AGENT_CONFIG_ID);
   if (selector) {
-    if (
-      !configs.some(
-        (config) => config.id === selector || normalizeCliValue(config.name) === selector
-      )
-    ) {
+    if (!matchesConfigSelector(configs, selector)) {
       assertMachineFlockCacheSufficient(
         freshness,
         `Agent config is absent from the local replica: ${selector}.`,
@@ -3222,9 +3547,89 @@ async function resolveAgentConfigForCreate(args: {
   if (defaultConfig) {
     return defaultConfig;
   }
-  throw new Error(
-    `Multiple agent configs are available on machine ${args.machineId}; pass --agent-config. Candidates: ${formatAgentConfigCandidates(configs)}`
+  throw new AgentConfigAmbiguousError(
+    args.machineId,
+    configs,
+    rankAgentConfigCandidates(
+      configs,
+      args.machineId,
+      await listSessionMetasForWorkspace(args.manager).catch(() => [])
+    )
   );
+}
+
+/** One ambiguous candidate with what tells it apart from same-named configs. */
+export type AgentConfigCandidate = {
+  id: string;
+  name: string;
+  description?: string;
+  brand?: string;
+  model?: string;
+  /** Last message of a Session on this machine where this config produced a reply. */
+  lastRanAt?: string;
+};
+
+const AGENT_CONFIG_DESCRIPTION_CHARS = 80;
+
+/**
+ * Candidates most recently run on the machine first: a Session there whose assistant
+ * replied (`lastModel` set) shows the config was launchable, unlike a configured but
+ * signed-out one. Unused configs follow in name order.
+ */
+export function rankAgentConfigCandidates(
+  configs: readonly AgentConfigMeta[],
+  machineId: MachineId,
+  sessions: readonly SessionMeta[]
+): AgentConfigCandidate[] {
+  const latest = new Map<string, SessionMeta>();
+  for (const session of sessions) {
+    if (session.machineId !== machineId || !session.agentConfigId || !session.lastModel) continue;
+    const known = latest.get(session.agentConfigId);
+    if (!known || (session.lastMessageAt ?? 0) > (known.lastMessageAt ?? 0))
+      latest.set(session.agentConfigId, session);
+  }
+  return configs
+    .map((config) => {
+      const session = latest.get(config.id);
+      const description = config.description?.trim();
+      const model =
+        session?.lastModel?.name ?? session?.lastModel?.modelId ?? config.sessionDefaults?.modelId;
+      return {
+        ranAt: session?.lastMessageAt ?? 0,
+        candidate: {
+          id: config.id,
+          name: config.name,
+          ...(description
+            ? {
+                description: Array.from(description)
+                  .slice(0, AGENT_CONFIG_DESCRIPTION_CHARS)
+                  .join(''),
+              }
+            : {}),
+          ...(config.brandId ? { brand: config.brandId } : {}),
+          ...(model ? { model } : {}),
+          ...(session?.lastMessageAt
+            ? { lastRanAt: new Date(session.lastMessageAt).toISOString() }
+            : {}),
+        },
+      };
+    })
+    .sort((left, right) => right.ranAt - left.ranAt)
+    .map(({ candidate }) => candidate);
+}
+
+/** Several configs fit and none was chosen; never resolved by guessing. */
+export class AgentConfigAmbiguousError extends Error {
+  constructor(
+    readonly machineId: MachineId,
+    configs: AgentConfigMeta[],
+    readonly candidates: readonly AgentConfigCandidate[]
+  ) {
+    super(
+      `Multiple agent configs are available on machine ${machineId}; pass --agent-config. Candidates: ${formatAgentConfigCandidates(configs)}`
+    );
+    this.name = 'AgentConfigAmbiguousError';
+  }
 }
 
 /**
@@ -3421,16 +3826,41 @@ async function resolveLocalProjectRefOnMachineOrThrow(
   if (!normalizedSelector) {
     throw new Error('Missing local project selector.');
   }
-  const freshness = await syncMachineFlockDocsForRead(
+  let freshness = await syncMachineFlockDocsForRead(
     manager,
     workspaceId,
     [machineId],
     'session.local-projects'
   );
-  const localProjects = Object.values(
+  let localProjects = Object.values(
     await readMachineLocalProjects(manager.repo, workspaceId, machineId)
   );
-  if (localProjects.length === 0) {
+  const matchesProject = (cands: LocalProjectMeta[], raw: string): boolean => {
+    try {
+      return (
+        resolveMcpLocalProjectSelection(raw, cands, selectLocalProjectsBySelector(cands, raw)) !==
+        undefined
+      );
+    } catch {
+      return true;
+    }
+  };
+  if (!localProjects.length || !matchesProject(localProjects, normalizedSelector)) {
+    const confirmedMiss = await confirmSameReplicaMachineFlockOnMiss(
+      manager,
+      workspaceId,
+      machineId,
+      freshness,
+      'session.local-projects'
+    );
+    freshness = confirmedMiss.freshness;
+    if (confirmedMiss.retried) {
+      localProjects = Object.values(
+        await readMachineLocalProjects(manager.repo, workspaceId, machineId)
+      );
+    }
+  }
+  if (!localProjects.length) {
     assertMachineFlockCacheSufficient(freshness, 'Local project catalog is unavailable.', {
       kind: 'project',
       id: normalizedSelector,
@@ -3444,30 +3874,35 @@ async function resolveLocalProjectRefOnMachineOrThrow(
     localProjects,
     requester,
   });
-  if (authorizedLocalProjects.length === 0) {
+  if (!authorizedLocalProjects.length)
     throw new Error('No authorized local projects are available on the target machine.');
+  let project: LocalProjectMeta | undefined;
+  try {
+    project = resolveMcpLocalProjectSelection(
+      normalizedSelector,
+      authorizedLocalProjects,
+      selectLocalProjectsBySelector(authorizedLocalProjects, normalizedSelector)
+    );
+  } catch {
+    throw new Error(
+      `Local project selector is ambiguous on ${machineId}: ${normalizedSelector}. Use a project id instead.`
+    );
   }
-  const matches = selectLocalProjectsBySelector(authorizedLocalProjects, normalizedSelector);
-  if (matches.length === 0) {
-    if (selectLocalProjectsBySelector(localProjects, normalizedSelector).length === 0) {
+  if (!project) {
+    if (!matchesProject(localProjects, normalizedSelector))
       assertMachineFlockCacheSufficient(
         freshness,
         `Local project is absent from the local replica: ${normalizedSelector}.`,
         { kind: 'project', id: normalizedSelector }
       );
-    }
+    const hints = formatDidYouMeanSuffix(
+      normalizedSelector,
+      authorizedLocalProjects.map((e) => ({ id: e.id, name: e.name, rootPath: e.rootPath }))
+    );
     throw new Error(
-      `Local project not found on ${machineId}: ${normalizedSelector}. Candidates: ${authorizedLocalProjects
-        .map((project) => `${project.name} (${project.id})`)
-        .join(', ')}`
+      `Local project not found on ${machineId}: ${normalizedSelector}. Candidates: ${authorizedLocalProjects.map((e) => `${e.name} (${e.id})`).join(', ')}${hints}`
     );
   }
-  if (matches.length > 1) {
-    throw new Error(
-      `Local project selector is ambiguous on ${machineId}: ${normalizedSelector}. Use a project id instead.`
-    );
-  }
-  const project = matches[0]!;
   const { branch, githubRepoFullName } = await resolveLocalProjectCreateGitContextOnMachine({
     auth,
     workspaceId,
@@ -3709,6 +4144,11 @@ export async function validateSessionCreateOptions(args: {
    * Operation is accepted, instead of failing after the target ids are fixed.
    */
   dispatchConfig?: ResolvedTurnDispatchConfig;
+  onResolvedTargets?: (targets: {
+    machineId: MachineId;
+    agentConfigId: AgentConfigMeta['id'];
+    localProjectId?: LocalProjectId;
+  }) => void;
 }): Promise<ResolvedTurnDispatchConfig> {
   const requester = resolveSessionRequester(
     args.auth,
@@ -3716,6 +4156,13 @@ export async function validateSessionCreateOptions(args: {
     args.options.delegatedRequester
   );
   const resolved = await resolveCreateContext({ ...args, requester });
+  args.onResolvedTargets?.({
+    machineId: resolved.targetMachine.id,
+    agentConfigId: resolved.agentConfig.id,
+    ...(resolved.project?.kind === 'local'
+      ? { localProjectId: resolved.project.localProjectId }
+      : {}),
+  });
   return await resolveEffectiveSessionCreateDispatchConfig({
     manager: args.manager,
     workspaceId: args.workspace.id as WorkspaceId,
@@ -3723,6 +4170,7 @@ export async function validateSessionCreateOptions(args: {
     project: resolved.project,
     openedBySessionId: resolved.openedBySessionId,
     dispatchConfig: args.dispatchConfig ?? resolveTurnDispatchConfig({}),
+    ...(args.options.agentRoleId ? { agentRoleId: args.options.agentRoleId } : {}),
   });
 }
 
@@ -3736,6 +4184,8 @@ export async function resolveEffectiveSessionCreateDispatchConfig(args: {
   localOnly?: boolean;
   /** Matching immutable Turn evidence, checked against frozen inherited provenance. */
   authoredInheritedModel?: { modelId: string | undefined };
+  /** Present when creating from an Agent Role; reconciles absent model option keys. */
+  agentRoleId?: string;
 }): Promise<ResolvedTurnDispatchConfig> {
   const {
     frozenInheritedInputConfig,
@@ -3852,6 +4302,17 @@ export async function resolveEffectiveSessionCreateDispatchConfig(args: {
     else delete dispatchConfig.modelId;
     if (canonical.configOptionValues !== undefined) {
       dispatchConfig.configOptionValues = canonical.configOptionValues;
+    } else {
+      delete dispatchConfig.configOptionValues;
+    }
+  }
+  if (args.agentRoleId && capability) {
+    const reconciledRole = reconcileAgentRoleRunConfig(dispatchConfig, capability);
+    if (
+      reconciledRole.configOptionValues &&
+      Object.keys(reconciledRole.configOptionValues).length > 0
+    ) {
+      dispatchConfig.configOptionValues = reconciledRole.configOptionValues;
     } else {
       delete dispatchConfig.configOptionValues;
     }
@@ -4095,6 +4556,7 @@ export async function prepareSessionInput(
     ...(Object.hasOwn(authoredDispatchOverrides, 'modelId')
       ? { authoredInheritedModel: { modelId: authoredDispatchOverrides.modelId } }
       : {}),
+    ...(options.agentRoleId ? { agentRoleId: options.agentRoleId } : {}),
   });
   Object.assign(effectiveDispatchConfig, authoredDispatchOverrides);
 
@@ -4300,13 +4762,21 @@ export async function createSessionResult(
       sessionDoc.recordHumanInputReceipt(userTurnId, requesterUserId);
     await commitPreparedSessionDispatch(manager, prepared);
     dispatched = true;
-    await confirmDispatchSyncedBestEffort({
+    const daemonTarget = await resolveDaemonTarget({
+      auth,
+      manager,
+      workspaceId: workspace.id as WorkspaceId,
+      machineId: targetMachine.id,
+    });
+    await persistDispatchedSessionWrite({
+      sameReplica: daemonTarget.sameReplica,
       manager,
       sessionDoc,
       reason: `session.create:${sessionId}`,
     });
     await dispatchTurnFastPath({
       auth,
+      manager,
       workspaceId: workspace.id as WorkspaceId,
       machineId: targetMachine.id,
       sessionId,
@@ -4351,6 +4821,7 @@ export async function validateSessionChatTarget(args: {
   sessionId: SessionId;
   requesterUserIdOverride?: string;
   delegatedRequester?: DelegatedSessionRequester;
+  workspaceMetaPrewriteSatisfied?: boolean;
 }): Promise<SessionMeta> {
   const requester = resolveSessionRequester(
     args.auth,
@@ -4363,6 +4834,7 @@ export async function validateSessionChatTarget(args: {
     manager: args.manager,
     sessionId: args.sessionId,
     requester,
+    workspaceMetaPrewriteSatisfied: args.workspaceMetaPrewriteSatisfied,
   });
 }
 
@@ -4372,8 +4844,28 @@ async function validateSessionChatTargetForRequester(args: {
   manager: LoroDocumentManager;
   sessionId: SessionId;
   requester: ResolvedSessionRequester;
+  workspaceMetaPrewriteSatisfied?: boolean;
 }): Promise<SessionMeta> {
-  await syncWorkspaceMetaForRead(args.manager, `session.chat:${args.sessionId}:prewrite:meta`);
+  let needsMetaSync = args.workspaceMetaPrewriteSatisfied !== true;
+  if (needsMetaSync) {
+    const localRecord = await args.manager.repo.getDocMeta(getSessionRoomId(args.sessionId));
+    if (localRecord?.meta && !isLoroRepoDocDeleted(localRecord)) {
+      const localMeta = localRecord.meta as SessionMeta;
+      const { authority } = await resolveDaemonTargetOrThrow({
+        auth: args.auth,
+        manager: args.manager,
+        workspaceId: args.workspace.id as WorkspaceId,
+        machineId: localMeta.machineId,
+        requesterUserId: args.requester.userId,
+      });
+      if (authority === 'local-daemon') {
+        needsMetaSync = false;
+      }
+    }
+  }
+  if (needsMetaSync) {
+    await syncWorkspaceMetaForRead(args.manager, `session.chat:${args.sessionId}:prewrite:meta`);
+  }
   const session = await resolveSessionMetaOrThrow(args.manager, args.sessionId);
   if (session.isArchived) {
     throw new Error(`Session ${args.sessionId} is archived. Restore it before chatting.`);
@@ -4384,6 +4876,7 @@ async function validateSessionChatTargetForRequester(args: {
     machineId: session.machineId,
     requester: args.requester,
     localProjectId: session.project?.kind === 'local' ? session.project.localProjectId : undefined,
+    manager: args.manager,
   });
   await ensureTargetMachineNotOffline({
     auth: args.auth,
@@ -4444,6 +4937,8 @@ export async function sendSessionChatResult(
     bypassSessionQuota?: boolean;
     /** Agent chat: steer a running turn instead of queueing behind it. */
     steerActiveTurn?: boolean;
+    workspaceMetaPrewriteSatisfied?: boolean;
+    prevalidatedTarget?: SessionMeta;
   },
   delegatedRequester?: DelegatedSessionRequester,
   input?: { paths?: string[]; attachments?: SessionInputAttachment[] }
@@ -4459,19 +4954,28 @@ export async function sendSessionChatResult(
   const requester = resolveSessionRequester(auth, requesterUserIdOverride, delegatedRequester);
   const requesterUserId = requester.userId;
   const author = resolveSessionInputAuthor(requesterUserId, delegatedRequester);
-  const session = await validateSessionChatTargetForRequester({
-    auth,
-    workspace,
+  const session =
+    orchestration?.prevalidatedTarget ??
+    (await validateSessionChatTargetForRequester({
+      auth,
+      workspace,
+      manager,
+      sessionId,
+      requester,
+      workspaceMetaPrewriteSatisfied: orchestration?.workspaceMetaPrewriteSatisfied,
+    }));
+
+  const daemonTarget = await syncSessionDocUnlessLocalDaemon({
     manager,
     sessionId,
-    requester,
+    reason: `session.chat:${sessionId}:prewrite:doc`,
+    authorityContext: {
+      auth,
+      workspaceId: workspace.id as WorkspaceId,
+      machineId: session.machineId,
+      requesterUserId,
+    },
   });
-
-  await syncDocForRead(
-    manager,
-    getSessionRoomId(sessionId),
-    `session.chat:${sessionId}:prewrite:doc`
-  );
   const sessionDoc = await manager.getOrCreateSessionDoc(sessionId);
   const backend = await createSessionBackend(sessionDoc, await sessionDoc.getMetaState());
   const quotaHistory = orchestration?.bypassSessionQuota
@@ -4515,17 +5019,6 @@ export async function sendSessionChatResult(
     capability,
     freshness,
   });
-  effectiveDispatchConfig.mcpServerIds =
-    frozenMcpServerIds ?? resolveSessionConversationConfig(historyForDefaults).mcpServerIds;
-  // An unconfigured follow-up retains the target's selected Role, never the sender's.
-  // Explicit execution changes clear it rather than claiming an unchanged preset.
-  const roleSelection =
-    !dispatchConfig.modeId &&
-    !dispatchConfig.modelId &&
-    !dispatchConfig.configOptionValues &&
-    !dispatchConfig.runConfig
-      ? resolveSessionConversationConfig(historyForDefaults)
-      : undefined;
   const mcpServerIds = await resolveMcpSelectionOrWorkspaceDefault({
     manager,
     workspaceId: workspace.id as WorkspaceId,
@@ -4533,6 +5026,18 @@ export async function sendSessionChatResult(
     project: session.project,
     machineId: session.machineId,
   });
+  effectiveDispatchConfig.mcpServerIds = mcpServerIds;
+  const hasExplicitRunConfigOverride = Boolean(
+    dispatchConfig.modeId ||
+    dispatchConfig.modelId ||
+    dispatchConfig.configOptionValues ||
+    dispatchConfig.runConfig
+  );
+  // An unconfigured follow-up retains the target's selected Role, never the sender's.
+  // Explicit execution changes clear it rather than claiming an unchanged preset.
+  const roleSelection = !hasExplicitRunConfigOverride
+    ? resolveSessionConversationConfig(historyForDefaults)
+    : undefined;
   const attachments =
     input?.attachments ??
     (await prepareSessionInputAttachments({
@@ -4555,7 +5060,7 @@ export async function sendSessionChatResult(
         : {}),
     }));
   const inputBlocks = buildCommandInputBlocks(prompt, attachments);
-  const environment = getSessionCommandEnvironment();
+  const localHost = daemonTarget.localHost;
   const derivedInputId = orchestration?.userTurnId ?? uuidV4();
   const derivation = await classifyDelegatedEncryptedInput(
     manager,
@@ -4571,7 +5076,7 @@ export async function sendSessionChatResult(
     orchestration?.steerActiveTurn && maySteer
       ? remoteMachine
         ? resolveActiveAssistantTurnId(historyForDefaults)
-        : environment?.host.readActiveTurnId(sessionId)
+        : localHost?.readActiveTurnId(sessionId)
       : undefined;
   const userTurn = await appendUserPromptHistory({
     steer: steerTurnId !== undefined,
@@ -4623,11 +5128,23 @@ export async function sendSessionChatResult(
     });
     if (!promoted.matched) return result;
   }
+  const steerInputConfig =
+    userTurn.inputConfig && !hasExplicitRunConfigOverride
+      ? (() => {
+          const {
+            modelId: _inheritedModelId,
+            modeId: _inheritedModeId,
+            configOptionValues: _inheritedConfigOptionValues,
+            ...rest
+          } = userTurn.inputConfig;
+          return rest;
+        })()
+      : userTurn.inputConfig;
   if (
     remoteMachine &&
     steerTurnId !== undefined &&
     userTurn.existingStatus === undefined &&
-    userTurn.inputConfig
+    steerInputConfig
   ) {
     if (!delegatedRequester) sessionDoc.recordHumanInputReceipt(userTurnId, requesterUserId);
     await updateSessionActivityTimestampsBestEffort(manager, sessionId);
@@ -4635,7 +5152,7 @@ export async function sendSessionChatResult(
     // five-second response budget. Late setup must never send after fallback.
     let accepting = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const inputConfig = userTurn.inputConfig;
+    const inputConfig = steerInputConfig;
     const setupTimeout = new Promise<null>((resolve) => {
       timer = setTimeout(() => {
         accepting = false;
@@ -4700,18 +5217,18 @@ export async function sendSessionChatResult(
     steerTurnId !== undefined &&
     userTurn.existingStatus === undefined &&
     !remoteMachine &&
-    environment &&
-    userTurn.inputConfig
+    localHost &&
+    steerInputConfig
   ) {
     if (!delegatedRequester) sessionDoc.recordHumanInputReceipt(userTurnId, requesterUserId);
     await updateSessionActivityTimestampsBestEffort(manager, sessionId);
-    const response = await environment.host.steerSession({
+    const response = await localHost.steerSession({
       sessionId,
       expectedTurnId: steerTurnId,
       userTurnId,
       userId: requesterUserId,
       timestamp: userTurn.timestamp,
-      inputConfig: userTurn.inputConfig,
+      inputConfig: steerInputConfig,
     });
     return withDelivery(result, deliveryFromSteerResponse(response));
   }
@@ -4744,13 +5261,15 @@ export async function sendSessionChatResult(
     if (!delegatedRequester) sessionDoc.recordHumanInputReceipt(userTurnId, requesterUserId);
     await writeDispatchPointer({ manager, sessionId, userTurnId });
     dispatched = true;
-    await confirmDispatchSyncedBestEffort({
+    await persistDispatchedSessionWrite({
+      sameReplica: daemonTarget.sameReplica,
       manager,
       sessionDoc,
       reason: `session.chat:${sessionId}:${userTurnId}`,
     });
     await dispatchTurnFastPath({
       auth,
+      manager,
       workspaceId: workspace.id as WorkspaceId,
       machineId: session.machineId,
       sessionId,
@@ -6545,14 +7064,69 @@ export const sessionCommand = new Command('session')
   .addCommand(sessionRestoreCommand)
   .addCommand(sessionDeleteCommand);
 
+export type SessionDocReadAuthorityContext = {
+  auth: Pick<AuthContext, 'userId' | 'machineId'>;
+  workspaceId: WorkspaceId;
+  machineId: MachineId;
+  requesterUserId: string;
+};
+
+async function resolveDaemonTargetOrThrow(args: {
+  auth: Pick<AuthContext, 'userId' | 'machineId'>;
+  manager: LoroDocumentManager;
+  workspaceId: WorkspaceId;
+  machineId: MachineId;
+  requesterUserId: string;
+}): Promise<DaemonTargetResolution> {
+  const resolved = await resolveDaemonTarget(args);
+  if (resolved.authority === 'denied') {
+    throw new Error(`Machine access denied for ${args.machineId}: workspace_access_revoked`);
+  }
+  return resolved;
+}
+
+async function syncSessionDocUnlessLocalDaemon(args: {
+  manager: LoroDocumentManager;
+  sessionId: SessionId;
+  reason: string;
+  authorityContext?: SessionDocReadAuthorityContext;
+}): Promise<DaemonTargetResolution> {
+  if (!args.authorityContext) {
+    await syncDocForRead(args.manager, getSessionRoomId(args.sessionId), args.reason);
+    return {
+      sameReplica: false,
+      isLocalEnvironment: false,
+      authority: 'remote-or-unverified',
+      nativeOwnerAccess: undefined,
+    };
+  }
+  const resolved = await resolveDaemonTargetOrThrow({
+    auth: args.authorityContext.auth,
+    manager: args.manager,
+    workspaceId: args.authorityContext.workspaceId,
+    machineId: args.authorityContext.machineId,
+    requesterUserId: args.authorityContext.requesterUserId,
+  });
+  if (resolved.authority !== 'local-daemon') {
+    await syncDocForRead(args.manager, getSessionRoomId(args.sessionId), args.reason);
+  }
+  return resolved;
+}
+
 export async function readSessionMcpIdsForAuthoring(
   manager: LoroDocumentManager,
   sessionId: SessionId,
   explicitIds: readonly string[] | undefined,
-  workspaceId: WorkspaceId
+  workspaceId: WorkspaceId,
+  authorityContext?: SessionDocReadAuthorityContext
 ): Promise<McpServerId[]> {
   if (explicitIds !== undefined) return normalizeMcpServerIdSelection(explicitIds) ?? [];
-  await syncDocForRead(manager, getSessionRoomId(sessionId), 'session-mcp-selection');
+  await syncSessionDocUnlessLocalDaemon({
+    manager,
+    sessionId,
+    reason: 'session-mcp-selection',
+    authorityContext,
+  });
   const doc = await manager.getOrCreateSessionDoc(sessionId);
   const backend = await createSessionBackend(doc, await doc.getMetaState());
   const meta = await doc.getMetaState();
