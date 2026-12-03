@@ -2,11 +2,16 @@ import { describe, expect, it } from 'vitest';
 import {
   buildSessionProjectRun,
   type LocalProjectId,
+  type LocalProjectMeta,
   type MachineId,
+  type MachineViewMeta,
   type ProjectId,
   type ProjectMemberId,
+  type SessionId,
+  type SessionMeta,
   type WorkspaceProject,
 } from '@lody/shared';
+import { selectSidebarTaskSessions } from '@/components/sessions/session-list-rows';
 import {
   buildProjectGroupProjectRef,
   buildProjectRepositoryCopyIndex,
@@ -14,9 +19,11 @@ import {
   resolveProjectGroupLaunchTarget,
 } from '@/lib/project-group-launch';
 import {
+  buildSidebarLocalProjectLayout,
   placeProjectGroups,
-  selectVisibleLocalProjectSections,
+  resolveLocalProjectSectionVisibility,
 } from '@/lib/project-group-placement';
+import type { VisibleLocalProjectEntry } from '@/lib/visible-local-project-index';
 
 const id = (value: string) => value as ProjectMemberId;
 const project: WorkspaceProject = {
@@ -213,30 +220,602 @@ describe('project placement in the sidebar', () => {
     });
   });
 
-  it('lists empty local projects in the Project view only when Hide Empty Projects is off', () => {
-    const m1 = 'machine-1' as MachineId;
-    const m2 = 'machine-2' as MachineId;
-    const m3 = 'machine-3' as MachineId;
+  it('resolves compact and expanded visibility uniformly across local and remote machines', () => {
+    const mLocal = 'machine-local' as MachineId;
+    const mRemoteMixed = 'machine-remote-mixed' as MachineId;
+    const mRemoteEmpty = 'machine-remote-empty' as MachineId;
+    const mGroupOnlyEmpty = 'machine-group-only-empty' as MachineId;
+    const mAllActive = 'machine-all-active' as MachineId;
+    const mZeroProjects = 'machine-zero' as MachineId;
+
     const sections = [
-      { machineId: m1, projects: [{ id: 'web' }, { id: 'scratch' }] },
-      // Only empty folders, but a multi-repository project with conversations.
-      { machineId: m2, projects: [{ id: 'notes' }] },
-      // Only empty folders and nothing else.
-      { machineId: m3, projects: [{ id: 'old' }] },
+      {
+        sectionKey: mLocal,
+        machineId: mLocal,
+        projects: [{ id: 'web' }, { id: 'scratch' }],
+      },
+      {
+        sectionKey: mRemoteMixed,
+        machineId: mRemoteMixed,
+        projects: [{ id: 'notes' }],
+      },
+      {
+        sectionKey: mRemoteEmpty,
+        machineId: mRemoteEmpty,
+        projects: [{ id: 'old' }, { id: 'archive-lab' }],
+      },
+      {
+        sectionKey: mGroupOnlyEmpty,
+        machineId: mGroupOnlyEmpty,
+        projects: [{ id: 'active-folder' }],
+      },
+      {
+        sectionKey: mAllActive,
+        machineId: mAllActive,
+        projects: [{ id: 'core' }],
+      },
+      {
+        sectionKey: mZeroProjects,
+        machineId: mZeroProjects,
+        projects: [],
+      },
     ];
-    const sessions = new Map([[`${m1}:web`, 2]]);
-    const select = (hideEmptyProjects: boolean) =>
-      selectVisibleLocalProjectSections({
+
+    const sessions = new Map([
+      [`${mLocal}:web`, 2],
+      [`${mGroupOnlyEmpty}:active-folder`, 1],
+      [`${mAllActive}:core`, 3],
+    ]);
+    const buckets = new Map<
+      MachineId,
+      {
+        states: Array<{ projectId: string }>;
+        sessions: Array<{ sessionId: string; projectGroup?: { id: string } | null }>;
+      }
+    >([
+      [
+        mRemoteMixed,
+        {
+          states: [{ projectId: 'group-active' }, { projectId: 'group-empty' }],
+          sessions: [{ sessionId: 's-group', projectGroup: { id: 'group-active' } }],
+        },
+      ],
+      [
+        mGroupOnlyEmpty,
+        {
+          states: [{ projectId: 'group-idle' }],
+          sessions: [],
+        },
+      ],
+    ]);
+
+    const resolve = (expandedKeys: ReadonlySet<string>) =>
+      resolveLocalProjectSectionVisibility({
         sections,
-        hideEmptyProjects,
+        isExpanded: (sectionKey) => expandedKeys.has(sectionKey),
         sessionCountOf: (machineId, projectId) => sessions.get(`${machineId}:${projectId}`) ?? 0,
-        projectGroupSessionCountOf: (machineId) => (machineId === m2 ? 1 : 0),
+        projectGroupBucketOf: (machineId) => buckets.get(machineId),
       });
 
-    expect(select(true)).toEqual([
-      { machineId: m1, projects: [{ id: 'web' }] },
-      { machineId: m2, projects: [] },
+    // Compact default: every machine keeps its header; active projects and active
+    // bound groups show, empty folders and empty bound groups stay hidden.
+    const compact = resolve(new Set());
+    expect(compact).toHaveLength(sections.length);
+    expect(compact[0]).toMatchObject({
+      hasEmptyProjects: true,
+      expanded: false,
+      visibleProjects: [{ id: 'web' }],
+      visibleProjectGroups: undefined,
+      hasVisibleRows: true,
+    });
+    expect(compact[1]).toMatchObject({
+      hasEmptyProjects: true,
+      expanded: false,
+      visibleProjects: [],
+      visibleProjectGroups: {
+        states: [{ projectId: 'group-active' }],
+        sessions: [{ sessionId: 's-group', projectGroup: { id: 'group-active' } }],
+      },
+      hasVisibleRows: true,
+    });
+    expect(compact[2]).toMatchObject({
+      hasEmptyProjects: true,
+      expanded: false,
+      visibleProjects: [],
+      visibleProjectGroups: undefined,
+      hasVisibleRows: false,
+    });
+    // Even when every local folder is active, an empty machine-bound project group
+    // marks the machine expandable.
+    expect(compact[3]).toMatchObject({
+      hasEmptyProjects: true,
+      expanded: false,
+      visibleProjects: [{ id: 'active-folder' }],
+      visibleProjectGroups: undefined,
+      hasVisibleRows: true,
+    });
+    expect(compact[4]).toMatchObject({
+      hasEmptyProjects: false,
+      expanded: false,
+      visibleProjects: [{ id: 'core' }],
+      visibleProjectGroups: undefined,
+      hasVisibleRows: true,
+    });
+    expect(compact[5]).toMatchObject({
+      hasEmptyProjects: false,
+      expanded: false,
+      visibleProjects: [],
+      visibleProjectGroups: undefined,
+      hasVisibleRows: false,
+    });
+
+    // Expanded: reveals empty folders and empty bound groups; machines with no
+    // empty projects stay non-expandable (`expanded: false`, Scheme 2A).
+    const allExpanded = resolve(new Set(sections.map((section) => section.sectionKey)));
+    expect(allExpanded[0]).toMatchObject({
+      hasEmptyProjects: true,
+      expanded: true,
+      visibleProjects: [{ id: 'web' }, { id: 'scratch' }],
+      hasVisibleRows: true,
+    });
+    expect(allExpanded[1]).toMatchObject({
+      hasEmptyProjects: true,
+      expanded: true,
+      visibleProjects: [{ id: 'notes' }],
+      visibleProjectGroups: {
+        states: [{ projectId: 'group-active' }, { projectId: 'group-empty' }],
+        sessions: [{ sessionId: 's-group', projectGroup: { id: 'group-active' } }],
+      },
+      hasVisibleRows: true,
+    });
+    expect(allExpanded[2]).toMatchObject({
+      hasEmptyProjects: true,
+      expanded: true,
+      visibleProjects: [{ id: 'old' }, { id: 'archive-lab' }],
+      hasVisibleRows: true,
+    });
+    expect(allExpanded[3]).toMatchObject({
+      hasEmptyProjects: true,
+      expanded: true,
+      visibleProjects: [{ id: 'active-folder' }],
+      visibleProjectGroups: {
+        states: [{ projectId: 'group-idle' }],
+        sessions: [],
+      },
+      hasVisibleRows: true,
+    });
+    expect(allExpanded[4]).toMatchObject({
+      hasEmptyProjects: false,
+      expanded: false,
+      visibleProjects: [{ id: 'core' }],
+      hasVisibleRows: true,
+    });
+    expect(allExpanded[5]).toMatchObject({
+      hasEmptyProjects: false,
+      expanded: false,
+      visibleProjects: [],
+      hasVisibleRows: false,
+    });
+  });
+
+  it('builds production sidebar catalog to visible rows across 0-project machines, pinned last folders, and member-only folders', () => {
+    const makeMachine = (
+      machineId: string,
+      name: string,
+      extra: Partial<MachineViewMeta> = {}
+    ): MachineViewMeta => ({
+      id: machineId as MachineId,
+      name,
+      os: 'darwin',
+      cliVersion: '1.0.0',
+      ownerUserId: 'user-1',
+      sessions: [],
+      localProjects: {},
+      raceLimits: {},
+      ...extra,
+    });
+    const makeFolder = (
+      folderId: string,
+      name: string,
+      extra: Partial<LocalProjectMeta> = {}
+    ): LocalProjectMeta => ({
+      id: folderId as LocalProjectId,
+      name,
+      rootPath: `/work/${name}`,
+      createdAtMs: 1,
+      ...extra,
+    });
+    const makeEntry = (
+      machine: MachineViewMeta,
+      folder: LocalProjectMeta
+    ): VisibleLocalProjectEntry => ({
+      key: `${machine.id}:${folder.id}`,
+      machineId: machine.id,
+      machine,
+      project: folder,
+      isMachineRegistered: true,
+    });
+
+    const mLocal = makeMachine('machine-local', 'Mac Studio.local');
+    const mRemoteZero = makeMachine('machine-remote-zero', 'devNuc.local', { lanColor: 'teal' });
+    const mRemotePinned = makeMachine('machine-remote-pinned', 'Mac mini.local', {
+      lanColor: 'orange',
+    });
+    const mRemoteMemberOnly = makeMachine('machine-remote-member', 'GTi15');
+
+    const localActiveFolder = makeFolder('lody', 'lody', { createdAtMs: 10 });
+    const localHiddenMember = makeFolder('hidden-member', 'hidden-member', {
+      createdAtMs: 20,
+      standaloneVisible: false,
+    });
+    const localHiddenPending = makeFolder('hidden-pending', 'hidden-pending', {
+      createdAtMs: 25,
+      standaloneVisible: false,
+    });
+    const remotePinnedLastFolder = makeFolder('solo', 'solo', { createdAtMs: 30 });
+    const remoteHiddenMember = makeFolder('remote-hidden-member', 'remote-hidden-member', {
+      createdAtMs: 40,
+      standaloneVisible: false,
+    });
+
+    const machineMetaMap = new Map<MachineId, MachineViewMeta>([
+      [mLocal.id, mLocal],
+      [mRemoteZero.id, mRemoteZero],
+      [mRemotePinned.id, mRemotePinned],
+      [mRemoteMemberOnly.id, mRemoteMemberOnly],
     ]);
-    expect(select(false)).toEqual(sections);
+
+    const visibleLocalProjectMap = new Map<string, VisibleLocalProjectEntry>(
+      [
+        makeEntry(mLocal, localActiveFolder),
+        makeEntry(mLocal, localHiddenMember),
+        makeEntry(mRemotePinned, remotePinnedLastFolder),
+        makeEntry(mRemoteMemberOnly, remoteHiddenMember),
+      ].map((entry) => [entry.key, entry])
+    );
+
+    const pendingLocalProjectRemovals = new Map([
+      [
+        `${mLocal.id}:${localHiddenPending.id}`,
+        {
+          key: `${mLocal.id}:${localHiddenPending.id}`,
+          machineId: mLocal.id,
+          project: localHiddenPending,
+        },
+      ],
+    ]);
+
+    const layout = buildSidebarLocalProjectLayout({
+      machineMetaMap,
+      visibleLocalProjectMap,
+      pendingLocalProjectRemovals,
+      localMachineId: mLocal.id,
+      lastKnownLocalMachineId: mLocal.id,
+      isElectron: true,
+      userId: 'user-1',
+      localProjectOrder: [],
+      pinnedProjects: [`${mRemotePinned.id}:${remotePinnedLastFolder.id}`],
+      localProjectsFallbackLabel: 'Local Projects',
+    });
+
+    expect(layout.sections.map((section) => section.machineId)).toEqual([
+      mLocal.id,
+      mRemoteZero.id,
+      mRemoteMemberOnly.id,
+      mRemotePinned.id,
+    ]);
+    expect(layout.pinned.map((row) => `${row.section.machineId}:${row.project.id}`)).toEqual([
+      `${mRemotePinned.id}:${remotePinnedLastFolder.id}`,
+    ]);
+
+    const byId = new Map(layout.sections.map((section) => [section.machineId!, section]));
+    expect(byId.get(mLocal.id)).toMatchObject({
+      kind: 'local',
+      sectionLabel: 'Mac Studio',
+      canImport: true,
+      registeredProjectCount: 1,
+      projects: [localActiveFolder],
+    });
+    expect(byId.get(mRemoteZero.id)).toMatchObject({
+      kind: 'remote',
+      sectionLabel: 'devNuc',
+      nameColor: 'teal',
+      canImport: false,
+      registeredProjectCount: 0,
+      projects: [],
+    });
+    expect(byId.get(mRemoteMemberOnly.id)).toMatchObject({
+      kind: 'remote',
+      sectionLabel: 'GTi15',
+      registeredProjectCount: 0,
+      projects: [],
+    });
+    expect(byId.get(mRemotePinned.id)).toMatchObject({
+      kind: 'remote',
+      sectionLabel: 'Mac mini',
+      registeredProjectCount: 1,
+      projects: [],
+    });
+
+    const groupPinnedActive: WorkspaceProject = {
+      ...project,
+      id: 'group-pinned-active' as ProjectId,
+      name: 'Pinned Active Group',
+      members: [
+        {
+          id: id('p1'),
+          source: {
+            kind: 'local',
+            machineId: mRemotePinned.id,
+            localProjectId: remotePinnedLastFolder.id,
+          },
+          placement: { kind: 'root', dir: 'solo' },
+        },
+      ],
+    };
+    const groupPinnedEmpty: WorkspaceProject = {
+      ...project,
+      id: 'group-pinned-empty' as ProjectId,
+      name: 'Pinned Empty Group',
+      members: [
+        {
+          id: id('p2'),
+          source: {
+            kind: 'local',
+            machineId: mRemotePinned.id,
+            localProjectId: remotePinnedLastFolder.id,
+          },
+          placement: { kind: 'root', dir: 'solo' },
+        },
+      ],
+    };
+    const groupMemberOnlyActive: WorkspaceProject = {
+      ...project,
+      id: 'group-member-active' as ProjectId,
+      name: 'Member-Only Group',
+      members: [
+        {
+          id: id('m1'),
+          source: {
+            kind: 'local',
+            machineId: mRemoteMemberOnly.id,
+            localProjectId: remoteHiddenMember.id,
+          },
+          placement: { kind: 'root', dir: 'member' },
+        },
+      ],
+    };
+
+    const placed = placeProjectGroups({
+      projects: [groupPinnedActive, groupPinnedEmpty, groupMemberOnlyActive],
+      states: [
+        { projectId: groupPinnedActive.id },
+        { projectId: groupPinnedEmpty.id },
+        { projectId: groupMemberOnlyActive.id },
+      ],
+      sessions: [
+        { sessionId: 's-pinned', projectGroup: { id: groupPinnedActive.id } },
+        { sessionId: 's-member', projectGroup: { id: groupMemberOnlyActive.id } },
+      ],
+      listedMachineIds: new Set(
+        layout.sections.flatMap((section) => (section.machineId ? [section.machineId] : []))
+      ),
+    });
+
+    expect(placed.anywhere).toEqual({ states: [], sessions: [] });
+    expect(placed.byMachine.get(mRemotePinned.id)).toEqual({
+      states: [{ projectId: groupPinnedActive.id }, { projectId: groupPinnedEmpty.id }],
+      sessions: [{ sessionId: 's-pinned', projectGroup: { id: groupPinnedActive.id } }],
+    });
+    expect(placed.byMachine.get(mRemoteMemberOnly.id)).toEqual({
+      states: [{ projectId: groupMemberOnlyActive.id }],
+      sessions: [{ sessionId: 's-member', projectGroup: { id: groupMemberOnlyActive.id } }],
+    });
+
+    const localSessionCounts = new Map([[`${mLocal.id}:${localActiveFolder.id}`, 1]]);
+    const resolveAll = (expandedKeys: ReadonlySet<string>) =>
+      new Map(
+        resolveLocalProjectSectionVisibility({
+          sections: layout.sections,
+          isExpanded: (sectionKey) => expandedKeys.has(sectionKey),
+          sessionCountOf: (machineId, projectId) =>
+            localSessionCounts.get(`${machineId}:${projectId}`) ?? 0,
+          projectGroupBucketOf: (machineId) => placed.byMachine.get(machineId),
+        }).map((entry) => [entry.section.machineId!, entry])
+      );
+
+    const compact = resolveAll(new Set());
+    expect(compact.get(mLocal.id)).toMatchObject({
+      hasEmptyProjects: false,
+      expanded: false,
+      visibleProjects: [localActiveFolder],
+      visibleProjectGroups: undefined,
+      hasVisibleRows: true,
+    });
+    expect(compact.get(mRemoteZero.id)).toMatchObject({
+      hasEmptyProjects: false,
+      expanded: false,
+      visibleProjects: [],
+      visibleProjectGroups: undefined,
+      hasVisibleRows: false,
+    });
+    expect(compact.get(mRemoteMemberOnly.id)).toMatchObject({
+      hasEmptyProjects: false,
+      expanded: false,
+      visibleProjects: [],
+      visibleProjectGroups: {
+        states: [{ projectId: groupMemberOnlyActive.id }],
+        sessions: [{ sessionId: 's-member', projectGroup: { id: groupMemberOnlyActive.id } }],
+      },
+      hasVisibleRows: true,
+    });
+    expect(compact.get(mRemotePinned.id)).toMatchObject({
+      hasEmptyProjects: true,
+      expanded: false,
+      visibleProjects: [],
+      visibleProjectGroups: {
+        states: [{ projectId: groupPinnedActive.id }],
+        sessions: [{ sessionId: 's-pinned', projectGroup: { id: groupPinnedActive.id } }],
+      },
+      hasVisibleRows: true,
+    });
+
+    const expanded = resolveAll(new Set(layout.sections.map((section) => section.sectionKey)));
+    expect(expanded.get(mLocal.id)).toMatchObject({
+      hasEmptyProjects: false,
+      expanded: false,
+      visibleProjects: [localActiveFolder],
+    });
+    expect(expanded.get(mRemoteMemberOnly.id)).toMatchObject({
+      hasEmptyProjects: false,
+      expanded: false,
+      visibleProjects: [],
+    });
+    expect(expanded.get(mRemotePinned.id)).toMatchObject({
+      hasEmptyProjects: true,
+      expanded: true,
+      visibleProjects: [],
+      visibleProjectGroups: {
+        states: [{ projectId: groupPinnedActive.id }, { projectId: groupPinnedEmpty.id }],
+        sessions: [{ sessionId: 's-pinned', projectGroup: { id: groupPinnedActive.id } }],
+      },
+      hasVisibleRows: true,
+    });
+  });
+
+  it('keeps an empty local machine section with its import action when localMachineId is present', () => {
+    const mLocal: MachineViewMeta = {
+      id: 'machine-local-empty' as MachineId,
+      name: 'MacBook Pro.local',
+      os: 'darwin',
+      cliVersion: '1.0.0',
+      ownerUserId: 'user-1',
+      sessions: [],
+      localProjects: {},
+      raceLimits: {},
+    };
+    const layout = buildSidebarLocalProjectLayout({
+      machineMetaMap: new Map([[mLocal.id, mLocal]]),
+      visibleLocalProjectMap: new Map(),
+      pendingLocalProjectRemovals: new Map(),
+      localMachineId: mLocal.id,
+      lastKnownLocalMachineId: mLocal.id,
+      isElectron: true,
+      userId: 'user-1',
+      localProjectOrder: [],
+      pinnedProjects: [],
+      localProjectsFallbackLabel: 'Local Projects',
+    });
+
+    expect(layout.sections).toHaveLength(1);
+    expect(layout.sections[0]).toMatchObject({
+      kind: 'local',
+      sectionKey: mLocal.id,
+      machineId: mLocal.id,
+      sectionLabel: 'MacBook Pro',
+      canImport: true,
+      registeredProjectCount: 0,
+      projects: [],
+    });
+
+    const resolved = resolveLocalProjectSectionVisibility({
+      sections: layout.sections,
+      isExpanded: () => true,
+      sessionCountOf: () => 0,
+      projectGroupBucketOf: () => undefined,
+    });
+    expect(resolved[0]).toMatchObject({
+      hasEmptyProjects: false,
+      expanded: false,
+      visibleProjects: [],
+      visibleProjectGroups: undefined,
+      hasVisibleRows: false,
+    });
+  });
+
+  it('keeps ordinary pinned sessions reachable in sidebar task lists when a project-group-referenced folder hides its standalone entry', () => {
+    const mLocal: MachineViewMeta = {
+      id: 'machine-local' as MachineId,
+      name: 'Mac Studio.local',
+      os: 'darwin',
+      cliVersion: '1.0.0',
+      ownerUserId: 'user-1',
+      sessions: [],
+      localProjects: {},
+      raceLimits: {},
+    };
+    const folderId = 'lp-referenced' as LocalProjectId;
+    const folderKey = `${mLocal.id}:${folderId}`;
+    const pinnedOrdinarySession = {
+      id: 'session-pinned-ordinary' as SessionId,
+      machineId: mLocal.id,
+      project: { kind: 'local', localProjectId: folderId },
+      isPinned: true,
+    } as unknown as SessionMeta;
+
+    const standaloneVisibleEntry: VisibleLocalProjectEntry = {
+      key: folderKey,
+      machineId: mLocal.id,
+      machine: mLocal,
+      project: { id: folderId, name: 'shared-repo', addedAt: 1 },
+      isMachineRegistered: true,
+    };
+    const beforeMap = new Map<string, VisibleLocalProjectEntry>([
+      [folderKey, standaloneVisibleEntry],
+    ]);
+    const beforeLayout = buildSidebarLocalProjectLayout({
+      machineMetaMap: new Map([[mLocal.id, mLocal]]),
+      visibleLocalProjectMap: beforeMap,
+      pendingLocalProjectRemovals: new Map(),
+      localMachineId: mLocal.id,
+      lastKnownLocalMachineId: mLocal.id,
+      isElectron: true,
+      userId: 'user-1',
+      localProjectOrder: [],
+      pinnedProjects: [],
+      localProjectsFallbackLabel: 'Local Projects',
+    });
+
+    // While the folder is standalone-visible, its standalone row hosts the session.
+    expect(beforeLayout.sections[0]?.projects.map((p) => p.id)).toEqual([folderId]);
+    expect(selectSidebarTaskSessions([pinnedOrdinarySession], beforeMap, true)).toEqual([]);
+    expect(selectSidebarTaskSessions([pinnedOrdinarySession], beforeMap, false)).toEqual([]);
+
+    // After removing the standalone entry while a project group still references the registration,
+    // the daemon marks standaloneVisible: false. The standalone folder row disappears without
+    // triggering a phantom expand chevron, while the pinned ordinary session stays reachable in
+    // Chats / Updated / Status / Pinned.
+    const hiddenEntry: VisibleLocalProjectEntry = {
+      ...standaloneVisibleEntry,
+      project: { ...standaloneVisibleEntry.project, standaloneVisible: false },
+    };
+    const afterMap = new Map<string, VisibleLocalProjectEntry>([[folderKey, hiddenEntry]]);
+    const afterLayout = buildSidebarLocalProjectLayout({
+      machineMetaMap: new Map([[mLocal.id, mLocal]]),
+      visibleLocalProjectMap: afterMap,
+      pendingLocalProjectRemovals: new Map(),
+      localMachineId: mLocal.id,
+      lastKnownLocalMachineId: mLocal.id,
+      isElectron: true,
+      userId: 'user-1',
+      localProjectOrder: [],
+      pinnedProjects: [],
+      localProjectsFallbackLabel: 'Local Projects',
+    });
+    const afterResolved = resolveLocalProjectSectionVisibility({
+      sections: afterLayout.sections,
+      isExpanded: () => true,
+      sessionCountOf: () => 0,
+      projectGroupBucketOf: () => undefined,
+    });
+
+    expect(afterLayout.sections[0]?.projects).toEqual([]);
+    expect(afterResolved[0]?.hasEmptyProjects).toBe(false);
+    expect(selectSidebarTaskSessions([pinnedOrdinarySession], afterMap, true)).toEqual([
+      pinnedOrdinarySession,
+    ]);
+    expect(selectSidebarTaskSessions([pinnedOrdinarySession], afterMap, false)).toEqual([
+      pinnedOrdinarySession,
+    ]);
   });
 });

@@ -6277,7 +6277,6 @@
   "sessions.fileViewer.selection.drawHint": "Drag on the screenshot to draw.",
   "sessions.fileViewer.selection.screenshotPreview": "Selected screenshot",
   "sidebar.filter.showBranchNames": "Show Branch",
-  "sidebar.filter.hideEmptyProjects": "Hide Empty Projects",
   "sidebar.filter.memberYou": "You",
   "sidebar.filter.owner": "Owner",
   "sidebar.filter.ownerIs": "is",

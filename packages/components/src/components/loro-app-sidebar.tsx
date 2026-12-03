@@ -1,4 +1,3 @@
-import { getProjectBoundMachineId } from '@lody/shared';
 import { boardEnabledAtom, lowStimulusModeEnabledAtom } from '@/atoms/settings';
 import { familyReadThroughAtom } from '@/atoms/low-stimulus-seen';
 import { isOpenerCollapsed } from '@/lib/low-stimulus';
@@ -55,7 +54,6 @@ import { useOpenToday } from '@/components/today/use-open-today';
 import { getCommandKeybindings, useCommand } from '@/lib/commands';
 import {
   findFreshSessionPresenceState,
-  machineSupportsLocalProjectRemovalProtocol,
   resolveProjectGitHubRepo,
   resolveSessionHistoryBackendKind,
   type LocalProjectId,
@@ -109,7 +107,7 @@ import {
  */
 const appStyles = stylex.create({
   swipeRoot: { borderRadius: 'var(--radius-md)' },
-  swipeContent: { backgroundColor: 'hsl(var(--sidebar) / 1)' },
+  swipeContent: { backgroundColor: themeColors.sidebar },
   folderDesktop: {
     opacity: {
       default: 1,
@@ -527,7 +525,6 @@ import { resolveWorkspaceDataScope } from '@/lib/workspace-data-scope';
 
 import { lodyConnectionUiStateAtom } from '@/atoms/control-connection';
 import { lastKnownLocalMachineIdAtom, localMachineIdAtom } from '@/atoms/local-probe';
-import { compareSidebarMachineOrder } from './sidebar-machine-order';
 import { getLocalProjectVisibilityKey } from '@/lib/visible-local-project-index';
 import { selectAndWriteLocalProject } from '@/lib/local-project-import';
 import { importSidebarLocalProject } from '@/components/sidebar-local-project-import';
@@ -546,7 +543,7 @@ import {
   localProjectCollapseStateAtom,
   localProjectOrderAtom,
   moveLocalProjectOrder,
-  localProjectsSectionCollapseStateAtom,
+  localProjectsSectionExpandedStateAtom,
   pinnedSectionCollapsedAtom,
   pinSectionsCollapsedAtom,
   pinSectionsHiddenAtom,
@@ -555,13 +552,10 @@ import {
   sidebarCollapsedAtom,
   sidebarLastWidthAtom,
   sidebarOrganizeModeAtom,
-  sidebarHideEmptyProjectsAtom,
   sidebarShowBranchNamesAtom,
   sidebarUpdatedShowProjectNamesAtom,
   sidebarUpdatedBucketCollapseStateAtom,
   sidebarUpdatedBucketRevealedRowsAtom,
-  partitionPinnedLocalProjects,
-  sortLocalProjectsForSidebar,
   type SidebarOrganizeMode,
 } from '@/atoms/sidebar-state';
 import {
@@ -611,8 +605,10 @@ import {
 } from '@/components/session-list';
 import { projectEditorRequestAtom } from '@/atoms/project-editor';
 import {
+  buildSidebarLocalProjectLayout,
   placeProjectGroups,
-  selectVisibleLocalProjectSections,
+  resolveLocalProjectSectionVisibility,
+  type SidebarLocalProjectLayout,
 } from '@/lib/project-group-placement';
 import {
   buildChildSessionsByParent,
@@ -710,9 +706,6 @@ import {
   type RenameSessionDialogTarget,
 } from '@/components/sessions/rename-session-dialog';
 import { copyTextToClipboard } from '@/lib/clipboard';
-
-/** A machine's sidebar label: its name without the mDNS `.local` suffix. */
-const sidebarMachineLabel = (name: string): string => name.trim().replace(/\.local$/i, '');
 
 /**
  * Space below a top-level group (a machine, GitHub Worktrees): 16px when open,
@@ -1421,26 +1414,12 @@ function summarizeLocalSessionsActivity(
 type LocalSessionActivityRow = EffectiveSessionActivitySummary & { id: string };
 const EMPTY_FAMILY_ACTIVITIES: ReadonlyMap<string, SidebarGroupActivity> = new Map();
 
-/** Two folded groups' marks as one, for a machine that folds both. */
-function addSidebarGroupActivity(
-  left: SidebarGroupActivity,
-  right: SidebarGroupActivity
-): SidebarGroupActivity {
-  const background = (left.background ?? 0) + (right.background ?? 0);
-  return {
-    failed: left.failed + right.failed,
-    waiting: left.waiting + right.waiting,
-    working: left.working + right.working,
-    ...(background > 0 ? { background } : {}),
-    sending: left.sending + right.sending,
-    unread: left.unread + right.unread,
-  };
-}
-
 const LOCAL_PROJECT_SELECTION_PROP_KEYS: ReadonlySet<string> = new Set(['selectedSessionId']);
 
-const EMPTY_LOCAL_PROJECT_LAYOUT: ReturnType<typeof partitionPinnedLocalProjects<never>> =
-  Object.freeze({ sections: [], pinned: [] });
+const EMPTY_LOCAL_PROJECT_LAYOUT: SidebarLocalProjectLayout = Object.freeze({
+  sections: [],
+  pinned: [],
+});
 
 /**
  * `memo` equality for local-project sections: a `selectedSessionId` change only
@@ -2156,7 +2135,6 @@ export function LoroAppSidebar({
   const isMobile = useIsMobile();
   const multiWorkspaceAvailable = useAppCapability('multiWorkspace');
   // The LANs are settings of the local desktop; nothing else has the page.
-  const localPlatform = isLocalAppPlatform();
   const lanSettingsAvailable = isLocalAppPlatform() && isElectronRenderer();
   const { openSettings, preloadSettings } = useOpenSettings();
 
@@ -2436,7 +2414,6 @@ export function LoroAppSidebar({
     sidebarUpdatedShowProjectNamesAtom
   );
   const [showBranchNames, setShowBranchNames] = useAtom(sidebarShowBranchNamesAtom);
-  const [hideEmptyProjects, setHideEmptyProjects] = useAtom(sidebarHideEmptyProjectsAtom);
   const setSidebarCollapsed = useSetAtom(sidebarCollapsedAtom);
   const [sidebarLastWidth, setSidebarLastWidth] = useAtom(sidebarLastWidthAtom);
   const handleChatScopeChanged = useCallback(
@@ -2477,16 +2454,6 @@ export function LoroAppSidebar({
       setShowBranchNames(next);
     },
     [postHog, setShowBranchNames]
-  );
-  const handleHideEmptyProjectsChange = useCallback(
-    (next: boolean) => {
-      capturePostHogEvent(postHog, 'settings/changed', {
-        key: 'sidebar_hide_empty_projects',
-        value: next,
-      });
-      setHideEmptyProjects(next);
-    },
-    [postHog, setHideEmptyProjects]
   );
   const sessionSidebarCodeChangesOnly = useAtomValue(sessionSidebarCodeChangesOnlyAtom);
   const {
@@ -3155,131 +3122,35 @@ export function LoroAppSidebar({
     [closeMobileDrawer, router, workspaceSlug]
   );
 
-  const localProjectLayout = useMemo(() => {
-    if (sessionsListLoading) return EMPTY_LOCAL_PROJECT_LAYOUT;
-
-    const localMachineMeta = localMachineId ? machineMetaMap.get(localMachineId) : undefined;
-    const projectEntries = Array.from(visibleLocalProjectMap.values());
-    for (const pending of pendingLocalProjectRemovals.values()) {
-      if (visibleLocalProjectMap.has(pending.key)) continue;
-      const machine = machineMetaMap.get(pending.machineId);
-      if (!machine) continue;
-      projectEntries.push({
-        key: pending.key,
-        machineId: pending.machineId,
-        machine,
-        project: pending.project,
-        isMachineRegistered: true,
-      });
-    }
-    const localProjects = localMachineId
-      ? projectEntries.filter((entry) => entry.machineId === localMachineId)
-      : [];
-
-    const remoteProjectsByMachineId = new Map<MachineId, Array<(typeof localProjects)[number]>>();
-    for (const entry of projectEntries) {
-      if (localMachineId && entry.machineId === localMachineId) continue;
-      const existing = remoteProjectsByMachineId.get(entry.machineId);
-      if (existing) {
-        existing.push(entry);
-      } else {
-        remoteProjectsByMachineId.set(entry.machineId, [entry]);
-      }
-    }
-
-    const localSection =
-      isElectron || localMachineId
-        ? {
-            kind: 'local' as const,
-            sectionKey: localMachineId ?? 'local',
-            machineId: localMachineId,
-            // This device, by name like every other machine group (marked
-            // current by a dot in the header).
-            sectionLabel:
-              typeof localMachineMeta?.name === 'string' && localMachineMeta.name.trim()
-                ? sidebarMachineLabel(localMachineMeta.name)
-                : t('sidebar.localProjects', 'Local Projects'),
-            machineDisplayName:
-              typeof localMachineMeta?.name === 'string' && localMachineMeta.name.trim()
-                ? localMachineMeta.name.trim()
-                : null,
-            nameColor: localMachineMeta?.lanColor,
-            canImport: isElectron,
-            canRemoveProject: machineSupportsLocalProjectRemovalProtocol(localMachineMeta),
-            defaultCollapsed: false,
-            projects: localProjects.map((entry) => entry.project),
-          }
-        : null;
-
-    // The user's own machines come first; a teammate's machine follows,
-    // folded by default, so the first screen shows the user's own projects.
-    const isTeammateMachine = (machine: { ownerUserId?: string | null }) =>
-      Boolean(userId) && Boolean(machine.ownerUserId) && machine.ownerUserId !== userId;
-    const remoteSections = Array.from(remoteProjectsByMachineId.entries())
-      .sort((left, right) => {
-        const leftMachine = left[1][0]!.machine;
-        const rightMachine = right[1][0]!.machine;
-        // A missing CLI snapshot changes available actions, not the machine's
-        // position. The live identity still owns localSection above.
-        return compareSidebarMachineOrder(
-          leftMachine,
-          rightMachine,
-          lastKnownLocalMachineId,
-          userId
-        );
-      })
-      .map(([machineId, entries]) => {
-        const machine = entries[0]!.machine;
-        const isOwnMachine = Boolean(userId) && machine.ownerUserId === userId;
-        return {
-          kind: 'remote' as const,
-          sectionKey: machineId,
-          machineId,
-          // A machine grouping is labelled by the machine name alone — the leading
-          // machine icon already conveys "these projects live on a machine", so we
-          // drop the "projects"/"的项目" suffix the label used to carry.
-          sectionLabel: sidebarMachineLabel(machine.name),
-          machineDisplayName:
-            typeof machine.name === 'string' && machine.name.trim() ? machine.name.trim() : null,
-          nameColor: machine.lanColor,
-          canImport: false,
-          // Only the machine owner can remove a remote device's projects; the
-          // request is queued on that device's machine Flock doc.
-          canRemoveProject: isOwnMachine && machineSupportsLocalProjectRemovalProtocol(machine),
-          defaultCollapsed: isTeammateMachine(machine),
-          projects: entries.map((entry) => entry.project),
-        };
-      });
-
-    // Hide any section that has no projects — empty placeholders/section labels
-    // should not appear in the sidebar.
-    const showLocalSection = localSection && localSection.projects.length > 0;
-
-    // Pinned projects leave their machine group for the Pinned section; a
-    // group emptied that way disappears like any other empty group.
-    return partitionPinnedLocalProjects(
-      [...(showLocalSection ? [localSection] : []), ...remoteSections].map((section) => ({
-        ...section,
-        projects: sortLocalProjectsForSidebar(
-          section.projects,
-          section.machineId,
-          localProjectOrder
-        ),
-      })),
-      pinnedProjects
-    );
-  }, [
-    lastKnownLocalMachineId,
-    localMachineId,
-    localProjectOrder,
-    machineMetaMap,
-    pendingLocalProjectRemovals,
-    pinnedProjects,
-    sessionsListLoading,
-    t,
-    userId,
-    visibleLocalProjectMap,
-  ]);
+  const localProjectLayout = useMemo(
+    () =>
+      sessionsListLoading
+        ? EMPTY_LOCAL_PROJECT_LAYOUT
+        : buildSidebarLocalProjectLayout({
+            machineMetaMap,
+            visibleLocalProjectMap,
+            pendingLocalProjectRemovals,
+            localMachineId,
+            lastKnownLocalMachineId,
+            isElectron,
+            userId,
+            localProjectOrder,
+            pinnedProjects,
+            localProjectsFallbackLabel: t('sidebar.localProjects', 'Local Projects'),
+          }),
+    [
+      lastKnownLocalMachineId,
+      localMachineId,
+      localProjectOrder,
+      machineMetaMap,
+      pendingLocalProjectRemovals,
+      pinnedProjects,
+      sessionsListLoading,
+      t,
+      userId,
+      visibleLocalProjectMap,
+    ]
+  );
   const catalogLocalProjectSections = localProjectLayout.sections;
   const pinnedProjectRows = localProjectLayout.pinned;
 
@@ -3600,7 +3471,8 @@ export function LoroAppSidebar({
     for (const session of sessions) {
       const project = session.project;
       if (project?.kind !== 'local' || session.projectRun) continue;
-      if (!visibleLocalProjectMap.has(`${session.machineId}:${project.localProjectId}`)) continue;
+      const entry = visibleLocalProjectMap.get(`${session.machineId}:${project.localProjectId}`);
+      if (!entry || entry.project.standaloneVisible === false) continue;
       listed.set(session.id, session);
     }
     const getOpenedBySessionId = (session: SessionMeta) =>
@@ -3857,8 +3729,12 @@ export function LoroAppSidebar({
         {
           sessions: sessionsListLoading ? [] : sessions,
           // A project the sidebar does not render cannot host anything.
-          isRenderedLocalProject: (projectKey) =>
-            visibleLocalProjectMap.has(projectKey) || pendingLocalProjectRemovals.has(projectKey),
+          isRenderedLocalProject: (projectKey) => {
+            const visibleEntry = visibleLocalProjectMap.get(projectKey);
+            if (visibleEntry) return visibleEntry.project.standaloneVisible !== false;
+            const pending = pendingLocalProjectRemovals.get(projectKey);
+            return pending ? pending.project.standaloneVisible !== false : false;
+          },
           resolveOpenerRowId,
           toTaskRows: buildSidebarTaskRows,
           latestMessageAt: (session) => getEffectiveLatestMessageAt(session, childSessionsByParent),
@@ -3905,17 +3781,17 @@ export function LoroAppSidebar({
     () => t('sidebar.localProjects.import', 'Import local project folder'),
     [t]
   );
-  const [localProjectsSectionCollapseState, setLocalProjectsSectionCollapseState] = useAtom(
-    localProjectsSectionCollapseStateAtom
+  const [localProjectsSectionExpandedState, setLocalProjectsSectionExpandedState] = useAtom(
+    localProjectsSectionExpandedStateAtom
   );
   const handleToggleLocalProjectsSection = useCallback(
-    (sectionKey: string, defaultCollapsed: boolean) => {
-      setLocalProjectsSectionCollapseState((prev) => ({
+    (sectionKey: string) => {
+      setLocalProjectsSectionExpandedState((prev) => ({
         ...prev,
-        [sectionKey]: !(prev[sectionKey] ?? defaultCollapsed),
+        [sectionKey]: !prev[sectionKey],
       }));
     },
-    [setLocalProjectsSectionCollapseState]
+    [setLocalProjectsSectionExpandedState]
   );
 
   const showChats = sessionsListLoading || workspaceChatSessions.length > 0;
@@ -3930,7 +3806,6 @@ export function LoroAppSidebar({
       detailsHeading: t('sidebar.filter.detailsHeading', 'Details'),
       updatedProjectNames: t('sidebar.filter.updatedProjectNames', 'Show Project'),
       showBranchNames: t('sidebar.filter.showBranchNames', 'Show Branch'),
-      hideEmptyProjects: t('sidebar.filter.hideEmptyProjects', 'Hide Empty Projects'),
       showMyTasks: t('sessions.sidebar.my', 'My Tasks'),
       showAllTasks: t('sessions.sidebar.team', 'All Tasks'),
       emptyMyTasks: t('sidebar.filter.emptyMyTasks', 'No tasks match this view'),
@@ -4016,8 +3891,6 @@ export function LoroAppSidebar({
       onShowUpdatedProjectNamesChange={handleShowUpdatedProjectNamesChange}
       showBranchNames={showBranchNames}
       onShowBranchNamesChange={handleShowBranchNamesChange}
-      hideEmptyProjects={hideEmptyProjects}
-      onHideEmptyProjectsChange={handleHideEmptyProjectsChange}
       labels={filterLabels}
       open={sidebarFilterOpen}
       onOpenChange={handleSidebarFilterOpenChange}
@@ -4069,18 +3942,7 @@ export function LoroAppSidebar({
     const rank = new Map(projectGroupOrder.map((id, index) => [id, index]));
     const collapsedOf = (projectId: string) =>
       repoCollapseState[getProjectGroupSessionGroupKey(projectId)] ?? false;
-    const activeProjectIds = new Set(
-      projectGroupSessions.map((session) => session.projectGroup?.id)
-    );
     const defined = workspaceProjects
-      .filter((project) => {
-        const bound = getProjectBoundMachineId(project.members);
-        return (
-          !hideEmptyProjects ||
-          activeProjectIds.has(project.id) ||
-          (localPlatform && bound && bound !== 'conflict' && bound !== localMachineId)
-        );
-      })
       .map((project, index) => ({ project, index }))
       .sort(
         (left, right) =>
@@ -4110,16 +3972,7 @@ export function LoroAppSidebar({
       ...defined,
       ...[...removed.values()].sort((left, right) => left.name.localeCompare(right.name)),
     ];
-  }, [
-    hideEmptyProjects,
-    projectGroupOrder,
-    projectGroupSessions,
-    repoCollapseState,
-    userId,
-    workspaceProjects,
-    localPlatform,
-    localMachineId,
-  ]);
+  }, [projectGroupOrder, projectGroupSessions, repoCollapseState, userId, workspaceProjects]);
   const projectGroupPlacement = useMemo(
     () =>
       placeProjectGroups({
@@ -4134,29 +3987,22 @@ export function LoroAppSidebar({
       }),
     [catalogLocalProjectSections, projectGroupSessions, projectGroupStates, workspaceProjects]
   );
-  // Filter after pinned trees and opened-by placement have assigned each row
-  // its final group. Keep the catalog above for Updated/Pinned and saved order.
-  // With "Hide Empty Projects" off, every catalog project stays listed.
-  const localProjectSections = useMemo(
+  // Resolve two-state visibility after pinned trees and opener placement assign
+  // each row its final group. Keep the catalog above for Updated/Pinned and saved order.
+  const resolvedLocalProjectSections = useMemo(
     () =>
-      selectVisibleLocalProjectSections({
+      resolveLocalProjectSectionVisibility({
         sections: catalogLocalProjectSections,
-        hideEmptyProjects,
-        keepEmptyProjectsForMachine: (machineId) => localPlatform && machineId !== localMachineId,
+        isExpanded: (sectionKey) => Boolean(localProjectsSectionExpandedState[sectionKey]),
         sessionCountOf: (machineId, projectId) =>
           workspaceLocalProjectSessionsByKey.get(`${machineId}:${projectId}`)?.length ?? 0,
-        projectGroupSessionCountOf: (machineId) => {
-          const group = projectGroupPlacement.byMachine.get(machineId);
-          return (group?.sessions.length ?? 0) + (group?.states.length ?? 0);
-        },
+        projectGroupBucketOf: (machineId) => projectGroupPlacement.byMachine.get(machineId),
       }),
     [
       catalogLocalProjectSections,
-      hideEmptyProjects,
+      localProjectsSectionExpandedState,
       projectGroupPlacement,
       workspaceLocalProjectSessionsByKey,
-      localPlatform,
-      localMachineId,
     ]
   );
   const showGithubWorktrees =
@@ -4246,7 +4092,7 @@ export function LoroAppSidebar({
     pinnedItems.length === 0 && pinSections.length === 0 && pinnedProjectRows.length === 0
       ? sidebarFilterPopover
       : null;
-  type LocalProjectRowSection = (typeof localProjectSections)[number];
+  type LocalProjectRowSection = (typeof catalogLocalProjectSections)[number];
   // One props set for a project row wherever it renders: its machine group or
   // the Pinned section.
   const buildLocalProjectRowProps = (
@@ -4316,164 +4162,144 @@ export function LoroAppSidebar({
     };
   };
   const localProjectsTopContent =
-    localProjectSections.length === 0 ? null : (
-      // Sections carry their own bottom margin: 12px expanded (wider than the
-      // 10px between repo groups and the 2-4px between a section header and its
-      // content, so headers bind to the list below them), 4px collapsed so a
-      // stack of folded sections reads as one compact block.
+    resolvedLocalProjectSections.length === 0 ? null : (
+      // Sections carry their own bottom margin: 16px when rows render beneath
+      // the header, 4px when 0 rows render so a stack of empty headers reads
+      // as one compact block.
       <div>
-        {localProjectSections.map((section, sectionIndex) => {
-          const sectionCollapsed =
-            localProjectsSectionCollapseState[section.sectionKey] ?? section.defaultCollapsed;
-          const sectionProjectKeys = section.machineId
-            ? section.projects.map((project) => `${section.machineId}:${project.id}`)
-            : [];
-          const canReorderProjects = !isMobile && sectionProjectKeys.length > 1;
-          const headerFilter = sectionIndex === 0 ? firstSectionFilterAction : null;
-          const machineMeta = section.machineId ? machineMetaMap.get(section.machineId) : undefined;
-          const sectionMachine: SidebarMachineInfo | null =
-            section.machineId && machineMeta
-              ? {
-                  machineId: section.machineId,
-                  needsSharingReview: sessionAccessViews?.get(section.machineId)?.needsResign,
-                  onReviewSharing: sessionAccessViews?.get(section.machineId)?.canManage
-                    ? () => openSettings('machines', { machineId: section.machineId! })
-                    : undefined,
-                  name: machineMeta.name,
-                  ownName: machineMeta.ownName,
-                  nameColor: machineMeta.lanColor,
-                  owner: machineMeta.ownerUserId
-                    ? (membersByUserId.get(machineMeta.ownerUserId) ?? null)
-                    : null,
-                  isOwn:
-                    section.kind === 'local' ||
-                    (Boolean(userId) && machineMeta.ownerUserId === userId),
-                  isCurrent: section.kind === 'local',
-                  os: machineMeta.os,
-                  projectCount: section.projects.length,
-                  hubRole: parseLanHubRole(machineMeta.lanHubRole),
-                }
-              : null;
-          // A folded machine says whether anything in its projects needs the
-          // user; the mark sits where a row's would, the machine card says how many.
-          // Its multi-repository projects fold with it, so they count too.
-          const sectionActivity =
-            sectionCollapsed && section.machineId
-              ? addSidebarGroupActivity(
-                  summarizeLocalSessionsActivity(
-                    section.projects.flatMap(
-                      (project) =>
-                        workspaceLocalProjectSessionsByKey.get(
-                          `${section.machineId}:${project.id}`
-                        ) ?? []
-                    ),
-                    childSessionsByParent,
-                    liveSessionStatuses,
-                    sendStates
-                  ),
-                  summarizeSidebarGroupActivity(
-                    withSessionSendStates(
-                      projectGroupPlacement.byMachine.get(section.machineId)?.sessions ?? [],
-                      (row) => row.sessionId,
-                      sendStates
-                    )
-                  )
-                )
-              : null;
-          const dividerRight =
-            section.canImport && isElectron ? (
-              <Button
-                type="button"
-                variant="ghost"
-                size="mini"
-                icon
-                aria-label={importProjectLabel}
-                onClick={(event) => {
-                  event.stopPropagation();
-                  void handleImportLocalProject();
-                }}
-              >
-                <FolderPlus {...stylex.props(appStyles.glyph16)} strokeWidth={1.5} />
-              </Button>
-            ) : undefined;
-          const headerAction =
-            dividerRight || headerFilter ? (
-              <div {...stylex.props(appStyles.headerActions)}>
-                {dividerRight}
-                {headerFilter}
-              </div>
-            ) : undefined;
+        {resolvedLocalProjectSections.map(
+          (
+            {
+              section,
+              hasEmptyProjects,
+              expanded,
+              visibleProjects,
+              visibleProjectGroups,
+              hasVisibleRows,
+            },
+            sectionIndex
+          ) => {
+            const sectionProjectKeys = section.machineId
+              ? visibleProjects.map((project) => `${section.machineId}:${project.id}`)
+              : [];
+            const canReorderProjects = !isMobile && sectionProjectKeys.length > 1;
+            const headerFilter = sectionIndex === 0 ? firstSectionFilterAction : null;
+            const machineMeta = section.machineId
+              ? machineMetaMap.get(section.machineId)
+              : undefined;
+            const sectionMachine: SidebarMachineInfo | null =
+              section.machineId && machineMeta
+                ? {
+                    machineId: section.machineId,
+                    needsSharingReview: sessionAccessViews?.get(section.machineId)?.needsResign,
+                    onReviewSharing: sessionAccessViews?.get(section.machineId)?.canManage
+                      ? () => openSettings('machines', { machineId: section.machineId! })
+                      : undefined,
+                    name: machineMeta.name,
+                    ownName: machineMeta.ownName,
+                    nameColor: machineMeta.lanColor,
+                    owner: machineMeta.ownerUserId
+                      ? (membersByUserId.get(machineMeta.ownerUserId) ?? null)
+                      : null,
+                    isOwn:
+                      section.kind === 'local' ||
+                      (Boolean(userId) && machineMeta.ownerUserId === userId),
+                    isCurrent: section.kind === 'local',
+                    os: machineMeta.os,
+                    projectCount: section.registeredProjectCount,
+                    hubRole: parseLanHubRole(machineMeta.lanHubRole),
+                  }
+                : null;
+            const dividerRight =
+              section.canImport && isElectron ? (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="mini"
+                  icon
+                  aria-label={importProjectLabel}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    void handleImportLocalProject();
+                  }}
+                >
+                  <FolderPlus {...stylex.props(appStyles.glyph16)} strokeWidth={1.5} />
+                </Button>
+              ) : undefined;
+            const headerAction =
+              dividerRight || headerFilter ? (
+                <div {...stylex.props(appStyles.headerActions)}>
+                  {dividerRight}
+                  {headerFilter}
+                </div>
+              ) : undefined;
 
-          return (
-            <div key={section.sectionKey} className={SIDEBAR_TOP_GROUP_SPACING(sectionCollapsed)}>
-              <div
-                className={cn(
-                  stylex.props(appStyles.projectListSpacing).className,
-                  SIDEBAR_STICKY_SECTION_HEADER_CLASS
-                )}
-              >
-                {/* No icon: a machine group reads like GitHub Worktrees and
-                    Chats. "Offline" marks the exception, and hovering the
-                    header tells what the group is (owner, status, OS). */}
-                <SidebarSectionHeader
-                  wrapToggle={(toggle) => (
-                    <SidebarMachineHoverCard
-                      disabled={isMobile || !sectionMachine}
-                      machine={
-                        sectionMachine
-                          ? { ...sectionMachine, activity: sectionActivity }
-                          : {
-                              machineId: '' as MachineId,
-                              name: section.sectionLabel,
-                              isOwn: true,
-                              isCurrent: true,
-                              projectCount: section.projects.length,
-                            }
-                      }
-                    >
-                      {toggle}
-                    </SidebarMachineHoverCard>
+            return (
+              <div key={section.sectionKey} className={SIDEBAR_TOP_GROUP_SPACING(!hasVisibleRows)}>
+                <div
+                  className={cn(
+                    stylex.props(appStyles.projectListSpacing).className,
+                    SIDEBAR_STICKY_SECTION_HEADER_CLASS
                   )}
-                  label={
-                    <span {...stylex.props(appStyles.sectionLabel)}>
-                      <span
-                        className={stylex.props(appStyles.clipped).className}
-                        style={
-                          'nameColor' in section
-                            ? {
-                                ...stylex.props(appStyles.clipped).style,
-                                ...lanMachineNameStyle(section.nameColor),
-                              }
-                            : stylex.props(appStyles.clipped).style
+                >
+                  {/* No icon: a machine group reads like GitHub Worktrees and
+                      Chats. "Offline" marks the exception, and hovering the
+                      header tells what the group is (owner, status, OS). */}
+                  <SidebarSectionHeader
+                    wrapToggle={(toggle) => (
+                      <SidebarMachineHoverCard
+                        disabled={isMobile || !sectionMachine}
+                        machine={
+                          sectionMachine ?? {
+                            machineId: '' as MachineId,
+                            name: section.sectionLabel,
+                            isOwn: true,
+                            isCurrent: true,
+                            projectCount: section.registeredProjectCount,
+                          }
                         }
                       >
-                        {section.sectionLabel}
+                        {toggle}
+                      </SidebarMachineHoverCard>
+                    )}
+                    label={
+                      <span {...stylex.props(appStyles.sectionLabel)}>
+                        <span
+                          className={stylex.props(appStyles.clipped).className}
+                          style={
+                            'nameColor' in section
+                              ? {
+                                  ...stylex.props(appStyles.clipped).style,
+                                  ...lanMachineNameStyle(section.nameColor),
+                                }
+                              : stylex.props(appStyles.clipped).style
+                          }
+                        >
+                          {section.sectionLabel}
+                        </span>
+                        {section.machineId && section.kind === 'remote' ? (
+                          <SidebarMachineOfflinePill machineId={section.machineId} />
+                        ) : null}
+                        {/* Only an encrypted workspace's outage window has an entry, so this
+                            renders nothing for ordinary workspaces. */}
+                        {section.kind === 'local' ? (
+                          <E2eeMachineWindowPill workspaceId={scopedWorkspaceId} />
+                        ) : null}
                       </span>
-                      {section.machineId && section.kind === 'remote' ? (
-                        <SidebarMachineOfflinePill machineId={section.machineId} />
-                      ) : null}
-                      {/* Only an encrypted workspace's outage window has an entry, so this
-                          renders nothing for ordinary workspaces. */}
-                      {section.kind === 'local' ? (
-                        <E2eeMachineWindowPill workspaceId={scopedWorkspaceId} />
-                      ) : null}
-                    </span>
-                  }
-                  collapsed={sectionCollapsed}
-                  activity={sectionActivity}
-                  // The machine card owns this header's hover and lists the counts.
-                  describeActivity={isMobile || !sectionMachine}
-                  action={headerAction}
-                  isMobile={isMobile}
-                  toggleLabel={toggleLabel}
-                  onToggleCollapsed={() =>
-                    handleToggleLocalProjectsSection(section.sectionKey, section.defaultCollapsed)
-                  }
-                />
-              </div>
+                    }
+                    collapsed={!expanded}
+                    action={headerAction}
+                    isMobile={isMobile}
+                    toggleLabel={toggleLabel}
+                    onToggleCollapsed={
+                      hasEmptyProjects
+                        ? () => handleToggleLocalProjectsSection(section.sectionKey)
+                        : undefined
+                    }
+                  />
+                </div>
 
-              {sectionCollapsed ? null : (
-                <>
+                {visibleProjects.length > 0 ? (
                   <DndContext
                     sensors={localProjectSensors}
                     collisionDetection={closestCenter}
@@ -4484,7 +4310,7 @@ export function LoroAppSidebar({
                       strategy={verticalListSortingStrategy}
                     >
                       <div>
-                        {section.projects.map((project) => {
+                        {visibleProjects.map((project) => {
                           const machineId = section.machineId;
                           if (!machineId) return null;
                           return (
@@ -4499,16 +4325,12 @@ export function LoroAppSidebar({
                       </div>
                     </SortableContext>
                   </DndContext>
-                  {renderProjectGroupList(
-                    section.machineId
-                      ? projectGroupPlacement.byMachine.get(section.machineId)
-                      : undefined
-                  )}
-                </>
-              )}
-            </div>
-          );
-        })}
+                ) : null}
+                {renderProjectGroupList(visibleProjectGroups)}
+              </div>
+            );
+          }
+        )}
       </div>
     );
 
@@ -4821,7 +4643,7 @@ export function LoroAppSidebar({
   // The repo list renders this header itself, so it pins while the repos scroll.
   // Memoized: it rides in `sidebarSessionListProps`, whose identity keeps the list memoized.
   const githubWorktreesHeaderAction =
-    localProjectSections.length === 0 ? (firstSectionFilterAction ?? undefined) : undefined;
+    resolvedLocalProjectSections.length === 0 ? (firstSectionFilterAction ?? undefined) : undefined;
   const githubWorktreesHeader = useMemo(
     () =>
       showGithubWorktrees ? (
@@ -4860,7 +4682,7 @@ export function LoroAppSidebar({
       isLoading={sessionsListLoading}
       chatsCollapsed={chatsCollapsed}
       headerAction={
-        localProjectSections.length === 0 && !showGithubWorktrees
+        resolvedLocalProjectSections.length === 0 && !showGithubWorktrees
           ? (firstSectionFilterAction ?? undefined)
           : undefined
       }
@@ -5101,25 +4923,18 @@ export function LoroAppSidebar({
   );
   const keyboardNavLocalSections = useMemo<SidebarNavigationLocalSection[]>(() => {
     const result: SidebarNavigationLocalSection[] = [];
-    for (const section of localProjectSections) {
+    for (const { section, visibleProjects, visibleProjectGroups } of resolvedLocalProjectSections) {
       const machineId = section.machineId;
       if (!machineId) continue;
-      const groups = projectGroupPlacement.byMachine.get(machineId);
       result.push({
-        collapsed:
-          localProjectsSectionCollapseState[section.sectionKey] ?? section.defaultCollapsed,
-        projects: section.projects.map((project) => toKeyboardNavProject(machineId, project)),
-        projectGroups: groups?.states,
-        projectGroupSessions: groups?.sessions,
+        collapsed: false,
+        projects: visibleProjects.map((project) => toKeyboardNavProject(machineId, project)),
+        projectGroups: visibleProjectGroups?.states,
+        projectGroupSessions: visibleProjectGroups?.sessions,
       });
     }
     return result;
-  }, [
-    projectGroupPlacement,
-    localProjectSections,
-    localProjectsSectionCollapseState,
-    toKeyboardNavProject,
-  ]);
+  }, [resolvedLocalProjectSections, toKeyboardNavProject]);
   const keyboardNavPinnedProjects = useMemo<SidebarNavigationLocalProject[]>(
     () =>
       pinnedProjectRows.flatMap(({ section, project }) =>
@@ -5380,8 +5195,6 @@ export function LoroAppSidebar({
         onShowUpdatedProjectNamesChange={handleShowUpdatedProjectNamesChange}
         showBranchNames={showBranchNames}
         onShowBranchNamesChange={handleShowBranchNamesChange}
-        hideEmptyProjects={hideEmptyProjects}
-        onHideEmptyProjectsChange={handleHideEmptyProjectsChange}
         onChatScopeChange={handleChatScopeChanged}
         onSelectUpdatedItem={handleSelectUpdatedItem}
         onTogglePinnedSection={handleTogglePinnedSection}

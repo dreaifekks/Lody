@@ -350,8 +350,10 @@ export function sortLocalProjectsForSidebar<
  * Lift the pinned projects out of their machine sections into one list in pin
  * order (the workspace's `pinnedProjects` keys). A project appears once: in
  * the Pinned section or in its machine group, never both. A section left with
- * no project is dropped, like any empty group. Unknown keys (a project that
- * was removed or whose machine is away) are skipped, not shown as gaps.
+ * no unpinned projects stays in the list with an empty `projects` array so its
+ * machine header, import action, and machine-bound project groups remain
+ * anchored. Unknown keys (a project that was removed or whose machine is away)
+ * are skipped, not shown as gaps.
  */
 export function partitionPinnedLocalProjects<
   Section extends { machineId: string | null | undefined; projects: readonly { id: string }[] },
@@ -383,7 +385,7 @@ export function partitionPinnedLocalProjects<
     }
     if (kept.length === section.projects.length) {
       remaining.push(section);
-    } else if (kept.length > 0) {
+    } else {
       remaining.push({ ...section, projects: kept } as Section);
     }
   }
@@ -419,11 +421,13 @@ export function moveLocalProjectOrder(
 }
 
 /**
- * Local Projects section header collapsed state (per machine section) - persisted.
- * Key: section.machineId ?? section.kind, Value: collapsed (true/false)
+ * Whether each machine section in the Project sidebar is expanded to show
+ * empty projects (folders and machine-bound project groups with no visible
+ * conversations). Absent or false = compact default (active projects only);
+ * true = expanded (all registered projects).
  */
-export const localProjectsSectionCollapseStateAtom = atomWithStorage<Record<string, boolean>>(
-  'lody-sidebar-local-projects-section-collapse',
+export const localProjectsSectionExpandedStateAtom = atomWithStorage<Record<string, boolean>>(
+  'lody-sidebar-local-projects-section-expanded',
   {},
   createRendererIsolatedJSONStorage<Record<string, boolean>>()
 );
@@ -540,18 +544,6 @@ export const sidebarUpdatedShowProjectNamesAtom = atomWithStorage<boolean>(
 export const sidebarShowBranchNamesAtom = atomWithStorage<boolean>(
   'lody-sidebar-show-branch-names',
   false,
-  createRendererIsolatedJSONStorage<boolean>()
-);
-
-/**
- * Project (Workspace) organize mode only: when true, a project with no visible
- * Session rows is left out of the sidebar, and a machine section with no
- * remaining projects goes with it. When false, every registered local project
- * and every workspace project is listed, empty or not. Defaults on.
- */
-export const sidebarHideEmptyProjectsAtom = atomWithStorage<boolean>(
-  'lody-sidebar-hide-empty-projects',
-  true,
   createRendererIsolatedJSONStorage<boolean>()
 );
 

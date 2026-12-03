@@ -6276,7 +6276,6 @@
   "sessions.fileViewer.selection.drawHint": "Faites glisser sur la capture pour dessiner.",
   "sessions.fileViewer.selection.screenshotPreview": "Capture d’écran sélectionnée",
   "sidebar.filter.showBranchNames": "Afficher la branche",
-  "sidebar.filter.hideEmptyProjects": "Masquer les projets vides",
   "sidebar.filter.memberYou": "Vous",
   "sidebar.filter.owner": "Propriétaire",
   "sidebar.filter.ownerIs": "est",

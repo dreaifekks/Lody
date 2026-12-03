@@ -113,13 +113,16 @@ describe('sidebar local project order', () => {
       'This Mac/docs',
     ]);
     expect(pinned[0]?.section.machineId).toBe('machine-b');
-    // A pinned project appears once; a group emptied by pinning is gone, a
-    // section without a machine id cannot hold pins and stays as it is.
+    // A pinned project appears once; a group emptied by pinning stays listed
+    // with an empty project array so its machine header and machine-bound
+    // project groups remain anchored, while a section without a machine id
+    // cannot hold pins and stays as it is.
     expect(remaining.map((section) => [section.label, section.projects.map((p) => p.id)])).toEqual([
       ['This Mac', ['lody', 'loro']],
+      ['MacBook', []],
       ['No machine', ['lody']],
     ]);
-    expect(remaining[1]).toBe(sections[2]);
+    expect(remaining[2]).toBe(sections[2]);
     expect(sections[0]?.projects).toHaveLength(3);
   });
 

@@ -6275,7 +6275,6 @@
   "sessions.fileViewer.selection.drawHint": "스크린샷 위를 드래그하여 그리세요.",
   "sessions.fileViewer.selection.screenshotPreview": "선택한 스크린샷",
   "sidebar.filter.showBranchNames": "브랜치 표시",
-  "sidebar.filter.hideEmptyProjects": "빈 프로젝트 숨기기",
   "sidebar.filter.memberYou": "나",
   "sidebar.filter.owner": "소유자",
   "sidebar.filter.ownerIs": "=",

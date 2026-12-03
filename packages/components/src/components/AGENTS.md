@@ -18,10 +18,11 @@ Parent/child scopes apply. `CLAUDE.md` symlinks here; edit `AGENTS.md` only.
   (`sidebar-machine-card.tsx`); never show "offline" while its status is unknown.
 
 - Sidebar rows represent Sessions, never Tasks.
-- Desktop project grouping applies `selectVisibleLocalProjectSections`; its
-  "Hide Empty Projects" switch is documented in the [README](README.md).
-  Keep remote LAN projects visible before their first Session and retain sections
-  holding populated project groups; pinned projects retain their independent order.
+- Project view applies `resolveLocalProjectSectionVisibility` uniformly to local
+  and remote LAN machines: every machine keeps its header, collapsed shows only
+  active folders/project groups, expanded adds empty ones, and machines without
+  empty projects omit the collapse toggle; pinned projects retain their
+  independent order ([README](README.md)).
 - Desktop Workspace, Local Project, Updated and Pinned rows support mention drag
   and Mark as unread (hidden when unread). Use `lib/session-mention-drag.ts` for
   conversation/landing drops; parent tabs and unpinned rows use HTML5 drag, child

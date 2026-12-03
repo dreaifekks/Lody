@@ -1,4 +1,3 @@
-import { colors as uiColors } from '@lody/ui/tokens/colors.stylex';
 import * as stylex from '@stylexjs/stylex';
 import type { Meta, StoryObj } from '@storybook/react';
 import { useState } from 'react';
@@ -97,7 +96,6 @@ function FilterShell({
   const currentUserId = members?.find((member) => member.isCurrentUser)?.userId;
   const [showUpdatedProjectNames, setShowUpdatedProjectNames] = useState(true);
   const [showBranchNames, setShowBranchNames] = useState(false);
-  const [hideEmptyProjects, setHideEmptyProjects] = useState(true);
 
   return (
     <div {...stylex.props(storyLayout.row)}>
@@ -125,10 +123,6 @@ function FilterShell({
             <span {...stylex.props(storyLayout.label)}>Branch line:</span>{' '}
             <span {...stylex.props(storyLayoutStyles.label)}>{showBranchNames ? 'on' : 'off'}</span>
           </div>
-          <div {...stylex.props(themeStyles.spaced)}>
-            <span {...stylex.props(themeStyles.hint)}>Hide empty projects:</span>{' '}
-            <span {...stylex.props(themeStyles.layout)}>{hideEmptyProjects ? 'on' : 'off'}</span>
-          </div>
         </div>
         <p {...stylex.props(storyLayoutStyles.caption2)}>
           Click the filter icon to open the popover. Selections update the panel above.
@@ -153,8 +147,6 @@ function FilterShell({
           onShowUpdatedProjectNamesChange={setShowUpdatedProjectNames}
           showBranchNames={showBranchNames}
           onShowBranchNamesChange={setShowBranchNames}
-          hideEmptyProjects={hideEmptyProjects}
-          onHideEmptyProjectsChange={setHideEmptyProjects}
           {...(defaultOpen ? { side: 'top', align: 'end' } : null)}
         />
       </div>
@@ -274,9 +266,3 @@ export const OwnerFilterBarOnePerson: StoryObj<typeof OwnerBarShell> = {
 export const OwnerFilterBarSeveral: StoryObj<typeof OwnerBarShell> = {
   render: () => <OwnerBarShell memberIds={['u-0', 'u-11', 'u-22', 'u-33']} />,
 };
-
-const themeStyles = stylex.create({
-  spaced: { marginTop: 'calc(var(--spacing) * 1)' },
-  hint: { color: uiColors.secondaryLabel },
-  layout: { fontWeight: 500 },
-});

@@ -18,19 +18,29 @@ import { placeOpenedSessionsWithOpeners } from '@/lib/session-opened-by-tree';
 
 export type SessionListScope = 'my' | 'team';
 
-/** Unavailable local-project history has no project section; keep it in Chats. */
+type SidebarVisibleLocalProjects =
+  | { has(key: string): boolean; get?: undefined }
+  | {
+      has(key: string): boolean;
+      get(key: string): { project?: { standaloneVisible?: boolean } } | undefined;
+    };
+
+/** Unavailable or standalone-hidden local-project history has no project section; keep it in Chats. */
 export function selectSidebarTaskSessions(
   sessions: SessionMeta[],
-  visibleLocalProjects: { has(key: string): boolean },
+  visibleLocalProjects: SidebarVisibleLocalProjects,
   workspaceHistoryReadable = false
 ): SessionMeta[] {
-  return sessions.filter(
-    (session) =>
-      session.project?.kind !== 'local' ||
-      session.projectRun !== undefined ||
-      (workspaceHistoryReadable &&
-        !visibleLocalProjects.has(`${session.machineId}:${session.project.localProjectId}`))
-  );
+  return sessions.filter((session) => {
+    if (session.project?.kind !== 'local' || session.projectRun !== undefined) return true;
+    const key = `${session.machineId}:${session.project.localProjectId}`;
+    if (typeof visibleLocalProjects.get === 'function') {
+      const entry = visibleLocalProjects.get(key);
+      if (entry) return entry.project?.standaloneVisible === false;
+      return workspaceHistoryReadable;
+    }
+    return workspaceHistoryReadable && !visibleLocalProjects.has(key);
+  });
 }
 
 export type WorkspaceMember = {

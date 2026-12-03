@@ -6275,7 +6275,6 @@
   "sessions.fileViewer.selection.drawHint": "在螢幕截圖上拖曳即可繪製。",
   "sessions.fileViewer.selection.screenshotPreview": "已選取的螢幕截圖",
   "sidebar.filter.showBranchNames": "顯示分支",
-  "sidebar.filter.hideEmptyProjects": "隱藏空專案",
   "sidebar.filter.memberYou": "我",
   "sidebar.filter.owner": "擁有者",
   "sidebar.filter.ownerIs": "是",

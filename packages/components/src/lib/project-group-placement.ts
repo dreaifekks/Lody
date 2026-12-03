@@ -1,6 +1,166 @@
-import { getProjectBoundMachineId, type MachineId, type WorkspaceProject } from '@lody/shared';
+import {
+  getProjectBoundMachineId,
+  machineSupportsLocalProjectRemovalProtocol,
+  type LocalProjectMeta,
+  type MachineId,
+  type MachineViewMeta,
+  type WorkspaceProject,
+} from '@lody/shared';
+import { partitionPinnedLocalProjects, sortLocalProjectsForSidebar } from '@/atoms/sidebar-state';
+import { compareSidebarMachineOrder } from '@/components/sidebar-machine-order';
+import type { VisibleLocalProjectEntry } from '@/lib/visible-local-project-index';
 
 export type ProjectGroupBucket<State, Row> = { states: State[]; sessions: Row[] };
+
+export type PendingSidebarLocalProjectRemoval = {
+  key: string;
+  machineId: MachineId;
+  project: LocalProjectMeta;
+};
+
+export type SidebarLocalProjectSection = {
+  kind: 'local' | 'remote';
+  sectionKey: string;
+  machineId: MachineId | null;
+  sectionLabel: string;
+  machineDisplayName: string | null;
+  nameColor: string | undefined;
+  canImport: boolean;
+  canRemoveProject: boolean;
+  registeredProjectCount: number;
+  projects: LocalProjectMeta[];
+};
+
+export type SidebarLocalProjectLayout = {
+  sections: SidebarLocalProjectSection[];
+  pinned: Array<{ section: SidebarLocalProjectSection; project: LocalProjectMeta }>;
+};
+
+export function formatSidebarMachineLabel(name: string): string {
+  return name.trim().replace(/\.local$/i, '');
+}
+
+export function buildSidebarLocalProjectLayout(input: {
+  machineMetaMap: ReadonlyMap<MachineId, MachineViewMeta>;
+  visibleLocalProjectMap: ReadonlyMap<string, VisibleLocalProjectEntry>;
+  pendingLocalProjectRemovals: ReadonlyMap<string, PendingSidebarLocalProjectRemoval>;
+  localMachineId: MachineId | null;
+  lastKnownLocalMachineId: MachineId | null;
+  isElectron: boolean;
+  userId: string | null;
+  localProjectOrder: readonly string[];
+  pinnedProjects: readonly string[];
+  localProjectsFallbackLabel: string;
+}): SidebarLocalProjectLayout {
+  const {
+    machineMetaMap,
+    visibleLocalProjectMap,
+    pendingLocalProjectRemovals,
+    localMachineId,
+    lastKnownLocalMachineId,
+    isElectron,
+    userId,
+    localProjectOrder,
+    pinnedProjects,
+    localProjectsFallbackLabel,
+  } = input;
+
+  const projectEntries: VisibleLocalProjectEntry[] = [];
+  for (const entry of visibleLocalProjectMap.values()) {
+    if (entry.project.standaloneVisible === false) continue;
+    projectEntries.push(entry);
+  }
+  for (const pending of pendingLocalProjectRemovals.values()) {
+    if (visibleLocalProjectMap.has(pending.key)) continue;
+    if (pending.project.standaloneVisible === false) continue;
+    const machine = machineMetaMap.get(pending.machineId);
+    if (!machine) continue;
+    projectEntries.push({
+      key: pending.key,
+      machineId: pending.machineId,
+      machine,
+      project: pending.project,
+      isMachineRegistered: true,
+    });
+  }
+
+  const localProjects = localMachineId
+    ? projectEntries.filter((entry) => entry.machineId === localMachineId)
+    : [];
+  const localMachineMeta =
+    (localMachineId ? machineMetaMap.get(localMachineId) : undefined) ?? localProjects[0]?.machine;
+
+  const remoteEntriesByMachineId = new Map<
+    MachineId,
+    { machine: MachineViewMeta; projects: LocalProjectMeta[] }
+  >();
+  for (const [machineId, machine] of machineMetaMap) {
+    if (localMachineId && machineId === localMachineId) continue;
+    remoteEntriesByMachineId.set(machineId, { machine, projects: [] });
+  }
+  for (const entry of projectEntries) {
+    if (localMachineId && entry.machineId === localMachineId) continue;
+    const existing = remoteEntriesByMachineId.get(entry.machineId);
+    if (existing) {
+      existing.projects.push(entry.project);
+    } else {
+      remoteEntriesByMachineId.set(entry.machineId, {
+        machine: entry.machine,
+        projects: [entry.project],
+      });
+    }
+  }
+
+  const localSection =
+    localMachineId || (isElectron && localProjects.length > 0)
+      ? {
+          kind: 'local' as const,
+          sectionKey: localMachineId ?? 'local',
+          machineId: localMachineId,
+          sectionLabel:
+            typeof localMachineMeta?.name === 'string' && localMachineMeta.name.trim()
+              ? formatSidebarMachineLabel(localMachineMeta.name)
+              : localProjectsFallbackLabel,
+          machineDisplayName:
+            typeof localMachineMeta?.name === 'string' && localMachineMeta.name.trim()
+              ? localMachineMeta.name.trim()
+              : null,
+          nameColor: localMachineMeta?.lanColor,
+          canImport: isElectron,
+          canRemoveProject: machineSupportsLocalProjectRemovalProtocol(localMachineMeta),
+          projects: localProjects.map((entry) => entry.project),
+        }
+      : null;
+
+  const remoteSections = Array.from(remoteEntriesByMachineId.entries())
+    .sort((left, right) =>
+      compareSidebarMachineOrder(left[1].machine, right[1].machine, lastKnownLocalMachineId, userId)
+    )
+    .map(([machineId, { machine, projects }]) => {
+      const isOwnMachine = Boolean(userId) && machine.ownerUserId === userId;
+      return {
+        kind: 'remote' as const,
+        sectionKey: machineId,
+        machineId,
+        sectionLabel: formatSidebarMachineLabel(machine.name),
+        machineDisplayName:
+          typeof machine.name === 'string' && machine.name.trim() ? machine.name.trim() : null,
+        nameColor: machine.lanColor,
+        canImport: false,
+        canRemoveProject: isOwnMachine && machineSupportsLocalProjectRemovalProtocol(machine),
+        projects,
+      };
+    });
+
+  return partitionPinnedLocalProjects(
+    [...(localSection ? [localSection] : []), ...remoteSections].map((section) => ({
+      ...section,
+      registeredProjectCount: section.projects.length,
+      projects: sortLocalProjectsForSidebar(section.projects, section.machineId, localProjectOrder),
+    })),
+    pinnedProjects
+  );
+}
 
 /**
  * Where each multi-repository project sits among the sidebar's projects.
@@ -53,35 +213,80 @@ export function placeProjectGroups<
   return { byMachine, anywhere };
 }
 
+export type LocalProjectSectionVisibility<
+  Section extends {
+    sectionKey: string;
+    machineId?: MachineId | null;
+    projects: readonly { id: string }[];
+  },
+  GroupState extends { projectId: string },
+  GroupRow extends { projectGroup?: { id: string } | null },
+> = {
+  section: Section;
+  /** True when the machine has >= 1 empty folder or >= 1 empty machine-bound project group. */
+  hasEmptyProjects: boolean;
+  /** Effective expanded state (meaningful only when hasEmptyProjects is true). */
+  expanded: boolean;
+  /** Projects rendered under this machine header in the current state. */
+  visibleProjects: Section['projects'][number][];
+  /** Machine-bound project group bucket rendered under this machine header (if any). */
+  visibleProjectGroups: ProjectGroupBucket<GroupState, GroupRow> | undefined;
+  /** True when >= 1 project row or project group row/session renders beneath the header. */
+  hasVisibleRows: boolean;
+};
+
 /**
- * The machine sections the Project view lists. With `hideEmptyProjects` on, a
- * project is listed only while it has Session rows after pinned-tree separation
- * and opener placement, and a machine section stays only while it still lists a
- * project or holds a multi-repository project with conversations. With it off,
- * every registered project of every catalog section is listed, empty or not.
+ * Resolves each machine section's two-state Project-view visibility.
+ * Every catalog section stays listed so its header never disappears: compact
+ * default shows only folders and machine-bound project groups with visible
+ * conversations; expanding a machine reveals its empty folders and empty bound
+ * project groups too. Local and remote LAN machines follow the exact same rule.
  */
-export function selectVisibleLocalProjectSections<
-  Section extends { machineId?: MachineId | null; projects: readonly { id: string }[] },
+export function resolveLocalProjectSectionVisibility<
+  Section extends {
+    sectionKey: string;
+    machineId?: MachineId | null;
+    projects: readonly { id: string }[];
+  },
+  GroupState extends { projectId: string },
+  GroupRow extends { projectGroup?: { id: string } | null },
 >(input: {
   sections: readonly Section[];
-  hideEmptyProjects: boolean;
-  keepEmptyProjectsForMachine?: (machineId: MachineId | null | undefined) => boolean;
+  isExpanded: (sectionKey: string) => boolean;
   sessionCountOf: (machineId: MachineId | null | undefined, projectId: string) => number;
-  projectGroupSessionCountOf: (machineId: MachineId) => number;
-}): Section[] {
-  if (!input.hideEmptyProjects) return [...input.sections];
-  return input.sections
-    .map((section) => ({
-      ...section,
-      projects: section.projects.filter(
-        (project) =>
-          input.keepEmptyProjectsForMachine?.(section.machineId) ||
-          input.sessionCountOf(section.machineId, project.id) > 0
-      ),
-    }))
-    .filter((section) => {
-      if (section.projects.length > 0) return true;
-      const machineId = section.machineId;
-      return machineId ? input.projectGroupSessionCountOf(machineId) > 0 : false;
-    });
+  projectGroupBucketOf: (
+    machineId: MachineId
+  ) => ProjectGroupBucket<GroupState, GroupRow> | undefined;
+}): LocalProjectSectionVisibility<Section, GroupState, GroupRow>[] {
+  return input.sections.map((section) => {
+    const activeProjects = section.projects.filter(
+      (project) => input.sessionCountOf(section.machineId, project.id) > 0
+    );
+    const bucket = section.machineId ? input.projectGroupBucketOf(section.machineId) : undefined;
+    const allGroupStates = bucket?.states ?? [];
+    const groupSessions = bucket?.sessions ?? [];
+    const activeGroupIds = new Set(groupSessions.map((row) => row.projectGroup?.id));
+    const activeGroupStates = allGroupStates.filter((state) => activeGroupIds.has(state.projectId));
+
+    const hasEmptyProjects =
+      activeProjects.length < section.projects.length ||
+      activeGroupStates.length < allGroupStates.length;
+    const expanded = hasEmptyProjects && input.isExpanded(section.sectionKey);
+    const visibleProjects = expanded ? [...section.projects] : activeProjects;
+    const visibleGroupStates = expanded ? [...allGroupStates] : activeGroupStates;
+    const visibleProjectGroups =
+      visibleGroupStates.length > 0 || groupSessions.length > 0
+        ? { states: visibleGroupStates, sessions: [...groupSessions] }
+        : undefined;
+    const hasVisibleRows = visibleProjects.length > 0 || Boolean(visibleProjectGroups);
+
+    return {
+      section,
+      hasEmptyProjects,
+      expanded,
+      visibleProjects,
+      visibleProjectGroups,
+      hasVisibleRows,
+    };
+  });
 }

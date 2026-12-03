@@ -6275,7 +6275,6 @@
   "sessions.fileViewer.selection.drawHint": "スクリーンショット上をドラッグして描画します。",
   "sessions.fileViewer.selection.screenshotPreview": "選択したスクリーンショット",
   "sidebar.filter.showBranchNames": "ブランチを表示",
-  "sidebar.filter.hideEmptyProjects": "空のプロジェクトを非表示",
   "sidebar.filter.memberYou": "自分",
   "sidebar.filter.owner": "オーナー",
   "sidebar.filter.ownerIs": "が",

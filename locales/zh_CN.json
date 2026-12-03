@@ -6276,7 +6276,6 @@
   "sessions.fileViewer.selection.drawHint": "选好工具后，在截图上拖动绘制。",
   "sessions.fileViewer.selection.screenshotPreview": "选区截图预览",
   "sidebar.filter.showBranchNames": "显示分支",
-  "sidebar.filter.hideEmptyProjects": "隐藏空项目",
   "sidebar.filter.memberYou": "我",
   "sidebar.filter.owner": "所有者",
   "sidebar.filter.ownerIs": "是",

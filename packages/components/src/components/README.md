@@ -88,17 +88,19 @@ Mobile workspace creation and deletion use the Vaul-backed
 slotted-child styles keep precedence. The sheet still owns validation, pending
 state and keyboard handling.
 
-In the Project (Workspace) view the Details group adds a third switch, `Hide
-Empty Projects` (`sidebarHideEmptyProjectsAtom`, on by default). On, a project
-is listed only while it has Session rows after pinned-tree separation and opener
-placement, and an emptied machine section is hidden unless it still holds a
-multi-repository project with conversations; off, every registered project under
-each machine stays listed. The
-Remote LAN folders and bound project groups remain reachable before their first
-conversation even when empty local projects are hidden. The selection lives in `selectVisibleLocalProjectSections`
-(`lib/project-group-placement.ts`). Multi-repository projects that run anywhere
-sit with the GitHub repositories and stay listed only while they have
-conversations, whatever the switch says.
+In the Project (Workspace) view each machine section is controlled independently
+through `localProjectsSectionExpandedStateAtom` and
+`resolveLocalProjectSectionVisibility` (`lib/project-group-placement.ts`),
+applying the same two-state rule to local and remote LAN machines alike. Every
+machine keeps its section header even with zero active projects: collapsed (the
+compact default) shows only local folders and machine-bound multi-repository
+projects that have visible Session rows after pinned-tree separation and opener
+placement; expanding the machine reveals its empty folders and empty bound
+project groups too. Machines with no empty projects omit the header collapse
+toggle (`SidebarSectionHeader` without `onToggleCollapsed`), while pinned local
+projects remain in the Pinned section regardless of machine state.
+Multi-repository projects that run anywhere sit with the GitHub repositories and
+stay listed only while they have conversations.
 
 Status organize mode lists the same rows as Updated below the Pinned area, in the
 Focus, Later and Settled tiers of the [Status view Spec](../../../../specs/sidebar-status-view.md).

@@ -4,7 +4,10 @@ import { ONLY_CHATS_KEY, type SidebarNavItem } from '../src/atoms/focus-layer';
 import { buildSidebarNavigationItems } from '../src/components/sidebar-navigation-model';
 import type { SidebarUpdatedItem } from '../src/components/sidebar-updated-task-list';
 import type { SessionListRow } from '../src/components/session-list';
-import { placeProjectGroups } from '../src/lib/project-group-placement';
+import {
+  placeProjectGroups,
+  resolveLocalProjectSectionVisibility,
+} from '../src/lib/project-group-placement';
 import type { LocalProjectId, MachineId, ProjectMemberId, WorkspaceProject } from '@lody/shared';
 
 function sessionRow(
@@ -598,5 +601,81 @@ describe('sidebar navigation model opened-by tree', () => {
     ]);
     // The deleted project's group honours its fold.
     expect(sessionIds(items)).toEqual(['busy-row']);
+  });
+
+  it('navigates active projects in compact mode and skips empty-machine headers without interrupting later sections', () => {
+    const m1 = 'machine-1' as MachineId;
+    const m2 = 'machine-2' as MachineId;
+    const m3 = 'machine-3' as MachineId;
+    const sessionsByKey = new Map<string, Array<{ id: string }>>([
+      [`${m1}:active-a`, [{ id: 'sess-a1' }]],
+      [`${m3}:active-c`, [{ id: 'sess-c1' }]],
+    ]);
+    const sections = [
+      { sectionKey: m1, machineId: m1, projects: [{ id: 'active-a' }, { id: 'empty-a' }] },
+      { sectionKey: m2, machineId: m2, projects: [{ id: 'empty-b1' }, { id: 'empty-b2' }] },
+      { sectionKey: m3, machineId: m3, projects: [{ id: 'active-c' }] },
+    ];
+    const buildFromExpanded = (expandedKeys: ReadonlySet<string>) => {
+      const resolved = resolveLocalProjectSectionVisibility({
+        sections,
+        isExpanded: (sectionKey) => expandedKeys.has(sectionKey),
+        sessionCountOf: (machineId, projectId) =>
+          sessionsByKey.get(`${machineId}:${projectId}`)?.length ?? 0,
+        projectGroupBucketOf: () => undefined,
+      });
+      return buildSidebarNavigationItems({
+        ...baseOptions,
+        workspace: {
+          ...baseOptions.workspace,
+          localSections: resolved.map(({ section, visibleProjects, visibleProjectGroups }) => ({
+            collapsed: false,
+            projects: visibleProjects.map((project) => ({
+              machineId: section.machineId,
+              localProjectId: project.id,
+              collapsed: false,
+              revealedRows: 0,
+              sessions: sessionsByKey.get(`${section.machineId}:${project.id}`) ?? [],
+            })),
+            projectGroups: visibleProjectGroups?.states,
+            projectGroupSessions: visibleProjectGroups?.sessions,
+          })),
+          chatSessions: [sessionRow('chat-1', '2026-07-16T12:00:00Z')],
+        },
+      });
+    };
+
+    // Compact default: machine-1 visits only active-a; empty machine-2 emits nothing
+    // and flows straight into machine-3 and Chats.
+    const compactItems = buildFromExpanded(new Set());
+    expect(
+      compactItems.flatMap((item) =>
+        item.kind === 'local-project'
+          ? [`${item.machineId}:${item.localProjectId}`]
+          : item.kind === 'session'
+            ? [item.sessionId]
+            : []
+      )
+    ).toEqual([`${m1}:active-a`, 'sess-a1', `${m3}:active-c`, 'sess-c1', 'chat-1']);
+
+    // Expanding machine-2 reveals its empty folders to keyboard navigation in order.
+    const expandedM2Items = buildFromExpanded(new Set([m2]));
+    expect(
+      expandedM2Items.flatMap((item) =>
+        item.kind === 'local-project'
+          ? [`${item.machineId}:${item.localProjectId}`]
+          : item.kind === 'session'
+            ? [item.sessionId]
+            : []
+      )
+    ).toEqual([
+      `${m1}:active-a`,
+      'sess-a1',
+      `${m2}:empty-b1`,
+      `${m2}:empty-b2`,
+      `${m3}:active-c`,
+      'sess-c1',
+      'chat-1',
+    ]);
   });
 });

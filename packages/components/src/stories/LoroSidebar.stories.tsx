@@ -17,7 +17,7 @@ import todayDayStreamMeta, {
 const TodayDayStreamDemo = todayDayStreamMeta.component!;
 import { E2eeOfflineSummaryText } from '@/components/e2ee-offline-window';
 import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
-import { useAtom } from 'jotai';
+import { createStore, Provider, useAtom } from 'jotai';
 import { FolderPlus } from 'lucide-react';
 import { Button } from '@lody/ui/button';
 import type {
@@ -29,15 +29,21 @@ import { LoroSidebar } from '@/components/loro-sidebar';
 import { SidebarFilterPopover } from '@/components/sidebar-filter-popover';
 import { WorkspaceCard } from '@/components/workspace-frame';
 import { sidebarLastWidthAtom } from '@/atoms/sidebar-state';
+import { lodyPresenceStatesAtom, lodyPresenceSyncStateAtom } from '@/atoms/presence';
 import { DesktopSessionDetailLayout } from '@/components/sessions/desktop-session-detail-layout';
 import { LocalProjectItem } from '@/components/loro-app-sidebar';
+import {
+  SidebarMachineHoverCard,
+  SidebarMachineOfflinePill,
+  type SidebarMachineInfo,
+} from '@/components/sidebar-machine-card';
 import {
   SIDEBAR_STICKY_SECTION_HEADER_CLASS,
   SidebarSectionHeader,
 } from '@/components/sidebar-row-shared';
 import { buildSidebarOpenerRowResolver } from '@/components/sessions/session-list-rows';
 import { SessionList } from '@/components/session-list';
-import type { SessionListProps } from '@/components/session-list';
+import type { SessionListProjectGroupState, SessionListProps } from '@/components/session-list';
 import type {
   SessionListRepoMove,
   SessionListRepoState,
@@ -47,16 +53,25 @@ import type {
   SidebarUpdatedBucketKey,
   SidebarUpdatedItem,
 } from '@/components/sidebar-updated-session-list';
+import { lanMachineNameStyle } from '@/lib/lan-machine-color';
+import {
+  resolveLocalProjectSectionVisibility,
+  type ProjectGroupBucket,
+} from '@/lib/project-group-placement';
+import { cn } from '@/lib/utils';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { SessionConversationStoryHarness } from './SessionConversationPage.stories';
-import type {
-  LocalProjectHistoryProvider,
-  LocalProjectId,
-  LocalProjectMeta,
-  MachineId,
-  SessionId,
-  SessionMeta,
-  SessionStatus,
+import {
+  getLodyMachinePresenceKey,
+  getServerNow,
+  type LocalProjectHistoryProvider,
+  type LocalProjectId,
+  type LocalProjectMeta,
+  type LodyPresenceInstanceId,
+  type MachineId,
+  type SessionId,
+  type SessionMeta,
+  type SessionStatus,
 } from '@lody/shared';
 const sidebarStory = stylex.create({
   section: { marginBottom: 'calc(var(--spacing) * 3)' },
@@ -2095,6 +2110,685 @@ export const StickySectionHeaders: Story = {
   args: {
     ...Default.args!,
     sessionListProps: stressTaskListProps,
+  },
+};
+
+const machineCollapseStyles = stylex.create({
+  sectionOpen: { marginBottom: themeSpace[4] },
+  sectionCompact: { marginBottom: themeSpace[1] },
+  headerSpacing: { marginBottom: { default: themeSpace[0.5], ':last-child': 0 } },
+  sectionLabel: { display: 'inline-flex', minWidth: 0, alignItems: 'center', gap: themeSpace[1.5] },
+  clipped: {
+    minWidth: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  },
+  headerActions: { display: 'flex', alignItems: 'center', gap: themeSpace[1] },
+  projectItemGap: { marginBottom: { default: themeSpace[0.5], ':last-child': 0 } },
+  summaryCard: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: themeSpace[2],
+    padding: themeSpace[6],
+  },
+  summaryList: {
+    margin: 0,
+    paddingLeft: themeSpace[4],
+    fontSize: 'var(--text-sm)',
+    lineHeight: 'var(--text-sm--line-height)',
+    color: 'hsl(var(--muted-foreground) / 1)',
+  },
+});
+
+type MachineCollapseSectionSeed = {
+  sectionKey: string;
+  kind: 'local' | 'remote';
+  machineId: MachineId;
+  sectionLabel: string;
+  machineDisplayName: string;
+  nameColor?: string;
+  os: string;
+  isCurrent: boolean;
+  isOnline: boolean;
+  canImport: boolean;
+  registeredProjectCount: number;
+  projects: LocalProjectMeta[];
+  projectGroups?: ProjectGroupBucket<SessionListProjectGroupState, SessionListRow>;
+};
+
+const MC_STUDIO_ID = 'machine-mc-studio' as MachineId;
+const MC_DEVNUC_ID = 'machine-mc-devnuc' as MachineId;
+const MC_MINI_ID = 'machine-mc-mini' as MachineId;
+const MC_GTI15_ID = 'machine-mc-gti15' as MachineId;
+const MC_AIR_ID = 'machine-mc-air' as MachineId;
+
+const buildMcProject = (
+  id: string,
+  name: string,
+  rootDir: string,
+  daysAgo: number
+): LocalProjectMeta => ({
+  id: id as LocalProjectId,
+  name,
+  rootPath: `${rootDir}/${name}`,
+  createdAtMs: NOW - daysAgo * 24 * 60 * 60 * 1000,
+});
+
+const buildMcSession = (
+  id: string,
+  machineId: MachineId,
+  title: string,
+  minutesAgo: number,
+  extra: Partial<SessionMeta> = {}
+): SessionMeta => ({
+  id: id as SessionId,
+  machineId,
+  createdAt: new Date(NOW - (minutesAgo + 60) * 60 * 1000).toISOString(),
+  userId: 'user-demo',
+  cliType: 'builtin',
+  agentType: 'claude',
+  title,
+  lastMessageAt: NOW - minutesAgo * 60 * 1000,
+  ...extra,
+});
+
+const mcLiveSessionStatuses = new Map<string, SessionStatus>([
+  ['mc-studio-lody-1', { type: 'running' }],
+  ['mc-gti15-bench-1', { type: 'requestPermission' }],
+]);
+
+const mcTwoStateSections: MachineCollapseSectionSeed[] = [
+  {
+    sectionKey: MC_STUDIO_ID,
+    kind: 'local',
+    machineId: MC_STUDIO_ID,
+    sectionLabel: 'Mac Studio',
+    machineDisplayName: 'Mac Studio.local',
+    os: 'darwin',
+    isCurrent: true,
+    isOnline: true,
+    canImport: true,
+    registeredProjectCount: 4,
+    projects: [
+      buildMcProject('mc-lody', 'lody', '/Users/developer/Code', 30),
+      buildMcProject('mc-loro', 'loro-core', '/Users/developer/Code', 25),
+      buildMcProject('mc-sandbox', 'sandbox-playground', '/Users/developer/Code', 14),
+      buildMcProject('mc-docs', 'docs-archive', '/Users/developer/Code', 8),
+    ],
+    projectGroups: {
+      states: [
+        { projectId: 'mc-group-shop', name: 'Shop Monorepo', collapsed: false },
+        { projectId: 'mc-group-release', name: 'Release Pipeline', collapsed: false },
+      ],
+      sessions: [
+        {
+          sessionId: 'mc-group-shop-sess-1',
+          title: 'Sync checkout schema with API',
+          branchName: 'feat/checkout-schema',
+          latestMessageAt: NOW - 18 * 60 * 1000,
+          addedLines: 48,
+          deletedLines: 12,
+          isWorking: false,
+          hasUnreadMessages: true,
+          isOffline: false,
+          isWaitingPermission: false,
+          projectGroup: { id: 'mc-group-shop', name: 'Shop Monorepo' },
+        },
+      ],
+    },
+  },
+  {
+    sectionKey: MC_DEVNUC_ID,
+    kind: 'remote',
+    machineId: MC_DEVNUC_ID,
+    sectionLabel: 'devNuc',
+    machineDisplayName: 'devNuc.local',
+    nameColor: 'teal',
+    os: 'linux',
+    isCurrent: false,
+    isOnline: true,
+    canImport: false,
+    registeredProjectCount: 2,
+    projects: [
+      buildMcProject('mc-infra', 'infra-ops', '/home/dev/work', 20),
+      buildMcProject('mc-lab', 'lab-scripts', '/home/dev/work', 10),
+    ],
+  },
+  {
+    sectionKey: MC_MINI_ID,
+    kind: 'remote',
+    machineId: MC_MINI_ID,
+    sectionLabel: 'Mac mini',
+    machineDisplayName: 'Mac-mini.local',
+    nameColor: 'orange',
+    os: 'darwin',
+    isCurrent: false,
+    isOnline: false,
+    canImport: false,
+    registeredProjectCount: 2,
+    projects: [
+      buildMcProject('mc-home', 'home-automation', '/Users/mini/Code', 18),
+      buildMcProject('mc-media', 'media-tools', '/Users/mini/Code', 9),
+    ],
+  },
+  {
+    sectionKey: MC_GTI15_ID,
+    kind: 'remote',
+    machineId: MC_GTI15_ID,
+    sectionLabel: 'GTi15',
+    machineDisplayName: 'gti15-linux',
+    nameColor: 'purple',
+    os: 'linux',
+    isCurrent: false,
+    isOnline: true,
+    canImport: false,
+    registeredProjectCount: 2,
+    projects: [
+      buildMcProject('mc-bench', 'gpu-bench', '/home/dev/ml', 12),
+      buildMcProject('mc-eval', 'ml-eval', '/home/dev/ml', 7),
+    ],
+  },
+  {
+    sectionKey: MC_AIR_ID,
+    kind: 'local',
+    machineId: MC_AIR_ID,
+    sectionLabel: 'MacBook Air',
+    machineDisplayName: 'MacBook-Air.local',
+    nameColor: 'green',
+    os: 'darwin',
+    isCurrent: false,
+    isOnline: true,
+    canImport: true,
+    registeredProjectCount: 0,
+    projects: [],
+  },
+];
+
+const mcTwoStateSessionsByKey: MachineProjectSessions = {
+  [`${MC_STUDIO_ID}:mc-lody`]: [
+    buildMcSession('mc-studio-lody-1', MC_STUDIO_ID, 'Sidebar machine two-state collapse', 4, {
+      branchName: 'feat/sidebar-machine-collapse',
+      isWorktree: true,
+    }),
+    buildMcSession('mc-studio-lody-2', MC_STUDIO_ID, 'Verify sticky header direct-child box', 16, {
+      lastReadAt: NOW - 120 * 60 * 1000,
+    }),
+    buildMcSession(
+      'mc-studio-lody-3',
+      MC_STUDIO_ID,
+      'Audit hover card registered project count',
+      45
+    ),
+    buildMcSession(
+      'mc-studio-lody-4',
+      MC_STUDIO_ID,
+      'Keyboard navigation across empty machines',
+      95
+    ),
+  ],
+  [`${MC_STUDIO_ID}:mc-loro`]: [
+    buildMcSession('mc-studio-loro-1', MC_STUDIO_ID, 'Compact diff batching benchmark', 28),
+    buildMcSession('mc-studio-loro-2', MC_STUDIO_ID, 'Snapshot export stream framing', 72),
+    buildMcSession('mc-studio-loro-3', MC_STUDIO_ID, 'Check version vector merge edge case', 140),
+  ],
+  [`${MC_GTI15_ID}:mc-bench`]: [
+    buildMcSession('mc-gti15-bench-1', MC_GTI15_ID, 'Profile FP8 tensor throughput', 11),
+    buildMcSession('mc-gti15-bench-2', MC_GTI15_ID, 'Compare CUDA stream overlap', 54),
+  ],
+  [`${MC_GTI15_ID}:mc-eval`]: [
+    buildMcSession('mc-gti15-eval-1', MC_GTI15_ID, 'Score long-context retrieval set', 33),
+    buildMcSession('mc-gti15-eval-2', MC_GTI15_ID, 'Aggregate latency percentiles', 80),
+  ],
+};
+
+const mcLocalEmptySections: MachineCollapseSectionSeed[] = [
+  {
+    sectionKey: MC_STUDIO_ID,
+    kind: 'local',
+    machineId: MC_STUDIO_ID,
+    sectionLabel: 'Mac Studio',
+    machineDisplayName: 'Mac Studio.local',
+    os: 'darwin',
+    isCurrent: true,
+    isOnline: true,
+    canImport: true,
+    registeredProjectCount: 3,
+    projects: [
+      buildMcProject('mc-empty-1', 'lody', '/Users/developer/Code', 30),
+      buildMcProject('mc-empty-2', 'sandbox-playground', '/Users/developer/Code', 14),
+      buildMcProject('mc-empty-3', 'docs-archive', '/Users/developer/Code', 8),
+    ],
+  },
+  ...mcTwoStateSections.slice(1),
+];
+
+const mcLocalAllActiveSections: MachineCollapseSectionSeed[] = [
+  {
+    sectionKey: MC_STUDIO_ID,
+    kind: 'local',
+    machineId: MC_STUDIO_ID,
+    sectionLabel: 'Mac Studio',
+    machineDisplayName: 'Mac Studio.local',
+    os: 'darwin',
+    isCurrent: true,
+    isOnline: true,
+    canImport: true,
+    registeredProjectCount: 2,
+    projects: [
+      buildMcProject('mc-lody', 'lody', '/Users/developer/Code', 30),
+      buildMcProject('mc-loro', 'loro-core', '/Users/developer/Code', 25),
+    ],
+  },
+  ...mcTwoStateSections.slice(1),
+];
+
+function MachineCollapseStoryHarness({
+  sections,
+  sessionsByKey,
+  ...args
+}: Parameters<typeof LoroSidebar>[0] & {
+  sections: MachineCollapseSectionSeed[];
+  sessionsByKey: MachineProjectSessions;
+}) {
+  const isMobile = useIsMobile();
+  const [organizeMode, setOrganizeMode] = useState<LoroSidebarOrganizeMode>('workspace');
+  const [chatScope, setChatScope] = useState<LoroSidebarChatScope>('my');
+  const [showUpdatedProjectNames, setShowUpdatedProjectNames] = useState(true);
+  const [showBranchNames, setShowBranchNames] = useState(false);
+  const [selectedSessionId, setSelectedSessionId] = useState<string | null>('mc-studio-lody-1');
+  const [expandedMachines, setExpandedMachines] = useState<Record<string, boolean>>({});
+  const [collapsedProjects, setCollapsedProjects] = useState<Record<string, boolean>>({});
+  const [collapsedProjectGroups, setCollapsedProjectGroups] = useState<Record<string, boolean>>({});
+  const [githubCollapsed, setGithubCollapsed] = useState(false);
+  const [chatsCollapsed, setChatsCollapsed] = useState(false);
+  const [importClicks, setImportClicks] = useState(0);
+
+  const presenceStore = useMemo(() => {
+    const store = createStore();
+    store.set(lodyPresenceSyncStateAtom, 'synced');
+    const now = getServerNow();
+    const onlineEntries = Object.fromEntries(
+      sections
+        .filter((section) => section.isOnline)
+        .map((section) => {
+          const instanceId = `inst-${section.machineId}` as LodyPresenceInstanceId;
+          return [
+            getLodyMachinePresenceKey(section.machineId, instanceId),
+            {
+              kind: 'machine' as const,
+              machineId: section.machineId,
+              instanceId,
+              updatedAt: now,
+            },
+          ];
+        })
+    );
+    store.set(lodyPresenceStatesAtom, onlineEntries);
+    return store;
+  }, [sections]);
+
+  const resolvedSections = useMemo(
+    () =>
+      resolveLocalProjectSectionVisibility({
+        sections,
+        isExpanded: (sectionKey) => Boolean(expandedMachines[sectionKey]),
+        sessionCountOf: (machineId, projectId) =>
+          sessionsByKey[`${machineId}:${projectId}`]?.length ?? 0,
+        projectGroupBucketOf: (machineId) => {
+          const found = sections.find((section) => section.machineId === machineId)?.projectGroups;
+          if (!found) return undefined;
+          return {
+            states: found.states.map((state) => ({
+              ...state,
+              collapsed: collapsedProjectGroups[state.projectId] ?? state.collapsed,
+            })),
+            sessions: found.sessions,
+          };
+        },
+      }),
+    [collapsedProjectGroups, expandedMachines, sections, sessionsByKey]
+  );
+
+  const sidebarFilterPopover = !isMobile ? (
+    <SidebarFilterPopover
+      organize={organizeMode}
+      scope={chatScope}
+      onOrganizeChange={setOrganizeMode}
+      onScopeChange={setChatScope}
+      showUpdatedProjectNames={showUpdatedProjectNames}
+      onShowUpdatedProjectNamesChange={setShowUpdatedProjectNames}
+      showBranchNames={showBranchNames}
+      onShowBranchNamesChange={setShowBranchNames}
+      side="right"
+      align="start"
+      triggerSize="mini"
+    />
+  ) : null;
+
+  const repoSessions = useMemo(
+    () =>
+      demoTaskListProps.sessions.filter(
+        (session) => Boolean(session.repoFullName) && !session.isPinned
+      ),
+    []
+  );
+  const chatSessions = useMemo(
+    () =>
+      demoTaskListProps.sessions.filter((session) => !session.repoFullName && !session.isPinned),
+    []
+  );
+
+  const topContent = (
+    <div>
+      {resolvedSections.map(
+        (
+          {
+            section,
+            hasEmptyProjects,
+            expanded,
+            visibleProjects,
+            visibleProjectGroups,
+            hasVisibleRows,
+          },
+          sectionIndex
+        ) => {
+          const machineInfo: SidebarMachineInfo = {
+            machineId: section.machineId,
+            name: section.machineDisplayName,
+            nameColor: section.nameColor,
+            isOwn: true,
+            isCurrent: section.isCurrent,
+            os: section.os,
+            projectCount: section.registeredProjectCount,
+          };
+          const importButton = section.canImport ? (
+            <Button
+              type="button"
+              variant="ghost"
+              size="mini"
+              icon
+              aria-label={`Import local project folder on ${section.sectionLabel}`}
+              onClick={(event) => {
+                event.stopPropagation();
+                setImportClicks((count) => count + 1);
+              }}
+            >
+              <FolderPlus
+                {...stylex.props(storyLayoutStylesStylesStyles.frame)}
+                strokeWidth={1.5}
+              />
+            </Button>
+          ) : undefined;
+          const headerFilter = sectionIndex === 0 ? sidebarFilterPopover : null;
+          const headerAction =
+            importButton || headerFilter ? (
+              <div {...stylex.props(machineCollapseStyles.headerActions)}>
+                {importButton}
+                {headerFilter}
+              </div>
+            ) : undefined;
+
+          return (
+            <div
+              key={section.sectionKey}
+              data-story-machine-section={section.sectionKey}
+              data-story-has-visible-rows={hasVisibleRows ? 'true' : 'false'}
+              {...stylex.props(
+                hasVisibleRows
+                  ? machineCollapseStyles.sectionOpen
+                  : machineCollapseStyles.sectionCompact
+              )}
+            >
+              <div
+                className={cn(
+                  stylex.props(machineCollapseStyles.headerSpacing).className,
+                  SIDEBAR_STICKY_SECTION_HEADER_CLASS
+                )}
+              >
+                <SidebarSectionHeader
+                  wrapToggle={(toggle) => (
+                    <SidebarMachineHoverCard disabled={isMobile} machine={machineInfo}>
+                      {toggle}
+                    </SidebarMachineHoverCard>
+                  )}
+                  label={
+                    <span {...stylex.props(machineCollapseStyles.sectionLabel)}>
+                      <span
+                        className={stylex.props(machineCollapseStyles.clipped).className}
+                        style={{
+                          ...stylex.props(machineCollapseStyles.clipped).style,
+                          ...lanMachineNameStyle(section.nameColor),
+                        }}
+                      >
+                        {section.sectionLabel}
+                      </span>
+                      {section.kind === 'remote' ? (
+                        <SidebarMachineOfflinePill machineId={section.machineId} />
+                      ) : null}
+                    </span>
+                  }
+                  collapsed={!expanded}
+                  action={headerAction}
+                  isMobile={isMobile}
+                  toggleLabel={`Toggle ${section.sectionLabel}`}
+                  onToggleCollapsed={
+                    hasEmptyProjects
+                      ? () =>
+                          setExpandedMachines((prev) => ({
+                            ...prev,
+                            [section.sectionKey]: !prev[section.sectionKey],
+                          }))
+                      : undefined
+                  }
+                />
+              </div>
+
+              {visibleProjects.length > 0 ? (
+                <div>
+                  {visibleProjects.map((project) => {
+                    const projectKey = `${section.machineId}:${project.id}`;
+                    return (
+                      <div key={projectKey} {...stylex.props(machineCollapseStyles.projectItemGap)}>
+                        <LocalProjectItem
+                          machineId={section.machineId}
+                          machineName={section.machineDisplayName}
+                          project={project}
+                          canRemoveProject
+                          collapsed={collapsedProjects[projectKey] ?? false}
+                          revealedRows={0}
+                          isSelected={false}
+                          sessionsForProject={sessionsByKey[projectKey] ?? []}
+                          childSessionsByParent={new Map()}
+                          liveSessionStatuses={mcLiveSessionStatuses}
+                          formattedPath={project.rootPath}
+                          defaultSessionTitle="Untitled"
+                          selectedSessionId={selectedSessionId}
+                          removeProjectLabel="Remove folder"
+                          archiveTooltipLabel="Archive"
+                          archiveActionLabel="Archive"
+                          archiveConfirmLabel="Confirm"
+                          isMobile={isMobile}
+                          toggleLabel="Toggle"
+                          onNavigateProject={() => {}}
+                          onNavigateSession={setSelectedSessionId}
+                          onArchive={() => {}}
+                          collapsedOpenedBySessionIds={{}}
+                          onToggleOpenedBySessions={() => {}}
+                          onToggleCollapsed={() =>
+                            setCollapsedProjects((prev) => ({
+                              ...prev,
+                              [projectKey]: !(prev[projectKey] ?? false),
+                            }))
+                          }
+                          onShowMore={() => {}}
+                          onShowLess={() => {}}
+                          onRequestRemoval={() => {}}
+                        />
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : null}
+              {visibleProjectGroups ? (
+                <SessionList
+                  sessions={visibleProjectGroups.sessions}
+                  repos={[]}
+                  projectGroups={visibleProjectGroups.states}
+                  selectedSessionId={selectedSessionId}
+                  onSelectSession={setSelectedSessionId}
+                  onToggleProjectGroupCollapsed={(groupKey) => {
+                    const projectId = groupKey.replace(/^projectGroup:/, '');
+                    setCollapsedProjectGroups((prev) => ({
+                      ...prev,
+                      [projectId]: !(prev[projectId] ?? false),
+                    }));
+                  }}
+                />
+              ) : null}
+            </div>
+          );
+        }
+      )}
+    </div>
+  );
+
+  const sidebar = (
+    <LoroSidebar
+      {...args}
+      activeNav="home"
+      organizeMode={organizeMode}
+      chatScope={chatScope}
+      onOrganizeModeChange={setOrganizeMode}
+      onChatScopeChange={setChatScope}
+      showUpdatedProjectNames={showUpdatedProjectNames}
+      onShowUpdatedProjectNamesChange={setShowUpdatedProjectNames}
+      showBranchNames={showBranchNames}
+      onShowBranchNamesChange={setShowBranchNames}
+      desktopFilterAction={sidebarFilterPopover ?? undefined}
+      pinnedItems={[]}
+      topContent={topContent}
+      sessionListProps={{
+        sectionHeader: (
+          <SidebarSectionHeader
+            label="GitHub Worktrees"
+            collapsed={githubCollapsed}
+            isMobile={isMobile}
+            toggleLabel="Toggle"
+            onToggleCollapsed={() => setGithubCollapsed((prev) => !prev)}
+          />
+        ),
+        sessions: githubCollapsed ? [] : repoSessions,
+        repos: githubCollapsed ? [] : demoTaskListProps.repos,
+        selectedSessionId,
+        onSelectSession: setSelectedSessionId,
+      }}
+      afterSessionListContent={
+        <SessionList
+          sessions={chatSessions}
+          repos={[]}
+          chatsCollapsed={chatsCollapsed}
+          selectedSessionId={selectedSessionId}
+          onSelectSession={setSelectedSessionId}
+          onToggleChatsCollapsed={() => setChatsCollapsed((prev) => !prev)}
+        />
+      }
+      onHomeClicked={() => {}}
+      onArchiveClicked={() => {}}
+      onSchedulesClicked={() => {}}
+      onSettingsClicked={() => {}}
+    />
+  );
+
+  return (
+    <Provider store={presenceStore}>
+      {isMobile ? (
+        <div {...stylex.props(storyLayout.frame)}>
+          <div {...stylex.props(storyLayout.frame2)}>{sidebar}</div>
+        </div>
+      ) : (
+        <div {...stylex.props(storyLayout.row)}>
+          {sidebar}
+          <WorkspaceCard>
+            <div {...stylex.props(machineCollapseStyles.summaryCard)}>
+              <div {...stylex.props(storyLayoutStyles.caption)}>
+                Machine Two-State Collapse Playground
+              </div>
+              <ul {...stylex.props(machineCollapseStyles.summaryList)}>
+                <li>
+                  <strong>Mac Studio</strong>: mixed active + empty folders and bound project groups
+                  (compact 16px spacing, no header activity dot, hover card keeps{' '}
+                  {sections[0]?.registeredProjectCount ?? 0} projects).
+                </li>
+                <li>
+                  <strong>devNuc / Mac mini</strong>: 0 active remote LAN machines (LAN color +
+                  Offline pill, compact 4px spacing, expandable to 16px).
+                </li>
+                <li>
+                  <strong>GTi15 / MacBook Air</strong>: Scheme 2A machines with no empty projects
+                  (all-active and 0-registered: chevron hidden, inert header, hover card and +
+                  button still active; import clicks: {importClicks}).
+                </li>
+              </ul>
+            </div>
+          </WorkspaceCard>
+        </div>
+      )}
+    </Provider>
+  );
+}
+
+/**
+ * Interactive two-state machine collapse showcase covering:
+ * - Filter popover Details group (Show Project + Show Branch only)
+ * - Active + empty machine compact default vs expanded (folders + bound project groups, no header activity dot)
+ * - 0-active remote LAN machines (LAN color + Offline pill, compact 4px -> expanded 16px)
+ * - Scheme 2A no-empty-project machines (all active + 0 registered: chevron hidden, Hover Card & + active)
+ * - Sticky section headers and 390px mobile layout
+ */
+export const MachineCollapseTwoState: Story = {
+  name: 'Machine Collapse · Two-State',
+  render: (args) => (
+    <MachineCollapseStoryHarness
+      {...args}
+      sections={mcTwoStateSections}
+      sessionsByKey={mcTwoStateSessionsByKey}
+    />
+  ),
+  args: {
+    ...Default.args!,
+  },
+};
+
+/**
+ * Local 0-active machine variant: confirms the current local machine also keeps its header with
+ * 4px compact spacing, + import action, filter trigger, and expands to reveal its empty folders.
+ */
+export const MachineCollapseLocalEmpty: Story = {
+  name: 'Machine Collapse · Local Empty Machine',
+  render: (args) => (
+    <MachineCollapseStoryHarness
+      {...args}
+      sections={mcLocalEmptySections}
+      sessionsByKey={mcTwoStateSessionsByKey}
+    />
+  ),
+  args: {
+    ...Default.args!,
+  },
+};
+
+export const MachineCollapseLocalAllActive: Story = {
+  name: 'Machine Collapse · Local All Active',
+  render: (args) => (
+    <MachineCollapseStoryHarness
+      {...args}
+      sections={mcLocalAllActiveSections}
+      sessionsByKey={mcTwoStateSessionsByKey}
+    />
+  ),
+  args: {
+    ...Default.args!,
   },
 };
 

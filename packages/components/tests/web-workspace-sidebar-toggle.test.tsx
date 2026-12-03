@@ -11,13 +11,12 @@ import {
   chatsCollapsedAtom,
   githubWorktreesSectionCollapsedAtom,
   localProjectCollapseStateAtom,
-  localProjectsSectionCollapseStateAtom,
+  localProjectsSectionExpandedStateAtom,
   pinSectionsCollapsedAtom,
   pinSectionsHiddenAtom,
   pinnedSectionCollapsedAtom,
   repoCollapseStateAtom,
   sidebarCollapsedAtom,
-  sidebarHideEmptyProjectsAtom,
   sidebarLastWidthAtom,
   sidebarOrganizeModeAtom,
   sidebarShowBranchNamesAtom,
@@ -419,14 +418,13 @@ describe('desktop sidebar toggle', () => {
       store.sub(sidebarOrganizeModeAtom, () => {}),
       store.sub(sidebarUpdatedShowProjectNamesAtom, () => {}),
       store.sub(sidebarShowBranchNamesAtom, () => {}),
-      store.sub(sidebarHideEmptyProjectsAtom, () => {}),
       store.sub(repoCollapseStateAtom, () => {}),
       store.sub(chatsCollapsedAtom, () => {}),
       store.sub(pinnedSectionCollapsedAtom, () => {}),
       store.sub(pinSectionsCollapsedAtom, () => {}),
       store.sub(pinSectionsHiddenAtom, () => {}),
       store.sub(localProjectCollapseStateAtom, () => {}),
-      store.sub(localProjectsSectionCollapseStateAtom, () => {}),
+      store.sub(localProjectsSectionExpandedStateAtom, () => {}),
       store.sub(githubWorktreesSectionCollapsedAtom, () => {}),
       store.sub(sidebarUpdatedBucketCollapseStateAtom, () => {}),
     ];
@@ -440,14 +438,13 @@ describe('desktop sidebar toggle', () => {
       store.set(sidebarOrganizeModeAtom, 'workspace');
       store.set(sidebarUpdatedShowProjectNamesAtom, true);
       store.set(sidebarShowBranchNamesAtom, false);
-      store.set(sidebarHideEmptyProjectsAtom, true);
       store.set(repoCollapseStateAtom, { 'org/repo': false });
       store.set(chatsCollapsedAtom, false);
       store.set(pinnedSectionCollapsedAtom, false);
       store.set(pinSectionsCollapsedAtom, { sec1: false });
       store.set(pinSectionsHiddenAtom, { sec1: false });
       store.set(localProjectCollapseStateAtom, { 'm1:p1': false });
-      store.set(localProjectsSectionCollapseStateAtom, { m1: false });
+      store.set(localProjectsSectionExpandedStateAtom, { m1: false });
       store.set(githubWorktreesSectionCollapsedAtom, false);
       store.set(sidebarUpdatedBucketCollapseStateAtom, { all: false });
 
@@ -473,14 +470,13 @@ describe('desktop sidebar toggle', () => {
         ['lody-sidebar-organize-mode', 'status'],
         ['lody-sidebar-updated-show-project-names', false],
         ['lody-sidebar-show-branch-names', true],
-        ['lody-sidebar-hide-empty-projects', false],
         ['lody-sidebar-repo-collapse', { 'org/repo': true }],
         ['lody-sidebar-chats-collapsed', true],
         ['lody-sidebar-pinned-section-collapsed', true],
         ['lody-sidebar-pin-sections-collapsed', { sec1: true }],
         ['lody-sidebar-pin-sections-hidden', { sec1: true }],
         ['lody-sidebar-local-project-collapse', { 'm1:p1': true }],
-        ['lody-sidebar-local-projects-section-collapse', { m1: true }],
+        ['lody-sidebar-local-projects-section-expanded', { m1: true }],
         ['lody-sidebar-github-worktrees-section-collapsed', true],
         ['lody-sidebar-updated-bucket-collapse', { all: true }],
       ];
@@ -507,14 +503,13 @@ describe('desktop sidebar toggle', () => {
       expect(store.get(sidebarOrganizeModeAtom)).toBe('workspace');
       expect(store.get(sidebarUpdatedShowProjectNamesAtom)).toBe(true);
       expect(store.get(sidebarShowBranchNamesAtom)).toBe(false);
-      expect(store.get(sidebarHideEmptyProjectsAtom)).toBe(true);
       expect(store.get(repoCollapseStateAtom)).toEqual({ 'org/repo': false });
       expect(store.get(chatsCollapsedAtom)).toBe(false);
       expect(store.get(pinnedSectionCollapsedAtom)).toBe(false);
       expect(store.get(pinSectionsCollapsedAtom)).toEqual({ sec1: false });
       expect(store.get(pinSectionsHiddenAtom)).toEqual({ sec1: false });
       expect(store.get(localProjectCollapseStateAtom)).toEqual({ 'm1:p1': false });
-      expect(store.get(localProjectsSectionCollapseStateAtom)).toEqual({ m1: false });
+      expect(store.get(localProjectsSectionExpandedStateAtom)).toEqual({ m1: false });
       expect(store.get(githubWorktreesSectionCollapsedAtom)).toBe(false);
       expect(store.get(sidebarUpdatedBucketCollapseStateAtom)).toEqual({ all: false });
       const freshStore = createStore();
@@ -525,6 +520,7 @@ describe('desktop sidebar toggle', () => {
         freshStore.sub(repoCollapseStateAtom, () => {}),
         freshStore.sub(chatsCollapsedAtom, () => {}),
         freshStore.sub(sidebarShowBranchNamesAtom, () => {}),
+        freshStore.sub(localProjectsSectionExpandedStateAtom, () => {}),
       ];
       try {
         expect(freshStore.get(sidebarCollapsedAtom)).toBe(true);
@@ -533,6 +529,7 @@ describe('desktop sidebar toggle', () => {
         expect(freshStore.get(repoCollapseStateAtom)).toEqual({ 'org/repo': true });
         expect(freshStore.get(chatsCollapsedAtom)).toBe(true);
         expect(freshStore.get(sidebarShowBranchNamesAtom)).toBe(true);
+        expect(freshStore.get(localProjectsSectionExpandedStateAtom)).toEqual({ m1: true });
       } finally {
         for (const unsub of freshUnsubs) unsub();
       }

@@ -250,4 +250,62 @@ describe('sidebar machine group', () => {
     });
     expect(onToggleCollapsed).toHaveBeenCalledOnce();
   });
+
+  it('hides the chevron and toggle role when a machine has no empty projects, while keeping its hover card and action active', async () => {
+    vi.useFakeTimers();
+    store.set(lodyPresenceSyncStateAtom, 'synced');
+    const onAddFolder = vi.fn();
+    await render(
+      <SidebarSectionHeader
+        label="Studio"
+        collapsed
+        toggleLabel="Toggle Studio"
+        wrapToggle={(toggle) => (
+          <SidebarMachineHoverCard
+            machine={{
+              machineId,
+              name: 'Studio.local',
+              isOwn: true,
+              isCurrent: true,
+              os: 'darwin',
+              projectCount: 3,
+            }}
+          >
+            {toggle}
+          </SidebarMachineHoverCard>
+        )}
+        action={
+          <button type="button" onClick={onAddFolder}>
+            Add folder
+          </button>
+        }
+      />
+    );
+
+    const header = container.querySelector('[data-sidebar-section-header]') as HTMLElement;
+    expect(header.querySelector('.lucide-chevron-down')).toBeNull();
+    expect(header.querySelector('[role="button"]')).toBeNull();
+    expect(header.querySelector('[aria-expanded]')).toBeNull();
+
+    const addButton = Array.from(container.querySelectorAll('button')).find(
+      (button) => button.textContent === 'Add folder'
+    ) as HTMLElement;
+    await act(async () => {
+      addButton.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(onAddFolder).toHaveBeenCalledOnce();
+
+    const labelSpan = Array.from(header.querySelectorAll('span')).find(
+      (node) => node.textContent === 'Studio'
+    ) as HTMLElement;
+    await act(async () => {
+      pointer('pointerover', labelSpan, { relatedTarget: document.body });
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(1000);
+    });
+    const card = [...document.body.children].find((node) => node !== container);
+    expect(card?.textContent).toContain('Studio.local');
+    expect(card?.textContent).toContain('3 projects');
+  });
 });
