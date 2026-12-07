@@ -10,6 +10,7 @@ import {
   type MessageContent,
   type PaLineExpandResult,
   type PaLineTreeResult,
+  type SessionHistoryParsed,
   type SessionId,
   type SessionMeta,
   type SessionStatus,
@@ -31,9 +32,13 @@ import {
 import { Hebi8SettingsView } from '../src/components/settings/hebi8-setting';
 import { LoroSidebar } from '../src/components/loro-sidebar';
 import { CreatedSessionOperationCard } from '../src/components/ai-gui/created-session-operation-card';
+import { SessionLinkProvider } from '../src/components/ai-gui/session-link-context';
+import { buildChatVirtualRows } from '../src/components/ai-gui/view';
+import { SESSION_DEEP_LINK_EVENT } from '../src/lib/session-deep-link';
 import { BoardSidebarSection } from '../src/components/boards/board-sidebar-section';
 import Hebi8PaStoriesMeta, {
   DarkConversationWithContextTree,
+  NativeSurfacesInPaTurn,
 } from '../src/stories/Hebi8Pa.stories';
 
 vi.mock('react-i18next', () => ({
@@ -1213,5 +1218,327 @@ describe('Hebi8 PA native StyleX components', () => {
         ) as HTMLButtonElement
       ).disabled
     ).toBe(true);
+  });
+
+  it('preserves native interactive surfaces, session link pills, file links, and delegation cards inside lody_pa_say turns', async () => {
+    const onNavigateSession = vi.fn();
+    const onFilePathClick = vi.fn();
+    const deepLinks: string[] = [];
+    const onDeepLink = (event: Event) => {
+      const detail = (event as CustomEvent<string>).detail;
+      if (typeof detail === 'string') deepLinks.push(detail);
+    };
+    window.addEventListener(SESSION_DEEP_LINK_EVENT, onDeepLink);
+
+    try {
+      const items: MessageContent[] = [
+        { type: 'thought', text: 'internal reasoning hidden until toggle' },
+        {
+          type: 'tool_call',
+          toolCallId: 'tc-read-bg',
+          toolName: 'read_file',
+          title: 'Read package.json',
+          status: 'completed',
+        },
+        {
+          type: 'tool_call',
+          toolCallId: 'tc-say-first',
+          toolName: 'mcp_lody_lody_pa_say',
+          title: 'Send reply',
+          status: 'completed',
+          _meta: {
+            lody: {
+              paSay: {
+                spokeId: 'say_first_1',
+                parts: [
+                  '先看下 [@回归测试](lody://session/sess-target-1?workspace=ws-1) 和 [view.tsx](/data/repo/view.tsx)',
+                ],
+                timestamp: '2026-12-07T10:20:01.000Z',
+              },
+            },
+          },
+        },
+        {
+          type: 'tool_call',
+          toolCallId: 'tc-widget-1',
+          toolName: 'mcp_lody_lody_show_widget',
+          title: 'Show cluster panel',
+          status: 'completed',
+          rawInput: {
+            title: 'Cluster Status',
+            widget_code: '<div>All services green</div>',
+            toolSummary: 'Show cluster panel',
+          },
+        },
+        {
+          type: 'tool_call',
+          toolCallId: 'tc-create-1',
+          toolName: 'mcp_lody_lody_session_create',
+          title: 'Create worker session',
+          status: 'completed',
+          rawInput: {
+            title: 'devNuc · 回归测试',
+            toolSummary: 'Create worker session',
+          },
+          rawOutput: {
+            sessionId: 'sess-created-1',
+            title: 'devNuc · 回归测试',
+            status: 'running',
+          },
+        },
+        {
+          type: 'tool_call',
+          toolCallId: 'tc-chat-1',
+          toolName: 'mcp_lody_lody_session_chat',
+          title: 'Ask reviewer session',
+          status: 'completed',
+          rawOutput: {
+            sessionId: 'sess-chat-2',
+            title: 'Mac mini · 审查',
+            status: 'succeeded',
+            reply: '审查通过，无阻断项',
+          },
+        },
+        {
+          type: 'image',
+          imageId: 'img-test-1',
+          mimeType: 'image/png',
+          fileName: 'cluster.png',
+          sizeBytes: 128,
+        },
+        {
+          type: 'system_notice',
+          name: 'agent_role_proposal',
+          meta: {
+            roleId: 'role-qa-1',
+            requesterUserId: 'user-1',
+            command: {
+              action: 'create',
+              requestId: 'req-1',
+              name: 'QA Runner',
+              machineId: 'mac-dev',
+              agentConfigId: 'cfg-1',
+            },
+          },
+        },
+        {
+          type: 'tool_call',
+          toolCallId: 'tc-say-second',
+          toolName: 'mcp_lody_lody_pa_say',
+          title: 'Send second reply',
+          status: 'completed',
+          _meta: {
+            lody: {
+              paSay: {
+                spokeId: 'say_second_2',
+                parts: ['上面所有原生卡片和会话胶囊都已经放行展示'],
+                timestamp: '2026-12-07T10:20:05.000Z',
+              },
+            },
+          },
+        },
+      ];
+
+      const renderNative = (nativeItem: MessageContent) => {
+        if (nativeItem.type === 'image') {
+          return <div data-testid="test-uploaded-image">uploaded-image</div>;
+        }
+        if (nativeItem.type === 'system_notice') {
+          return <div data-testid="test-proposal-card">{nativeItem.name}</div>;
+        }
+        return null;
+      };
+
+      const view = await mount(
+        <SessionLinkProvider enabled>
+          <PaAssistantTurnView
+            turnId="turn-native-1"
+            sessionId={'sess-pa' as SessionId}
+            items={items}
+            durationSeconds={5}
+            onNavigateSession={onNavigateSession}
+            onFilePathClick={onFilePathClick}
+            renderNativeItem={renderNative}
+          />
+        </SessionLinkProvider>
+      );
+
+      expect(view.container.textContent).not.toContain('internal reasoning hidden until toggle');
+      expect(view.container.textContent).not.toContain('Read package.json');
+
+      const bubbles = [...view.container.querySelectorAll('[data-testid="pa-say-bubble"]')];
+      expect(bubbles).toHaveLength(2);
+
+      const sessionLinkBtn = view.container.querySelector(
+        '[data-session-link="sess-target-1"]'
+      ) as HTMLButtonElement | null;
+      expect(sessionLinkBtn).not.toBeNull();
+      expect(sessionLinkBtn?.textContent).toContain('回归测试');
+      await act(async () => {
+        sessionLinkBtn?.click();
+      });
+      expect(deepLinks).toContain('lody://session/sess-target-1?workspace=ws-1');
+
+      const fileLinkBtn = [...view.container.querySelectorAll('button, a')].find((el) =>
+        el.textContent?.includes('view.tsx')
+      ) as HTMLElement | undefined;
+      expect(fileLinkBtn).toBeDefined();
+      await act(async () => {
+        fileLinkBtn?.click();
+      });
+      expect(onFilePathClick).toHaveBeenCalledWith('/data/repo/view.tsx');
+
+      const widgetFrame = view.container.querySelector('iframe[title="Cluster Status"]');
+      expect(widgetFrame).not.toBeNull();
+
+      const createdCard = view.container.querySelector(
+        '[data-session-relation-card="opened"]'
+      ) as HTMLElement | null;
+      expect(createdCard).not.toBeNull();
+      expect(createdCard?.textContent).toContain('devNuc · 回归测试');
+      const createdCardBtn = createdCard?.querySelector('button') as HTMLButtonElement | null;
+      await act(async () => {
+        createdCardBtn?.click();
+      });
+      expect(onNavigateSession).toHaveBeenCalledWith({ sessionId: 'sess-created-1' });
+
+      const replyCard = view.container.querySelector('[data-operation-reply-card="succeeded"]');
+      expect(replyCard).not.toBeNull();
+      expect(replyCard?.textContent).toContain('Mac mini · 审查');
+      expect(replyCard?.textContent).toContain('审查通过，无阻断项');
+
+      expect(view.container.querySelector('[data-testid="test-uploaded-image"]')).not.toBeNull();
+      expect(view.container.querySelector('[data-testid="test-proposal-card"]')).not.toBeNull();
+
+      const orderedNodes = [
+        ...view.container.querySelectorAll(
+          '[data-testid="pa-say-bubble"], [data-testid="pa-native-surface"]'
+        ),
+      ];
+      expect(orderedNodes[0]).toBe(bubbles[0]);
+      expect(orderedNodes[orderedNodes.length - 1]).toBe(bubbles[1]);
+      expect(orderedNodes.length).toBe(7);
+
+      await view.rerender(
+        <SessionLinkProvider enabled>
+          <PaAssistantTurnView
+            turnId="turn-native-1"
+            sessionId={'sess-pa' as SessionId}
+            items={items}
+            durationSeconds={5}
+            suppressedDelegationSessionIds={new Set(['sess-created-1'])}
+            onNavigateSession={onNavigateSession}
+            onFilePathClick={onFilePathClick}
+            renderNativeItem={renderNative}
+          />
+        </SessionLinkProvider>
+      );
+      expect(view.container.querySelector('[data-session-relation-card="opened"]')).toBeNull();
+      expect(
+        view.container.querySelector('[data-operation-reply-card="succeeded"]')
+      ).not.toBeNull();
+
+      const userView = await mount(
+        <SessionLinkProvider enabled>
+          <PaUserBubbleView
+            turnId="u-link-1"
+            text="看下 [@子会话](lody://session/sess-user-link?workspace=ws-1)"
+            attachments={<div data-testid="user-attachment-preview">img.png</div>}
+          />
+        </SessionLinkProvider>
+      );
+      expect(
+        userView.container.querySelector('[data-testid="user-attachment-preview"]')
+      ).not.toBeNull();
+      const userSessionBtn = userView.container.querySelector(
+        '[data-session-link="sess-user-link"]'
+      ) as HTMLButtonElement | null;
+      expect(userSessionBtn).not.toBeNull();
+      await act(async () => {
+        userSessionBtn?.click();
+      });
+      expect(deepLinks).toContain('lody://session/sess-user-link?workspace=ws-1');
+
+      const assistantWidgetOnly: SessionHistoryParsed = {
+        id: 'a-widget-only',
+        role: 'assistant',
+        timestamp: '2026-12-07T10:21:00.000Z',
+        finished: true,
+        items: [
+          {
+            type: 'tool_call',
+            toolCallId: 'tc-widget-only',
+            toolName: 'mcp_lody_lody_show_widget',
+            title: 'Show panel',
+            status: 'completed',
+            rawInput: {
+              title: 'Solo Panel',
+              widget_code: '<div>Solo</div>',
+              toolSummary: 'Show panel',
+            },
+          },
+        ],
+      };
+      const adjacentSystemProgress: SessionHistoryParsed = {
+        id: 'sys-op-1',
+        role: 'system',
+        timestamp: '2026-12-07T10:21:01.000Z',
+        items: [
+          {
+            type: 'operation_progress',
+            operationId: 'op-1',
+            operationKind: 'session_create',
+            items: [
+              {
+                label: 'devNuc · 回归测试',
+                status: 'running',
+                target: { sessionId: 'sess-created-1' as SessionId },
+              },
+            ],
+          },
+        ],
+      };
+      const virtualRows = buildChatVirtualRows({
+        items: [
+          {
+            type: 'message',
+            sessionId: 'sess-pa' as SessionId,
+            message: assistantWidgetOnly,
+            turnIndex: 0,
+          },
+          {
+            type: 'message',
+            sessionId: 'sess-pa' as SessionId,
+            message: adjacentSystemProgress,
+            turnIndex: 1,
+          },
+        ],
+        lastAssistantMessageId: 'a-widget-only',
+        expansionVersion: 0,
+        paMode: true,
+      });
+      const paRow = virtualRows.find(
+        (row) => row.type === 'assistant' && row.content.kind === 'pa_turn'
+      );
+      expect(paRow).toBeDefined();
+      if (paRow && paRow.type === 'assistant' && paRow.content.kind === 'pa_turn') {
+        expect(paRow.content.suppressedDelegationSessionIds?.has('sess-created-1')).toBe(true);
+      }
+
+      const StoryComp = Hebi8PaStoriesMeta.component!;
+      const storyView = await mount(<StoryComp {...(NativeSurfacesInPaTurn.args as any)} />);
+      expect(storyView.container.querySelector('iframe[title="LAN 节点状态面板"]')).not.toBeNull();
+      expect(
+        storyView.container.querySelector('[data-session-link="sess-dev-regression"]')
+      ).not.toBeNull();
+      expect(
+        storyView.container.querySelector('[data-testid="story-native-image"]')
+      ).not.toBeNull();
+      expect(
+        storyView.container.querySelector('[data-testid="story-native-proposal"]')
+      ).not.toBeNull();
+    } finally {
+      window.removeEventListener(SESSION_DEEP_LINK_EVENT, onDeepLink);
+    }
   });
 });

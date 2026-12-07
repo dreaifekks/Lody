@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
+  agentSurfaceStoredInput,
   matchAgentSurfaceToolCall,
+  matchLodySessionDelegationTool,
   parseLodyAgentToolIds,
   splitAgentTextWidgets,
 } from '../src/lody-agent-tools';
@@ -33,6 +35,34 @@ describe('matchAgentSurfaceToolCall', () => {
     expect(
       matchAgentSurfaceToolCall({ title: 'lody_notify_user', rawInput: { body: 'Done' } })
     ).toEqual({ kind: 'notify', input: { body: 'Done' } });
+    expect(
+      matchAgentSurfaceToolCall({
+        toolName: 'mcp_lody_lody_show_widget',
+        title: 'Show interactive status panel',
+        rawInput: { ...widgetInput, toolSummary: 'Show interactive status panel' },
+      })
+    ).toEqual({ kind: 'widget', source: 'lody', input: widgetInput });
+    expect(
+      matchAgentSurfaceToolCall({
+        toolName: 'mcp_lody_lody_request_review',
+        title: 'Request plan review',
+        rawInput: {
+          title: 'Migration Plan',
+          markdown: '# Plan\n\n1. Ship',
+          toolSummary: 'Request plan review',
+        },
+      })
+    ).toEqual({
+      kind: 'review',
+      input: { title: 'Migration Plan', markdown: '# Plan\n\n1. Ship' },
+    });
+    expect(
+      agentSurfaceStoredInput({
+        toolName: 'mcp_lody_lody_show_widget',
+        title: 'Show panel',
+        rawInput: { ...widgetInput, toolSummary: 'Show panel' },
+      })
+    ).toEqual(widgetInput);
   });
 
   it('recognizes Claude Desktop widgets and drops their loading messages', () => {
@@ -64,7 +94,46 @@ describe('matchAgentSurfaceToolCall', () => {
     expect(
       matchAgentSurfaceToolCall({ toolName: 'mcp__lody__show_widget', rawInput: widgetInput })
     ).toBeNull();
+    expect(
+      matchAgentSurfaceToolCall({ toolName: 'mcp_other_lody_show_widget', rawInput: widgetInput })
+    ).toBeNull();
     expect(matchAgentSurfaceToolCall({ title: 'lody_session_create' })).toBeNull();
+  });
+});
+
+describe('matchLodySessionDelegationTool', () => {
+  it('recognizes create and chat tools across MCP spellings and rejects foreign servers', () => {
+    expect(
+      matchLodySessionDelegationTool({
+        toolName: 'mcp_lody_lody_session_create',
+        title: 'Create regression session',
+      })
+    ).toBe('create');
+    expect(
+      matchLodySessionDelegationTool({
+        toolName: 'mcp__lody__lody_session_create',
+        title: 'Delegate',
+      })
+    ).toBe('create');
+    expect(
+      matchLodySessionDelegationTool({
+        toolName: 'mcp_lody_lody_session_chat',
+        title: 'Send follow-up',
+      })
+    ).toBe('chat');
+    expect(
+      matchLodySessionDelegationTool({
+        title: 'mcp.lody.lody_session_chat',
+        rawInput: { server: 'lody', tool: 'lody_session_chat', arguments: { sessionId: 's-1' } },
+      })
+    ).toBe('chat');
+    expect(matchLodySessionDelegationTool({ title: 'lody_session_create' })).toBe('create');
+    expect(
+      matchLodySessionDelegationTool({
+        toolName: 'mcp_other_lody_session_create',
+        title: 'Create session',
+      })
+    ).toBeNull();
   });
 });
 

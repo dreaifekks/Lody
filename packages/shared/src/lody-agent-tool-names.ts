@@ -19,6 +19,11 @@ export const LODY_AGENT_TOOL_NAMES = {
   widget: 'lody_show_widget',
 } as const satisfies Record<LodyAgentToolId, string>;
 
+export const LODY_SESSION_DELEGATION_TOOL_NAMES = {
+  create: 'lody_session_create',
+  chat: 'lody_session_chat',
+} as const;
+
 export type ToolCallLike = {
   title?: string | null;
   toolName?: string;
@@ -32,13 +37,19 @@ export type AgentSurfaceTool =
   | { kind: 'widget'; source: 'lody' | 'visualize' };
 
 const NAME_SEPARATORS = /__|[./:]\s*|\s+/;
+const SINGLE_UNDERSCORE_LODY_TOOL_RE = /^mcp_([a-z0-9_-]+)_(lody_[a-z0-9_]+)$/i;
 
-/** `mcp__lody__x`, `mcp.lody.x`, `lody/x`, `lody: x` or a bare `x`. */
+/** `mcp__lody__x`, `mcp_lody_lody_x`, `mcp.lody.x`, `lody/x`, `lody: x` or a bare `x`. */
 const splitToolName = (name: string): { server: string | null; tool: string } | null => {
-  const parts = name
-    .trim()
-    .split(NAME_SEPARATORS)
-    .filter((part) => part.length > 0);
+  const trimmed = name.trim();
+  if (!trimmed) return null;
+  if (!trimmed.includes('__')) {
+    const agyMatch = trimmed.match(SINGLE_UNDERSCORE_LODY_TOOL_RE);
+    if (agyMatch && agyMatch[1] && agyMatch[2]) {
+      return { server: agyMatch[1].toLowerCase(), tool: agyMatch[2].toLowerCase() };
+    }
+  }
+  const parts = trimmed.split(NAME_SEPARATORS).filter((part) => part.length > 0);
   const tool = parts.at(-1);
   if (!tool || parts.length > 4) return null;
   const server = parts.length >= 2 ? (parts.at(-2) ?? null) : null;
@@ -88,6 +99,18 @@ export const agentSurfaceToolOf = (toolCall: ToolCallLike): AgentSurfaceTool | n
     if (server === 'visualize' && tool === 'show_widget') {
       return { kind: 'widget', source: 'visualize' };
     }
+  }
+  return null;
+};
+
+export const matchLodySessionDelegationTool = (
+  toolCall: ToolCallLike
+): 'create' | 'chat' | null => {
+  for (const { server, tool } of toolNameCandidates(toolCall)) {
+    const lodyServer = server === null || server === 'lody';
+    if (!lodyServer) continue;
+    if (tool === LODY_SESSION_DELEGATION_TOOL_NAMES.create) return 'create';
+    if (tool === LODY_SESSION_DELEGATION_TOOL_NAMES.chat) return 'chat';
   }
   return null;
 };

@@ -132,6 +132,8 @@ import {
   PaFoldRolloverNoticeMetaSchema,
   SessionRolloverNoticeMetaSchema,
   extractPaSaysFromHistoryItems,
+  isPaNativeAssistantItem,
+  isPaSurfaceToolCall,
 } from '@lody/shared';
 import { BoardMaintenanceDivider } from '../boards/board-maintenance-divider';
 import { SessionRolloverDivider } from './session-rollover-divider';
@@ -1806,7 +1808,7 @@ type AssistantVirtualContent =
       /** Suppresses finished timestamp/duration/fork while background wakeup work streams. */
       suppressFinishedMetadata?: boolean;
     }
-  | { kind: 'pa_turn' };
+  | { kind: 'pa_turn'; suppressedDelegationSessionIds?: ReadonlySet<string> };
 
 type AssistantChatVirtualRow = {
   type: 'assistant';
@@ -2707,6 +2709,54 @@ const segmentHasNonCommentaryFinalContent = (
   return false;
 };
 
+const collectSystemDelegationSessionIdsFromMessage = (
+  message: SessionHistoryParsed,
+  target: Set<string>
+): void => {
+  for (const entry of message.items) {
+    if (!hasVisibleOperationContent(entry)) continue;
+    if (entry.type === 'operation_progress') {
+      for (const opItem of entry.items) {
+        if (opItem.target?.sessionId) target.add(opItem.target.sessionId);
+      }
+    } else if (entry.type === 'operation_completion') {
+      for (const opItem of getOperationCompletionItems(entry)) {
+        if (opItem.target?.sessionId) target.add(opItem.target.sessionId);
+      }
+      if (entry.operationKind === 'board_report' && entry.completion.type === 'result') {
+        for (const ev of entry.completion.value.boardReport?.events ?? []) {
+          if (ev.sessionId) target.add(ev.sessionId);
+        }
+      }
+    } else if (entry.type === 'operation_completion_batch') {
+      for (const member of entry.members ?? []) {
+        if (!hasVisibleOperationContent(member)) continue;
+        for (const opItem of getOperationCompletionItems(member)) {
+          if (opItem.target?.sessionId) target.add(opItem.target.sessionId);
+        }
+      }
+    }
+  }
+};
+
+const collectAdjacentSystemDelegationSessionIds = (
+  items: ChatStreamItem[],
+  position: number
+): ReadonlySet<string> | undefined => {
+  const sessionIds = new Set<string>();
+  for (let idx = position - 1; idx >= 0; idx -= 1) {
+    const entry = items[idx];
+    if (!entry || entry.type !== 'message' || entry.message.role !== 'system') break;
+    collectSystemDelegationSessionIdsFromMessage(entry.message, sessionIds);
+  }
+  for (let idx = position + 1; idx < items.length; idx += 1) {
+    const entry = items[idx];
+    if (!entry || entry.type !== 'message' || entry.message.role !== 'system') break;
+    collectSystemDelegationSessionIdsFromMessage(entry.message, sessionIds);
+  }
+  return sessionIds.size > 0 ? sessionIds : undefined;
+};
+
 // Exported for tests only (chat-virtual-rows-identity.test.ts).
 export const buildChatVirtualRows = ({
   items,
@@ -2820,15 +2870,25 @@ export const buildChatVirtualRows = ({
     if (paMode) {
       const hasAnyRenderablePaContent =
         message.finished !== true ||
+        (message.plan?.length ?? 0) > 0 ||
         extractPaSaysFromHistoryItems(message.items).length > 0 ||
-        message.items.some((entry) => entry.type === 'text' && entry.text.trim().length > 0);
+        message.items.some(
+          (entry) =>
+            (entry.type === 'text' && entry.text.trim().length > 0) ||
+            isPaNativeAssistantItem(entry) ||
+            entry.type === 'subagent_task'
+        );
       if (hasAnyRenderablePaContent) {
+        const suppressedDelegationSessionIds = collectAdjacentSystemDelegationSessionIds(
+          items,
+          position
+        );
         rows.push({
           type: 'assistant',
           key: `assistant:${message.id}:pa-turn`,
           messageIndex,
           item,
-          content: { kind: 'pa_turn' },
+          content: { kind: 'pa_turn', suppressedDelegationSessionIds },
           isFirstRowForMessage: true,
           isLastRowForMessage: true,
           endsRound: nextIsUser,
@@ -5338,6 +5398,7 @@ export const MessageRowView = memo(function MessageRowView({
   const { i18n } = useTranslation();
   const paContext = usePaConversationContext();
   const paRowGrouping = useContext(PaRowGroupingContext);
+  const { openLocalFile } = useContext(SessionChatActionContext);
   const timestampLabel = formatConversationTimestamp(message.timestamp, {
     locale: toIntlLocale(i18n?.resolvedLanguage ?? i18n?.language),
   });
@@ -5366,6 +5427,7 @@ export const MessageRowView = memo(function MessageRowView({
         .map((item) => item.text)
         .join('\n')
         .trim();
+      const hasAttachments = message.items.some((item) => item.type !== 'text');
       return (
         <PaUserBubbleView
           turnId={message.id}
@@ -5378,6 +5440,18 @@ export const MessageRowView = memo(function MessageRowView({
           showAvatar={!paRowGrouping.nextSameRole}
           userName={paContext.userProfile?.name ?? user?.name}
           userAvatar={paContext.userProfile?.image ?? user?.image}
+          conversationFontSize={conversationFontSize}
+          onFilePathClick={openLocalFile}
+          attachments={
+            hasAttachments ? (
+              <UserChatBubble
+                sessionId={sessionId}
+                message={message}
+                conversationFontSize={conversationFontSize}
+                variant="attachments"
+              />
+            ) : undefined
+          }
           onReplyTo={paContext.onReplyTo}
           onFlushHold={paContext.onFlushHold}
         />
@@ -8965,8 +9039,17 @@ const areAssistantVirtualContentsEqual = (
         a.isLive === b.isLive &&
         a.suppressFinishedMetadata === b.suppressFinishedMetadata
       );
-    case 'pa_turn':
-      return b.kind === 'pa_turn';
+    case 'pa_turn': {
+      if (b.kind !== 'pa_turn') return false;
+      const aSet = a.suppressedDelegationSessionIds;
+      const bSet = b.suppressedDelegationSessionIds;
+      if (aSet === bSet) return true;
+      if (!aSet || !bSet || aSet.size !== bSet.size) return false;
+      for (const value of aSet) {
+        if (!bSet.has(value)) return false;
+      }
+      return true;
+    }
     default:
       return false;
   }
@@ -9045,8 +9128,28 @@ const AssistantChatItem = memo(function AssistantChatItem({
   const { content } = row;
   const isMobile = useIsMobile();
   const paContext = usePaConversationContext();
+  const sessionLinkNavigate = useSessionLinkNavigator();
   if (paContext && content.kind === 'pa_turn') {
     const durationMs = resolveSessionHistoryDurationMs(message);
+    const planAwaitingDecision = hasUnansweredPlanApproval(message.items);
+    const planRenderedSeparately = hasSeparatePlanItem(message.items);
+    const hasSubagentTasks = collectSubagentTasks(message.items).length > 0;
+    const planHeader =
+      message.plan && message.plan.length > 0 ? (
+        <AssistantPlanVirtualRow
+          sessionId={row.item.sessionId}
+          messageId={message.id}
+          entries={message.plan}
+        />
+      ) : null;
+    const subagentTasksFooter = hasSubagentTasks ? (
+      <AssistantSubagentTasksRow
+        message={message}
+        sessionId={row.item.sessionId}
+        fontSize={conversationFontSize}
+        onFilePathClick={onFilePathClick}
+      />
+    ) : null;
     return (
       <ConversationColumn
         {...stylex.props(
@@ -9056,6 +9159,7 @@ const AssistantChatItem = memo(function AssistantChatItem({
       >
         <PaAssistantTurnView
           turnId={message.id}
+          sessionId={row.item.sessionId}
           items={message.items}
           messageTimestamp={message.timestamp}
           isStreaming={message.finished !== true}
@@ -9066,6 +9170,67 @@ const AssistantChatItem = memo(function AssistantChatItem({
           quickReactions={paContext.quickReactions}
           quoteLookup={paContext.quoteLookupByTargetId}
           userReactionsByTargetId={paContext.userReactionsByTargetId}
+          conversationFontSize={conversationFontSize}
+          onFilePathClick={onFilePathClick}
+          onNavigateSession={sessionLinkNavigate ?? undefined}
+          planHeader={planHeader}
+          subagentTasksFooter={subagentTasksFooter}
+          suppressedDelegationSessionIds={content.suppressedDelegationSessionIds}
+          renderNativeItem={(nativeItem, itemIndex) => {
+            if (nativeItem.type === 'tool_call') {
+              if (isPaSurfaceToolCall(nativeItem)) {
+                return <AgentSurfaceToolCall toolCall={nativeItem} />;
+              }
+              if (
+                nativeItem.kind !== 'switch_mode' &&
+                nativeItem.permissionRequest &&
+                parseAskUserQuestionPermissionMeta(nativeItem.permissionRequest._meta)
+              ) {
+                return <PermissionRequestBlock toolCall={nativeItem} />;
+              }
+            }
+            if (nativeItem.type === 'system_notice' && nativeItem.meta) {
+              if (nativeItem.name === 'agent_role_proposal') {
+                return (
+                  <AgentRoleProposalNotice
+                    meta={nativeItem.meta as AgentRoleProposalMeta}
+                    sessionId={row.item.sessionId}
+                    entryId={message.id}
+                    itemIndex={itemIndex}
+                  />
+                );
+              }
+              if (nativeItem.name === 'schedule_proposal') {
+                return (
+                  <ScheduleProposalNotice
+                    meta={nativeItem.meta as ScheduleProposalMeta}
+                    sessionId={row.item.sessionId}
+                    entryId={message.id}
+                    itemIndex={itemIndex}
+                  />
+                );
+              }
+              if (nativeItem.name === 'schedule_edit_proposal') {
+                return (
+                  <ScheduleEditProposalNotice
+                    meta={nativeItem.meta as ScheduleEditProposalMeta}
+                    sessionId={row.item.sessionId}
+                    entryId={message.id}
+                    itemIndex={itemIndex}
+                  />
+                );
+              }
+            }
+            return renderAssistantContent(nativeItem, row.item.sessionId, {
+              messageId: message.id,
+              itemIndex,
+              isStreaming: message.finished !== true,
+              onFilePathClick,
+              conversationFontSize,
+              planAwaitingDecision,
+              planRenderedSeparately,
+            });
+          }}
           onReplyTo={paContext.onReplyTo}
           onToggleReaction={paContext.onToggleReaction}
         />

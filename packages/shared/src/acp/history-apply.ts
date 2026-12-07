@@ -9,7 +9,7 @@ import { isLodySubagentEvent, type LodySubagentEvent } from 'acp-extension-core'
 import type { SessionHistoryInput, SessionPlanEntry } from '../schema';
 import type { AgentHistoryTargets } from '../history-agent-window';
 import { sanitizeLodyInternalInstructions } from '../goal';
-import { agentSurfaceStoredInput } from '../lody-agent-tools';
+import { agentSurfaceStoredInput, matchLodySessionDelegationTool } from '../lody-agent-tools';
 import {
   extractPaSayFromToolCall,
   isPaSayToolCall,
@@ -171,6 +171,63 @@ const agentSurfaceRawInput = (
 ): Record<string, unknown> | undefined => {
   const record = asRecordOrUndefined(rawInput);
   return record ? agentSurfaceStoredInput({ title, toolName, rawInput: record }) : undefined;
+};
+
+const sessionDelegationRawInput = (
+  rawInput: unknown,
+  title: string | null | undefined,
+  toolName: string | undefined
+): Record<string, unknown> | undefined => {
+  const record = asRecordOrUndefined(rawInput);
+  if (!record || !matchLodySessionDelegationTool({ title, toolName, rawInput: record })) {
+    return undefined;
+  }
+  const source =
+    typeof record['server'] === 'string' && typeof record['tool'] === 'string'
+      ? asRecordOrUndefined(
+          typeof record['arguments'] === 'string'
+            ? (() => {
+                try {
+                  return JSON.parse(record['arguments'] as string);
+                } catch {
+                  return undefined;
+                }
+              })()
+            : record['arguments']
+        )
+      : record;
+  if (!source) return undefined;
+  const out: Record<string, unknown> = {};
+  const sessionId =
+    typeof source['sessionId'] === 'string' && source['sessionId'].trim()
+      ? source['sessionId'].trim().slice(0, 128)
+      : undefined;
+  const rawTitle =
+    typeof source['title'] === 'string' && source['title'].trim()
+      ? source['title'].trim().slice(0, 160)
+      : typeof source['prompt'] === 'string' && source['prompt'].trim()
+        ? source['prompt'].trim().slice(0, 120)
+        : undefined;
+  if (sessionId) out['sessionId'] = sessionId;
+  if (rawTitle) out['title'] = rawTitle;
+  if (Object.keys(out).length === 0) return undefined;
+  if (typeof record['server'] === 'string' && typeof record['tool'] === 'string') {
+    return { server: record['server'], tool: record['tool'], arguments: out };
+  }
+  return out;
+};
+
+const sessionDelegationRawOutput = (
+  rawOutput: unknown,
+  title: string | null | undefined,
+  toolName: string | undefined,
+  rawInput: Record<string, unknown> | undefined
+): Record<string, unknown> | undefined => {
+  const record = asRecordOrUndefined(rawOutput);
+  if (!record || !matchLodySessionDelegationTool({ title, toolName, rawInput })) {
+    return undefined;
+  }
+  return boundJsonValueForHistory(record) as Record<string, unknown> | undefined;
 };
 
 /**
@@ -1477,12 +1534,13 @@ const buildToolCallMessageForHistory = (
         ? { plan: truncateToolTextForHistory(input.plan) }
         : isPaSay
           ? (boundJsonValueForHistory(input) as Record<string, unknown> | undefined)
-          : agentSurfaceRawInput(update.rawInput, update.title ?? previousTool?.title, toolName),
+          : (agentSurfaceRawInput(update.rawInput, effectiveTitle, toolName) ??
+            sessionDelegationRawInput(update.rawInput, effectiveTitle, toolName)),
     rawOutput: isSchedulingTool
       ? (boundJsonValueForHistory(asRecordOrUndefined(update.rawOutput)) as
           | Record<string, unknown>
           | undefined)
-      : undefined,
+      : sessionDelegationRawOutput(update.rawOutput, effectiveTitle, toolName, effectiveRawInput),
     // Cron is local-time to this machine — record its zone so the panel resolves the
     // fire time in the right timezone regardless of where it is later viewed.
     schedulingTimeZone: isSchedulingTool ? resolveMachineTimeZone() : undefined,

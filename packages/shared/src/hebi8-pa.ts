@@ -2,7 +2,14 @@ import { z } from 'zod';
 import type { AgentConfigId, MachineId, SessionId } from './ids';
 import type { MessageContent } from './ai';
 import type { MachineMeta, SessionHistoryInput, SessionMeta } from './schema';
-import { isCodexEnvelope, toolArguments, type ToolCallLike } from './lody-agent-tool-names';
+import {
+  isCodexEnvelope,
+  matchLodySessionDelegationTool,
+  toolArguments,
+  type ToolCallLike,
+} from './lody-agent-tool-names';
+import { matchAgentSurfaceToolCall } from './lody-agent-tools';
+import { parseAskUserQuestionPermissionMeta } from './acp/ask-user-question';
 
 /** Fixed display title for the workspace's singleton Hebi8 PA session. */
 export const HEBI8_PA_TITLE = 'Hebi8' as const;
@@ -395,6 +402,201 @@ export function isPaSayToolCall(toolCall: ToolCallLike): boolean {
 
 export function isPaReadToolCall(toolCall: ToolCallLike): boolean {
   return matchPaToolCall(toolCall) === 'read';
+}
+
+export type PaDelegationCardDescriptor = {
+  readonly kind: 'create' | 'chat';
+  readonly sessionId: SessionId;
+  readonly title?: string;
+  readonly status: 'running' | 'succeeded' | 'failed';
+  readonly detail?: string;
+};
+
+const PA_NATIVE_NON_TOOL_ITEM_TYPES = new Set<MessageContent['type']>([
+  'image',
+  'image_group',
+  'file',
+  'local_attachment',
+  'plan',
+  'proposed_plan',
+  'goal',
+  'system_notice',
+  'subagent_task',
+]);
+
+export function isPaSurfaceToolCall(
+  toolCall: Extract<MessageContent, { type: 'tool_call' }>
+): boolean {
+  if (toolCall.status === 'failed') return false;
+  const match = matchAgentSurfaceToolCall(toolCall);
+  if (!match || match.kind === 'notify') return false;
+  return match.input !== null || toolCall.status !== 'completed';
+}
+
+function parseJsonRecord(text: string): Record<string, unknown> | undefined {
+  const trimmed = text.trim();
+  if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) return undefined;
+  try {
+    const parsed = JSON.parse(trimmed) as unknown;
+    return asRecord(parsed);
+  } catch {
+    return undefined;
+  }
+}
+
+function pickNonEmptyString(...values: unknown[]): string | undefined {
+  for (const value of values) {
+    if (typeof value === 'string' && value.trim().length > 0) {
+      return value.trim();
+    }
+  }
+  return undefined;
+}
+
+export function extractDelegationCardsFromToolCall(
+  toolCall: Extract<MessageContent, { type: 'tool_call' }>
+): PaDelegationCardDescriptor[] {
+  const kind = matchLodySessionDelegationTool(toolCall);
+  if (!kind) return [];
+  const status: PaDelegationCardDescriptor['status'] =
+    toolCall.status === 'failed'
+      ? 'failed'
+      : toolCall.status === 'completed'
+        ? 'succeeded'
+        : 'running';
+
+  const inputRecord = asRecord(toolArguments(toolCall));
+  const fallbackTitle = pickNonEmptyString(
+    inputRecord?.['title'],
+    inputRecord?.['sessionTitle'],
+    inputRecord?.['prompt'],
+    inputRecord?.['task']
+  )?.slice(0, 120);
+
+  const outputRecords: Record<string, unknown>[] = [];
+  const rawOut = asRecord(toolCall.rawOutput);
+  if (rawOut) outputRecords.push(rawOut);
+  for (const block of toolCall.content ?? []) {
+    if (block.type === 'content' && block.content.type === 'text') {
+      const parsed = parseJsonRecord(block.content.text);
+      if (parsed) outputRecords.push(parsed);
+    } else if (block.type === 'terminal_output' && block.output) {
+      const parsed = parseJsonRecord(block.output);
+      if (parsed) outputRecords.push(parsed);
+    }
+  }
+
+  const cards: PaDelegationCardDescriptor[] = [];
+  const seenIds = new Set<string>();
+  const addCard = (
+    sessionIdRaw: unknown,
+    titleRaw?: unknown,
+    detailRaw?: unknown,
+    itemStatusRaw?: unknown
+  ) => {
+    const sessionId = pickNonEmptyString(sessionIdRaw);
+    if (!sessionId || seenIds.has(sessionId)) return;
+    seenIds.add(sessionId);
+    const derivedStatus: PaDelegationCardDescriptor['status'] =
+      itemStatusRaw === 'failed'
+        ? 'failed'
+        : itemStatusRaw === 'succeeded' || itemStatusRaw === 'completed'
+          ? 'succeeded'
+          : itemStatusRaw === 'running' || itemStatusRaw === 'active' || itemStatusRaw === 'pending'
+            ? 'running'
+            : status;
+    const title = pickNonEmptyString(titleRaw, fallbackTitle);
+    const detail = pickNonEmptyString(detailRaw);
+    cards.push({
+      kind,
+      sessionId: sessionId as SessionId,
+      ...(title ? { title } : {}),
+      status: derivedStatus,
+      ...(detail ? { detail } : {}),
+    });
+  };
+
+  for (const rec of outputRecords) {
+    const nestedSession = asRecord(rec['session']);
+    const nestedTarget = asRecord(rec['target']);
+    const directId = pickNonEmptyString(
+      rec['sessionId'],
+      rec['createdSessionId'],
+      rec['targetSessionId'],
+      nestedSession?.['id'],
+      nestedTarget?.['sessionId']
+    );
+    if (directId) {
+      addCard(
+        directId,
+        pickNonEmptyString(
+          rec['title'],
+          rec['sessionTitle'],
+          nestedSession?.['title'],
+          nestedTarget?.['title']
+        ),
+        pickNonEmptyString(
+          rec['reply'],
+          rec['output'],
+          rec['summary'],
+          rec['error'],
+          rec['message']
+        ),
+        rec['status']
+      );
+    }
+    for (const listKey of ['items', 'results', 'sessions', 'targets'] as const) {
+      const list = rec[listKey];
+      if (!Array.isArray(list)) continue;
+      for (const entry of list) {
+        const item = asRecord(entry);
+        if (!item) continue;
+        const itemTarget = asRecord(item['target']);
+        const itemOutput = asRecord(item['output']);
+        const itemError = asRecord(item['error']);
+        addCard(
+          pickNonEmptyString(
+            item['sessionId'],
+            item['createdSessionId'],
+            item['id'],
+            itemTarget?.['sessionId']
+          ),
+          pickNonEmptyString(item['title'], item['label'], itemTarget?.['title']),
+          pickNonEmptyString(
+            item['reply'],
+            itemOutput?.['text'],
+            itemError?.['message'],
+            item['error']
+          ),
+          item['status']
+        );
+      }
+    }
+  }
+
+  if (cards.length === 0 && kind === 'chat') {
+    const inputSessionId = pickNonEmptyString(
+      inputRecord?.['sessionId'],
+      inputRecord?.['targetSessionId']
+    );
+    if (inputSessionId) {
+      addCard(inputSessionId, fallbackTitle);
+    }
+  }
+
+  return cards;
+}
+
+export function isPaNativeAssistantItem(item: MessageContent): boolean {
+  if (PA_NATIVE_NON_TOOL_ITEM_TYPES.has(item.type)) return true;
+  if (item.type !== 'tool_call') return false;
+  if (isPaSayToolCall(item)) return false;
+  if (item.kind === 'switch_mode') return true;
+  if (item.permissionRequest && parseAskUserQuestionPermissionMeta(item.permissionRequest._meta)) {
+    return true;
+  }
+  if (isPaSurfaceToolCall(item)) return true;
+  return extractDelegationCardsFromToolCall(item).length > 0;
 }
 
 const asRecord = (value: unknown): Record<string, unknown> | undefined =>

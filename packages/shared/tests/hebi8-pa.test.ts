@@ -9,13 +9,16 @@ import {
   applyNotificationOnHistory,
   buildPendingUserHistoryEntry,
   deriveDeterministicPaSessionId,
+  extractDelegationCardsFromToolCall,
   extractPaSaysFromHistoryItems,
   extractPaVisibleAssistantText,
   getWorkspaceHebi8PaSetting,
   isEligiblePaHostMachine,
   isPaFoldTurnId,
+  isPaNativeAssistantItem,
   isPaSayToolCall,
   isPaSession,
+  isPaSurfaceToolCall,
   matchPaToolCall,
   normalizeWorkspaceHebi8PaSetting,
   paFoldRolloverTurn,
@@ -611,5 +614,93 @@ describe('Hebi8 PA shared contracts & cross-client backward compatibility', () =
       active: false,
     });
     expect(removedLast.turns[0]?.paReactions).toBeUndefined();
+  });
+
+  it('preserves Antigravity lody_show_widget (stripping toolSummary) and lody_session_create cards in history', () => {
+    const initial: SessionHistoryInput[] = [
+      {
+        id: 'u-surface',
+        role: 'user',
+        timestamp: '2026-12-07T11:00:00.000Z',
+        items: [{ type: 'text', text: '把面板拉出来并开一个回归会话' }],
+        fileDiff: [],
+      },
+    ];
+    const applied = applyNotificationOnHistory(initial, [
+      {
+        sessionId: 'sess-pa-1',
+        update: {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'tc-widget-1',
+          title: 'Show status widget',
+          status: 'in_progress',
+          rawInput: {
+            title: 'Cluster Status',
+            widget_code: '<div>All nodes healthy</div>',
+            toolSummary: 'Show status widget',
+          },
+          _meta: { lody: { toolName: 'mcp_lody_lody_show_widget' } },
+        },
+      },
+      {
+        sessionId: 'sess-pa-1',
+        update: {
+          sessionUpdate: 'tool_call_update',
+          toolCallId: 'tc-widget-1',
+          status: 'completed',
+        },
+      },
+      {
+        sessionId: 'sess-pa-1',
+        update: {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'tc-create-1',
+          title: 'Create regression session',
+          status: 'in_progress',
+          rawInput: {
+            title: 'devNuc · PA Regression',
+            toolSummary: 'Create regression session',
+          },
+          _meta: { lody: { toolName: 'mcp_lody_lody_session_create' } },
+        },
+      },
+      {
+        sessionId: 'sess-pa-1',
+        update: {
+          sessionUpdate: 'tool_call_update',
+          toolCallId: 'tc-create-1',
+          status: 'completed',
+          rawOutput: {
+            sessionId: 'sess-child-regression',
+            title: 'devNuc · PA Regression',
+            status: 'running',
+          },
+        },
+      },
+    ] as unknown as AcpSessionNotification[]);
+
+    const assistantTurn = applied.find((entry) => entry.role === 'assistant')!;
+    const toolCalls = (assistantTurn.items as MessageContent[]).filter(
+      (item): item is Extract<MessageContent, { type: 'tool_call' }> => item.type === 'tool_call'
+    );
+    expect(toolCalls).toHaveLength(2);
+    const widgetTool = toolCalls[0]!;
+    expect(widgetTool.rawInput).toEqual({
+      title: 'Cluster Status',
+      widget_code: '<div>All nodes healthy</div>',
+    });
+    expect(isPaSurfaceToolCall(widgetTool)).toBe(true);
+    expect(isPaNativeAssistantItem(widgetTool)).toBe(true);
+
+    const createTool = toolCalls[1]!;
+    expect(isPaNativeAssistantItem(createTool)).toBe(true);
+    expect(extractDelegationCardsFromToolCall(createTool)).toEqual([
+      {
+        kind: 'create',
+        sessionId: 'sess-child-regression',
+        title: 'devNuc · PA Regression',
+        status: 'running',
+      },
+    ]);
   });
 });

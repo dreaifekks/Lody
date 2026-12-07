@@ -11,6 +11,8 @@ import {
 export {
   LODY_AGENT_TOOL_IDS,
   LODY_AGENT_TOOL_NAMES,
+  LODY_SESSION_DELEGATION_TOOL_NAMES,
+  matchLodySessionDelegationTool,
   type LodyAgentToolId,
 } from './lody-agent-tool-names';
 
@@ -126,10 +128,18 @@ const VisualizeWidgetInputSchema = z
  * its input once the input is complete and valid (`null` while it streams or
  * when malformed).
  */
+const stripInjectedToolSummary = (value: unknown): unknown => {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+  const record = value as Record<string, unknown>;
+  if (typeof record['toolSummary'] !== 'string') return value;
+  const { toolSummary: _ignored, ...rest } = record;
+  return rest;
+};
+
 export const matchAgentSurfaceToolCall = (toolCall: ToolCallLike): AgentSurfaceToolCall | null => {
   const tool = agentSurfaceToolOf(toolCall);
   if (!tool) return null;
-  const args = toolArguments(toolCall);
+  const args = stripInjectedToolSummary(toolArguments(toolCall));
   if (tool.kind === 'review') {
     return { kind: 'review', input: parseInput(LodyRequestReviewInputSchema, args) };
   }

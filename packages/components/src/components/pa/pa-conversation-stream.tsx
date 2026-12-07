@@ -15,19 +15,32 @@ import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import {
   HEBI8_PA_DEFAULT_QUICK_REACTIONS,
   HEBI8_PA_TITLE,
+  extractDelegationCardsFromToolCall,
+  extractPaSayFromToolCall,
   extractPaSaysFromHistoryItems,
-  extractPaVisibleAssistantText,
+  isPaNativeAssistantItem,
   isPaSayToolCall,
+  isPaSurfaceToolCall,
+  parseAskUserQuestionPermissionMeta,
   type MessageContent,
+  type PaDelegationCardDescriptor,
   type PaDeliveryState,
   type PaMessageStyle,
   type PaReplyTo,
   type PaSayPayload,
+  type SessionId,
 } from '@lody/shared';
+import { AgentSurfaceToolCall } from '@/components/agent-surfaces/agent-surface-tool-call';
+import { AgentTextWidgets } from '@/components/agent-surfaces/agent-text-widgets';
+import type { ConversationFontSize } from '@/atoms/settings';
+import { CreatedSessionOperationCard } from '@/components/ai-gui/created-session-operation-card';
 import { MarkdownRenderer } from '@/components/ai-gui/markdown-renderer';
+import { OperationReplyCard } from '@/components/ai-gui/operation-reply-card';
+import { useSessionLinkNavigator } from '@/components/ai-gui/session-link-context';
 import { conversation } from '@/components/ai-gui/conversation.tokens.stylex';
 import { writeTextToClipboard } from '@/lib/clipboard';
 import { formatConversationTimestamp } from '@/lib/format-conversation-timestamp';
+import type { SessionNavigationTarget } from '@/lib/session-navigation';
 import { PaAvatar } from './pa-avatar';
 import { usePaConversationContext } from './pa-context';
 
@@ -373,6 +386,26 @@ const styles = stylex.create({
     flex: '1 1 0',
     minWidth: 0,
   },
+  nativeSurfaceSlot: {
+    display: 'flex',
+    flexDirection: 'column',
+    width: '100%',
+    minWidth: 0,
+  },
+  userAttachmentsSlot: {
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'flex-end',
+    maxWidth: '100%',
+    minWidth: 0,
+  },
+  userAttachmentsLodySlot: {
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'flex-end',
+    maxWidth: 'min(84%, 100%)',
+    minWidth: 0,
+  },
 });
 
 function formatPaTimestamp(value: string | number | undefined): string {
@@ -516,6 +549,7 @@ function PaAssistantActionBar({
 
 export interface PaAssistantTurnViewProps {
   turnId?: string;
+  sessionId?: SessionId;
   items: readonly MessageContent[] | undefined;
   messageTimestamp?: string;
   timestamp?: string;
@@ -527,6 +561,13 @@ export interface PaAssistantTurnViewProps {
   quickReactions?: readonly string[];
   quoteLookup?: ReadonlyMap<string, { from: PaReplyTo['from']; quote: string }>;
   userReactionsByTargetId?: ReadonlyMap<string, string[]>;
+  conversationFontSize?: ConversationFontSize;
+  onFilePathClick?: (filePath: string) => void;
+  onNavigateSession?: (target: SessionNavigationTarget) => void;
+  planHeader?: ReactNode;
+  subagentTasksFooter?: ReactNode;
+  suppressedDelegationSessionIds?: ReadonlySet<string>;
+  renderNativeItem?: (item: MessageContent, itemIndex: number) => ReactNode;
   onReplyTo?: (target: PaReplyTo) => void;
   onToggleReaction?: (input: {
     turnId: string;
@@ -544,8 +585,57 @@ export interface PaAssistantTurnViewProps {
   }[];
 }
 
+function renderPaDelegationCard(
+  card: PaDelegationCardDescriptor,
+  onNavigateSession?: (target: SessionNavigationTarget) => void
+): ReactNode {
+  if (card.kind === 'chat') {
+    if (card.status === 'failed') {
+      return (
+        <OperationReplyCard
+          sessionId={card.sessionId}
+          fallbackTitle={card.title}
+          status="failed"
+          error={card.detail ?? 'Request failed'}
+          onNavigateSession={onNavigateSession}
+        />
+      );
+    }
+    if (card.status === 'running') {
+      return (
+        <OperationReplyCard
+          sessionId={card.sessionId}
+          fallbackTitle={card.title}
+          status="running"
+          onNavigateSession={onNavigateSession}
+        />
+      );
+    }
+    return (
+      <OperationReplyCard
+        sessionId={card.sessionId}
+        fallbackTitle={card.title}
+        status="succeeded"
+        reply={card.detail}
+        onNavigateSession={onNavigateSession}
+      />
+    );
+  }
+  return (
+    <CreatedSessionOperationCard
+      sessionId={card.sessionId}
+      fallbackTitle={card.title}
+      status={card.status}
+      kind="create"
+      detail={card.detail}
+      onNavigateSession={onNavigateSession}
+    />
+  );
+}
+
 function PaAssistantSegmentItem({
   turnId,
+  sessionId,
   targetId,
   replyButtonTestId,
   body,
@@ -558,10 +648,13 @@ function PaAssistantSegmentItem({
   quickReactions,
   reactions,
   isStreaming,
+  conversationFontSize,
+  onFilePathClick,
   onReplyTo,
   onToggleReaction,
 }: {
   turnId: string;
+  sessionId?: SessionId;
   targetId: string;
   replyButtonTestId: string;
   body: string;
@@ -574,6 +667,8 @@ function PaAssistantSegmentItem({
   quickReactions: readonly string[];
   reactions: readonly string[];
   isStreaming: boolean;
+  conversationFontSize?: ConversationFontSize;
+  onFilePathClick?: (filePath: string) => void;
   onReplyTo?: (target: PaReplyTo) => void;
   onToggleReaction?: (input: {
     turnId: string;
@@ -586,6 +681,26 @@ function PaAssistantSegmentItem({
   const [hovered, setHovered] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
   const quoteText = body.slice(0, 140);
+  const renderMarkdownChunk = (chunk: string) => (
+    <MarkdownRenderer
+      text={chunk}
+      size={conversationFontSize}
+      compact
+      flush
+      isStreaming={isStreaming}
+      onAgentFileLinkClick={onFilePathClick}
+    />
+  );
+  const markdownContent = sessionId ? (
+    <AgentTextWidgets
+      text={body}
+      sessionId={sessionId}
+      isStreaming={isStreaming}
+      renderText={(chunk) => renderMarkdownChunk(chunk)}
+    />
+  ) : (
+    renderMarkdownChunk(body)
+  );
   const handleReply = onReplyTo
     ? () =>
         onReplyTo({
@@ -650,9 +765,7 @@ function PaAssistantSegmentItem({
                   <span {...stylex.props(styles.quoteText)}>{resolvedQuote.quote}</span>
                 </div>
               ) : null}
-              <div {...stylex.props(styles.markdownBody)}>
-                <MarkdownRenderer text={body} compact flush isStreaming={isStreaming} />
-              </div>
+              <div {...stylex.props(styles.markdownBody)}>{markdownContent}</div>
               {timestampLabel ? (
                 <div {...stylex.props(styles.bubbleFooterInline)}>
                   <span data-testid="pa-bubble-timestamp" {...stylex.props(styles.timestampText)}>
@@ -692,9 +805,7 @@ function PaAssistantSegmentItem({
             <span {...stylex.props(styles.quoteText)}>{resolvedQuote.quote}</span>
           </div>
         ) : null}
-        <div {...stylex.props(styles.markdownBody)}>
-          <MarkdownRenderer text={body} compact flush isStreaming={isStreaming} />
-        </div>
+        <div {...stylex.props(styles.markdownBody)}>{markdownContent}</div>
       </div>
       <div {...stylex.props(styles.lodyMetaRow)}>
         {timestampLabel ? (
@@ -718,8 +829,32 @@ function PaAssistantSegmentItem({
   );
 }
 
+type PaTimelineEntry =
+  | {
+      kind: 'say_segment';
+      key: string;
+      say: PaSayPayload;
+      part: string;
+      partIdx: number;
+      isLastPartOfSay: boolean;
+      resolvedQuote?: { from: PaReplyTo['from']; quote: string };
+      timestampLabel: string;
+    }
+  | {
+      kind: 'fallback_text';
+      key: string;
+      text: string;
+      index: number;
+    }
+  | {
+      kind: 'native_surface';
+      key: string;
+      element: ReactNode;
+    };
+
 export function PaAssistantTurnView({
   turnId = 'pa-assistant',
+  sessionId,
   items,
   messageTimestamp,
   timestamp,
@@ -731,11 +866,20 @@ export function PaAssistantTurnView({
   quickReactions: quickReactionsProp,
   quoteLookup: quoteLookupProp,
   userReactionsByTargetId: userReactionsByTargetIdProp,
+  conversationFontSize,
+  onFilePathClick,
+  onNavigateSession,
+  planHeader,
+  subagentTasksFooter,
+  suppressedDelegationSessionIds,
+  renderNativeItem,
   onReplyTo: onReplyToProp,
   onToggleReaction: onToggleReactionProp,
   sessionCards,
 }: PaAssistantTurnViewProps) {
   const paContext = usePaConversationContext();
+  const sessionLinkNavigate = useSessionLinkNavigator();
+  const effectiveNavigateSession = onNavigateSession ?? sessionLinkNavigate ?? undefined;
   const effectiveTimestamp = messageTimestamp ?? timestamp;
   const messageStyle: PaMessageStyle = messageStyleProp ?? paContext?.messageStyle ?? 'lody';
   const displayName = displayNameProp ?? paContext?.displayName ?? HEBI8_PA_TITLE;
@@ -747,19 +891,129 @@ export function PaAssistantTurnView({
   const onReplyTo = onReplyToProp ?? paContext?.onReplyTo;
   const onToggleReaction = onToggleReactionProp ?? paContext?.onToggleReaction;
   const [workOpen, setWorkOpen] = useState(false);
-  const paSays = extractPaSaysFromHistoryItems(items);
 
+  const paSays = extractPaSaysFromHistoryItems(items);
+  const canonicalSayBySpokeId = new Map(paSays.map((say) => [say.spokeId, say]));
+  const emittedSpokeIds = new Set<string>();
   const foldedTraces: string[] = [];
-  for (const item of items ?? []) {
-    if (item.type === 'thought' && item.text.trim()) {
-      foldedTraces.push(item.text.trim());
-    } else if (item.type === 'tool_call') {
-      if (!isPaSayToolCall(item)) {
-        const title = item.title?.trim() || item.toolName || item.kind || 'tool';
-        foldedTraces.push(`⚙ ${title}`);
+  const timelineEntries: PaTimelineEntry[] = [];
+  let fallbackIndex = 0;
+
+  const pushSaySegments = (say: PaSayPayload) => {
+    const resolvedQuote = say.replyTo ? quoteLookup?.get(say.replyTo) : undefined;
+    const tsLabel = formatPaTimestamp(say.timestamp ?? effectiveTimestamp);
+    say.parts.forEach((part, partIdx) => {
+      timelineEntries.push({
+        kind: 'say_segment',
+        key: `${say.spokeId}-${partIdx}`,
+        say,
+        part,
+        partIdx,
+        isLastPartOfSay: partIdx === say.parts.length - 1,
+        resolvedQuote: partIdx === 0 ? resolvedQuote : undefined,
+        timestampLabel: tsLabel,
+      });
+    });
+  };
+
+  for (let itemIndex = 0; itemIndex < (items?.length ?? 0); itemIndex += 1) {
+    const item = items![itemIndex]!;
+    if (item.type === 'thought') {
+      if (item.text.trim()) foldedTraces.push(item.text.trim());
+      continue;
+    }
+    if (item.type === 'available_commands' || item.type === 'subagent_task') {
+      continue;
+    }
+    if (item.type === 'text') {
+      const trimmed = item.text.trim();
+      if (!trimmed) continue;
+      if (paSays.length > 0) {
+        foldedTraces.push(trimmed);
+      } else {
+        const previous = timelineEntries[timelineEntries.length - 1];
+        if (previous?.kind === 'fallback_text') {
+          previous.text = `${previous.text}\n\n${trimmed}`;
+        } else {
+          timelineEntries.push({
+            kind: 'fallback_text',
+            key: `fallback-${itemIndex}`,
+            text: trimmed,
+            index: fallbackIndex,
+          });
+          fallbackIndex += 1;
+        }
       }
-    } else if (paSays.length > 0 && item.type === 'text' && item.text.trim()) {
-      foldedTraces.push(item.text.trim());
+      continue;
+    }
+    if (item.type === 'tool_call') {
+      if (isPaSayToolCall(item)) {
+        const extracted = extractPaSayFromToolCall(item);
+        if (extracted && !emittedSpokeIds.has(extracted.spokeId)) {
+          emittedSpokeIds.add(extracted.spokeId);
+          pushSaySegments(canonicalSayBySpokeId.get(extracted.spokeId) ?? extracted);
+        }
+        continue;
+      }
+      if (isPaSurfaceToolCall(item)) {
+        const surfaceNode = renderNativeItem?.(item, itemIndex) ?? (
+          <AgentSurfaceToolCall toolCall={item} />
+        );
+        if (surfaceNode !== null && surfaceNode !== undefined) {
+          timelineEntries.push({
+            kind: 'native_surface',
+            key: `surface-${item.toolCallId}-${itemIndex}`,
+            element: surfaceNode,
+          });
+        }
+        continue;
+      }
+      if (
+        item.kind === 'switch_mode' ||
+        (item.permissionRequest && parseAskUserQuestionPermissionMeta(item.permissionRequest._meta))
+      ) {
+        const interactiveNode = renderNativeItem?.(item, itemIndex);
+        if (interactiveNode !== null && interactiveNode !== undefined) {
+          timelineEntries.push({
+            kind: 'native_surface',
+            key: `interactive-${item.toolCallId}-${itemIndex}`,
+            element: interactiveNode,
+          });
+        }
+        continue;
+      }
+      const delegationCards = extractDelegationCardsFromToolCall(item);
+      if (delegationCards.length > 0) {
+        for (const card of delegationCards) {
+          if (suppressedDelegationSessionIds?.has(card.sessionId)) continue;
+          timelineEntries.push({
+            kind: 'native_surface',
+            key: `delegation-${item.toolCallId}-${card.kind}-${card.sessionId}`,
+            element: renderPaDelegationCard(card, effectiveNavigateSession),
+          });
+        }
+        continue;
+      }
+      const title = item.title?.trim() || item.toolName || item.kind || 'tool';
+      foldedTraces.push(`⚙ ${title}`);
+      continue;
+    }
+    if (isPaNativeAssistantItem(item)) {
+      const nativeNode = renderNativeItem?.(item, itemIndex);
+      if (nativeNode !== null && nativeNode !== undefined) {
+        timelineEntries.push({
+          kind: 'native_surface',
+          key: `native-${item.type}-${itemIndex}`,
+          element: nativeNode,
+        });
+      }
+    }
+  }
+
+  for (const say of paSays) {
+    if (!emittedSpokeIds.has(say.spokeId)) {
+      emittedSpokeIds.add(say.spokeId);
+      pushSaySegments(say);
     }
   }
 
@@ -769,92 +1023,26 @@ export function PaAssistantTurnView({
       ? `工作了 ${Math.round(durationSeconds)}s`
       : '工作了 1s';
 
-  if (paSays.length === 0) {
-    const visibleText = extractPaVisibleAssistantText(items);
-    const hasCards = Boolean(sessionCards && sessionCards.length > 0);
-    if (!visibleText && !hasCards && !isStreaming) return null;
-    const fallbackTimestamp = formatPaTimestamp(effectiveTimestamp);
-    const fallbackReactions = userReactionsByTargetId?.get(turnId) ?? [];
-    return (
-      <div
-        data-testid="pa-assistant-turn"
-        data-pa-style={messageStyle}
-        {...stylex.props(styles.turnStack)}
-      >
-        {isStreaming || foldedTraces.length > 0 ? (
-          <div>
-            <button
-              type="button"
-              data-testid="pa-work-toggle"
-              aria-expanded={workOpen}
-              onClick={() => setWorkOpen((prev) => !prev)}
-              {...stylex.props(styles.workToggle)}
-            >
-              <span>{workLabel}</span>
-              <ChevronRight
-                size={12}
-                aria-hidden
-                {...stylex.props(styles.workChevron, workOpen && styles.workChevronOpen)}
-              />
-            </button>
-            {workOpen && foldedTraces.length > 0 ? (
-              <div data-testid="pa-work-trace" {...stylex.props(styles.workTraceBox)}>
-                {foldedTraces.map((trace, idx) => (
-                  <div key={idx}>{trace}</div>
-                ))}
-              </div>
-            ) : null}
-          </div>
-        ) : null}
-        {visibleText ? (
-          <div data-testid="pa-assistant-fallback">
-            <PaAssistantSegmentItem
-              turnId={turnId}
-              targetId={turnId}
-              replyButtonTestId={turnId}
-              body={visibleText}
-              timestampLabel={fallbackTimestamp}
-              messageStyle={messageStyle}
-              showAvatar={true}
-              displayName={displayName}
-              avatar={avatar}
-              quickReactions={quickReactions}
-              reactions={fallbackReactions}
-              isStreaming={isStreaming}
-              onReplyTo={onReplyTo}
-              onToggleReaction={onToggleReaction}
-            />
-          </div>
-        ) : null}
-        {sessionCards?.map((card) => (
-          <div key={card.id} {...stylex.props(styles.cardSlotWrap)}>
-            <div {...stylex.props(styles.cardSlotBody)}>{card.element}</div>
-          </div>
-        ))}
-      </div>
-    );
+  const hasCards = Boolean(sessionCards && sessionCards.length > 0);
+  if (
+    !isStreaming &&
+    !planHeader &&
+    timelineEntries.length === 0 &&
+    !hasCards &&
+    !subagentTasksFooter
+  ) {
+    return null;
   }
 
-  const flattenedSegments: Array<{
-    say: PaSayPayload;
-    part: string;
-    partIdx: number;
-    resolvedQuote?: { from: PaReplyTo['from']; quote: string };
-    timestampLabel: string;
-  }> = [];
-  for (const say of paSays) {
-    const resolvedQuote = say.replyTo ? quoteLookup?.get(say.replyTo) : undefined;
-    const tsLabel = formatPaTimestamp(say.timestamp ?? effectiveTimestamp);
-    say.parts.forEach((part, partIdx) => {
-      flattenedSegments.push({
-        say,
-        part,
-        partIdx,
-        resolvedQuote: partIdx === 0 ? resolvedQuote : undefined,
-        timestampLabel: tsLabel,
-      });
-    });
+  let lastBubbleIndex = -1;
+  for (let idx = timelineEntries.length - 1; idx >= 0; idx -= 1) {
+    const kind = timelineEntries[idx]?.kind;
+    if (kind === 'say_segment' || kind === 'fallback_text') {
+      lastBubbleIndex = idx;
+      break;
+    }
   }
+  const fallbackTimestamp = formatPaTimestamp(effectiveTimestamp);
 
   return (
     <div
@@ -862,6 +1050,12 @@ export function PaAssistantTurnView({
       data-pa-style={messageStyle}
       {...stylex.props(styles.turnStack)}
     >
+      {planHeader ? (
+        <div data-testid="pa-native-surface" {...stylex.props(styles.nativeSurfaceSlot)}>
+          {planHeader}
+        </div>
+      ) : null}
+
       {foldedTraces.length > 0 || isStreaming ? (
         <div>
           <button
@@ -888,28 +1082,69 @@ export function PaAssistantTurnView({
         </div>
       ) : null}
 
-      {flattenedSegments.map((segment, index) => {
-        const isLastSegmentOfTurn = index === flattenedSegments.length - 1;
-        const isLastPartOfSay = segment.partIdx === segment.say.parts.length - 1;
-        const segmentReactions = isLastPartOfSay
-          ? (userReactionsByTargetId?.get(segment.say.spokeId) ?? [])
+      {timelineEntries.map((entry, idx) => {
+        if (entry.kind === 'native_surface') {
+          return (
+            <div
+              key={entry.key}
+              data-testid="pa-native-surface"
+              {...stylex.props(styles.nativeSurfaceSlot)}
+            >
+              {entry.element}
+            </div>
+          );
+        }
+        if (entry.kind === 'fallback_text') {
+          const nextEntry = timelineEntries[idx + 1];
+          const targetId = entry.index === 0 ? turnId : `${turnId}-fallback-${entry.index}`;
+          const reactions = userReactionsByTargetId?.get(targetId) ?? [];
+          return (
+            <div key={entry.key} data-testid="pa-assistant-fallback">
+              <PaAssistantSegmentItem
+                turnId={turnId}
+                sessionId={sessionId}
+                targetId={targetId}
+                replyButtonTestId={targetId}
+                body={entry.text}
+                timestampLabel={fallbackTimestamp}
+                messageStyle={messageStyle}
+                showAvatar={nextEntry?.kind !== 'fallback_text'}
+                displayName={displayName}
+                avatar={avatar}
+                quickReactions={quickReactions}
+                reactions={reactions}
+                isStreaming={isStreaming && idx === lastBubbleIndex}
+                conversationFontSize={conversationFontSize}
+                onFilePathClick={onFilePathClick}
+                onReplyTo={onReplyTo}
+                onToggleReaction={onToggleReaction}
+              />
+            </div>
+          );
+        }
+        const nextEntry = timelineEntries[idx + 1];
+        const segmentReactions = entry.isLastPartOfSay
+          ? (userReactionsByTargetId?.get(entry.say.spokeId) ?? [])
           : [];
         return (
           <PaAssistantSegmentItem
-            key={`${segment.say.spokeId}-${segment.partIdx}`}
+            key={entry.key}
             turnId={turnId}
-            targetId={segment.say.spokeId}
-            replyButtonTestId={`${segment.say.spokeId}-${segment.partIdx}`}
-            body={segment.part}
-            timestampLabel={segment.timestampLabel}
-            resolvedQuote={segment.resolvedQuote}
+            sessionId={sessionId}
+            targetId={entry.say.spokeId}
+            replyButtonTestId={`${entry.say.spokeId}-${entry.partIdx}`}
+            body={entry.part}
+            timestampLabel={entry.timestampLabel}
+            resolvedQuote={entry.resolvedQuote}
             messageStyle={messageStyle}
-            showAvatar={isLastSegmentOfTurn}
+            showAvatar={nextEntry?.kind !== 'say_segment'}
             displayName={displayName}
             avatar={avatar}
             quickReactions={quickReactions}
             reactions={segmentReactions}
-            isStreaming={isStreaming && isLastSegmentOfTurn}
+            isStreaming={isStreaming && idx === lastBubbleIndex}
+            conversationFontSize={conversationFontSize}
+            onFilePathClick={onFilePathClick}
             onReplyTo={onReplyTo}
             onToggleReaction={onToggleReaction}
           />
@@ -921,6 +1156,12 @@ export function PaAssistantTurnView({
           <div {...stylex.props(styles.cardSlotBody)}>{card.element}</div>
         </div>
       ))}
+
+      {subagentTasksFooter ? (
+        <div data-testid="pa-native-surface" {...stylex.props(styles.nativeSurfaceSlot)}>
+          {subagentTasksFooter}
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -937,6 +1178,9 @@ export interface PaUserBubbleViewProps {
   nextSameRole?: boolean;
   userName?: string | null;
   userAvatar?: string | null;
+  conversationFontSize?: ConversationFontSize;
+  onFilePathClick?: (filePath: string) => void;
+  attachments?: ReactNode;
   onReplyTo?: (target: PaReplyTo) => void;
   onFlushHold?: () => void;
 }
@@ -953,6 +1197,9 @@ export function PaUserBubbleView({
   nextSameRole = false,
   userName: userNameProp,
   userAvatar: userAvatarProp,
+  conversationFontSize,
+  onFilePathClick,
+  attachments,
   onReplyTo: onReplyToProp,
   onFlushHold: onFlushHoldProp,
 }: PaUserBubbleViewProps) {
@@ -1052,37 +1299,48 @@ export function PaUserBubbleView({
           ) : null}
         </div>
         <div {...stylex.props(styles.tgBubbleColumn, styles.tgBubbleColumnUser)}>
-          <div {...stylex.props(styles.bubbleActionLine, styles.bubbleActionLineUser)}>
-            <div
-              {...stylex.props(
-                styles.userBubble,
-                styles.userBubbleTg,
-                isQueued && styles.userBubbleQueued,
-                isHolding && styles.userBubbleHolding
-              )}
-            >
-              {paReplyTo ? (
-                <div {...stylex.props(styles.quoteBar)}>
-                  {paReplyTo.from === 'session_card' ? <Terminal size={11} aria-hidden /> : null}
-                  <span {...stylex.props(styles.quoteText)}>{paReplyTo.quote}</span>
+          {attachments ? (
+            <div {...stylex.props(styles.userAttachmentsSlot)}>{attachments}</div>
+          ) : null}
+          {body || paReplyTo || !attachments ? (
+            <div {...stylex.props(styles.bubbleActionLine, styles.bubbleActionLineUser)}>
+              <div
+                {...stylex.props(
+                  styles.userBubble,
+                  styles.userBubbleTg,
+                  isQueued && styles.userBubbleQueued,
+                  isHolding && styles.userBubbleHolding
+                )}
+              >
+                {paReplyTo ? (
+                  <div {...stylex.props(styles.quoteBar)}>
+                    {paReplyTo.from === 'session_card' ? <Terminal size={11} aria-hidden /> : null}
+                    <span {...stylex.props(styles.quoteText)}>{paReplyTo.quote}</span>
+                  </div>
+                ) : null}
+                <div {...stylex.props(styles.markdownBody)}>
+                  <MarkdownRenderer
+                    text={body}
+                    size={conversationFontSize}
+                    compact
+                    flush
+                    onAgentFileLinkClick={onFilePathClick}
+                  />
                 </div>
-              ) : null}
-              <div {...stylex.props(styles.markdownBody)}>
-                <MarkdownRenderer text={body} compact flush />
+                {timestampLabel || deliveryAction ? (
+                  <div {...stylex.props(styles.bubbleFooterInline)}>
+                    {timestampLabel ? (
+                      <span data-testid="pa-user-timestamp" {...stylex.props(styles.timestampText)}>
+                        {timestampLabel}
+                      </span>
+                    ) : null}
+                    {deliveryAction}
+                  </div>
+                ) : null}
               </div>
-              {timestampLabel || deliveryAction ? (
-                <div {...stylex.props(styles.bubbleFooterInline)}>
-                  {timestampLabel ? (
-                    <span data-testid="pa-user-timestamp" {...stylex.props(styles.timestampText)}>
-                      {timestampLabel}
-                    </span>
-                  ) : null}
-                  {deliveryAction}
-                </div>
-              ) : null}
+              {hoverActions}
             </div>
-            {hoverActions}
-          </div>
+          ) : null}
           {reactionPills}
         </div>
       </div>
@@ -1095,31 +1353,51 @@ export function PaUserBubbleView({
       onMouseLeave={() => setHovered(false)}
       {...stylex.props(styles.userBubbleColumn)}
     >
-      <div
-        data-testid={`pa-user-bubble-${turnId}`}
-        data-pa-delivery={paDelivery ?? 'delivered'}
-        data-pa-style="lody"
-        {...stylex.props(styles.lodyUserRow)}
-      >
+      {attachments ? (
+        <div {...stylex.props(styles.userAttachmentsLodySlot)}>{attachments}</div>
+      ) : null}
+      {body || paReplyTo || !attachments ? (
         <div
-          {...stylex.props(
-            styles.userBubble,
-            isQueued && styles.userBubbleQueued,
-            isHolding && styles.userBubbleHolding
-          )}
+          data-testid={`pa-user-bubble-${turnId}`}
+          data-pa-delivery={paDelivery ?? 'delivered'}
+          data-pa-style="lody"
+          {...stylex.props(styles.lodyUserRow)}
         >
-          {paReplyTo ? (
-            <div {...stylex.props(styles.quoteBar)}>
-              {paReplyTo.from === 'session_card' ? <Terminal size={11} aria-hidden /> : null}
-              <span {...stylex.props(styles.quoteText)}>{paReplyTo.quote}</span>
+          <div
+            {...stylex.props(
+              styles.userBubble,
+              isQueued && styles.userBubbleQueued,
+              isHolding && styles.userBubbleHolding
+            )}
+          >
+            {paReplyTo ? (
+              <div {...stylex.props(styles.quoteBar)}>
+                {paReplyTo.from === 'session_card' ? <Terminal size={11} aria-hidden /> : null}
+                <span {...stylex.props(styles.quoteText)}>{paReplyTo.quote}</span>
+              </div>
+            ) : null}
+            <div {...stylex.props(styles.markdownBody)}>
+              <MarkdownRenderer
+                text={body}
+                size={conversationFontSize}
+                compact
+                flush
+                onAgentFileLinkClick={onFilePathClick}
+              />
             </div>
-          ) : null}
-          <div {...stylex.props(styles.markdownBody)}>
-            <MarkdownRenderer text={body} compact flush />
           </div>
+          {deliveryAction}
         </div>
-        {deliveryAction}
-      </div>
+      ) : (
+        <div
+          data-testid={`pa-user-bubble-${turnId}`}
+          data-pa-delivery={paDelivery ?? 'delivered'}
+          data-pa-style="lody"
+          {...stylex.props(styles.lodyUserRow)}
+        >
+          {deliveryAction}
+        </div>
+      )}
 
       {timestampLabel || onReplyTo ? (
         <div {...stylex.props(styles.lodyMetaRow, styles.lodyMetaRowUser)}>

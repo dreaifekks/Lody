@@ -37,6 +37,8 @@ import {
 import { Hebi8SettingsView } from '@/components/settings/hebi8-setting';
 import { settingsFlat } from '@/components/settings/material.stylex';
 import { CreatedSessionOperationCard } from '@/components/ai-gui/created-session-operation-card';
+import { SessionLinkProvider } from '@/components/ai-gui/session-link-context';
+import { SESSION_DEEP_LINK_EVENT } from '@/lib/session-deep-link';
 import { SessionConversationPageHeader } from '@/components/sessions/session-conversation-page';
 import { createThemeCssVariables, getBundledVSCodeThemeByIdSync } from '@/lib/vscode-theme';
 import { productDarkPalette, productLightPalette } from '@/lib/vscode-theme/lody-ui-palette.stylex';
@@ -241,6 +243,41 @@ const storyStyles = stylex.create({
     color: colors.secondaryLabel,
     fontSize: text.footnoteSize,
   },
+  storyMediaCard: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: space[2],
+    padding: space[2],
+    borderRadius: radius.medium,
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: colors.separator,
+    backgroundColor: colors.elevatedBackground,
+  },
+  storyMediaThumb: {
+    width: '64px',
+    height: '44px',
+    borderRadius: radius.small,
+    backgroundColor: colors.wellBackground,
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: colors.separator,
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    color: colors.secondaryLabel,
+    fontSize: text.captionSize,
+    flexShrink: 0,
+  },
+  storyCardTitle: {
+    fontSize: text.subheadlineSize,
+    fontWeight: 500,
+    color: colors.label,
+  },
+  storyCardSub: {
+    fontSize: text.footnoteSize,
+    color: colors.secondaryLabel,
+  },
 });
 
 const SYNTHETIC_PA_SESSION = 'sess-hebi8-pa' as SessionId;
@@ -367,11 +404,102 @@ const SYNTHETIC_PA_SAY_ITEMS: MessageContent[] = [
           spokeId: 'say_a1b2c3d4',
           parts: [
             '**hetz** 纯 Hub 心跳与同步正常，`Mac mini` 上的 PR 审查刚完成。',
-            '已在 `devNuc` 发起回归测试，完成后会在列表里标绿。',
+            '已在 `devNuc` 发起回归测试 [@devNuc 回归测试](lody://session/sess-dev-regression?workspace=ws-demo)，完成后会在列表里标绿。',
           ],
           replyTo: 'turn-u-1',
           react: '👍',
           timestamp: '2026-12-07T09:42:12.000Z',
+        },
+      },
+    },
+  },
+];
+
+const SYNTHETIC_NATIVE_SURFACE_PA_ITEMS: MessageContent[] = [
+  { type: 'thought', text: '汇总节点健康度、拉起回归会话并展示内联状态面板。' },
+  {
+    type: 'tool_call',
+    toolCallId: 'tc_bg_status',
+    toolName: 'mcp_lody_lody_session_status_many',
+    title: 'Inspect session states',
+    status: 'completed',
+  },
+  {
+    type: 'tool_call',
+    toolCallId: 'tc_native_say_1',
+    toolName: 'mcp_lody_lody_pa_say',
+    title: 'Send reply',
+    status: 'completed',
+    _meta: {
+      lody: {
+        paSay: {
+          spokeId: 'say_native_1',
+          parts: [
+            '节点状态与派单进展如下，可直接点击 [@devNuc 回归测试](lody://session/sess-dev-regression?workspace=ws-demo) 查看详情：',
+          ],
+          timestamp: '2026-12-07T10:15:01.000Z',
+        },
+      },
+    },
+  },
+  {
+    type: 'tool_call',
+    toolCallId: 'tc_native_widget_1',
+    toolName: 'mcp_lody_lody_show_widget',
+    title: 'Show cluster overview',
+    status: 'completed',
+    rawInput: {
+      title: 'LAN 节点状态面板',
+      widget_code:
+        '<div style="font-family:system-ui;padding:12px"><strong>devNuc</strong>: Online · <strong>Mac mini</strong>: Online · <strong>hetz</strong>: Hub-only</div>',
+      toolSummary: 'Show cluster overview',
+    },
+  },
+  {
+    type: 'tool_call',
+    toolCallId: 'tc_native_create_1',
+    toolName: 'mcp_lody_lody_session_create',
+    title: 'Create regression worker',
+    status: 'completed',
+    rawInput: {
+      title: 'devNuc · PA 原生组件回归',
+      toolSummary: 'Create regression worker',
+    },
+    rawOutput: {
+      sessionId: 'sess-dev-native-reg',
+      title: 'devNuc · PA 原生组件回归',
+      status: 'running',
+    },
+  },
+  {
+    type: 'image',
+    imageId: 'img-story-cluster-1',
+    mimeType: 'image/png',
+    fileName: 'cluster-latency.png',
+    sizeBytes: 48_200,
+  },
+  {
+    type: 'system_notice',
+    name: 'schedule_proposal',
+    meta: {
+      proposalId: 'prop-1',
+      title: '每日巡检 LAN Hub',
+      prompt: '检查 hetz 与 devNuc 同步状态',
+      rule: { kind: 'daily', hour: 9, minute: 0 },
+    },
+  },
+  {
+    type: 'tool_call',
+    toolCallId: 'tc_native_say_2',
+    toolName: 'mcp_lody_lody_pa_say',
+    title: 'Send follow-up',
+    status: 'completed',
+    _meta: {
+      lody: {
+        paSay: {
+          spokeId: 'say_native_2',
+          parts: ['上面的面板、会话卡、截图和定时提案卡都保持原顺序直接展示。'],
+          timestamp: '2026-12-07T10:15:06.000Z',
         },
       },
     },
@@ -404,6 +532,7 @@ function Hebi8PaShowcase({
   showBlockerPrompt = false,
   showDeliveryCues = false,
   showFallbackTurn = false,
+  showNativeSurfacesTurn = false,
 }: {
   themeMode: 'light' | 'dark';
   initialMessageStyle?: PaMessageStyle;
@@ -415,6 +544,7 @@ function Hebi8PaShowcase({
   showBlockerPrompt?: boolean;
   showDeliveryCues?: boolean;
   showFallbackTurn?: boolean;
+  showNativeSurfacesTurn?: boolean;
 }) {
   const [treeOpen, setTreeOpen] = useState(initialTreeOpen);
   const [settingsOpen, setSettingsOpen] = useState(initialSettingsOpen);
@@ -475,6 +605,18 @@ function Hebi8PaShowcase({
     handleChange();
     mql.addEventListener?.('change', handleChange);
     return () => mql.removeEventListener?.('change', handleChange);
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onDeepLink = (event: Event) => {
+      const detail = (event as CustomEvent<string>).detail;
+      if (typeof detail === 'string') {
+        setOpenedSessionTitle(detail);
+      }
+    };
+    window.addEventListener(SESSION_DEEP_LINK_EVENT, onDeepLink);
+    return () => window.removeEventListener(SESSION_DEEP_LINK_EVENT, onDeepLink);
   }, []);
 
   const isTreeOverlayOpen = treeOpen && isNarrowViewport;
@@ -663,305 +805,359 @@ function Hebi8PaShowcase({
   );
 
   return (
-    <PaConversationContext.Provider value={paContextValue}>
-      <div style={themeVars} {...stylex.props(palette, storyStyles.shell)}>
-        <div {...stylex.props(storyStyles.sidebar)}>
-          <button type="button" {...stylex.props(storyStyles.sidebarNewChatBtn)}>
-            <MessageSquarePlus size={15} />
-            <span>New chat</span>
-          </button>
-          <Hebi8PaSidebarRow
-            selected={true}
-            displayName={setting.displayName}
-            avatar={setting.avatar}
-            isWorking={busy}
-            hasUnreadMessages={false}
-            onOpen={() => {}}
-          />
-          <span {...stylex.props(storyStyles.sidebarSectionHeading)}>Pinned</span>
-        </div>
+    <SessionLinkProvider enabled>
+      <PaConversationContext.Provider value={paContextValue}>
+        <div style={themeVars} {...stylex.props(palette, storyStyles.shell)}>
+          <div {...stylex.props(storyStyles.sidebar)}>
+            <button type="button" {...stylex.props(storyStyles.sidebarNewChatBtn)}>
+              <MessageSquarePlus size={15} />
+              <span>New chat</span>
+            </button>
+            <Hebi8PaSidebarRow
+              selected={true}
+              displayName={setting.displayName}
+              avatar={setting.avatar}
+              isWorking={busy}
+              hasUnreadMessages={false}
+              onOpen={() => {}}
+            />
+            <span {...stylex.props(storyStyles.sidebarSectionHeading)}>Pinned</span>
+          </div>
 
-        <div {...stylex.props(storyStyles.mainCol)}>
-          <SessionConversationPageHeader
-            sidePanel
-            titleSlot={
-              <span {...stylex.props(storyStyles.headerTitle)}>
-                {setting.displayName?.trim() || HEBI8_PA_TITLE}
-              </span>
-            }
-            endSlot={
-              <div {...stylex.props(storyStyles.headerActions)}>
-                <Button
-                  ref={treeBtnRef}
-                  variant="ghost"
-                  size="small"
-                  icon
-                  aria-label="上下文"
-                  aria-pressed={treeOpen}
-                  data-testid="pa-header-tree-toggle"
-                  onClick={() => {
-                    setTreeOpen((prev) => !prev);
-                    setSettingsOpen(false);
-                  }}
-                >
-                  <GitBranch
-                    size={16}
-                    {...stylex.props(treeOpen && storyStyles.headerIconActive)}
-                  />
-                </Button>
-                <Button
-                  ref={settingsBtnRef}
-                  variant="ghost"
-                  size="small"
-                  icon
-                  aria-label="Hebi8 设置"
-                  aria-pressed={settingsOpen}
-                  data-testid="pa-header-settings-toggle"
-                  onClick={() => {
-                    setSettingsOpen((prev) => {
-                      const next = !prev;
-                      if (next && isNarrowViewport) {
-                        setTreeOpen(false);
+          <div {...stylex.props(storyStyles.mainCol)}>
+            <SessionConversationPageHeader
+              sidePanel
+              titleSlot={
+                <span {...stylex.props(storyStyles.headerTitle)}>
+                  {setting.displayName?.trim() || HEBI8_PA_TITLE}
+                </span>
+              }
+              endSlot={
+                <div {...stylex.props(storyStyles.headerActions)}>
+                  <Button
+                    ref={treeBtnRef}
+                    variant="ghost"
+                    size="small"
+                    icon
+                    aria-label="上下文"
+                    aria-pressed={treeOpen}
+                    data-testid="pa-header-tree-toggle"
+                    onClick={() => {
+                      setTreeOpen((prev) => !prev);
+                      setSettingsOpen(false);
+                    }}
+                  >
+                    <GitBranch
+                      size={16}
+                      {...stylex.props(treeOpen && storyStyles.headerIconActive)}
+                    />
+                  </Button>
+                  <Button
+                    ref={settingsBtnRef}
+                    variant="ghost"
+                    size="small"
+                    icon
+                    aria-label="Hebi8 设置"
+                    aria-pressed={settingsOpen}
+                    data-testid="pa-header-settings-toggle"
+                    onClick={() => {
+                      setSettingsOpen((prev) => {
+                        const next = !prev;
+                        if (next && isNarrowViewport) {
+                          setTreeOpen(false);
+                        }
+                        return next;
+                      });
+                    }}
+                  >
+                    <SlidersHorizontal
+                      size={16}
+                      {...stylex.props(settingsOpen && storyStyles.headerIconActive)}
+                    />
+                  </Button>
+                  {settingsOpen ? (
+                    <PaSettingsPopover
+                      setting={setting}
+                      machines={SYNTHETIC_MACHINES}
+                      inRound={busy}
+                      onClose={() => {
+                        setSettingsOpen(false);
+                        settingsBtnRef.current?.focus();
+                      }}
+                      onSelectHost={(hostMachineId) =>
+                        setSetting((prev) => ({ ...prev, hostMachineId }))
                       }
-                      return next;
-                    });
-                  }}
-                >
-                  <SlidersHorizontal
-                    size={16}
-                    {...stylex.props(settingsOpen && storyStyles.headerIconActive)}
-                  />
-                </Button>
-                {settingsOpen ? (
-                  <PaSettingsPopover
-                    setting={setting}
-                    machines={SYNTHETIC_MACHINES}
-                    inRound={busy}
-                    onClose={() => {
-                      setSettingsOpen(false);
-                      settingsBtnRef.current?.focus();
-                    }}
-                    onSelectHost={(hostMachineId) =>
-                      setSetting((prev) => ({ ...prev, hostMachineId }))
-                    }
-                    onChangeHoldMs={(holdMs) => setSetting((prev) => ({ ...prev, holdMs }))}
-                    onChangeMessageStyle={(messageStyle) =>
-                      setSetting((prev) => ({ ...prev, messageStyle }))
-                    }
-                    onChangeLegacyBoardsMode={(legacyBoardsMode) =>
-                      setSetting((prev) => ({ ...prev, legacyBoardsMode }))
-                    }
-                    onOpenAllSettings={() => {
-                      setSettingsOpen(false);
-                      setOpenedSessionTitle('Settings > Hebi8');
-                    }}
-                  />
-                ) : null}
-              </div>
-            }
-          />
+                      onChangeHoldMs={(holdMs) => setSetting((prev) => ({ ...prev, holdMs }))}
+                      onChangeMessageStyle={(messageStyle) =>
+                        setSetting((prev) => ({ ...prev, messageStyle }))
+                      }
+                      onChangeLegacyBoardsMode={(legacyBoardsMode) =>
+                        setSetting((prev) => ({ ...prev, legacyBoardsMode }))
+                      }
+                      onOpenAllSettings={() => {
+                        setSettingsOpen(false);
+                        setOpenedSessionTitle('Settings > Hebi8');
+                      }}
+                    />
+                  ) : null}
+                </div>
+              }
+            />
 
-          <div {...stylex.props(storyStyles.bodyRow)}>
-            <div
-              inert={isTreeOverlayOpen}
-              aria-hidden={isTreeOverlayOpen || undefined}
-              {...stylex.props(storyStyles.streamCol)}
-            >
-              <div {...stylex.props(storyStyles.streamAreaWrap)}>
-                <div {...stylex.props(storyStyles.streamScroll)}>
-                  <PaFoldRolloverDivider
-                    meta={{
-                      kind: 'pa_fold_rollover',
-                      trigger: 'auto',
-                      status: 'done',
-                      nodeId: 'seg_cc33dd44',
-                      usedBefore: 146_000,
-                      usedAfter: 11_000,
-                    }}
-                    onFocusNode={handleFocusTreeNode}
-                  />
+            <div {...stylex.props(storyStyles.bodyRow)}>
+              <div
+                inert={isTreeOverlayOpen}
+                aria-hidden={isTreeOverlayOpen || undefined}
+                {...stylex.props(storyStyles.streamCol)}
+              >
+                <div {...stylex.props(storyStyles.streamAreaWrap)}>
+                  <div {...stylex.props(storyStyles.streamScroll)}>
+                    <PaFoldRolloverDivider
+                      meta={{
+                        kind: 'pa_fold_rollover',
+                        trigger: 'auto',
+                        status: 'done',
+                        nodeId: 'seg_cc33dd44',
+                        usedBefore: 146_000,
+                        usedAfter: 11_000,
+                      }}
+                      onFocusNode={handleFocusTreeNode}
+                    />
 
-                  <PaUserBubbleView
-                    turnId="turn-u-1"
-                    text="帮我看看 `devNuc` 和 **Mac mini** 今天跑得怎么样"
-                    timestamp="2026-12-07T09:42:00.000Z"
-                    paDelivery="delivered"
-                    reactions={['👍']}
-                    onReplyTo={setReplyTo}
-                  />
+                    <PaUserBubbleView
+                      turnId="turn-u-1"
+                      text="帮我看看 `devNuc` 和 **Mac mini** 今天跑得怎么样"
+                      timestamp="2026-12-07T09:42:00.000Z"
+                      paDelivery="delivered"
+                      reactions={['👍']}
+                      onReplyTo={setReplyTo}
+                    />
 
-                  <PaAssistantTurnView
-                    turnId="turn-a-1"
-                    timestamp="2026-12-07T09:42:12.000Z"
-                    items={SYNTHETIC_PA_SAY_ITEMS}
-                    durationSeconds={4}
-                    quoteLookup={quoteLookup}
-                    onReplyTo={setReplyTo}
-                    sessionCards={[
-                      {
-                        id: 'op-1',
-                        sessionId: 'sess-dev-regression',
-                        title: 'devNuc · Lody 回归测试',
-                        element: (
-                          <CreatedSessionOperationCard
-                            sessionId={'sess-dev-regression' as SessionId}
-                            fallbackTitle="devNuc · Lody 回归测试"
-                            status="running"
-                            onNavigateSession={() =>
-                              setOpenedSessionTitle('devNuc · Lody 回归测试')
-                            }
-                          />
-                        ),
-                      },
-                    ]}
-                  />
+                    <PaAssistantTurnView
+                      turnId="turn-a-1"
+                      timestamp="2026-12-07T09:42:12.000Z"
+                      items={SYNTHETIC_PA_SAY_ITEMS}
+                      durationSeconds={4}
+                      quoteLookup={quoteLookup}
+                      onReplyTo={setReplyTo}
+                      sessionCards={[
+                        {
+                          id: 'op-1',
+                          sessionId: 'sess-dev-regression',
+                          title: 'devNuc · Lody 回归测试',
+                          element: (
+                            <CreatedSessionOperationCard
+                              sessionId={'sess-dev-regression' as SessionId}
+                              fallbackTitle="devNuc · Lody 回归测试"
+                              status="running"
+                              onNavigateSession={() =>
+                                setOpenedSessionTitle('devNuc · Lody 回归测试')
+                              }
+                            />
+                          ),
+                        },
+                      ]}
+                    />
 
-                  {openedSessionTitle ? (
-                    <div
-                      data-testid="story-opened-session"
-                      {...stylex.props(storyStyles.navNotice)}
-                    >
-                      {openedSessionTitle}
+                    {openedSessionTitle ? (
+                      <div
+                        data-testid="story-opened-session"
+                        {...stylex.props(storyStyles.navNotice)}
+                      >
+                        {openedSessionTitle}
+                      </div>
+                    ) : null}
+
+                    {showNativeSurfacesTurn ? (
+                      <PaAssistantTurnView
+                        turnId="turn-a-native-surfaces"
+                        sessionId={SYNTHETIC_PA_SESSION}
+                        timestamp="2026-12-07T10:15:01.000Z"
+                        items={SYNTHETIC_NATIVE_SURFACE_PA_ITEMS}
+                        durationSeconds={6}
+                        onNavigateSession={(target) =>
+                          setOpenedSessionTitle(`lody://session/${target.sessionId}`)
+                        }
+                        renderNativeItem={(nativeItem) => {
+                          if (nativeItem.type === 'image') {
+                            return (
+                              <div
+                                data-testid="story-native-image"
+                                {...stylex.props(storyStyles.storyMediaCard)}
+                              >
+                                <div {...stylex.props(storyStyles.storyMediaThumb)}>PNG</div>
+                                <div>
+                                  <div {...stylex.props(storyStyles.storyCardTitle)}>
+                                    cluster-latency.png
+                                  </div>
+                                  <div {...stylex.props(storyStyles.storyCardSub)}>
+                                    lody_upload 内联图片产物
+                                  </div>
+                                </div>
+                              </div>
+                            );
+                          }
+                          if (nativeItem.type === 'system_notice') {
+                            const title =
+                              (nativeItem.meta as { title?: string } | undefined)?.title ??
+                              nativeItem.name;
+                            return (
+                              <div
+                                data-testid="story-native-proposal"
+                                {...stylex.props(storyStyles.storyMediaCard)}
+                              >
+                                <div>
+                                  <div {...stylex.props(storyStyles.storyCardTitle)}>{title}</div>
+                                  <div {...stylex.props(storyStyles.storyCardSub)}>
+                                    定时任务提案卡片（待确认）
+                                  </div>
+                                </div>
+                              </div>
+                            );
+                          }
+                          return null;
+                        }}
+                      />
+                    ) : null}
+
+                    {showFallbackTurn ? (
+                      <PaAssistantTurnView
+                        turnId="turn-a-fallback"
+                        timestamp="2026-12-07T09:43:00.000Z"
+                        items={SYNTHETIC_FALLBACK_ITEMS}
+                      />
+                    ) : null}
+
+                    {extraMessages.map((msg, idx) => (
+                      <PaUserBubbleView
+                        key={msg.id}
+                        turnId={msg.id}
+                        text={msg.text}
+                        timestamp="2026-12-07T09:44:00.000Z"
+                        paDelivery={msg.delivery}
+                        paReplyTo={msg.replyTo}
+                        reactions={msg.reactions}
+                        nextSameRole={idx < extraMessages.length - 1}
+                        onReplyTo={setReplyTo}
+                        onFlushHold={
+                          msg.delivery === 'holding' ? () => handleFlushHold(msg.id) : undefined
+                        }
+                      />
+                    ))}
+                  </div>
+
+                  {attentionPrompts.length > 0 ? (
+                    <div {...stylex.props(storyStyles.attentionOverlay)}>
+                      <PaAttentionPrompts
+                        prompts={attentionPrompts}
+                        onSelectPrompt={(prompt) => {
+                          if (prompt.kind === 'blockers') {
+                            setBlockerVisible(false);
+                            setOpenedSessionTitle('devNuc · 数据库迁移审批');
+                            return;
+                          }
+                          setUnreadCount(0);
+                          handleSendText('帮我汇总刚才更新的独立对话进展', true);
+                        }}
+                        onDismissPrompt={(kind) => {
+                          if (kind === 'blockers') setBlockerVisible(false);
+                          else setUnreadCount(0);
+                        }}
+                      />
                     </div>
                   ) : null}
-
-                  {showFallbackTurn ? (
-                    <PaAssistantTurnView
-                      turnId="turn-a-fallback"
-                      timestamp="2026-12-07T09:43:00.000Z"
-                      items={SYNTHETIC_FALLBACK_ITEMS}
-                    />
-                  ) : null}
-
-                  {extraMessages.map((msg, idx) => (
-                    <PaUserBubbleView
-                      key={msg.id}
-                      turnId={msg.id}
-                      text={msg.text}
-                      timestamp="2026-12-07T09:44:00.000Z"
-                      paDelivery={msg.delivery}
-                      paReplyTo={msg.replyTo}
-                      reactions={msg.reactions}
-                      nextSameRole={idx < extraMessages.length - 1}
-                      onReplyTo={setReplyTo}
-                      onFlushHold={
-                        msg.delivery === 'holding' ? () => handleFlushHold(msg.id) : undefined
-                      }
-                    />
-                  ))}
                 </div>
 
-                {attentionPrompts.length > 0 ? (
-                  <div {...stylex.props(storyStyles.attentionOverlay)}>
-                    <PaAttentionPrompts
-                      prompts={attentionPrompts}
-                      onSelectPrompt={(prompt) => {
-                        if (prompt.kind === 'blockers') {
-                          setBlockerVisible(false);
-                          setOpenedSessionTitle('devNuc · 数据库迁移审批');
-                          return;
-                        }
-                        setUnreadCount(0);
-                        handleSendText('帮我汇总刚才更新的独立对话进展', true);
-                      }}
-                      onDismissPrompt={(kind) => {
-                        if (kind === 'blockers') setBlockerVisible(false);
-                        else setUnreadCount(0);
-                      }}
-                    />
-                  </div>
-                ) : null}
-              </div>
-
-              <div {...stylex.props(storyStyles.composerShell)}>
-                <div>
-                  <div {...stylex.props(storyStyles.infoBarMock)}>
-                    <span>devNuc · Online</span>
-                    <span>{setting.messageStyle === 'telegram' ? 'Telegram' : 'Lody'}</span>
-                  </div>
-                  <div {...stylex.props(storyStyles.composerBox, storyStyles.composerBoxGlued)}>
-                    <PaReplyChip replyTo={replyTo} onClear={() => setReplyTo(null)} />
-                    <div {...stylex.props(storyStyles.composerRow)}>
-                      <textarea
-                        aria-label="发消息"
-                        data-testid="story-pa-composer-input"
-                        rows={1}
-                        placeholder="发消息…"
-                        value={draft}
-                        onChange={(event) => setDraft(event.target.value)}
-                        onKeyDown={(event) => {
-                          if (event.key === 'Enter' && !event.shiftKey) {
-                            event.preventDefault();
-                            handleSendText(draft, event.metaKey || event.ctrlKey);
-                          }
-                        }}
-                        {...stylex.props(storyStyles.composerTextarea)}
-                      />
-                      <div {...stylex.props(storyStyles.composerActions)}>
-                        {busy ? (
-                          <>
-                            {draft.trim() ? (
+                <div {...stylex.props(storyStyles.composerShell)}>
+                  <div>
+                    <div {...stylex.props(storyStyles.infoBarMock)}>
+                      <span>devNuc · Online</span>
+                      <span>{setting.messageStyle === 'telegram' ? 'Telegram' : 'Lody'}</span>
+                    </div>
+                    <div {...stylex.props(storyStyles.composerBox, storyStyles.composerBoxGlued)}>
+                      <PaReplyChip replyTo={replyTo} onClear={() => setReplyTo(null)} />
+                      <div {...stylex.props(storyStyles.composerRow)}>
+                        <textarea
+                          aria-label="发消息"
+                          data-testid="story-pa-composer-input"
+                          rows={1}
+                          placeholder="发消息…"
+                          value={draft}
+                          onChange={(event) => setDraft(event.target.value)}
+                          onKeyDown={(event) => {
+                            if (event.key === 'Enter' && !event.shiftKey) {
+                              event.preventDefault();
+                              handleSendText(draft, event.metaKey || event.ctrlKey);
+                            }
+                          }}
+                          {...stylex.props(storyStyles.composerTextarea)}
+                        />
+                        <div {...stylex.props(storyStyles.composerActions)}>
+                          {busy ? (
+                            <>
+                              {draft.trim() ? (
+                                <Button
+                                  variant="secondary"
+                                  size="small"
+                                  shape="pill"
+                                  icon
+                                  aria-label="排队发送"
+                                  onClick={() => handleSendText(draft)}
+                                >
+                                  <ArrowDown size={14} />
+                                </Button>
+                              ) : null}
                               <Button
-                                variant="secondary"
+                                variant="solid"
                                 size="small"
                                 shape="pill"
                                 icon
-                                aria-label="排队发送"
-                                onClick={() => handleSendText(draft)}
+                                aria-label="停止"
+                                onClick={() => setBusy(false)}
                               >
-                                <ArrowDown size={14} />
+                                <span {...stylex.props(storyStyles.stopGlyph)} aria-hidden />
                               </Button>
-                            ) : null}
+                            </>
+                          ) : (
                             <Button
                               variant="solid"
                               size="small"
                               shape="pill"
                               icon
-                              aria-label="停止"
-                              onClick={() => setBusy(false)}
+                              disabled={!draft.trim()}
+                              aria-label="发送"
+                              onClick={() => handleSendText(draft)}
                             >
-                              <span {...stylex.props(storyStyles.stopGlyph)} aria-hidden />
+                              <ArrowUp size={14} />
                             </Button>
-                          </>
-                        ) : (
-                          <Button
-                            variant="solid"
-                            size="small"
-                            shape="pill"
-                            icon
-                            disabled={!draft.trim()}
-                            aria-label="发送"
-                            onClick={() => handleSendText(draft)}
-                          >
-                            <ArrowUp size={14} />
-                          </Button>
-                        )}
+                          )}
+                        </div>
                       </div>
                     </div>
                   </div>
                 </div>
               </div>
-            </div>
 
-            {treeOpen ? (
-              <PaContextTreePanel
-                tree={tree}
-                focusedNodeId={focusRequest?.nodeId ?? null}
-                focusSeq={focusRequest?.seq ?? 0}
-                overlay={isNarrowViewport}
-                onClose={() => {
-                  setTreeOpen(false);
-                  treeBtnRef.current?.focus();
-                }}
-                onFoldNow={handleFoldNow}
-                onTogglePin={handleTogglePin}
-                onExpandNode={handleExpandNode}
-              />
-            ) : null}
+              {treeOpen ? (
+                <PaContextTreePanel
+                  tree={tree}
+                  focusedNodeId={focusRequest?.nodeId ?? null}
+                  focusSeq={focusRequest?.seq ?? 0}
+                  overlay={isNarrowViewport}
+                  onClose={() => {
+                    setTreeOpen(false);
+                    treeBtnRef.current?.focus();
+                  }}
+                  onFoldNow={handleFoldNow}
+                  onTogglePin={handleTogglePin}
+                  onExpandNode={handleExpandNode}
+                />
+              ) : null}
+            </div>
           </div>
         </div>
-      </div>
-    </PaConversationContext.Provider>
+      </PaConversationContext.Provider>
+    </SessionLinkProvider>
   );
 }
 
@@ -1062,6 +1258,19 @@ function Hebi8SettingsPageShowcase({ themeMode }: { themeMode: 'light' | 'dark' 
     </div>
   );
 }
+
+export const NativeSurfacesInPaTurn: Story = {
+  args: {
+    themeMode: 'light',
+    initialMessageStyle: 'lody',
+    initialTreeOpen: false,
+    initialSettingsOpen: false,
+    initialUnreadCount: 0,
+    showDeliveryCues: false,
+    showFallbackTurn: false,
+    showNativeSurfacesTurn: true,
+  },
+};
 
 export const SettingsHebi8Page: StoryObj<typeof Hebi8SettingsPageShowcase> = {
   render: () => <Hebi8SettingsPageShowcase themeMode="light" />,
