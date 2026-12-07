@@ -127,9 +127,20 @@ import { getAgentMetaByIdAtomFamily } from '@/atoms/agents';
 import { sessionMetaAtomFamily } from '@/atoms/doc-meta';
 import { authTokenAtom, runtimeAtom } from '@/atoms/runtime';
 import { machineSupportsSubagentCancellation, machineSupportsSubagentEvents } from '@lody/shared';
-import { BoardMaintenanceMetaSchema, SessionRolloverNoticeMetaSchema } from '@lody/shared';
+import {
+  BoardMaintenanceMetaSchema,
+  PaFoldRolloverNoticeMetaSchema,
+  SessionRolloverNoticeMetaSchema,
+  extractPaSaysFromHistoryItems,
+} from '@lody/shared';
 import { BoardMaintenanceDivider } from '../boards/board-maintenance-divider';
 import { SessionRolloverDivider } from './session-rollover-divider';
+import {
+  PaAssistantTurnView,
+  PaFoldRolloverDivider,
+  PaUserBubbleView,
+  usePaConversationContext,
+} from '../pa';
 import { scrollDebug } from '@/hooks/scroll-debug-log';
 import { readSessionTurnTokenUsage, type SessionTurnTokenUsage } from '@lody/shared/session-data';
 import { formatCompactNumber, formatUsdAmount } from '@/lib/format-compact-number';
@@ -5228,6 +5239,7 @@ export const MessageRowView = memo(function MessageRowView({
   editMentionContext?: UserMessageEditMentionContext;
 }) {
   const { i18n } = useTranslation();
+  const paContext = usePaConversationContext();
   const timestampLabel = formatConversationTimestamp(message.timestamp, {
     locale: toIntlLocale(i18n?.resolvedLanguage ?? i18n?.language),
   });
@@ -5250,6 +5262,26 @@ export const MessageRowView = memo(function MessageRowView({
   }
 
   if (message.role === 'user') {
+    if (paContext) {
+      const text = message.items
+        .filter((item): item is Extract<MessageContent, { type: 'text' }> => item.type === 'text')
+        .map((item) => item.text)
+        .join('\n')
+        .trim();
+      return (
+        <ConversationColumn>
+          <PaUserBubbleView
+            turnId={message.id}
+            text={text}
+            paDelivery={message.paDelivery}
+            paReplyTo={message.paReplyTo ?? message.inputConfig?.paReplyTo}
+            reactions={paContext.reactionsByTargetId.get(message.id)}
+            onReplyTo={paContext.onReplyTo}
+            onFlushHold={paContext.onFlushHold}
+          />
+        </ConversationColumn>
+      );
+    }
     const UserRow = isContinueDeliveryTurn(message) ? ContinueTurnRowView : UserMessageRowView;
     return (
       <UserRow
@@ -5843,6 +5875,10 @@ const SystemNoticeView = ({
     case 'session_context_rollover': {
       const meta = SessionRolloverNoticeMetaSchema.safeParse(notice.meta);
       return meta.success ? <SessionRolloverDivider meta={meta.data} /> : null;
+    }
+    case 'pa_fold_rollover': {
+      const meta = PaFoldRolloverNoticeMetaSchema.safeParse(notice.meta);
+      return meta.success ? <PaFoldRolloverDivider meta={meta.data} /> : null;
     }
     case 'board_chain_limit':
       return (
@@ -8905,6 +8941,33 @@ const AssistantChatItem = memo(function AssistantChatItem({
   const message = row.item.message;
   const { content } = row;
   const isMobile = useIsMobile();
+  const paContext = usePaConversationContext();
+  if (paContext) {
+    const paSays = extractPaSaysFromHistoryItems(message.items);
+    if (paSays.length > 0) {
+      if (row.isFirstRowForMessage) {
+        const durationMs = resolveSessionHistoryDurationMs(message);
+        return (
+          <ConversationColumn>
+            <PaAssistantTurnView
+              items={message.items}
+              isStreaming={message.finished !== true}
+              durationSeconds={durationMs !== null ? durationMs / 1000 : undefined}
+              quoteLookup={paContext.quoteLookupByTargetId}
+              onReplyTo={paContext.onReplyTo}
+            />
+          </ConversationColumn>
+        );
+      }
+      const isCreatedSessionCard =
+        content.kind === 'activity_detail' &&
+        content.entry.content.type === 'tool_call' &&
+        (content.entry.content.title?.includes('lody_session_create') ?? false);
+      if (!isCreatedSessionCard) {
+        return null;
+      }
+    }
+  }
   const handleMouseLeave = (event: ReactMouseEvent<HTMLDivElement>) => {
     const nextTurn =
       event.relatedTarget instanceof Element

@@ -1,4 +1,8 @@
 import { normalizeBoardMeta, type BoardMeta } from './board';
+import {
+  normalizeWorkspaceHebi8PaSetting,
+  type WorkspaceHebi8PaSetting,
+} from './hebi8-pa';
 import type { BoardId } from './ids';
 import {
   normalizeWorkspaceProject,
@@ -39,11 +43,13 @@ export type WorkspaceFlockVoiceSettingKey = ['setting', 'voice'];
 export type WorkspaceFlockPromptSuggestionsSettingKey = ['setting', 'promptSuggestions'];
 export type WorkspaceFlockAgentToolsSettingKey = ['setting', 'agentTools'];
 export type WorkspaceFlockPinnedProjectsSettingKey = ['setting', 'pinnedProjects'];
+export type WorkspaceFlockHebi8PaSettingKey = ['setting', 'hebi8Pa'];
 export type WorkspaceFlockSettingKey =
   | WorkspaceFlockVoiceSettingKey
   | WorkspaceFlockPromptSuggestionsSettingKey
   | WorkspaceFlockAgentToolsSettingKey
-  | WorkspaceFlockPinnedProjectsSettingKey;
+  | WorkspaceFlockPinnedProjectsSettingKey
+  | WorkspaceFlockHebi8PaSettingKey;
 export type WorkspaceFlockPinSectionKey = ['pinSection', string];
 export type WorkspaceFlockGitIdentityKey = ['gitId', string];
 export type WorkspaceFlockKey =
@@ -193,6 +199,7 @@ export const workspaceFlockKeys = {
     'setting',
     'pinnedProjects',
   ],
+  hebi8PaSetting: (): WorkspaceFlockHebi8PaSettingKey => ['setting', 'hebi8Pa'],
   pinSection: (id: string): WorkspaceFlockPinSectionKey => ['pinSection', id],
   gitId: (userId: string): WorkspaceFlockGitIdentityKey => ['gitId', userId],
 } as const;
@@ -227,6 +234,10 @@ export type ParsedWorkspaceFlockKey =
   | {
       kind: 'pinnedProjectsSetting';
       key: WorkspaceFlockPinnedProjectsSettingKey;
+    }
+  | {
+      kind: 'hebi8PaSetting';
+      key: WorkspaceFlockHebi8PaSettingKey;
     }
   | {
       kind: 'gitId';
@@ -279,6 +290,9 @@ export const parseWorkspaceFlockKey = (
   if (key[0] === 'setting' && id === 'pinnedProjects') {
     return { kind: 'pinnedProjectsSetting', key: workspaceFlockKeys.pinnedProjectsSetting() };
   }
+  if (key[0] === 'setting' && id === 'hebi8Pa') {
+    return { kind: 'hebi8PaSetting', key: workspaceFlockKeys.hebi8PaSetting() };
+  }
   if (key[0] === 'setting' && id === 'promptSuggestions') {
     return {
       kind: 'promptSuggestionsSetting',
@@ -321,6 +335,10 @@ export type WorkspaceFlockPinnedProjectsSettingRow = {
   key: WorkspaceFlockPinnedProjectsSettingKey;
   value: WorkspacePinnedProjectsSetting;
 };
+export type WorkspaceFlockHebi8PaSettingRow = {
+  key: WorkspaceFlockHebi8PaSettingKey;
+  value: WorkspaceHebi8PaSetting;
+};
 export type WorkspaceFlockPinSectionRow = { key: WorkspaceFlockPinSectionKey; value: PinSection };
 export type WorkspaceFlockGitIdentityRow = {
   key: WorkspaceFlockGitIdentityKey;
@@ -337,7 +355,8 @@ export type WorkspaceFlockRow =
   | WorkspaceFlockVoiceSettingRow
   | WorkspaceFlockPromptSuggestionsSettingRow
   | WorkspaceFlockAgentToolsSettingRow
-  | WorkspaceFlockPinnedProjectsSettingRow;
+  | WorkspaceFlockPinnedProjectsSettingRow
+  | WorkspaceFlockHebi8PaSettingRow;
 export type WorkspaceFlockRowId = string & { __brand: 'WorkspaceFlockRowId' };
 export type WorkspaceFlockRowMap = Record<WorkspaceFlockRowId, WorkspaceFlockRow>;
 
@@ -397,6 +416,10 @@ export const parseWorkspaceFlockRow = (
   }
   if (parsedKey.kind === 'pinnedProjectsSetting') {
     const setting = normalizePinnedProjects(value);
+    return setting ? { key: parsedKey.key, value: setting } : undefined;
+  }
+  if (parsedKey.kind === 'hebi8PaSetting') {
+    const setting = normalizeWorkspaceHebi8PaSetting(value);
     return setting ? { key: parsedKey.key, value: setting } : undefined;
   }
   if (parsedKey.kind === 'voiceSetting') {
@@ -489,6 +512,21 @@ export const getWorkspacePinnedProjectKeys = (rows: WorkspaceFlockRowMap): strin
     ? (row.value as WorkspacePinnedProjectsSetting).keys
     : [];
 };
+
+/** Singleton workspace PA setting (`['setting', 'hebi8Pa']`), or `null` when absent. */
+export const getWorkspaceHebi8PaSetting = (
+  rows: WorkspaceFlockRowMap
+): WorkspaceHebi8PaSetting | null => {
+  const row = rows[serializeWorkspaceFlockKey(workspaceFlockKeys.hebi8PaSetting())];
+  return row && row.key[0] === 'setting' && row.key[1] === 'hebi8Pa'
+    ? (row.value as WorkspaceHebi8PaSetting)
+    : null;
+};
+
+export const writeWorkspaceHebi8PaSettingToFlock = (
+  flock: WorkspaceFlockWritableFlock,
+  setting: WorkspaceHebi8PaSetting
+): boolean => writeWorkspaceFlockRow(flock, workspaceFlockKeys.hebi8PaSetting(), setting);
 
 export const listWorkspaceMcpServers = (rows: WorkspaceFlockRowMap): WorkspaceMcpServerMeta[] =>
   Object.values(rows)

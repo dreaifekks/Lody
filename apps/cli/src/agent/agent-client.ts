@@ -64,6 +64,7 @@ import {
 } from '@/mcp/agy-external-mcp-proxy';
 import {
   LODY_MCP_BOARD_ID_ENV,
+  LODY_MCP_PA_SESSION_ENV,
   LODY_MCP_AGENT_TOOLS_ENV,
   LODY_MCP_COMPACT_TOOLS_ENV,
   buildLodyMcpHttpHeaders,
@@ -599,6 +600,7 @@ export interface AgentClientOptions {
   agyConfigContext?: AgyConfigContext;
   /** Current membership, read whenever ACP establishes a Session. */
   loadBoardId?(): Promise<string | undefined>;
+  loadIsPaSession?(): Promise<boolean>;
   /** The experimental Lody tools the workspace offers, read when the agent starts. */
   loadLodyAgentTools?(): Promise<readonly LodyAgentToolId[]>;
   /**
@@ -733,7 +735,8 @@ export class AgentClient implements acp.Client {
   private buildBuiltinMcpServers(
     workdir: string,
     agentTools: readonly LodyAgentToolId[] = [],
-    boardId?: string
+    boardId?: string,
+    paSession?: boolean
   ): acp.McpServer[] {
     if (this.options.disableBuiltinMcp || !this.options.workspaceId || !this.options.machineId) {
       return [];
@@ -763,6 +766,7 @@ export class AgentClient implements acp.Client {
               workdir,
               agentTools,
               boardId,
+              paSession,
               compactTools,
             }),
           },
@@ -776,6 +780,7 @@ export class AgentClient implements acp.Client {
     }
     const env = [
       ...(boardId ? [{ name: LODY_MCP_BOARD_ID_ENV, value: boardId }] : []),
+      ...(paSession ? [{ name: LODY_MCP_PA_SESSION_ENV, value: '1' }] : []),
       { name: 'LODY_MCP_SESSION_ID', value: this.options.sessionId },
       { name: 'LODY_MCP_WORKSPACE_ID', value: this.options.workspaceId },
       { name: 'LODY_MCP_MACHINE_ID', value: this.options.machineId },
@@ -829,7 +834,8 @@ export class AgentClient implements acp.Client {
       : this.buildBuiltinMcpServers(
           workdir,
           await this.readLodyAgentTools(),
-          await this.options.loadBoardId?.()
+          await this.options.loadBoardId?.(),
+          await this.options.loadIsPaSession?.()
         );
     if (!externalLoad) {
       return { servers: builtin };

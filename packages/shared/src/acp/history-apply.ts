@@ -10,6 +10,7 @@ import type { SessionHistoryInput, SessionPlanEntry } from '../schema';
 import type { AgentHistoryTargets } from '../history-agent-window';
 import { sanitizeLodyInternalInstructions } from '../goal';
 import { agentSurfaceStoredInput } from '../lody-agent-tools';
+import { extractPaSayFromToolCall, isPaSayToolCall } from '../hebi8-pa';
 import { Immer, enablePatches, type Patch } from 'immer';
 import {
   mergeHistoryStreamText as mergeStreamText,
@@ -1066,6 +1067,9 @@ const mergeToolCallMessage = (
     ...(prev.backgroundTaskId !== undefined || incoming.backgroundTaskId !== undefined
       ? { backgroundTaskId: prev.backgroundTaskId ?? incoming.backgroundTaskId }
       : {}),
+    ...(incoming._meta !== undefined || prev._meta !== undefined
+      ? { _meta: incoming._meta ?? prev._meta }
+      : {}),
     activityKind: incoming.activityKind !== undefined ? incoming.activityKind : prev.activityKind,
   };
 };
@@ -1367,12 +1371,32 @@ const buildToolCallMessageForHistory = (
   const activityKind = getToolCallActivityKind((update as ToolCallUpdateWithMeta)._meta);
   const isSchedulingTool = toolName !== undefined && SCHEDULING_TOOL_NAMES.has(toolName);
   const input = asRecordOrUndefined(update.rawInput);
+  const effectiveTitle = update.title ?? previousTool?.title;
+  const isPaSay = isPaSayToolCall({
+    title: effectiveTitle,
+    toolName,
+    rawInput: input ?? asRecordOrUndefined(previousTool?.rawInput),
+  });
+  const resolvedPaSay = isPaSay
+    ? extractPaSayFromToolCall({
+        toolCallId: update.toolCallId,
+        title: effectiveTitle,
+        toolName,
+        rawInput: input,
+        rawOutput: asRecordOrUndefined(update.rawOutput),
+        content,
+        _meta: (update as ToolCallUpdateWithMeta)._meta,
+        status: update.status ?? previousTool?.status ?? 'pending',
+      })
+    : null;
+  const paSayMeta = resolvedPaSay ? { lody: { paSay: resolvedPaSay } } : previousTool?._meta;
   return {
     type: 'tool_call',
     toolCallId: update.toolCallId,
     title: truncateToolTitleForHistory(update.title),
     toolName,
     ...(backgroundTaskId !== undefined ? { backgroundTaskId } : {}),
+    ...(paSayMeta !== undefined ? { _meta: paSayMeta } : {}),
     kind: kind ?? undefined,
     status: update.status ?? previousTool?.status ?? 'pending',
     content: content.length ? content : undefined,
@@ -1381,7 +1405,9 @@ const buildToolCallMessageForHistory = (
       ? (boundJsonValueForHistory(input) as Record<string, unknown> | undefined)
       : kind === 'switch_mode' && typeof input?.plan === 'string'
         ? { plan: truncateToolTextForHistory(input.plan) }
-        : agentSurfaceRawInput(update.rawInput, update.title ?? previousTool?.title, toolName),
+        : isPaSay
+          ? (boundJsonValueForHistory(input) as Record<string, unknown> | undefined)
+          : agentSurfaceRawInput(update.rawInput, update.title ?? previousTool?.title, toolName),
     rawOutput: isSchedulingTool
       ? (boundJsonValueForHistory(asRecordOrUndefined(update.rawOutput)) as
           | Record<string, unknown>

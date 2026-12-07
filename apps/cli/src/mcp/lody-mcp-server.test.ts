@@ -243,17 +243,20 @@ describe('shared Operation store path', () => {
   });
 });
 
-const listPublishedToolNames = async (boardId?: string): Promise<string[]> => {
-  const server = buildLodyMcpServer({ boardId });
+const listPublishedTools = async (options?: { boardId?: string; paSession?: boolean }) => {
+  const server = buildLodyMcpServer(options);
   const client = new Client({ name: 'mcp-catalog-test-client', version: '1.0.0' });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
   try {
-    return (await client.listTools()).tools.map((tool) => tool.name);
+    return (await client.listTools()).tools;
   } finally {
     await Promise.all([client.close(), server.close()]);
   }
 };
+
+const listPublishedToolNames = async (boardId?: string): Promise<string[]> =>
+  (await listPublishedTools({ boardId })).map((tool) => tool.name);
 
 describe('Lody MCP tool catalog', () => {
   it('serves Skills discovery and on-demand content through the App modern HTTP handler', async () => {
@@ -398,6 +401,25 @@ describe('Lody MCP tool catalog', () => {
     ];
     expect(await listPublishedToolNames('bd_member')).toEqual(expect.arrayContaining(expected));
     vi.stubEnv('LODY_MCP_BOARD_ID', 'bd_member');
+    try {
+      expect(await listPublishedToolNames()).toEqual(expect.arrayContaining(expected));
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('advertises Hebi8 PA tools only for PA session startups on HTTP and stdio', async () => {
+    expect((await listPublishedToolNames()).filter((name) => name.startsWith('lody_pa_'))).toEqual(
+      []
+    );
+    const expected = ['lody_pa_say', 'lody_pa_read', 'lody_pa_line_expand', 'lody_pa_line_pin'];
+    const paTools = await listPublishedTools({ paSession: true });
+    expect(paTools.map((tool) => tool.name)).toEqual(expect.arrayContaining(expected));
+    const readTool = paTools.find((tool) => tool.name === 'lody_pa_read');
+    const expandTool = paTools.find((tool) => tool.name === 'lody_pa_line_expand');
+    expect(readTool?.annotations?.readOnlyHint).toBe(false);
+    expect(expandTool?.annotations?.readOnlyHint).toBe(true);
+    vi.stubEnv('LODY_MCP_PA_SESSION', '1');
     try {
       expect(await listPublishedToolNames()).toEqual(expect.arrayContaining(expected));
     } finally {

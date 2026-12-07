@@ -1,4 +1,6 @@
 import { isBoardSession } from '../boards/board-threads';
+import { isPaSession } from '@lody/shared';
+import { useWorkspaceCatalog } from '@/hooks/use-workspace-catalog';
 import { boardEnabledAtom } from '@/atoms/settings';
 import { buildAgentRoleFormValueFromRunConfig, type AgentRoleInstanceId } from '@lody/shared';
 import {
@@ -5683,6 +5685,7 @@ function WorkspaceChatLanding({
      level (so the predicate reads from the same field accessors the
      grouping logic uses). Cap at 200. */
   const boardsEnabled = useAtomValue(boardEnabledAtom);
+  const { hebi8Pa } = useWorkspaceCatalog();
   const mobileHomeChats = useMemo<MobileConversationItem[]>(() => {
     /* `sessionListAtom` and `archivedSessionListAtom` live in
        different jotai atoms (see `atoms/doc-meta.ts`) — the active
@@ -5709,6 +5712,7 @@ function WorkspaceChatLanding({
     return sourceSessions
       .filter((session) => {
         if (isBoardSession(session, boardsEnabled)) return false;
+        if (isPaSession(session, hebi8Pa)) return false;
         if (chatScope === 'my' && !isSessionInMyScope(session, myAccountId)) return false;
         if (chatExcludedMachines.has(session.machineId)) return false;
         return true;
@@ -5844,6 +5848,7 @@ function WorkspaceChatLanding({
   }, [
     accessByMachineId,
     boardsEnabled,
+    hebi8Pa,
     chatExcludedMachines,
     chatExcludedPr,
     chatExcludedProjects,

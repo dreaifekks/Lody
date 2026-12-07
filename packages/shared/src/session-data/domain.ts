@@ -2,6 +2,7 @@ import type { MessageAuthor } from '../message-author';
 import type { MessageContent, ModelInfo, SessionTurnInputConfig } from '../ai';
 import type { PlanEntry } from '@agentclientprotocol/sdk';
 import type { SessionTurnTokenUsage } from './token-usage';
+import type { PaDeliveryState, PaReplyTo } from '../hebi8-pa';
 
 // # Session domain DTOs
 //
@@ -59,6 +60,8 @@ export type SessionTurn = {
   readonly permissionWaitMs?: number;
   readonly finished?: boolean;
   readonly sendStatus?: 'timeout';
+  readonly paDelivery?: PaDeliveryState;
+  readonly paReplyTo?: PaReplyTo;
 };
 
 /**
@@ -86,6 +89,8 @@ export interface SessionTurnWritableValues {
   plan: readonly unknown[] | undefined;
   finished: boolean | undefined;
   sendStatus: 'timeout' | undefined;
+  paDelivery: PaDeliveryState | undefined;
+  paReplyTo: PaReplyTo | undefined;
 }
 
 export type SessionWritableField = keyof SessionTurnWritableValues;
@@ -146,6 +151,7 @@ export type SessionDirectoryScalars = {
   readonly acpTurnId?: string;
   readonly startedAt?: number;
   readonly permissionWaitMs?: number;
+  readonly paDelivery?: PaDeliveryState;
 };
 
 /** Detached identity, state and configuration fields. */

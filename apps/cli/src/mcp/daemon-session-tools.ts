@@ -67,7 +67,19 @@ export async function executeDaemonSessionTool(
   const handler = getHandlers().get(name);
   if (!handler) throw new Error(`Unsupported daemon Session tool: ${name}`);
   const result = await runWithMcpSessionContext(frozenContext, () => handler(args));
-  return SessionToolResultSchema.parse({ type: 'session/tool-result', ...result });
+  const paRuntime = getSessionCommandEnvironment()?.host.paRuntime;
+  const unreadReminder =
+    name !== 'lody_pa_read' && paRuntime
+      ? paRuntime.consumeStepUnreadReminder(context.sessionId)
+      : null;
+  const finalResult =
+    unreadReminder && Array.isArray(result.content)
+      ? {
+          ...result,
+          content: [...result.content, { type: 'text' as const, text: unreadReminder }],
+        }
+      : result;
+  return SessionToolResultSchema.parse({ type: 'session/tool-result', ...finalResult });
 }
 
 /**

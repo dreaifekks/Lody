@@ -21,6 +21,9 @@ export const MCP_HTTP_WORKDIR_B64_HEADER = 'x-lody-mcp-workdir-b64';
 /** Startup discovery only; the daemon rechecks current membership on every call. */
 export const MCP_HTTP_BOARD_ID_HEADER = 'x-lody-mcp-board-id';
 export const LODY_MCP_BOARD_ID_ENV = 'LODY_MCP_BOARD_ID';
+/** Startup discovery for the singleton Hebi8 PA session; daemon rechecks WorkspaceFlock on every call. */
+export const MCP_HTTP_PA_SESSION_HEADER = 'x-lody-mcp-pa-session';
+export const LODY_MCP_PA_SESSION_ENV = 'LODY_MCP_PA_SESSION';
 /** Comma-separated experimental tools to list for this session; absent lists none. */
 export const MCP_HTTP_AGENT_TOOLS_HEADER = 'x-lody-mcp-agent-tools';
 /** The stdio server's counterpart of the header above. */
@@ -56,6 +59,7 @@ export const buildLodyMcpHttpHeaders = (
     workdir: string;
     agentTools?: readonly string[];
     boardId?: string;
+    paSession?: boolean;
     compactTools?: boolean;
   }
 ): Array<{ name: string; value: string }> => [
@@ -63,6 +67,7 @@ export const buildLodyMcpHttpHeaders = (
   { name: MCP_HTTP_SESSION_ID_HEADER, value: context.sessionId },
   { name: MCP_HTTP_WORKSPACE_ID_HEADER, value: context.workspaceId },
   ...(context.boardId ? [{ name: MCP_HTTP_BOARD_ID_HEADER, value: context.boardId }] : []),
+  ...(context.paSession ? [{ name: MCP_HTTP_PA_SESSION_HEADER, value: '1' }] : []),
   { name: MCP_HTTP_MACHINE_ID_HEADER, value: context.machineId },
   {
     name: MCP_HTTP_WORKDIR_B64_HEADER,

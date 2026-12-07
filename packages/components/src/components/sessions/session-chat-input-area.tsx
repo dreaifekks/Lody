@@ -48,6 +48,7 @@ import {
 } from 'react';
 import { useAtom, useAtomValue } from 'jotai';
 import {
+  ArrowDown,
   ArrowUp,
   Check,
   File as FileIcon,
@@ -56,6 +57,7 @@ import {
   Play,
   X,
 } from 'lucide-react';
+import { PaReplyChip } from '../pa/pa-composer-chrome';
 import { Spinner } from '@lody/ui/spinner';
 import { Button } from '@lody/ui/button';
 import { SessionVoiceControls } from './session-voice-controls';
@@ -163,7 +165,7 @@ import {
 } from '@/lib/session-file-upload';
 import { formatFileSize } from '@/lib/session-file-presentation';
 import { SESSION_FILE_MAX_COUNT, SESSION_IMAGE_MAX_SIZE_BYTES } from '@lody/shared';
-import type { McpServerId, SessionFilePayload } from '@lody/shared';
+import type { McpServerId, PaReplyTo, SessionFilePayload } from '@lody/shared';
 import {
   arePastedTextDraftsEqual,
   createPastedTextFile,
@@ -840,6 +842,10 @@ export interface SessionChatInputAreaProps {
   };
   /** Intercepts `/btw <question>` typed in the main composer without writing to main history. */
   onBtwCommand?: (question: string) => void;
+  /** Hebi8 PA mode: placeholder `发消息…`, `⌘↵` skips HoldMS, busy queue-in `↓` + stop `■`. */
+  paMode?: boolean;
+  paReplyTo?: PaReplyTo | null;
+  onClearPaReplyTo?: () => void;
 }
 
 export type SessionTurnAgentRoleSelection = ComposerTurnAgentRoleSelection;
@@ -855,6 +861,10 @@ export type SessionSendMessageOptions = {
   mcpServerIds?: readonly McpServerId[];
   /** Local UI intent; never part of the durable input config. */
   skipMcpOnce?: boolean;
+  /** Structured reply quote target for Hebi8 PA sends. */
+  paReplyTo?: PaReplyTo;
+  /** True when user explicitly bypassed HoldMS via `⌘↵` / `Ctrl+Enter`. */
+  paImmediate?: boolean;
 };
 
 export type SessionChatInputAreaHandle = {
@@ -953,6 +963,9 @@ export const SessionChatInputArea = memo(
       messageHistory,
       disableImageUpload = false,
       onNavigateToComment,
+      paMode = false,
+      paReplyTo = null,
+      onClearPaReplyTo,
       onCommentReferencesChange,
       onVisualAnnotationReferencesChange,
       onVisualAnnotationReferencesSubmitted,
@@ -2552,8 +2565,10 @@ export const SessionChatInputArea = memo(
                 ...(editing ? {} : options),
                 attachments,
                 ...(mcpServerIds ? { mcpServerIds } : {}),
+                ...(paMode && paReplyTo ? { paReplyTo } : {}),
               });
           if (accepted) {
+            if (paMode && paReplyTo) onClearPaReplyTo?.();
             // A sent message answers the prediction shown before it; the next turn
             // publishes its own suggestion.
             if (!scheduledAt && !editing)
@@ -2711,6 +2726,12 @@ export const SessionChatInputArea = memo(
         if (e.key !== 'Enter' || isImeComposingKeyboardEvent(e)) {
           return;
         }
+        // In Hebi8 PA mode, Mod+Enter (without Shift) sends immediately bypassing HoldMS.
+        if (paMode && !e.shiftKey && (e.metaKey || e.ctrlKey)) {
+          e.preventDefault();
+          void sendMessage({ paImmediate: true });
+          return;
+        }
         // Mod+Shift+Enter sends through the opposite busy-send behavior:
         // a queue default steers, a steer default queues.
         if (e.shiftKey && (e.metaKey || e.ctrlKey)) {
@@ -2730,7 +2751,7 @@ export const SessionChatInputArea = memo(
         e.preventDefault();
         void sendMessage();
       },
-      [cancelQueueEdit, mobileKeyboardAction, queueEditRef, sendMessage, usesMobileKeyboardAction]
+      [cancelQueueEdit, mobileKeyboardAction, paMode, queueEditRef, sendMessage, usesMobileKeyboardAction]
     );
 
     useEffect(() => {
@@ -3199,6 +3220,47 @@ export const SessionChatInputArea = memo(
         {restoring ? <Spinner size="small" /> : null}
         {t('archive.restore', 'Restore session')}
       </Button>
+    ) : paMode && canStopAgent && !isArchived && !scheduled.at && !queueEdit ? (
+      <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+        {hasSendableContent ? (
+          <Button
+            data-testid="pa-composer-queue-send"
+            type="button"
+            icon
+            variant="secondary"
+            size={isMobile ? 'medium' : 'small'}
+            shape="pill"
+            onClick={() => {
+              void sendMessage();
+            }}
+            onMouseDown={(event) => event.preventDefault()}
+            disabled={isSendActionDisabled}
+            aria-label="排队发送"
+          >
+            <ArrowDown {...stylex.props(isMobile ? styles.sendIconMobile : styles.sendIconDesktop)} />
+          </Button>
+        ) : null}
+        <Button
+          onClick={() => {
+            void onStop();
+          }}
+          variant="solid"
+          size={isMobile ? 'medium' : 'small'}
+          shape="pill"
+          icon
+          aria-label={t('sessions.stop')}
+          className={stylex.props(composerActionButtonTheme).className}
+          xstyle={styles.primaryAction}
+        >
+          <span
+            {...stylex.props(
+              styles.stopGlyph,
+              isMobile ? styles.stopGlyphMobile : styles.stopGlyphDesktop
+            )}
+            aria-hidden="true"
+          />
+        </Button>
+      </span>
     ) : showStopButton ? (
       <Button
         onClick={() => {
@@ -3304,8 +3366,8 @@ export const SessionChatInputArea = memo(
         // blocked when the session is archived or the machine was removed;
         // a merely offline machine still accepts input (deferred execution).
         imageDropDisabled={submissionPending || isArchived || isMachineRemoved || isBtwOpen}
-        promptPlaceholder={isBtwOpen ? '顺便问一句…' : promptPlaceholder}
-        compactPlaceholderName={isBtwOpen ? null : compactPlaceholderName}
+        promptPlaceholder={isBtwOpen ? '顺便问一句…' : paMode ? '发消息…' : promptPlaceholder}
+        compactPlaceholderName={isBtwOpen || paMode ? null : compactPlaceholderName}
         promptDisabled={isBtwOpen ? isArchived : submissionPending || isArchived}
         preservePromptFocus={
           !isBtwOpen && usesMobileKeyboardAction && submissionPending && !isArchived
@@ -3319,6 +3381,8 @@ export const SessionChatInputArea = memo(
               selection={btwMode.pendingSelection}
               onRemove={btwMode.onClearPendingSelection}
             />
+          ) : paMode && paReplyTo ? (
+            <PaReplyChip replyTo={paReplyTo} onClear={() => onClearPaReplyTo?.()} />
           ) : undefined
         }
         commentReferenceItems={submissionPending || isBtwOpen ? [] : commentReferences}

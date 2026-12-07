@@ -1,0 +1,210 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import {
+  estimateTokenCount,
+  type SessionHistoryInput,
+  type SessionId,
+  type MachineId,
+} from '@lody/shared';
+import { PaLineStore } from '@/lib/pa-line-store';
+import {
+  PA_FOLD_OPENING_MAX_TOKENS,
+  PA_LINE_EXPAND_MAX_BYTES,
+  PA_NETWORK_DELTA_MAX_TOKENS,
+  buildPaFoldOpening,
+  buildPaNetworkDelta,
+  expandPaLineNode,
+  extractRecentPaContext,
+} from './pa-fold-opening';
+
+describe('PA fold opening, network_delta watermark, and <=32KiB node expand', () => {
+  let tmpDir: string;
+  let store: PaLineStore;
+  const ws = 'ws_pa_opening';
+  const paSessionId = 'sess-pa-main' as SessionId;
+
+  beforeEach(async () => {
+    tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'lody-pa-open-'));
+    store = new PaLineStore(() => tmpDir);
+  });
+
+  afterEach(async () => {
+    await fs.promises.rm(tmpDir, { recursive: true, force: true });
+  });
+
+  it('builds 6-section opening strictly <= 14,000 tokens and prioritizes lody_pa_say text', async () => {
+    for (let i = 1; i <= 6; i++) {
+      await store.appendSegment(ws, {
+        title: `Segment ${i}`,
+        tags: ['work'],
+        coversFrom: `2026-12-0${i}T08:00:00.000Z`,
+        coversTo: `2026-12-0${i}T09:00:00.000Z`,
+        summary: `Detailed notes ${i}: ${'alpha beta gamma '.repeat(400)}`,
+        summaryQuality: 'written',
+        outcome: 'rolled',
+        turnRange: { startTurnId: `u${i}`, endTurnId: `a${i}`, turnCount: 4 },
+      });
+    }
+    const tree = await store.readTree(ws);
+    await store.setPinned(ws, tree.nodes[0]!.meta.id, true);
+    const pinnedTree = await store.readTree(ws);
+
+    const history: SessionHistoryInput[] = [
+      {
+        id: 'u1',
+        role: 'user',
+        timestamp: '2026-12-07T09:00:00.000Z',
+        fileDiff: [],
+        items: [{ type: 'text', text: '帮我查一下 devNuc' }],
+      },
+      {
+        id: 'a1',
+        role: 'assistant',
+        userTurnId: 'u1',
+        timestamp: '2026-12-07T09:00:05.000Z',
+        fileDiff: [],
+        items: [
+          { type: 'thought', text: 'SECRET_THOUGHT_NOISE_NEVER_IN_OPENING' },
+          { type: 'text', text: 'RAW_SCRATCH_TEXT_IGNORED' },
+          {
+            type: 'tool_call',
+            toolCallId: 'tc-1',
+            title: 'lody_pa_say',
+            status: 'completed',
+            _meta: {
+              lody: {
+                paSay: {
+                  spokeId: 'say_aabbccdd',
+                  parts: ['devNuc 一切正常，测试已通过。'],
+                },
+              },
+            },
+          },
+        ],
+      },
+    ];
+
+    const { recentUserMessages, recentExchanges } = extractRecentPaContext(history);
+    expect(recentUserMessages).toHaveLength(1);
+    expect(recentExchanges).toHaveLength(1);
+    expect(recentExchanges[0]?.assistantText).toBe('devNuc 一切正常，测试已通过。');
+    expect(recentExchanges[0]?.assistantText).not.toContain('SECRET_THOUGHT_NOISE');
+
+    const opening = buildPaFoldOpening({
+      paSessionId,
+      tree: pinnedTree,
+      recentUserMessages,
+      recentExchanges,
+      nowIso: '2026-12-07T10:00:00.000Z',
+    });
+    expect(estimateTokenCount(opening)).toBeLessThanOrEqual(PA_FOLD_OPENING_MAX_TOKENS);
+    expect(opening).toContain('lody_pa_say');
+    expect(opening).toContain('lody_pa_read');
+    expect(opening).toContain('lody_pa_line_expand');
+    expect(opening).toContain('devNuc 一切正常，测试已通过。');
+    expect(opening).not.toContain('SECRET_THOUGHT_NOISE');
+  });
+
+  it('generates <= 4,000 token <network_delta> only for updated non-PA top-level sessions', () => {
+    const empty = buildPaNetworkDelta({
+      paSessionId,
+      watermarkMs: 1_000,
+      sessions: [
+        { id: paSessionId, title: 'Hebi8', updatedAtMs: 5_000 },
+        {
+          id: 'child-1' as SessionId,
+          title: 'Child tab',
+          parentSessionId: 'top-1' as SessionId,
+          updatedAtMs: 5_000,
+        },
+        { id: 'old-1' as SessionId, title: 'Old task', updatedAtMs: 900 },
+      ],
+    });
+    expect(empty.xml).toBeNull();
+    expect(empty.nextWatermarkMs).toBe(1_000);
+
+    const manySessions = Array.from({ length: 300 }, (_, i) => ({
+      id: `sess-${i}` as SessionId,
+      title: `Task ${i} ${'long-description-'.repeat(8)}`,
+      machineId: 'mac-dev' as MachineId,
+      projectLabel: 'lody',
+      status: 'idle',
+      updatedAtMs: 2_000 + i * 10,
+    }));
+    const delta = buildPaNetworkDelta({
+      paSessionId,
+      watermarkMs: 1_000,
+      sessions: manySessions,
+    });
+    expect(delta.xml).not.toBeNull();
+    expect(estimateTokenCount(delta.xml!)).toBeLessThanOrEqual(PA_NETWORK_DELTA_MAX_TOKENS);
+    expect(delta.nextWatermarkMs).toBe(2_000 + 299 * 10);
+  });
+
+  it('paginates expandPaLineNode strictly <= 32 KiB UTF-8 with charOffset continuation', async () => {
+    const seg = await store.appendSegment(ws, {
+      title: 'Huge segment',
+      tags: ['test'],
+      coversFrom: '2026-12-07T08:00:00.000Z',
+      coversTo: '2026-12-07T09:00:00.000Z',
+      summary: 'Summary text',
+      summaryQuality: 'written',
+      outcome: 'rolled',
+      turnRange: { startTurnId: 'u_big', endTurnId: 'u_big', turnCount: 1 },
+    });
+    const tree = await store.readTree(ws);
+    const hugeText = '你好世界'.repeat(12_000);
+    const history: SessionHistoryInput[] = [
+      {
+        id: 'u_big',
+        role: 'user',
+        timestamp: '2026-12-07T08:30:00.000Z',
+        fileDiff: [],
+        items: [{ type: 'text', text: hugeText }],
+      },
+    ];
+    const reader = {
+      readHistoryCount: async () => history.length,
+      readHistoryDirectory: async (offset: number, limit: number) =>
+        history.slice(offset, offset + limit).map((entry) => ({
+          state: 'ready',
+          turnId: entry.id,
+          scalars: { id: entry.id, role: entry.role, userTurnId: entry.userTurnId },
+        })),
+      readTurn: async (id: string) => {
+        const found = history.find((e) => e.id === id);
+        return found ? { state: 'ready', turn: found } : { state: 'missing' };
+      },
+    };
+
+    const page1 = await expandPaLineNode({
+      paSessionId,
+      tree,
+      nodeId: seg.meta.id,
+      offset: 0,
+      limit: 10,
+      readHistory: async () => reader,
+    });
+    expect(Buffer.byteLength(JSON.stringify(page1), 'utf8')).toBeLessThanOrEqual(
+      PA_LINE_EXPAND_MAX_BYTES
+    );
+    expect(page1.hasMore).toBe(true);
+    expect(page1.nextCharOffset).toBeGreaterThan(0);
+
+    const page2 = await expandPaLineNode({
+      paSessionId,
+      tree,
+      nodeId: seg.meta.id,
+      offset: 0,
+      limit: 10,
+      charOffset: page1.nextCharOffset,
+      readHistory: async () => reader,
+    });
+    expect(Buffer.byteLength(JSON.stringify(page2), 'utf8')).toBeLessThanOrEqual(
+      PA_LINE_EXPAND_MAX_BYTES
+    );
+    expect(page2.turns?.[0]?.charOffset).toBe(page1.nextCharOffset);
+  });
+});

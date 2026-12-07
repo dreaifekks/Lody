@@ -16,11 +16,14 @@ import {
 import { FlockSyncUnavailableError } from '@/lib/loro/flock-sync-errors';
 import type { SessionSteerResponse } from '@lody/shared';
 import {
+  getWorkspaceFlockDocId,
+  getWorkspaceHebi8PaSetting,
   isBoardMaintenanceEntry,
   isBoardMaintenanceTurnId,
   isSessionRolloverEntry,
   isSessionRolloverTurnId,
   normalizeMcpServerIdSelection,
+  readWorkspaceFlockRowsFromFlock,
   resolveSessionConversationConfig,
 } from '@lody/shared';
 import type { SessionLiveActivity } from '@lody/shared/local-machine-rpc';
@@ -3991,14 +3994,28 @@ async function resolveCreateContext(args: {
   const requesterUserId = args.requester.userId;
   const parentSelector = normalizeCliValue(args.options.parent);
   const currentSessionId = resolveCreateCurrentSessionId(args.options);
-  if (parentSelector && args.options.useCurrentSessionAsParent === true) {
+  let paSessionId: SessionId | undefined;
+  try {
+    const catalog = await args.manager.repo.openFlockDoc(getWorkspaceFlockDocId(workspaceId));
+    paSessionId = getWorkspaceHebi8PaSetting(
+      readWorkspaceFlockRowsFromFlock(catalog.flock)
+    )?.paSessionId;
+  } catch {
+    paSessionId = undefined;
+  }
+  const effectiveUseCurrentAsParent =
+    args.options.useCurrentSessionAsParent === true &&
+    (!paSessionId || currentSessionId !== paSessionId);
+  if (parentSelector && effectiveUseCurrentAsParent) {
     throw new Error('Pass either --parent or --use-current-session-as-parent, not both.');
   }
-  const parentSessionId = (parentSelector ??
-    (args.options.useCurrentSessionAsParent === true ? currentSessionId : undefined)) as
-    | SessionId
-    | undefined;
-  if (args.options.useCurrentSessionAsParent === true && !parentSessionId) {
+  const rawParentSessionId = (parentSelector ??
+    (effectiveUseCurrentAsParent ? currentSessionId : undefined)) as SessionId | undefined;
+  const parentSessionId =
+    rawParentSessionId && paSessionId && rawParentSessionId === paSessionId
+      ? undefined
+      : rawParentSessionId;
+  if (effectiveUseCurrentAsParent && !parentSessionId) {
     throw new Error('No current session is available for --use-current-session-as-parent.');
   }
 

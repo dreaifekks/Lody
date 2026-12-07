@@ -8,6 +8,7 @@ import {
   normalizeLegacyAcpSessionConfig,
 } from './message-schemas';
 import { SessionTurnTokenUsageSchema } from './session-data/token-usage';
+import { PaDeliveryStateSchema, PaReplyToSchema } from './hebi8-pa';
 
 /** New writes only. Never parse/rewrite the stored history through this schema. */
 export const HistoryEntryWriteSchema = z.object({
@@ -90,6 +91,8 @@ export const HistoryEntryWriteSchema = z.object({
     .optional(),
   finished: z.boolean().optional(),
   sendStatus: z.literal('timeout').optional(),
+  paDelivery: PaDeliveryStateSchema.optional(),
+  paReplyTo: PaReplyToSchema.optional(),
 });
 
 export type HistoryEntryWrite = z.output<typeof HistoryEntryWriteSchema>;

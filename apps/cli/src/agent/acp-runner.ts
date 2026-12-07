@@ -151,6 +151,7 @@ export type CreateAcpClientOptions = {
   loadExternalMcpServers?: AgentClientOptions['loadExternalMcpServers'];
   agyConfigContext?: AgentClientOptions['agyConfigContext'];
   loadBoardId?: AgentClientOptions['loadBoardId'];
+  loadIsPaSession?: AgentClientOptions['loadIsPaSession'];
   loadLodyAgentTools?: AgentClientOptions['loadLodyAgentTools'];
   loadPromptSuggestionsEnabled?: AgentClientOptions['loadPromptSuggestionsEnabled'];
   onExternalMcpServersMounted?: AgentClientOptions['onExternalMcpServersMounted'];
@@ -198,6 +199,7 @@ export const createAcpClient = async (options: CreateAcpClientOptions) => {
     agyConfigContext: options.agyConfigContext,
     loadLodyAgentTools: options.loadLodyAgentTools,
     loadBoardId: options.loadBoardId,
+    loadIsPaSession: options.loadIsPaSession,
     loadPromptSuggestionsEnabled: options.loadPromptSuggestionsEnabled,
     onExternalMcpServersMounted: options.onExternalMcpServersMounted,
     onImageGenerationBegin: options.onImageGenerationBegin,

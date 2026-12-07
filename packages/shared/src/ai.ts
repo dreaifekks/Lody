@@ -15,6 +15,7 @@ import type { PermissionOutcome } from './message';
 import type { SessionGoalAction } from './goal';
 import type { BoardMaintenanceMeta } from './board-continuity';
 import type { SessionRolloverNoticeMeta } from './session-rollover';
+import type { PaDeliveryState, PaFoldRolloverNoticeMeta, PaReplyTo } from './hebi8-pa';
 import { createPlanModeConfigOption } from 'acp-extension-core';
 import type { LodySubagentSnapshot, LodySubagentProgress } from 'acp-extension-core';
 import type { AgentConfigId, AgentRoleId, McpServerId, SessionId } from './ids';
@@ -1512,7 +1513,8 @@ export type SystemNoticeName =
   | 'session_fork_origin'
   | 'board_chain_limit'
   | 'board_context_maintenance'
-  | 'session_context_rollover';
+  | 'session_context_rollover'
+  | 'pa_fold_rollover';
 
 /**
  * Metadata for the resume_from_external_chat_history system notice
@@ -1730,6 +1732,7 @@ export type SystemNoticeMeta = {
   board_chain_limit: { boardId: string; drivingTurnId: string };
   board_context_maintenance: BoardMaintenanceMeta;
   session_context_rollover: SessionRolloverNoticeMeta;
+  pa_fold_rollover: PaFoldRolloverNoticeMeta;
 };
 
 export const SESSION_IMAGE_MAX_SIZE_BYTES = 5 * 1024 * 1024;
@@ -2218,5 +2221,11 @@ export type SessionTurnInputConfig = Partial<ACPTurnConfig> & {
   _lodyAutomation?: import('./automations/contracts').AutomationOrigin;
   /** An accepted steer has no independently editable provider turn boundary. */
   _lodyDeliveryKind?: import('./message-schemas').SessionHistoryDeliveryKind;
+  /** PA reply/quote target attached to a human PA turn. */
+  paReplyTo?: PaReplyTo;
+  /** PA delivery hint copied onto the turn at send time. */
+  paDelivery?: PaDeliveryState;
+  /** Explicit immediate PA dispatch flag (skips idle HoldMS window). */
+  _paImmediate?: boolean;
 };
 import type { OperationCompletionContent, OperationProgressContent } from './session-orchestration';

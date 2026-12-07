@@ -20,6 +20,8 @@ import type { AuthContext } from './command-runtime';
 import type { RuntimeConfigOption } from './agent-permission-tier';
 import type { LoroDocumentManager } from './loro/doc';
 import type { BoardLineStore } from './board-line-store';
+import type { PaLineStore } from './pa-line-store';
+import type { PaRuntime } from '@/session/pa-runtime';
 import type { MachineAccessCheckResult, WorkspaceSummary } from './workspace';
 import { readMachineLocalProjects } from './local-project-meta';
 import type { SessionLiveStatusBatchItem } from '@/commands/session';
@@ -80,6 +82,10 @@ export interface SessionCommandHost {
   boardFiles?: BoardFilesPort;
   /** Optional Board fold-rollover line store override (defaults to `<lodyDataDir>/boards/...`). */
   boardLineStore?: BoardLineStore;
+  /** Optional Hebi8 PA fold-rollover line store override (defaults to `<lodyDataDir>/pa/...`). */
+  paLineStore?: PaLineStore;
+  /** Daemon-owned Hebi8 PA runtime for `lody_pa_*` tools and unread reminders. */
+  paRuntime?: PaRuntime;
 }
 
 /**

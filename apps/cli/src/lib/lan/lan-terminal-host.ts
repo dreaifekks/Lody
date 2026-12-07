@@ -27,6 +27,7 @@ import {
   serveLanFileConnection,
   type LanBoardFileService,
   type LanFileToRead,
+  type LanPaLineFileService,
   type ReceivedLanFile,
 } from './lan-files';
 import { serveTunnelRequest } from './lan-tunnel';
@@ -81,6 +82,8 @@ export type LanFileReceiver = {
   locate: (file: LanFileRangeRequest) => Promise<string>;
   /** The Board directories this machine keeps for the members. */
   board?: LanBoardFileService;
+  /** Hebi8 PA line directory transfer verbs for idle host switching. */
+  paLine?: LanPaLineFileService;
 };
 
 /**

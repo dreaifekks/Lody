@@ -4,6 +4,8 @@ import { isOpenerCollapsed } from '@/lib/low-stimulus';
 import { foldedFamilyActivity } from './sidebar-folded-family';
 import { boardsSectionCollapsedAtom } from '@/atoms/sidebar-state';
 import { BoardSidebar } from './boards/board-sidebar-section';
+import { Hebi8PaSidebarRow } from './pa/hebi8-pa-sidebar-row';
+import { isPaSession, type PaEnsureResult } from '@lody/shared';
 import { CreateBoardDialog } from './boards/create-board-dialog';
 import { boardActivity, boardEntrySearch, isBoardSession } from './boards/board-threads';
 import { parseLanHubRole } from '@lody/shared/lan-hub-role';
@@ -2254,10 +2256,14 @@ export function LoroAppSidebar({
       enabled: workspaceDataReady,
     });
   const boardsEnabled = useAtomValue(boardEnabledAtom);
-  // A Board's conversations live in the Board; the Boards section lists the Board.
+  const { hebi8Pa } = useWorkspaceCatalog();
+  // A Board's conversations live in the Board; the singleton Hebi8 PA lives in its top row.
   const listSessions = useMemo(
-    () => sessions.filter((session) => !isBoardSession(session, boardsEnabled)),
-    [boardsEnabled, sessions]
+    () =>
+      sessions.filter(
+        (session) => !isBoardSession(session, boardsEnabled) && !isPaSession(session, hebi8Pa)
+      ),
+    [boardsEnabled, hebi8Pa, sessions]
   );
   const {
     members: sharingMembers,
@@ -2738,20 +2744,85 @@ export function LoroAppSidebar({
     },
     [router, workspaceSlug]
   );
-  const sidebarBoardsContent = boardsEnabled ? (
-    <BoardSidebar
-      boards={boardItems}
-      routeSessionId={selectedSessionId}
-      tabSessionId={boardTab.kind === 'session' ? boardTab.sessionId : undefined}
-      collapsed={boardsCollapsed}
-      isMobile={isMobile}
-      onToggleCollapsed={() => setBoardsCollapsed(!boardsCollapsed)}
-      onOpen={handleOpenBoardRow}
-      onCreate={() => setCreatingBoard(true)}
-      onCopyUrl={handleCopyBoardUrl}
-      onArchived={handleBoardArchived}
-    />
-  ) : null;
+  const paSessionMeta = useMemo(
+    () =>
+      hebi8Pa
+        ? sessions.find((candidate) => candidate.id === hebi8Pa.paSessionId) ??
+          allActiveSessions.find((candidate) => candidate.id === hebi8Pa.paSessionId)
+        : undefined,
+    [allActiveSessions, hebi8Pa, sessions]
+  );
+  const paStatusType = paSessionMeta?.status?.type;
+  const paIsWorking = paStatusType === 'running' || paStatusType === 'initializing';
+  const paIsWaitingPermission = paStatusType === 'requestPermission';
+  const paHasUnread = Boolean(paSessionMeta && sessionHasUnreadMessages(paSessionMeta));
+  const [openingPa, setOpeningPa] = useState(false);
+  const handleOpenHebi8Pa = useCallback(async () => {
+    if (!workspaceSlug || openingPa) return;
+    if (hebi8Pa?.paSessionId) {
+      openBoard(hebi8Pa.paSessionId);
+      return;
+    }
+    const send = getIpcServices()?.machineRpc.send;
+    const hostId = localMachineId ?? Array.from(machineMetaMap.keys())[0];
+    if (!send || !scopedWorkspaceId || !hostId) return;
+    setOpeningPa(true);
+    try {
+      const response = await send({
+        workspaceId: scopedWorkspaceId,
+        machineId: hostId,
+        method: 'pa/ensure',
+        params: {},
+      } as Parameters<typeof send>[0]);
+      if (response?.ok) {
+        const result = response.result as PaEnsureResult;
+        if (result?.setting?.paSessionId) {
+          openBoard(result.setting.paSessionId);
+        }
+      }
+    } finally {
+      setOpeningPa(false);
+    }
+  }, [
+    hebi8Pa?.paSessionId,
+    localMachineId,
+    machineMetaMap,
+    openBoard,
+    openingPa,
+    scopedWorkspaceId,
+    workspaceSlug,
+  ]);
+  const sidebarBoardsContent = (
+    <>
+      {scopedWorkspaceId && (hebi8Pa || Boolean(getIpcServices()?.machineRpc.send)) ? (
+        <Hebi8PaSidebarRow
+          selected={Boolean(hebi8Pa && selectedSessionId === hebi8Pa.paSessionId)}
+          isWorking={paIsWorking}
+          isWaitingPermission={paIsWaitingPermission}
+          hasUnreadMessages={paHasUnread}
+          disabled={openingPa}
+          onOpen={() => {
+            void handleOpenHebi8Pa();
+          }}
+        />
+      ) : null}
+      {boardsEnabled ? (
+        <BoardSidebar
+          boards={boardItems}
+          routeSessionId={selectedSessionId}
+          tabSessionId={boardTab.kind === 'session' ? boardTab.sessionId : undefined}
+          collapsed={boardsCollapsed}
+          isMobile={isMobile}
+          legacyMode={hebi8Pa?.legacyBoardsMode}
+          onToggleCollapsed={() => setBoardsCollapsed(!boardsCollapsed)}
+          onOpen={handleOpenBoardRow}
+          onCreate={() => setCreatingBoard(true)}
+          onCopyUrl={handleCopyBoardUrl}
+          onArchived={handleBoardArchived}
+        />
+      ) : null}
+    </>
+  );
   // `allActiveSessions` is the only view that still contains child Tabs, so it
   // is the only place an opener→sidebar-row mapping can be resolved. Shared by
   // every list plus the keyboard nav model so they agree on where a Session

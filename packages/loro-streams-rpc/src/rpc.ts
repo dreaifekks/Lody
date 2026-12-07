@@ -1,7 +1,31 @@
 import {
   ManagedDaemonUpgradeOptionsSchema,
+  PaEnsureParamsSchema,
+  PaEnsureResultSchema,
+  PaFlushHoldParamsSchema,
+  PaFlushHoldResultSchema,
+  PaLineExpandParamsSchema,
+  PaLineExpandResultSchema,
+  PaLineFoldParamsSchema,
+  PaLineFoldResultSchema,
+  PaLinePinParamsSchema,
+  PaLinePinResultSchema,
+  PaLineTreeParamsSchema,
+  PaLineTreeResultSchema,
+  PaSwitchHostParamsSchema,
+  PaSwitchHostResultSchema,
+  PaUpdateSettingsParamsSchema,
+  PaUpdateSettingsResultSchema,
   type LoroStreamsWebSocketOptions,
   type ManagedDaemonUpgradeOptions,
+  type PaEnsureResult,
+  type PaFlushHoldResult,
+  type PaLineExpandResult,
+  type PaLineFoldResult,
+  type PaLinePinResult,
+  type PaLineTreeResult,
+  type PaSwitchHostResult,
+  type PaUpdateSettingsResult,
 } from '@lody/shared';
 import {
   SessionBtwProgressSchema,
@@ -383,6 +407,14 @@ export const LoroStreamsRpcMethodSchema = z.enum([
   'local-project/git-state',
   'local-project/list-branches',
   'local-project/control',
+  'pa/ensure',
+  'pa/line-tree',
+  'pa/line-expand',
+  'pa/line-pin',
+  'pa/line-fold',
+  'pa/switch-host',
+  'pa/flush-hold',
+  'pa/update-settings',
 ]);
 
 export type LoroStreamsRpcMethod = z.infer<typeof LoroStreamsRpcMethodSchema>;
@@ -973,6 +1005,46 @@ export const LoroLocalProjectControlRpcRequestSchema = BaseRpcRequestSchema.exte
     .strict(),
 }).strict();
 
+export const LoroPaEnsureRpcRequestSchema = BaseRpcRequestSchema.extend({
+  method: z.literal('pa/ensure'),
+  params: PaEnsureParamsSchema,
+}).strict();
+
+export const LoroPaLineTreeRpcRequestSchema = BaseRpcRequestSchema.extend({
+  method: z.literal('pa/line-tree'),
+  params: PaLineTreeParamsSchema,
+}).strict();
+
+export const LoroPaLineExpandRpcRequestSchema = BaseRpcRequestSchema.extend({
+  method: z.literal('pa/line-expand'),
+  params: PaLineExpandParamsSchema,
+}).strict();
+
+export const LoroPaLinePinRpcRequestSchema = BaseRpcRequestSchema.extend({
+  method: z.literal('pa/line-pin'),
+  params: PaLinePinParamsSchema,
+}).strict();
+
+export const LoroPaLineFoldRpcRequestSchema = BaseRpcRequestSchema.extend({
+  method: z.literal('pa/line-fold'),
+  params: PaLineFoldParamsSchema,
+}).strict();
+
+export const LoroPaSwitchHostRpcRequestSchema = BaseRpcRequestSchema.extend({
+  method: z.literal('pa/switch-host'),
+  params: PaSwitchHostParamsSchema,
+}).strict();
+
+export const LoroPaFlushHoldRpcRequestSchema = BaseRpcRequestSchema.extend({
+  method: z.literal('pa/flush-hold'),
+  params: PaFlushHoldParamsSchema,
+}).strict();
+
+export const LoroPaUpdateSettingsRpcRequestSchema = BaseRpcRequestSchema.extend({
+  method: z.literal('pa/update-settings'),
+  params: PaUpdateSettingsParamsSchema,
+}).strict();
+
 export const LoroStreamsRpcRequestSchema = z.discriminatedUnion('method', [
   LoroMachineStatusRpcRequestSchema,
   LoroMachinePreviewControlRpcRequestSchema,
@@ -1029,6 +1101,14 @@ export const LoroStreamsRpcRequestSchema = z.discriminatedUnion('method', [
   LoroLocalProjectGitStateRpcRequestSchema,
   LoroLocalProjectListBranchesRpcRequestSchema,
   LoroLocalProjectControlRpcRequestSchema,
+  LoroPaEnsureRpcRequestSchema,
+  LoroPaLineTreeRpcRequestSchema,
+  LoroPaLineExpandRpcRequestSchema,
+  LoroPaLinePinRpcRequestSchema,
+  LoroPaLineFoldRpcRequestSchema,
+  LoroPaSwitchHostRpcRequestSchema,
+  LoroPaFlushHoldRpcRequestSchema,
+  LoroPaUpdateSettingsRpcRequestSchema,
 ]);
 
 export {
@@ -1930,7 +2010,15 @@ export type LoroMachineRpcResult =
   | ProjectProbeLocalMemberResult
   | LocalProjectGitStateRpcResponse
   | LocalProjectListBranchesRpcResponse
-  | LocalProjectControlResponse;
+  | LocalProjectControlResponse
+  | PaEnsureResult
+  | PaLineTreeResult
+  | PaLineExpandResult
+  | PaLinePinResult
+  | PaLineFoldResult
+  | PaSwitchHostResult
+  | PaFlushHoldResult
+  | PaUpdateSettingsResult;
 
 const historyRpcFailureResponse = (
   method: 'session/history-read' | 'session/history-write',
@@ -2558,6 +2646,38 @@ const parseRpcSuccessResult = async (
     const parsed = LocalProjectControlResponseSchema.safeParse(response.result);
     return parsed.success ? (parsed.data as LocalProjectControlResponse) : null;
   }
+  if (response.method === 'pa/ensure') {
+    const parsed = PaEnsureResultSchema.safeParse(response.result);
+    return parsed.success ? (parsed.data as PaEnsureResult) : null;
+  }
+  if (response.method === 'pa/line-tree') {
+    const parsed = PaLineTreeResultSchema.safeParse(response.result);
+    return parsed.success ? (parsed.data as PaLineTreeResult) : null;
+  }
+  if (response.method === 'pa/line-expand') {
+    const parsed = PaLineExpandResultSchema.safeParse(response.result);
+    return parsed.success ? (parsed.data as PaLineExpandResult) : null;
+  }
+  if (response.method === 'pa/line-pin') {
+    const parsed = PaLinePinResultSchema.safeParse(response.result);
+    return parsed.success ? (parsed.data as PaLinePinResult) : null;
+  }
+  if (response.method === 'pa/line-fold') {
+    const parsed = PaLineFoldResultSchema.safeParse(response.result);
+    return parsed.success ? (parsed.data as PaLineFoldResult) : null;
+  }
+  if (response.method === 'pa/switch-host') {
+    const parsed = PaSwitchHostResultSchema.safeParse(response.result);
+    return parsed.success ? (parsed.data as PaSwitchHostResult) : null;
+  }
+  if (response.method === 'pa/flush-hold') {
+    const parsed = PaFlushHoldResultSchema.safeParse(response.result);
+    return parsed.success ? (parsed.data as PaFlushHoldResult) : null;
+  }
+  if (response.method === 'pa/update-settings') {
+    const parsed = PaUpdateSettingsResultSchema.safeParse(response.result);
+    return parsed.success ? (parsed.data as PaUpdateSettingsResult) : null;
+  }
   const parsed = SessionPreviewRevokeResponseSchema.safeParse(response.result);
   return parsed.success ? (parsed.data as SessionPreviewRevokeResponse) : null;
 };
@@ -2659,6 +2779,14 @@ const DIRECT_RPC_METHODS: ReadonlySet<string> = new Set([
   'local-project/git-state',
   'local-project/control',
   'machine/memory',
+  'pa/ensure',
+  'pa/line-tree',
+  'pa/line-expand',
+  'pa/line-pin',
+  'pa/line-fold',
+  'pa/switch-host',
+  'pa/flush-hold',
+  'pa/update-settings',
 ]);
 
 export function isDirectRpcMethod(method: string): boolean {

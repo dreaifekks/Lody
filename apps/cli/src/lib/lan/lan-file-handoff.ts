@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import type { Duplex } from 'node:stream';
 import {
@@ -32,9 +33,11 @@ import type { Logger } from '@/utils/logger';
 import { formatErrorMessage } from '@/utils/format-error';
 import { getSessionFileBlobPath } from '@/lib/session-file-blob-store';
 import type { BoardDirectory } from '@/lib/board-directory';
+import { isAllowedPaLineTransferPath, type PaLineStore } from '@/lib/pa-line-store';
 import {
   fetchFileFromLanMember,
   lanBoardFileClient,
+  lanPaLineFileClient,
   LanFileRangeAborted,
   relayFileRangeFromLanMember,
   sendFilesToLanMember,
@@ -110,6 +113,8 @@ export class LanFileHandoff {
         readBoard: (workspaceId: string, boardId: string) => Promise<BoardMeta | null>;
         client?: BoardClient;
       };
+      /** Hebi8 PA line store for idle host-switch transfer over LAN `files`. */
+      paLineStore?: PaLineStore;
       /** Where this machine keeps the file of a block; the blob store by default. */
       keptPath?: typeof getSessionFileBlobPath;
     }
@@ -137,7 +142,138 @@ export class LanFileHandoff {
             },
           }
         : {}),
+      ...(this.options.paLineStore
+        ? {
+            paLine: {
+              list: async () => {
+                const files =
+                  await this.options.paLineStore!.listTransferableLineFiles(workspaceId);
+                return files.map((file) => ({
+                  relativePath: file.relativePath,
+                  sizeBytes: file.sizeBytes,
+                }));
+              },
+              read: async (relativePath) => {
+                if (!isAllowedPaLineTransferPath(relativePath)) {
+                  throw new Error(`invalid_path:Disallowed PA line path "${relativePath}"`);
+                }
+                const files =
+                  await this.options.paLineStore!.listTransferableLineFiles(workspaceId);
+                const match = files.find((item) => item.relativePath === relativePath);
+                if (!match) {
+                  throw new Error(`not_found:PA line file "${relativePath}" does not exist`);
+                }
+                const hash = crypto.createHash('sha256');
+                if (match.sizeBytes > 0) {
+                  for await (const chunk of fs.createReadStream(match.absolutePath)) {
+                    hash.update(chunk as Buffer);
+                  }
+                }
+                return {
+                  path: match.absolutePath,
+                  sizeBytes: match.sizeBytes,
+                  sha256: hash.digest('hex'),
+                };
+              },
+              admitPut: async (relativePath) => {
+                if (!isAllowedPaLineTransferPath(relativePath)) {
+                  throw new Error(`invalid_path:Disallowed PA line path "${relativePath}"`);
+                }
+              },
+              put: async (relativePath, receivedPath) => {
+                const content = await fs.promises.readFile(receivedPath, 'utf8');
+                await this.options.paLineStore!.importLineFile(workspaceId, relativePath, content);
+              },
+            },
+          }
+        : {}),
     };
+  }
+
+  /**
+   * Synchronize all Hebi8 PA `line/` files from `sourceMachineId` to `targetMachineId`
+   * over the LAN `files` channel during an idle host switch.
+   */
+  async transferPaLineDirectory(
+    workspaceId: string,
+    sourceMachineId: MachineId,
+    targetMachineId: MachineId
+  ): Promise<{ transferredFiles: number }> {
+    const paLineStore = this.options.paLineStore;
+    if (!paLineStore) {
+      throw new Error('PA_LINE_STORE_UNAVAILABLE:PA line store is not configured on this machine');
+    }
+    if (sourceMachineId === targetMachineId) {
+      return { transferredFiles: 0 };
+    }
+    const resolveMember = async (machineId: MachineId) => {
+      const hub = this.options
+        .hubs()
+        .find((candidate) => getLanHubWorkspaceId(candidate.id) === workspaceId);
+      const workspace = this.options.workspace(workspaceId);
+      if (!hub || !workspace) {
+        throw new Error('remote_unreachable:no LAN reaches the PA host machine');
+      }
+      const machine = await workspace.readMachine(machineId);
+      const endpoint = parseLanTerminalEndpoint(machine?.lanTerminal);
+      if (!endpoint || !machineSupportsLanFiles(machine)) {
+        throw new Error(
+          `remote_unreachable:${machine?.name?.trim() || machineId} does not accept LAN files`
+        );
+      }
+      return {
+        endpoint,
+        lanId: hub.id,
+        key: deriveLanTerminalKey(hub.token),
+        machineId,
+      };
+    };
+
+    const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'lody-pa-switch-'));
+    try {
+      let localFiles: Array<{ relativePath: string; sourcePath: string }>;
+      if (sourceMachineId === this.options.machineId) {
+        const listed = await paLineStore.listTransferableLineFiles(workspaceId);
+        localFiles = listed.map((file) => ({
+          relativePath: file.relativePath,
+          sourcePath: file.absolutePath,
+        }));
+      } else {
+        const sourceRemote = await resolveMember(sourceMachineId);
+        const listed = await lanPaLineFileClient.list(sourceRemote);
+        localFiles = [];
+        for (const item of listed) {
+          if (!isAllowedPaLineTransferPath(item.relativePath)) continue;
+          const destPath = path.join(tempDir, item.relativePath);
+          await fs.promises.mkdir(path.dirname(destPath), { recursive: true, mode: 0o700 });
+          await lanPaLineFileClient.read({
+            ...sourceRemote,
+            path: item.relativePath,
+            destinationPath: destPath,
+          });
+          localFiles.push({ relativePath: item.relativePath, sourcePath: destPath });
+        }
+      }
+
+      if (targetMachineId === this.options.machineId) {
+        for (const file of localFiles) {
+          const content = await fs.promises.readFile(file.sourcePath, 'utf8');
+          await paLineStore.importLineFile(workspaceId, file.relativePath, content);
+        }
+      } else {
+        const targetRemote = await resolveMember(targetMachineId);
+        for (const file of localFiles) {
+          await lanPaLineFileClient.put({
+            ...targetRemote,
+            path: file.relativePath,
+            sourcePath: file.sourcePath,
+          });
+        }
+      }
+      return { transferredFiles: localFiles.length };
+    } finally {
+      await fs.promises.rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+    }
   }
 
   private boardsOrThrow() {

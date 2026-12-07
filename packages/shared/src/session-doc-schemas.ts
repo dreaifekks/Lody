@@ -23,6 +23,7 @@ import type {
   SessionId,
 } from '.';
 import type { SessionHistorySendStatus, SessionHistoryStatus, SessionPlanEntry } from './schema';
+import type { PaDeliveryState } from './hebi8-pa';
 
 const historyItemAnySchema = schema.Any({ defaultLoroText: false });
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -386,7 +387,11 @@ export const sessionHistorySchema = schema.LoroMap({
   // Send status for user messages - only set when message delivery failed (e.g., timeout)
   // Cleared when message is successfully retried
   sendStatus: schema.String<SessionHistorySendStatus>({ required: false }),
-});
+  /** Hebi8 PA user-turn delivery state (holding / queued_mid_round / delivered). */
+  paDelivery: schema.String<PaDeliveryState>({ required: false }),
+  /** Hebi8 PA reply/quote target attached to a human user turn. */
+  paReplyTo: schema.Any({ defaultLoroText: false, required: false }),
+}).catchall(schema.Any({ defaultLoroText: false }));
 
 export const sessionSchema = schema.LoroMap({
   id: schema.String<SessionId>(),

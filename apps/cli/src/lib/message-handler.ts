@@ -50,10 +50,38 @@ import { isE2eeOwnerOnlyReadQuery } from '@lody/shared/e2ee-rpc';
 import { decideEncryptedDerivation } from './e2ee/derivation-limits';
 import { isScheduledMessageFile } from './schedules/scheduled-message-files';
 import {
+  HEBI8_PA_DEFAULT_HOLD_MS,
+  HEBI8_PA_MAX_HOLD_MS,
+  HEBI8_PA_TITLE,
+  getMachineFlockAgentConfigs,
   getWorkspaceFlockDocId,
+  getWorkspaceHebi8PaSetting,
+  isEligiblePaHostMachine,
+  isMachineDocRoomId,
+  isPaFoldTurnId,
+  isSessionDocRoomId,
   listWorkspaceProjects,
+  readPaFoldRolloverNotice,
   readWorkspaceFlockRowsFromFlock,
+  writeWorkspaceHebi8PaSettingToFlock,
+  type PaEnsureParams,
+  type PaEnsureResult,
+  type PaFlushHoldResult,
+  type PaLineExpandParams,
+  type PaLineExpandResult,
+  type PaLineFoldParams,
+  type PaLineFoldResult,
+  type PaLinePinParams,
+  type PaLinePinResult,
+  type PaLineTreeResult,
+  type PaSwitchHostParams,
+  type PaSwitchHostResult,
+  type PaUpdateSettingsParams,
+  type PaUpdateSettingsResult,
+  type WorkspaceHebi8PaSetting,
 } from '@lody/shared';
+import { getSharedPaLineStore, type PaLineStore } from './pa-line-store';
+import { PaRuntime } from '@/session/pa-runtime';
 import { encodeSessionFilePath, resolveSessionPullRequests } from '@lody/shared';
 import { SessionAutomationAuthority } from '@/session/session-automation-authority';
 import { createFileBoardCompactReinjectStore } from '@/session/board-compact-reinject';
@@ -907,6 +935,11 @@ export interface MessageHandlerConfig {
   ) => Promise<readonly unknown[] | null>;
   /** Board shared directories of this workspace, as this machine reaches them. */
   boardFiles?: BoardFilesPort;
+  /** Sync Hebi8 PA `line/` directory across LAN members during idle host switch. */
+  transferPaLineDirectory?: (
+    sourceMachineId: MachineId,
+    targetMachineId: MachineId
+  ) => Promise<{ transferredFiles: number }>;
   /** The environment variables the LAN keeps; voice reads `GEMINI_API_KEY` from them. */
   lanEnv?: () => Readonly<Record<string, string>>;
   /** The fleet's access verdict for this workspace; cloud daemon commands resolve from it. */
@@ -1016,6 +1049,9 @@ export class MessageHandler {
   private readonly acceptsLanMemberFiles: boolean;
   private readonly lanWorkspace: boolean;
   private readonly boardFiles: BoardFilesPort | undefined;
+  private readonly transferPaLineDirectory: MessageHandlerConfig['transferPaLineDirectory'];
+  private readonly paLineStore: PaLineStore;
+  private readonly paRuntime: PaRuntime;
   private readonly askLanMemberDirect?: MessageHandlerConfig['askLanMemberDirect'];
   private readonly lanEnv: MessageHandlerConfig['lanEnv'];
   private readonly readWorkspaceAccess?: () => DaemonWorkspaceAccess;
@@ -3823,6 +3859,137 @@ export class MessageHandler {
     this.acceptsLanMemberFiles = config.acceptsLanMemberFiles === true;
     this.lanWorkspace = config.lanWorkspace === true;
     this.boardFiles = config.boardFiles;
+    this.transferPaLineDirectory = config.transferPaLineDirectory;
+    this.paLineStore = getSharedPaLineStore(getLodyDataDir);
+    this.paRuntime = new PaRuntime({
+      workspaceId: this.workspaceId,
+      hostMachineId: this.machineId,
+      lineStore: this.paLineStore,
+      callbacks: {
+        markUserTurnDelivery: async ({ sessionId, userTurnId, delivery, markHandled }) => {
+          const doc = await this.workspaceDocument.getOrCreateSessionDoc(sessionId);
+          const backend = await this.getSessionBackend(doc);
+          await backend.applyHistoryAction({
+            kind: 'pa-delivery',
+            turnId: userTurnId,
+            paDelivery: delivery,
+          });
+          if (markHandled) {
+            await backend.applyHistoryAction({
+              kind: 'user-status',
+              turnId: userTurnId,
+              status: 'handled',
+            });
+          }
+        },
+        scheduleDispatch: (sessionId) => {
+          void this.sessionDispatchWatcher?.enqueueSessionCheck(sessionId);
+        },
+        stampPaSayMeta: async ({ sessionId, assistantTurnId, payload }) => {
+          const doc = await this.workspaceDocument.getOrCreateSessionDoc(sessionId);
+          const backend = await this.getSessionBackend(doc);
+          const turnId =
+            assistantTurnId ??
+            this.executionService.getActiveTurnIds().find((t) => t.sessionId === sessionId)?.turnId;
+          if (!turnId) return;
+          await backend.applyHistoryAction({
+            kind: 'pa-say-meta',
+            turnId,
+            paSay: payload,
+          });
+        },
+        readSessionHistory: async (sessionId) => {
+          const doc = await this.workspaceDocument.getOrCreateSessionDoc(sessionId);
+          const backend = await this.getSessionBackend(doc);
+          const count = await backend.readHistoryCount();
+          if (count <= 0) return [];
+          const directory = await backend.readHistoryDirectory(0, count);
+          const entries: SessionHistoryInput[] = [];
+          for (const row of directory) {
+            if (!row.turnId) continue;
+            const read = await backend.readTurn(row.turnId);
+            if (read.state === 'ready') {
+              entries.push(read.turn as SessionHistoryInput);
+            }
+          }
+          return entries;
+        },
+        readSessionMeta: async (sessionId) => {
+          const row = await this.workspaceDocument.repo.getDocMeta(getSessionRoomId(sessionId));
+          return row?.meta as SessionMeta | undefined;
+        },
+        listWorkspaceSessions: async () => {
+          const docs = await this.workspaceDocument.repo.listDoc();
+          const summaries: Array<{
+            id: SessionId;
+            title?: string;
+            machineId?: MachineId;
+            projectLabel?: string;
+            status?: string;
+            updatedAtMs: number;
+            isArchived?: boolean;
+            parentSessionId?: SessionId;
+          }> = [];
+          for (const doc of docs) {
+            if (!isSessionDocRoomId(doc.docId) || isLoroRepoDocDeleted(doc)) continue;
+            const meta = doc.meta as SessionMeta | undefined;
+            if (!meta?.id) continue;
+            const updatedAtMs =
+              typeof meta.lastMessageAt === 'number'
+                ? meta.lastMessageAt
+                : Date.parse(meta.createdAt ?? '') || 0;
+            summaries.push({
+              id: meta.id,
+              title: meta.title,
+              machineId: meta.machineId,
+              projectLabel:
+                meta.project?.kind === 'local'
+                  ? meta.project.localProjectId
+                  : meta.project?.kind === 'github'
+                    ? meta.project.repoFullName
+                    : undefined,
+              status: meta.status?.type,
+              updatedAtMs,
+              isArchived: meta.isArchived,
+              parentSessionId: meta.parentSessionId,
+            });
+          }
+          return summaries;
+        },
+        resetUnderlyingAcpSession: async ({
+          sessionId,
+          runId,
+          nodeId,
+          foldId,
+          foldedCount,
+          trigger,
+          usedBefore,
+          usedAfter,
+        }) => {
+          await this.sessionManager.requestSessionTerminate(sessionId, true).catch(() => undefined);
+          const doc = await this.workspaceDocument.getOrCreateSessionDoc(sessionId);
+          const backend = await this.getSessionBackend(doc);
+          const divider = this.paRuntime.buildFoldDividerEntry({
+            runId,
+            nodeId,
+            trigger,
+            foldId,
+            foldedCount,
+            usedBefore,
+            usedAfter,
+          });
+          await backend.appendHistoryTurn(divider);
+          await this.workspaceDocument.repo.upsertDocMeta(getSessionRoomId(sessionId), {
+            acpSessionId: undefined,
+            acpSessionReplaced: true,
+            title: HEBI8_PA_TITLE,
+            titleSource: 'user',
+            contextWindowUsage:
+              usedAfter !== undefined ? { used: usedAfter, size: 200_000 } : undefined,
+          } satisfies Partial<SessionMeta>);
+        },
+      },
+    });
     this.askLanMemberDirect = config.askLanMemberDirect;
     this.lanEnv = config.lanEnv;
     this.isMachineIdentityRestoreIdle = config.isMachineIdentityRestoreIdle;
@@ -3996,6 +4163,8 @@ export class MessageHandler {
       encryptedWorkspace: config.encryptedWorkspace,
       boardCompactReinjectStore: createFileBoardCompactReinjectStore({ logger: this.logger }),
       sessionRolloverStore: createFileSessionRolloverStore({ logger: this.logger }),
+      paRuntime: this.paRuntime,
+      readWorkspacePaSetting: () => this.readWorkspacePaSetting(),
       sessionRolloverColdSummarizer: createIsolatedColdRolloverSummarizer({
         workspaceDocument: this.workspaceDocument,
         workspaceId: this.workspaceId,
@@ -4843,6 +5012,7 @@ export class MessageHandler {
           }),
         dispatchLocalProjectControl: async (request) =>
           await this.dispatchLocalProjectControlViaRpc(request),
+        handlePaRpc: async (method, params) => await this.handlePaRpcDirect(method, params),
         onFatalAuthFailure: (error) => this.onFatalAuthFailure?.(error),
       });
       if (config.encryptedWorkspace) this.encryptedQueryServer = queryServer;
@@ -4874,6 +5044,8 @@ export class MessageHandler {
       userResolver: this.sessionUserResolver,
       workspaceDocument: this.workspaceDocument,
       executionService: this.executionService,
+      paRuntime: this.paRuntime,
+      readWorkspacePaSetting: () => this.readWorkspacePaSetting(),
       accessPolicy: makeSessionAccessPolicy(this.localWorkspaceCatalog),
       canUseMachine: async (args) => await this.verifyMachineAccess(args),
       ...(this.encryptedExecution
@@ -8710,6 +8882,8 @@ export class MessageHandler {
           notifyConfigChange: async (sessionId, notice) =>
             await this.notifyConfigChange(sessionId, notice),
           ...(this.boardFiles ? { boardFiles: this.boardFiles } : {}),
+          paLineStore: this.paLineStore,
+          paRuntime: this.paRuntime,
           ...(this.lanWorkspace
             ? {
                 remote: {
@@ -9736,11 +9910,309 @@ export class MessageHandler {
         if (!this.boardFiles) throw new Error('This machine reaches no Board files.');
         return await this.boardFiles.list(request.params);
       }
+      case 'pa/ensure':
+      case 'pa/line-tree':
+      case 'pa/line-expand':
+      case 'pa/line-pin':
+      case 'pa/line-fold':
+      case 'pa/switch-host':
+      case 'pa/flush-hold':
+      case 'pa/update-settings': {
+        return await this.handlePaRpcDirect(request.method, request.params);
+      }
       default: {
         const exhaustive: never = request;
         throw new Error(`Unsupported local Machine RPC method: ${String(exhaustive)}`);
       }
     }
+  }
+
+  private async readWorkspacePaSetting(options?: {
+    sync?: boolean;
+  }): Promise<WorkspaceHebi8PaSetting | null> {
+    const flockDocId = getWorkspaceFlockDocId(this.workspaceId);
+    if (options?.sync) {
+      await this.workspaceDocument
+        .syncFlockDocOrThrow(flockDocId, { reason: 'hebi8-pa' })
+        .catch(() => undefined);
+    }
+    const handle = await this.workspaceDocument.repo.openFlockDoc(flockDocId);
+    const rows = readWorkspaceFlockRowsFromFlock(handle.flock);
+    return getWorkspaceHebi8PaSetting(rows);
+  }
+
+  private async writeWorkspacePaSetting(setting: WorkspaceHebi8PaSetting): Promise<void> {
+    const flockDocId = getWorkspaceFlockDocId(this.workspaceId);
+    const handle = await this.workspaceDocument.repo.openFlockDoc(flockDocId);
+    writeWorkspaceHebi8PaSettingToFlock(handle.flock, setting);
+    await this.workspaceDocument
+      .syncFlockDocOrThrow(flockDocId, { reason: 'hebi8-pa-write' })
+      .catch(() => undefined);
+  }
+
+  private async listWorkspaceMachineMetas(): Promise<MachineMeta[]> {
+    const docs = await this.workspaceDocument.repo.listDoc();
+    const machines: MachineMeta[] = [];
+    for (const doc of docs) {
+      if (isLoroRepoDocDeleted(doc)) continue;
+      if (!isMachineDocRoomId(doc.docId)) continue;
+      const meta = doc.meta as MachineMeta | undefined;
+      if (meta?.id) machines.push(meta);
+    }
+    return machines;
+  }
+
+  private async resolveDefaultAgentConfigForMachine(
+    machineId: MachineId
+  ): Promise<{ id?: AgentConfigId; cliType?: AgentConfigCliType; agentType?: string }> {
+    try {
+      const machineFlockId = getMachineFlockDocId(this.workspaceId, machineId);
+      const handle = await this.workspaceDocument.repo.openFlockDoc(machineFlockId);
+      const configs = Object.values(
+        getMachineFlockAgentConfigs(readMachineFlockRowsFromFlock(handle.flock))
+      );
+      const preferred = configs[0];
+      if (preferred) {
+        return {
+          id: preferred.id,
+          cliType: preferred.cliType,
+          agentType: preferred.agentType,
+        };
+      }
+    } catch {
+      return {};
+    }
+    return {};
+  }
+
+  private async forwardPaRpcToHost<T>(
+    hostMachineId: MachineId,
+    method:
+      | 'pa/ensure'
+      | 'pa/line-tree'
+      | 'pa/line-expand'
+      | 'pa/line-pin'
+      | 'pa/line-fold'
+      | 'pa/switch-host'
+      | 'pa/flush-hold'
+      | 'pa/update-settings',
+    params: unknown
+  ): Promise<T> {
+    const response = await this.handleRemoteMachineRpcProxy({
+      method,
+      machineId: hostMachineId,
+      workspaceId: this.workspaceId,
+      params,
+    } as LocalMachineRpcRequestValidated);
+    if (!response.ok) {
+      throw new Error(response.error || `Remote PA RPC ${method} failed`);
+    }
+    return response.result as T;
+  }
+
+  private async handlePaRpcDirect(
+    method:
+      | 'pa/ensure'
+      | 'pa/line-tree'
+      | 'pa/line-expand'
+      | 'pa/line-pin'
+      | 'pa/line-fold'
+      | 'pa/switch-host'
+      | 'pa/flush-hold'
+      | 'pa/update-settings',
+    rawParams: unknown
+  ): Promise<
+    | PaEnsureResult
+    | PaLineTreeResult
+    | PaLineExpandResult
+    | PaLinePinResult
+    | PaLineFoldResult
+    | PaSwitchHostResult
+    | PaFlushHoldResult
+    | PaUpdateSettingsResult
+  > {
+    if (method === 'pa/ensure') {
+      const params = (rawParams ?? {}) as PaEnsureParams;
+      const existing = await this.readWorkspacePaSetting({ sync: true });
+      if (existing) {
+        const existingRow = await this.workspaceDocument.repo.getDocMeta(
+          getSessionRoomId(existing.paSessionId)
+        );
+        if (existingRow && !isLoroRepoDocDeleted(existingRow)) {
+          return { setting: existing, created: false };
+        }
+      }
+
+      const machines = await this.listWorkspaceMachineMetas();
+      const findMachine = (id: string) => machines.find((m) => m.id === id);
+      let chosenHost: MachineId | undefined;
+      if (params.hostMachineId) {
+        const candidate = findMachine(params.hostMachineId);
+        if (candidate && !isEligiblePaHostMachine(candidate)) {
+          throw new Error('PA_HOST_HUB_ONLY:Hub-only (--no-agent) machines cannot host Hebi8 PA.');
+        }
+        chosenHost = params.hostMachineId as MachineId;
+      } else {
+        const selfMeta = findMachine(this.machineId);
+        if (!selfMeta || isEligiblePaHostMachine(selfMeta)) {
+          chosenHost = this.machineId;
+        } else {
+          const fallback = machines.find((m) => isEligiblePaHostMachine(m));
+          if (!fallback) {
+            throw new Error(
+              'PA_NO_ELIGIBLE_HOST:No agent-capable machine is available to host Hebi8 PA.'
+            );
+          }
+          chosenHost = fallback.id as MachineId;
+        }
+      }
+
+      const paSessionId = (existing?.paSessionId ?? uuidV4()) as SessionId;
+      const nowIso = new Date(getServerNow()).toISOString();
+      const agentDefaults = await this.resolveDefaultAgentConfigForMachine(chosenHost);
+      await this.workspaceDocument.getOrCreateSessionDoc(paSessionId);
+      await this.workspaceDocument.repo.upsertDocMeta(getSessionRoomId(paSessionId), {
+        id: paSessionId,
+        machineId: chosenHost,
+        userId: this.userId,
+        title: HEBI8_PA_TITLE,
+        titleSource: 'user',
+        ...(agentDefaults.id ? { agentConfigId: agentDefaults.id } : {}),
+        ...(agentDefaults.cliType ? { cliType: agentDefaults.cliType } : {}),
+        ...(agentDefaults.agentType ? { agentType: agentDefaults.agentType } : {}),
+        status: SessionStatusFactory.idle(),
+        createdAt: nowIso,
+      } satisfies Partial<SessionMeta>);
+
+      const nextSetting: WorkspaceHebi8PaSetting = {
+        v: 1,
+        paSessionId,
+        hostMachineId: chosenHost,
+        legacyBoardsMode: params.legacyBoardsMode ?? existing?.legacyBoardsMode ?? 'readonly',
+        holdMs: params.holdMs ?? existing?.holdMs ?? HEBI8_PA_DEFAULT_HOLD_MS,
+      };
+      await this.writeWorkspacePaSetting(nextSetting);
+      return { setting: nextSetting, created: true };
+    }
+
+    const setting = await this.readWorkspacePaSetting({ sync: true });
+    if (!setting) {
+      throw new Error('PA_NOT_INITIALIZED:Hebi8 PA is not initialized in this workspace.');
+    }
+
+    if (method === 'pa/update-settings') {
+      const params = (rawParams ?? {}) as PaUpdateSettingsParams;
+      const nextHoldMs =
+        params.holdMs !== undefined
+          ? Math.max(0, Math.min(HEBI8_PA_MAX_HOLD_MS, Math.round(params.holdMs)))
+          : setting.holdMs;
+      const nextLegacyBoardsMode = params.legacyBoardsMode ?? setting.legacyBoardsMode;
+      const updated: WorkspaceHebi8PaSetting = {
+        ...setting,
+        holdMs: nextHoldMs,
+        legacyBoardsMode: nextLegacyBoardsMode,
+      };
+      await this.writeWorkspacePaSetting(updated);
+      return { ok: true, setting: updated };
+    }
+
+    if (method === 'pa/switch-host') {
+      const params = rawParams as PaSwitchHostParams;
+      const targetHostId = params.targetMachineId as MachineId;
+      const machines = await this.listWorkspaceMachineMetas();
+      const targetMeta = machines.find((m) => m.id === targetHostId);
+      if (targetMeta && !isEligiblePaHostMachine(targetMeta)) {
+        throw new Error(
+          'PA_HOST_HUB_ONLY:Cannot switch Hebi8 PA to a Hub-only (--no-agent) machine.'
+        );
+      }
+
+      if (setting.hostMachineId === targetHostId) {
+        return { ok: true, setting, syncedFiles: 0 };
+      }
+
+      if (setting.hostMachineId === this.machineId) {
+        if (this.paRuntime.isInRound(setting.paSessionId)) {
+          throw new Error('PA_BUSY:Cannot switch Hebi8 host while a response is in progress.');
+        }
+      } else {
+        const metaRow = await this.workspaceDocument.repo.getDocMeta(
+          getSessionRoomId(setting.paSessionId)
+        );
+        const statusType = (metaRow?.meta as SessionMeta | undefined)?.status?.type;
+        if (
+          statusType === 'running' ||
+          statusType === 'initializing' ||
+          statusType === 'requestPermission'
+        ) {
+          throw new Error('PA_BUSY:Cannot switch Hebi8 host while a response is in progress.');
+        }
+      }
+
+      let syncedFiles = 0;
+      if (this.transferPaLineDirectory) {
+        const transfer = await this.transferPaLineDirectory(setting.hostMachineId, targetHostId);
+        syncedFiles = transfer.transferredFiles;
+      }
+
+      if (setting.hostMachineId === this.machineId) {
+        await this.sessionManager
+          .requestSessionTerminate(setting.paSessionId, true)
+          .catch(() => undefined);
+      }
+
+      const targetDefaults = await this.resolveDefaultAgentConfigForMachine(targetHostId);
+      await this.workspaceDocument.repo.upsertDocMeta(getSessionRoomId(setting.paSessionId), {
+        machineId: targetHostId,
+        acpSessionId: undefined,
+        acpSessionReplaced: true,
+        title: HEBI8_PA_TITLE,
+        titleSource: 'user',
+        ...(targetDefaults.id ? { agentConfigId: targetDefaults.id } : {}),
+        ...(targetDefaults.cliType ? { cliType: targetDefaults.cliType } : {}),
+        ...(targetDefaults.agentType ? { agentType: targetDefaults.agentType } : {}),
+      } satisfies Partial<SessionMeta>);
+
+      const updated: WorkspaceHebi8PaSetting = {
+        ...setting,
+        hostMachineId: targetHostId,
+      };
+      await this.writeWorkspacePaSetting(updated);
+      return { ok: true, setting: updated, syncedFiles };
+    }
+
+    if (setting.hostMachineId !== this.machineId) {
+      return await this.forwardPaRpcToHost(setting.hostMachineId, method, rawParams);
+    }
+
+    if (method === 'pa/line-tree') {
+      return await this.paRuntime.readLineTree(setting.paSessionId);
+    }
+    if (method === 'pa/line-expand') {
+      const params = rawParams as PaLineExpandParams;
+      return await this.paRuntime.expandNode({
+        sessionId: setting.paSessionId,
+        nodeId: params.nodeId,
+        offset: params.offset,
+        limit: params.limit,
+        charOffset: params.charOffset,
+      });
+    }
+    if (method === 'pa/line-pin') {
+      const params = rawParams as PaLinePinParams;
+      return await this.paRuntime.setNodePinned(params.nodeId, params.pinned);
+    }
+    if (method === 'pa/line-fold') {
+      const params = (rawParams ?? {}) as PaLineFoldParams;
+      return await this.paRuntime.foldCurrentSegment(setting.paSessionId, {
+        trigger: params.trigger ?? 'manual',
+      });
+    }
+    if (method === 'pa/flush-hold') {
+      const flushed = await this.paRuntime.flushHold(setting.paSessionId);
+      return { ok: true, flushedCount: flushed.flushedCount };
+    }
+    throw new Error(`Unsupported PA RPC method: ${String(method)}`);
   }
 
   private async terminateAcpSession(sessionId: SessionId): Promise<SessionTerminateResponse> {
@@ -13081,6 +13553,10 @@ export class MessageHandler {
         return;
       }
       const sessionDoc = await this.workspaceDocument.getOrCreateSessionDoc(sessionId);
+      const paSetting = await this.readWorkspacePaSetting().catch(() => null);
+      if (paSetting?.paSessionId === sessionId) {
+        return;
+      }
       const meta = await sessionDoc.getMetaState();
       const nextTitle = sanitized;
       if (meta?.title?.trim() === nextTitle) {
@@ -13220,6 +13696,13 @@ export class MessageHandler {
           }
           continue;
         }
+        if (isPaFoldTurnId(entryId)) {
+          const notice = readPaFoldRolloverNotice(turn);
+          if (notice) {
+            return 'pa-fold-rollover-history';
+          }
+          continue;
+        }
         const hasReplayNotice = turn.items?.some((item) => {
           if (!item || typeof item !== 'object') return false;
           const record = item as { type?: unknown; name?: unknown };
@@ -13320,6 +13803,10 @@ export class MessageHandler {
 
     const generation = (async (): Promise<string | null> => {
       const sessionDoc = await this.workspaceDocument.getOrCreateSessionDoc(sessionId);
+      const paSetting = await this.readWorkspacePaSetting().catch(() => null);
+      if (paSetting?.paSessionId === sessionId) {
+        return null;
+      }
       const meta = await sessionDoc.getMetaState();
       const existingTitle = meta?.title?.trim();
       const canOverwriteExistingTitle = meta?.titleSource === 'draft';
@@ -14106,6 +14593,7 @@ export class MessageHandler {
   }
 
   async cleanup(): Promise<void> {
+    this.paRuntime.dispose();
     this.acpInteractionStopping = true;
     await (await this.acpInteractionOwner)?.close();
     this.executionService.stopCompletionPublication();
@@ -14394,6 +14882,10 @@ export class MessageHandler {
     // Mixed/large batches fall back to the conversation name.
     try {
       const sessionDoc = await this.workspaceDocument.getOrCreateSessionDoc(sessionId);
+      const paSetting = await this.readWorkspacePaSetting().catch(() => null);
+      if (paSetting?.paSessionId === sessionId) {
+        return;
+      }
       const meta = await sessionDoc.getMetaState();
       if (!meta) return undefined;
       const backend = await this.getSessionBackend(sessionDoc);
@@ -14457,6 +14949,10 @@ export class MessageHandler {
         return;
       }
       const sessionDoc = await this.workspaceDocument.getOrCreateSessionDoc(sessionId);
+      const paSetting = await this.readWorkspacePaSetting().catch(() => null);
+      if (paSetting?.paSessionId === sessionId) {
+        return;
+      }
       const meta = await sessionDoc.getMetaState();
       const workspaceSlug = this.workspaceSlug?.trim() || this.workspaceId;
       const notify = () =>

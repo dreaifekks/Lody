@@ -83,11 +83,61 @@ const BoardPutHeaderSchema = BoardFileScopeSchema.extend({
   sha256: z.string().regex(/^[0-9a-f]{64}$/),
 }).strict();
 
+const PaLineListRequestSchema = z
+  .object({
+    type: z.literal('pa-line-list'),
+  })
+  .strict();
+
+const PaLineReadRequestSchema = z
+  .object({
+    type: z.literal('pa-line-read'),
+    path: z.string().min(1).max(256),
+  })
+  .strict();
+
+const PaLinePutHeaderSchema = z
+  .object({
+    type: z.literal('pa-line-put'),
+    path: z.string().min(1).max(256),
+    sizeBytes: z.number().int().nonnegative().max(SESSION_FILE_MAX_SIZE_BYTES),
+    sha256: z.string().regex(/^[0-9a-f]{64}$/),
+  })
+  .strict();
+
 const RefusalSchema = z.object({
   type: z.literal('error'),
   code: z.string().min(1),
   message: z.string(),
 });
+const PaLineListAnswerSchema = z.union([
+  z
+    .object({
+      type: z.literal('pa-line-list'),
+      files: z.array(
+        z.object({
+          relativePath: z.string().min(1),
+          sizeBytes: z.number().int().nonnegative(),
+        })
+      ),
+    })
+    .strict(),
+  RefusalSchema,
+]);
+const PaLineStoredAnswerSchema = z.union([
+  z.object({ type: z.literal('pa-line-stored'), relativePath: z.string().min(1) }).strict(),
+  RefusalSchema,
+]);
+const PaLineContentAnswerSchema = z.union([
+  z
+    .object({
+      type: z.literal('pa-line-content'),
+      sizeBytes: z.number().int().nonnegative().max(SESSION_FILE_MAX_SIZE_BYTES),
+      sha256: z.string().regex(/^[0-9a-f]{64}$/),
+    })
+    .strict(),
+  RefusalSchema,
+]);
 const ReadyAnswerSchema = z.union([z.object({ type: z.literal('ready') }), RefusalSchema]);
 const ContentAnswerSchema = z.union([
   z.object({
@@ -115,6 +165,14 @@ export type LanBoardFileService = {
   /** Throws the reason before any byte travels. */
   admit: (file: BoardFileScope & { path: string }) => Promise<void>;
   put: (file: BoardFileScope & { path: string }, receivedPath: string) => Promise<BoardFileEntry>;
+};
+
+/** Hebi8 PA line directory transfer verbs served over LAN `files` during idle host switch. */
+export type LanPaLineFileService = {
+  list: () => Promise<Array<{ relativePath: string; sizeBytes: number }>>;
+  read: (relativePath: string) => Promise<{ path: string; sizeBytes: number; sha256: string }>;
+  admitPut: (relativePath: string) => Promise<void>;
+  put: (relativePath: string, receivedPath: string) => Promise<void>;
 };
 
 /** A file as it arrived, before the machine took it into a session. */
@@ -334,6 +392,8 @@ export async function serveLanFileConnection(
     locate?: (file: LanFileRangeRequest) => Promise<string>;
     /** The Board directories this machine keeps; each throws the reason it refuses. */
     board?: LanBoardFileService;
+    /** Hebi8 PA line directory transfer verbs for idle host switching. */
+    paLine?: LanPaLineFileService;
     logger: Logger;
     idleTimeoutMs?: number;
   }
@@ -387,6 +447,59 @@ export async function serveLanFileConnection(
             type: 'board-stored',
             entry: await options.board.put({ ...scope, path: filePath }, receivedPath),
           });
+        } finally {
+          await fs.promises.rm(directory, { recursive: true, force: true }).catch(() => undefined);
+        }
+        continue;
+      }
+      const paLineList = parseRequest(PaLineListRequestSchema, line);
+      if (paLineList) {
+        if (!options.paLine)
+          throw new Error('invalid_request:this machine does not serve PA line files');
+        writeLine(stream, { type: 'pa-line-list', files: await options.paLine.list() });
+        continue;
+      }
+      const paLineRead = parseRequest(PaLineReadRequestSchema, line);
+      if (paLineRead) {
+        if (!options.paLine)
+          throw new Error('invalid_request:this machine does not serve PA line files');
+        const file = await options.paLine.read(paLineRead.path);
+        writeLine(stream, {
+          type: 'pa-line-content',
+          sizeBytes: file.sizeBytes,
+          sha256: file.sha256,
+        });
+        if (file.sizeBytes > 0) {
+          await pipeline(fs.createReadStream(file.path, { end: file.sizeBytes - 1 }), stream, {
+            end: false,
+          });
+        }
+        continue;
+      }
+      const paLinePut = parseRequest(PaLinePutHeaderSchema, line);
+      if (paLinePut) {
+        if (!options.paLine)
+          throw new Error('invalid_request:this machine does not accept PA line files');
+        await options.paLine.admitPut(paLinePut.path);
+        writeLine(stream, { type: 'ready' });
+        const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'lody-lan-pa-line-'));
+        try {
+          const receivedPath = path.join(directory, 'file');
+          const handle = await fs.promises.open(receivedPath, 'wx', 0o600);
+          const hash = crypto.createHash('sha256');
+          try {
+            await reader.readBytes(paLinePut.sizeBytes, async (chunk) => {
+              hash.update(chunk);
+              await handle.write(chunk);
+            });
+          } finally {
+            await handle.close();
+          }
+          if (hash.digest('hex') !== paLinePut.sha256) {
+            throw new Error('invalid_file:the PA line file arrived damaged');
+          }
+          await options.paLine.put(paLinePut.path, receivedPath);
+          writeLine(stream, { type: 'pa-line-stored', relativePath: paLinePut.path });
         } finally {
           await fs.promises.rm(directory, { recursive: true, force: true }).catch(() => undefined);
         }
@@ -811,6 +924,92 @@ export const lanBoardFileClient = {
     const { socket, rest } = await connectLanMember({ ...options, service: 'files' });
     try {
       return await readLanBoardFile(socket, { ...options, initial: rest });
+    } finally {
+      socket.destroy();
+    }
+  },
+};
+
+/** Hebi8 PA line transfer client over the LAN `files` service. */
+export const lanPaLineFileClient = {
+  async list(
+    options: LanMemberConnectOptions
+  ): Promise<Array<{ relativePath: string; sizeBytes: number }>> {
+    const { socket, rest } = await connectLanMember({ ...options, service: 'files' });
+    try {
+      const { readAnswer } = answersOf(socket, { initial: rest });
+      writeLine(socket, { type: 'pa-line-list' });
+      const answer = await readAnswer(PaLineListAnswerSchema);
+      if (answer.type === 'error') throw toRefusal(answer);
+      return answer.files;
+    } finally {
+      socket.destroy();
+    }
+  },
+  async read(
+    options: LanMemberConnectOptions & { path: string; destinationPath: string }
+  ): Promise<{ sizeBytes: number }> {
+    const { socket, rest } = await connectLanMember({ ...options, service: 'files' });
+    try {
+      const { reader, readAnswer, unreachable } = answersOf(socket, { initial: rest });
+      writeLine(socket, { type: 'pa-line-read', path: options.path });
+      const answer = await readAnswer(PaLineContentAnswerSchema);
+      if (answer.type === 'error') throw toRefusal(answer);
+      const handle = await fs.promises.open(options.destinationPath, 'wx', 0o600);
+      let complete = false;
+      try {
+        const hash = crypto.createHash('sha256');
+        try {
+          await reader.readBytes(answer.sizeBytes, async (chunk) => {
+            hash.update(chunk);
+            await handle.write(chunk);
+          });
+        } catch (error) {
+          throw unreachable(error);
+        }
+        if (hash.digest('hex') !== answer.sha256.toLowerCase()) {
+          throw new Error('invalid_file:PA line file digest mismatch');
+        }
+        complete = true;
+      } finally {
+        await handle.close();
+        if (!complete) await fs.promises.rm(options.destinationPath, { force: true });
+      }
+      return { sizeBytes: answer.sizeBytes };
+    } finally {
+      socket.destroy();
+    }
+  },
+  async put(
+    options: LanMemberConnectOptions & { path: string; sourcePath: string }
+  ): Promise<void> {
+    const { socket, rest } = await connectLanMember({ ...options, service: 'files' });
+    try {
+      const { readAnswer } = answersOf(socket, { initial: rest });
+      const stat = await fs.promises.stat(options.sourcePath);
+      if (!stat.isFile()) throw new Error('invalid_file:that is not a file');
+      if (stat.size > SESSION_FILE_MAX_SIZE_BYTES) {
+        throw new Error('invalid_file:PA line file exceeds LAN size limit');
+      }
+      const hash = crypto.createHash('sha256');
+      if (stat.size > 0) {
+        for await (const chunk of fs.createReadStream(options.sourcePath)) {
+          hash.update(chunk as Buffer);
+        }
+      }
+      writeLine(socket, {
+        type: 'pa-line-put',
+        path: options.path,
+        sizeBytes: stat.size,
+        sha256: hash.digest('hex'),
+      });
+      const ready = await readAnswer(ReadyAnswerSchema);
+      if (ready.type === 'error') throw toRefusal(ready);
+      if (stat.size > 0) {
+        await pipeline(fs.createReadStream(options.sourcePath), socket, { end: false });
+      }
+      const answer = await readAnswer(PaLineStoredAnswerSchema);
+      if (answer.type === 'error') throw toRefusal(answer);
     } finally {
       socket.destroy();
     }

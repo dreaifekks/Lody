@@ -92,6 +92,7 @@ import {
 import { connectLanTerminal, deriveLanTerminalKey } from '@/lib/lan/lan-terminal';
 import { askLanMemberRpc, LanRpcNotSentError } from '@/lib/lan/lan-rpc-channel';
 import { LanFileHandoff } from '@/lib/lan/lan-file-handoff';
+import { getSharedPaLineStore } from '@/lib/pa-line-store';
 import { getLodyDataDir } from '@lody/shared/node/installation-profile';
 import { BoardDirectory, readSyncedBoard } from './board-directory';
 import { LanFleetControl, isLanControlRequest } from '@/lib/lan/lan-fleet-control';
@@ -550,6 +551,7 @@ export class LodyFleet {
           );
         },
       },
+      paLineStore: getSharedPaLineStore(getLodyDataDir),
     });
     this.localFileServer = new LocalFileServer({
       logger: this.logger,
@@ -1636,6 +1638,12 @@ export class LodyFleet {
             put: async (scope, filePath, sourcePath) =>
               await this.lanFileHandoff.putBoardFile(workspace.id, scope, filePath, sourcePath),
           },
+          transferPaLineDirectory: async (sourceMachineId, targetMachineId) =>
+            await this.lanFileHandoff.transferPaLineDirectory(
+              workspace.id,
+              sourceMachineId,
+              targetMachineId
+            ),
           lanWorkspace: this.isLanWorkspace(workspace.id),
           ...(this.isLanWorkspace(workspace.id)
             ? {

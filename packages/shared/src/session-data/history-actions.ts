@@ -10,6 +10,7 @@ import {
   buildToolCallFromPermissionRequest,
 } from './permission-request';
 import type { MessageContent } from '../ai';
+import type { PaDeliveryState, PaSayPayload } from '../hebi8-pa';
 import type { SessionEntry, SessionTurnStatus } from './domain';
 import {
   addSessionTurnTokenUsage,
@@ -85,6 +86,17 @@ export type HistoryAction =
       fileId: string;
       relayFileId: string;
       encryption?: import('../encrypted-attachment').EncryptedAttachment;
+    }
+  | {
+      kind: 'pa-delivery';
+      turnId: string;
+      paDelivery: PaDeliveryState;
+    }
+  | {
+      kind: 'pa-say-meta';
+      turnId: string;
+      toolCallId?: string;
+      paSay: PaSayPayload;
     };
 
 /** Which actions can be committed by reading exactly one body. */
@@ -94,7 +106,9 @@ export function historyActionTarget(action: HistoryAction): string | undefined {
     action.kind === 'user-status' ||
     action.kind === 'finish-assistant' ||
     action.kind === 'assistant-file-diff' ||
-    action.kind === 'assistant-token-usage'
+    action.kind === 'assistant-token-usage' ||
+    action.kind === 'pa-delivery' ||
+    action.kind === 'pa-say-meta'
     ? action.turnId
     : undefined;
 }
@@ -364,6 +378,65 @@ export function applyHistoryAction(
           }
         }
       return { turns: history, matched };
+    }
+    case 'pa-delivery': {
+      let matched = false;
+      for (const entry of history) {
+        if (entry.id !== action.turnId) continue;
+        entry.paDelivery = action.paDelivery;
+        matched = true;
+      }
+      return { turns: history, matched };
+    }
+    case 'pa-say-meta': {
+      const target = history.find((entry) => entry.id === action.turnId);
+      if (!target) return { turns: history, matched: false };
+      target.items ??= [];
+      const existing = [...target.items]
+        .reverse()
+        .find(
+          (item): item is Extract<MessageContent, { type: 'tool_call' }> =>
+            item.type === 'tool_call' &&
+            ((action.toolCallId !== undefined && item.toolCallId === action.toolCallId) ||
+              (action.toolCallId === undefined &&
+                (item.toolName === 'lody_pa_say' ||
+                  item.toolName?.endsWith('__lody_pa_say') === true ||
+                  item.title === 'lody_pa_say') &&
+                !(
+                  item._meta &&
+                  typeof item._meta === 'object' &&
+                  'lody' in item._meta &&
+                  item._meta.lody &&
+                  typeof item._meta.lody === 'object' &&
+                  'paSay' in (item._meta.lody as Record<string, unknown>)
+                )))
+        );
+      if (existing) {
+        const prevMeta =
+          existing._meta && typeof existing._meta === 'object'
+            ? (existing._meta as Record<string, unknown>)
+            : {};
+        const prevLody =
+          prevMeta.lody && typeof prevMeta.lody === 'object'
+            ? (prevMeta.lody as Record<string, unknown>)
+            : {};
+        existing._meta = {
+          ...prevMeta,
+          lody: { ...prevLody, paSay: action.paSay },
+        };
+        return { turns: history, matched: true };
+      }
+      const readable = action.paSay.parts.join('\n\n') || action.paSay.react || 'ok';
+      target.items.push({
+        type: 'tool_call',
+        toolCallId: action.toolCallId ?? `pa_say_${action.paSay.spokeId}`,
+        toolName: 'lody_pa_say',
+        title: 'lody_pa_say',
+        status: 'completed',
+        content: [{ type: 'content', content: { type: 'text', text: readable } }],
+        _meta: { lody: { paSay: action.paSay } },
+      });
+      return { turns: history, matched: true };
     }
   }
   const unreachable: never = action;

@@ -1,5 +1,7 @@
 import { ArchivedBoardsSection } from '../boards/archived-boards-section';
 import { isBoardSession } from '../boards/board-threads';
+import { isPaSession } from '@lody/shared';
+import { useWorkspaceCatalog } from '@/hooks/use-workspace-catalog';
 import { boardEnabledAtom } from '@/atoms/settings';
 import { useMySessionScope } from '@/hooks/use-visible-session-metas';
 import { isSessionInMyScope } from '@/lib/session-visibility';
@@ -1779,9 +1781,13 @@ export function ArchiveView() {
     [historyOnlySessionIds, workspaceHistoryReadable, t]
   );
   const boardsEnabled = useAtomValue(boardEnabledAtom);
+  const { hebi8Pa } = useWorkspaceCatalog();
   const archivedSessions = useMemo(
-    () => visibleArchivedSessions.filter((session) => !isBoardSession(session, boardsEnabled)),
-    [boardsEnabled, visibleArchivedSessions]
+    () =>
+      visibleArchivedSessions.filter(
+        (session) => !isBoardSession(session, boardsEnabled) && !isPaSession(session, hebi8Pa)
+      ),
+    [boardsEnabled, hebi8Pa, visibleArchivedSessions]
   );
   const { restoreSession, deleteArchivedSession } = useSessionActions();
   const openMobileDrawer = useSetAtom(setMobileDrawerOpenAtom);

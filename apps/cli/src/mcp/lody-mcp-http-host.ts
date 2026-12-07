@@ -17,6 +17,7 @@ import {
   MCP_HTTP_BOARD_ID_HEADER,
   MCP_HTTP_COMPACT_TOOLS_HEADER,
   MCP_HTTP_MACHINE_ID_HEADER,
+  MCP_HTTP_PA_SESSION_HEADER,
   MCP_HTTP_PREFERRED_PORT_ENV,
   MCP_HTTP_SESSION_ID_HEADER,
   MCP_HTTP_TOKEN_ENV,
@@ -240,6 +241,7 @@ const parseSessionContextHeaders = (req: http.IncomingMessage): McpSessionContex
     workdir,
     localControlSocketPath: process.env.LODY_MCP_SOCKET_PATH?.trim() || undefined,
     boardId: singleHeader(req, MCP_HTTP_BOARD_ID_HEADER) ?? undefined,
+    paSession: singleHeader(req, MCP_HTTP_PA_SESSION_HEADER) === '1',
     agentTools: parseLodyAgentToolIds(singleHeader(req, MCP_HTTP_AGENT_TOOLS_HEADER)),
     compactTools: singleHeader(req, MCP_HTTP_COMPACT_TOOLS_HEADER) === '1',
   };

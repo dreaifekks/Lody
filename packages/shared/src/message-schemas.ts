@@ -36,6 +36,11 @@ import {
 import { AgentRoleSnapshotSchema } from './message-author';
 import { BoardMaintenanceMetaSchema } from './board-continuity';
 import { SessionRolloverNoticeMetaSchema } from './session-rollover';
+import {
+  PaDeliveryStateSchema,
+  PaFoldRolloverNoticeMetaSchema,
+  PaReplyToSchema,
+} from './hebi8-pa';
 import { z } from 'zod';
 import { SessionHistoryContentPatchSchema } from './session-data/history-patches';
 import { BugReportClientLogSchema } from './bug-report';
@@ -488,6 +493,9 @@ export const SessionHistoryInputConfigSchema = ACPTurnConfigSchema.partial()
     _lodyDeliveryKind: SessionHistoryDeliveryKindSchema.optional(),
     _lodyScheduleId: z.string().min(1).optional(),
     _lodyAutomation: automationOriginSchema.optional(),
+    paReplyTo: PaReplyToSchema.optional(),
+    paDelivery: PaDeliveryStateSchema.optional(),
+    _paImmediate: z.boolean().optional(),
   })
   .strip();
 
@@ -631,6 +639,20 @@ export const normalizeSessionTurnInputConfig = (
   const deliveryKind = maybeParseField(SessionHistoryDeliveryKindSchema, record._lodyDeliveryKind);
   if (deliveryKind !== undefined) {
     normalized._lodyDeliveryKind = deliveryKind;
+  }
+
+  const paReplyTo = maybeParseField(PaReplyToSchema, record.paReplyTo);
+  if (paReplyTo !== undefined) {
+    normalized.paReplyTo = paReplyTo;
+  }
+
+  const paDelivery = maybeParseField(PaDeliveryStateSchema, record.paDelivery);
+  if (paDelivery !== undefined) {
+    normalized.paDelivery = paDelivery;
+  }
+
+  if (record._paImmediate === true) {
+    normalized._paImmediate = true;
   }
 
   const looseParsed = LooseSessionTurnInputConfigSchema.safeParse(record);
@@ -4159,6 +4181,7 @@ export const SystemNoticeNameSchema = z.enum([
   'board_chain_limit',
   'board_context_maintenance',
   'session_context_rollover',
+  'pa_fold_rollover',
   'resume_from_external_chat_history',
   'chat_failed',
   'agent_warning',
@@ -4557,6 +4580,11 @@ export const SystemNoticeSchema = z.discriminatedUnion('name', [
     type: z.literal('system_notice'),
     name: z.literal('session_context_rollover'),
     meta: SessionRolloverNoticeMetaSchema.optional(),
+  }),
+  z.object({
+    type: z.literal('system_notice'),
+    name: z.literal('pa_fold_rollover'),
+    meta: PaFoldRolloverNoticeMetaSchema.optional(),
   }),
   z.object({
     type: z.literal('system_notice'),

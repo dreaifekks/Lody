@@ -1,5 +1,23 @@
 import { currentWorkspaceSlugAtom } from '@/atoms';
 import { BoardThreadHeader } from '../boards/board-panel-view';
+import { SlidersHorizontal } from 'lucide-react';
+import {
+  HEBI8_PA_TITLE,
+  extractPaSaysFromHistoryItems,
+  isPaSession,
+  type PaReplyTo,
+} from '@lody/shared';
+import { useWorkspaceCatalog } from '@/hooks/use-workspace-catalog';
+import { machineMetaCacheAtom, sessionListAtom } from '@/atoms/doc-meta';
+import { sessionHasUnreadMessages } from '@/lib/session-read-receipt';
+import {
+  PaContextTreePanel,
+  PaConversationContext,
+  PaSettingsPopover,
+  PaUnreadUpdatesChip,
+  useHebi8Pa,
+  type PaConversationContextValue,
+} from '../pa';
 import { useBoardMaintenanceRequest } from '../boards/board-lifecycle';
 import { BoardMembershipDialog } from '../boards/board-membership-dialog';
 import { BoardNewConversationDialog } from '../boards/board-new-conversation-dialog';
@@ -570,6 +588,22 @@ void import('loro-repo')
 
 const styles = stylex.create({
   shrink: { flexShrink: 0 },
+  paHeaderTitle: {
+    fontSize: uiText.headlineSize,
+    lineHeight: uiText.headlineLeading,
+    fontWeight: 600,
+    color: uiColors.label,
+    whiteSpace: 'nowrap',
+  },
+  paHeaderActions: {
+    position: 'relative',
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: '4px',
+  },
+  paHeaderIconActive: {
+    color: uiColors.accent,
+  },
   muted: { color: 'hsl(var(--muted-foreground) / 1)' },
   badgeEnd: { marginLeft: 'auto' },
   historyDrawer: {
@@ -2778,6 +2812,10 @@ export type DispatchInputBlocksOptions = {
   /** The MCP selection captured when the user pressed send. */
   mcpServerIds?: readonly McpServerId[];
   skipMcpOnce?: boolean;
+  /** Structured reply quote target for Hebi8 PA sends. */
+  paReplyTo?: PaReplyTo;
+  /** True when user explicitly bypassed HoldMS via `⌘↵` / `Ctrl+Enter`. */
+  paImmediate?: boolean;
 };
 
 const EMPTY_CONFIG_OPTION_VALUES: Record<string, AcpConfigOptionValue> = {};
@@ -2873,6 +2911,26 @@ export const SessionChatInterface = memo(
     const postHog = usePostHog();
     const localeObj = getDateFnsLocale(i18n.resolvedLanguage ?? i18n.language);
     const workspaceId = useAtomValue(currentWorkspaceIdAtom);
+    const workspaceCatalog = useWorkspaceCatalog();
+    const hebi8PaSetting = workspaceCatalog.hebi8Pa;
+    const isPaConversation = isPaSession(session, hebi8PaSetting);
+    const allWorkspaceSessions = useAtomValue(sessionListAtom);
+    const workspaceMachineMap = useAtomValue(machineMetaCacheAtom);
+    const workspaceMachines = useMemo(
+      () => Object.values(workspaceMachineMap),
+      [workspaceMachineMap]
+    );
+    const [paTreeOpen, setPaTreeOpen] = useState(false);
+    const [paSettingsOpen, setPaSettingsOpen] = useState(false);
+    const [paFocusedNodeId, setPaFocusedNodeId] = useState<string | null>(null);
+    const [paReplyTo, setPaReplyTo] = useState<PaReplyTo | null>(null);
+    const unreadWorkspaceSessionIds = useMemo(() => {
+      const set = new Set<string>();
+      for (const candidate of allWorkspaceSessions) {
+        if (sessionHasUnreadMessages(candidate)) set.add(candidate.id);
+      }
+      return set;
+    }, [allWorkspaceSessions]);
     const rpcReason = useMachineRpcFeatureReason(session.machineId);
     const sharingAllowed = useWorkspaceFeature('sharing');
     const publicSharingAvailable = useAppCapability('teamSharing') && sharingAllowed;
@@ -5329,6 +5387,8 @@ export const SessionChatInterface = memo(
           agentRole?: SessionTurnAgentRoleSelection;
           deliveryKind?: 'continue';
           mcpServerIds?: readonly McpServerId[];
+          paReplyTo?: PaReplyTo;
+          paImmediate?: boolean;
         }
       ): Promise<boolean> => {
         try {
@@ -5364,9 +5424,12 @@ export const SessionChatInterface = memo(
             agentRoleSnapshot: options?.agentRole?.agentRoleSnapshot,
             resume: session.acpSessionId ?? undefined,
           });
-          const inputConfig = options?.deliveryKind
-            ? { ...builtInputConfig, _lodyDeliveryKind: options.deliveryKind }
-            : builtInputConfig;
+          const inputConfig = {
+            ...builtInputConfig,
+            ...(options?.deliveryKind ? { _lodyDeliveryKind: options.deliveryKind } : {}),
+            ...(options?.paReplyTo ? { paReplyTo: options.paReplyTo } : {}),
+            ...(options?.paImmediate ? { _paImmediate: true } : {}),
+          };
 
           const onAccepted = captureRunConfigForSend(inputConfig);
           let userTurnId = options?.existingUserTurnId?.trim() || null;
@@ -5379,6 +5442,16 @@ export const SessionChatInterface = memo(
                 timestamp: new Date().toISOString(),
                 inputConfig,
                 status: options?.guideExpectedTurnId ? 'pending_apply' : 'pending',
+                ...(options?.paReplyTo ? { paReplyTo: options.paReplyTo } : {}),
+                ...(isPaConversation
+                  ? {
+                      paDelivery: options?.guideExpectedTurnId
+                        ? ('queued_mid_round' as const)
+                        : hebi8PaSetting && hebi8PaSetting.holdMs > 0 && !options?.paImmediate
+                          ? ('holding' as const)
+                          : ('delivered' as const),
+                    }
+                  : {}),
               },
               options?.attachments
             );
@@ -5639,6 +5712,8 @@ export const SessionChatInterface = memo(
           | 'attachments'
           | 'deliveryKind'
           | 'mcpServerIds'
+          | 'paReplyTo'
+          | 'paImmediate'
         >
       ): Promise<boolean> => {
         const turnConfigOptionValues = options?.configOptionValuesOverride ?? configOptionValues;
@@ -5652,6 +5727,8 @@ export const SessionChatInterface = memo(
           attachments: options?.attachments,
           deliveryKind: options?.deliveryKind,
           mcpServerIds: options?.mcpServerIds,
+          paReplyTo: options?.paReplyTo,
+          paImmediate: options?.paImmediate,
         });
       },
       [configOptionValues, enqueueInputBlocks]
@@ -5676,15 +5753,19 @@ export const SessionChatInterface = memo(
           options?.modelIdOverride !== undefined ? options.modelIdOverride : selectedModelId;
         const turnConfigOptionValues = options?.configOptionValuesOverride ?? configOptionValues;
         const forceDirect = options?.forceDirect === true;
-        const submitRoute = resolveSessionMessageSubmitRoute({
-          forceDirect,
-          forceQueue: options?.forceQueue === true,
-          invertBehavior: options?.invertSubmitBehavior === true,
-          isPromptBusy: isAgentBusy,
-          hasUnfinishedAssistantTurn: activeAssistantTurnId != null,
-          queuedMessageBehavior,
-          nativeSteerAvailable,
-        });
+        const submitRoute = isPaConversation
+          ? isAgentBusy && activeAssistantTurnId != null
+            ? ({ type: 'guide' } as const)
+            : ({ type: 'direct' } as const)
+          : resolveSessionMessageSubmitRoute({
+              forceDirect,
+              forceQueue: options?.forceQueue === true,
+              invertBehavior: options?.invertSubmitBehavior === true,
+              isPromptBusy: isAgentBusy,
+              hasUnfinishedAssistantTurn: activeAssistantTurnId != null,
+              queuedMessageBehavior,
+              nativeSteerAvailable,
+            });
         const startedAtMs = getPerformanceNowMs();
         const inputSummary = summarizeInputBlocksForAnalytics(normalized);
         if (isArchivedSession) {
@@ -5745,6 +5826,8 @@ export const SessionChatInterface = memo(
             agentRole: options?.agentRole,
             attachments: options?.attachments,
             mcpServerIds: options?.mcpServerIds,
+            paReplyTo: options?.paReplyTo,
+            paImmediate: options?.paImmediate,
           });
           captureSessionEvent(
             accepted ? 'session/message_guide_requested' : 'session/message_submit_failed',
@@ -5777,6 +5860,8 @@ export const SessionChatInterface = memo(
           attachments: options?.attachments,
           deliveryKind: options?.deliveryKind,
           mcpServerIds: options?.mcpServerIds,
+          paReplyTo: options?.paReplyTo,
+          paImmediate: options?.paImmediate,
         });
         // A held send (attachments still preparing) dispatches itself later;
         // the composer is free again now.
@@ -8566,6 +8651,73 @@ export const SessionChatInterface = memo(
       </ErrorBoundary>
     );
 
+    const hebi8Pa = useHebi8Pa({
+      workspaceId,
+      localMachineId,
+      setting: isPaConversation ? hebi8PaSetting : null,
+      allSessions: isPaConversation ? allWorkspaceSessions : undefined,
+      unreadSessionIds: isPaConversation ? unreadWorkspaceSessionIds : undefined,
+      treeOpen: isPaConversation && paTreeOpen,
+    });
+
+    const paContextValue = useMemo<PaConversationContextValue | null>(() => {
+      if (!isPaConversation) return null;
+      const reactionsByTargetId = new Map<string, string[]>();
+      const quoteLookupByTargetId = new Map<
+        string,
+        { from: PaReplyTo['from']; quote: string }
+      >();
+      let lastUserTurnId: string | undefined;
+      for (const entry of sessionHistory) {
+        if (entry.role === 'user') {
+          lastUserTurnId = entry.id;
+          const text = (entry.items ?? [])
+            .filter((item): item is { type: 'text'; text: string } => item.type === 'text')
+            .map((item) => item.text)
+            .join(' ')
+            .trim();
+          if (text) {
+            quoteLookupByTargetId.set(entry.id, { from: 'user', quote: text.slice(0, 140) });
+          }
+        } else if (entry.role === 'assistant') {
+          const says = extractPaSaysFromHistoryItems(entry.items);
+          for (const say of says) {
+            const firstPart = say.parts[0];
+            if (firstPart) {
+              quoteLookupByTargetId.set(say.spokeId, {
+                from: 'pa',
+                quote: firstPart.slice(0, 140),
+              });
+            }
+            if (say.react) {
+              const target = say.replyTo ?? entry.userTurnId ?? lastUserTurnId;
+              if (target) {
+                const list = reactionsByTargetId.get(target) ?? [];
+                list.push(say.react);
+                reactionsByTargetId.set(target, list);
+              }
+            }
+          }
+        }
+      }
+      return {
+        isPa: true,
+        reactionsByTargetId,
+        quoteLookupByTargetId,
+        onReplyTo: (target) => {
+          setPaReplyTo(target);
+          inputAreaRef.current?.focusInput();
+        },
+        onFlushHold: () => {
+          void hebi8Pa.flushHold();
+        },
+        onFocusTreeNode: (nodeId) => {
+          setPaTreeOpen(true);
+          setPaFocusedNodeId(nodeId);
+        },
+      };
+    }, [hebi8Pa, isPaConversation, sessionHistory]);
+
     return (
       <AgentRoleMentionMachineContext.Provider value={session.machineId ?? null}>
         <PrLinkProvider onOpenPrTab={markdownPrLinkHandler}>
@@ -8623,7 +8775,71 @@ export const SessionChatInterface = memo(
               {...pageDropHandlers}
             >
               {!shouldHideHeader &&
-                (headerVariant === 'toolbar' ? (
+                (isPaConversation && hebi8PaSetting ? (
+                  <SessionConversationPageHeader
+                    startSlot={headerStartSlot}
+                    titleSlot={<span {...stylex.props(styles.paHeaderTitle)}>{HEBI8_PA_TITLE}</span>}
+                    desktopActionsSlot={
+                      <div {...stylex.props(styles.paHeaderActions)}>
+                        <Button
+                          variant="ghost"
+                          size="small"
+                          icon
+                          aria-label="上下文"
+                          aria-pressed={paTreeOpen}
+                          data-testid="pa-header-tree-toggle"
+                          onClick={() => {
+                            setPaTreeOpen((prev) => !prev);
+                            setPaSettingsOpen(false);
+                          }}
+                        >
+                          <GitBranch
+                            size={16}
+                            {...stylex.props(paTreeOpen && styles.paHeaderIconActive)}
+                          />
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="small"
+                          icon
+                          aria-label="Hebi8 设置"
+                          aria-pressed={paSettingsOpen}
+                          data-testid="pa-header-settings-toggle"
+                          onClick={() => setPaSettingsOpen((prev) => !prev)}
+                        >
+                          <SlidersHorizontal
+                            size={16}
+                            {...stylex.props(paSettingsOpen && styles.paHeaderIconActive)}
+                          />
+                        </Button>
+                        {paSettingsOpen ? (
+                          <PaSettingsPopover
+                            setting={hebi8PaSetting}
+                            machines={workspaceMachines}
+                            inRound={isAgentBusy}
+                            switchingHost={hebi8Pa.switchingHost}
+                            onSelectHost={(machineId) => {
+                              void hebi8Pa.switchHost(machineId);
+                            }}
+                            onChangeHoldMs={(holdMs) => {
+                              void hebi8Pa.updateSettings({ holdMs });
+                            }}
+                            onChangeLegacyBoardsMode={(legacyBoardsMode) => {
+                              void hebi8Pa.updateSettings({ legacyBoardsMode });
+                            }}
+                          />
+                        ) : null}
+                      </div>
+                    }
+                    nativeApp={isNativeApp}
+                    reserveMacTrafficLightInset={
+                      !isNativeApp &&
+                      Boolean(headerStartSlot) &&
+                      isMacOSElectronRenderer() &&
+                      !isElectronFullscreen
+                    }
+                  />
+                ) : headerVariant === 'toolbar' ? (
                   /* Compact toolbar for the merged desktop tab row: right-side
                    controls only — no title (the context strip owns identity) and
                    no PR badge (the strip owns PR). */
@@ -8759,7 +8975,8 @@ export const SessionChatInterface = memo(
                                 >
                                   <AgentSurfaceContext.Provider value={agentSurfaceActions}>
                                     <GenuiCapabilitiesContext.Provider value={genuiCapabilities}>
-                                      <SessionChatStream
+                                      <PaConversationContext.Provider value={paContextValue}>
+                                        <SessionChatStream
                                         key={session.id}
                                         ref={chatStreamRef}
                                         sessionId={session?.id}
@@ -8894,8 +9111,9 @@ export const SessionChatInterface = memo(
                                         onNavigateSession={onNavigateSession}
                                         conversationFontSize={conversationFontSize}
                                         suppressStickyAutoScrollRef={suppressStickyAutoScrollRef}
-                                        outlineOverlayRoot={outlineOverlayRoot}
-                                      />
+                                          outlineOverlayRoot={outlineOverlayRoot}
+                                        />
+                                      </PaConversationContext.Provider>
                                     </GenuiCapabilitiesContext.Provider>
                                   </AgentSurfaceContext.Provider>
                                 </SessionAgentFileLinkMenuProvider>
@@ -9227,7 +9445,18 @@ export const SessionChatInterface = memo(
                             }}
                           >
                             {hideComposerForPermission ? null : (
-                              <SessionChatInputArea
+                              <>
+                                {isPaConversation && hebi8Pa.visibleUnreadCount > 0 ? (
+                                  <PaUnreadUpdatesChip
+                                    unreadCount={hebi8Pa.visibleUnreadCount}
+                                    onInspectUpdates={() => {
+                                      hebi8Pa.dismissUnreadChip();
+                                      void dispatchPrompt('帮我看下刚才更新的会话进展');
+                                    }}
+                                    onDismiss={hebi8Pa.dismissUnreadChip}
+                                  />
+                                ) : null}
+                                <SessionChatInputArea
                                 isVisible={isVisible && !shareSelection.active}
                                 claimNavigationFocus={
                                   isVisible && !preparingWindow ? claimNavigationFocus : undefined
@@ -9354,11 +9583,15 @@ export const SessionChatInterface = memo(
                                 onVisualAnnotationReferencesSubmitted={
                                   onVisualAnnotationReferencesSubmitted
                                 }
-                                btwMode={session.isArchived === true ? undefined : btwComposerMode}
-                                onBtwCommand={
-                                  session.isArchived === true ? undefined : handleBtwCommand
-                                }
-                              />
+                                  btwMode={session.isArchived === true ? undefined : btwComposerMode}
+                                  onBtwCommand={
+                                    session.isArchived === true ? undefined : handleBtwCommand
+                                  }
+                                  paMode={isPaConversation}
+                                  paReplyTo={paReplyTo}
+                                  onClearPaReplyTo={() => setPaReplyTo(null)}
+                                />
+                              </>
                             )}
                           </div>
                         </div>
@@ -9393,6 +9626,22 @@ export const SessionChatInterface = memo(
                       onCancel={btw.cancel}
                       onClear={btw.clearAndClose}
                       onClose={btw.close}
+                    />
+                  ) : null}
+                  {isPaConversation && paTreeOpen ? (
+                    <PaContextTreePanel
+                      tree={hebi8Pa.tree}
+                      loading={hebi8Pa.treeLoading}
+                      folding={hebi8Pa.folding}
+                      focusedNodeId={paFocusedNodeId}
+                      onClose={() => setPaTreeOpen(false)}
+                      onFoldNow={() => {
+                        void hebi8Pa.foldCurrentSegment();
+                      }}
+                      onTogglePin={(nodeId, pinned) => {
+                        void hebi8Pa.setNodePinned(nodeId, pinned);
+                      }}
+                      onExpandNode={hebi8Pa.expandNode}
                     />
                   ) : null}
                 </div>

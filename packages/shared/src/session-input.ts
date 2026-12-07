@@ -59,6 +59,8 @@ export type PendingUserHistoryEntry = {
   read: false;
   fileDiff: [];
   finished: true;
+  paDelivery?: import('./hebi8-pa').PaDeliveryState;
+  paReplyTo?: import('./hebi8-pa').PaReplyTo;
 };
 
 export type SessionConversationConfig = {
@@ -878,5 +880,7 @@ export const buildPendingUserHistoryEntry = (args: {
     read: false,
     fileDiff: [],
     finished: true,
+    ...(args.inputConfig?.paDelivery ? { paDelivery: args.inputConfig.paDelivery } : {}),
+    ...(args.inputConfig?.paReplyTo ? { paReplyTo: args.inputConfig.paReplyTo } : {}),
   };
 };

@@ -28,6 +28,11 @@ import {
   buildCredentialHelperValueForPath,
 } from '@/lib/git-credential-helper-script';
 import { EventEmitter } from 'eventemitter3';
+import {
+  getWorkspaceFlockDocId,
+  getWorkspaceHebi8PaSetting,
+  readWorkspaceFlockRowsFromFlock,
+} from '@lody/shared';
 import os from 'os';
 import { randomUUID } from 'node:crypto';
 import { McpAuthenticationLegacy } from '@/mcp/authentication/legacy';
@@ -363,6 +368,7 @@ export interface CreateAgentConfig {
   onAgentWarning: (warning: AgentSessionWarning) => void;
   loadExternalMcpServers: NonNullable<AgentClientOptions['loadExternalMcpServers']>;
   loadBoardId?: AgentClientOptions['loadBoardId'];
+  loadIsPaSession?: AgentClientOptions['loadIsPaSession'];
   loadLodyAgentTools: NonNullable<AgentClientOptions['loadLodyAgentTools']>;
   loadPromptSuggestionsEnabled?: AgentClientOptions['loadPromptSuggestionsEnabled'];
   releaseExternalMcpServers?: () => Promise<void>;
@@ -886,6 +892,19 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       loadBoardId: async () =>
         (await this.workspaceDocument.repo.getDocMeta(getSessionRoomId(sessionId)))?.meta
           ?.boardId as string | undefined,
+      loadIsPaSession: async () => {
+        try {
+          const catalog = await this.workspaceDocument.repo.openFlockDoc(
+            getWorkspaceFlockDocId(this.workspaceId)
+          );
+          const setting = getWorkspaceHebi8PaSetting(
+            readWorkspaceFlockRowsFromFlock(catalog.flock)
+          );
+          return setting?.paSessionId === sessionId;
+        } catch {
+          return false;
+        }
+      },
       loadLodyAgentTools: async () => (await loadWorkspaceSettings()).agentTools,
       releaseExternalMcpServers: () => this.mcpAuthentication.release(mcpOwner),
       onImageGenerationBegin: (event) => this.emit('onImageGenerationBegin', sessionId, event),

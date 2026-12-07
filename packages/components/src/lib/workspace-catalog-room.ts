@@ -2,6 +2,7 @@ import {
   applyWorkspaceFlockRowEvents,
   getProjectMcpDefaults,
   getWorkspaceFlockDocId,
+  getWorkspaceHebi8PaSetting,
   getWorkspacePinnedProjectKeys,
   getWorkspaceVoiceSetting,
   isWorkspacePromptSuggestionsEnabled,
@@ -19,6 +20,7 @@ import {
   type ProjectMcpDefault,
   type WorkspaceFlockEvent,
   type WorkspaceFlockRowMap,
+  type WorkspaceHebi8PaSetting,
   type WorkspaceMcpServerMeta,
   type WorkspaceVoiceSetting,
   type WorkspaceProject,
@@ -35,6 +37,8 @@ import type { WorkspaceRuntime } from '@/atoms/runtime';
  */
 export type WorkspaceCatalogSnapshot = {
   boards: BoardMeta[];
+  /** Singleton Hebi8 PA setting (`['setting', 'hebi8Pa']`), or `null` when uninitialized. */
+  hebi8Pa: WorkspaceHebi8PaSetting | null;
   servers: WorkspaceMcpServerMeta[];
   roles: AgentRole[];
   /** The Codex agent every device uses for experimental voice, when shared. */
@@ -75,10 +79,20 @@ const voiceSettingKey = (setting: WorkspaceVoiceSetting) =>
     setting.voice ?? null,
   ]);
 
+const hebi8PaSettingKey = (setting: WorkspaceHebi8PaSetting) =>
+  JSON.stringify([
+    setting.v,
+    setting.paSessionId,
+    setting.hostMachineId,
+    setting.legacyBoardsMode,
+    setting.holdMs,
+  ]);
+
 export const EMPTY_WORKSPACE_CATALOG: WorkspaceCatalogSnapshot = Object.freeze({
   servers: Object.freeze([]) as unknown as WorkspaceMcpServerMeta[],
   roles: Object.freeze([]) as unknown as AgentRole[],
   boards: Object.freeze([]) as unknown as BoardMeta[],
+  hebi8Pa: null,
   voice: null,
   promptSuggestions: false,
   pinnedProjects: Object.freeze([]) as readonly string[],
@@ -150,6 +164,13 @@ function publish(room: SharedCatalogRoom, rows: WorkspaceFlockRowMap, synced: bo
   room.rows = rows;
   const servers = reuseUnchanged(room.snapshot.servers, listWorkspaceMcpServers(rows));
   const boards = reuseUnchanged(room.snapshot.boards, listWorkspaceBoards(rows));
+  const nextHebi8Pa = getWorkspaceHebi8PaSetting(rows);
+  const hebi8Pa =
+    nextHebi8Pa &&
+    room.snapshot.hebi8Pa &&
+    hebi8PaSettingKey(nextHebi8Pa) === hebi8PaSettingKey(room.snapshot.hebi8Pa)
+      ? room.snapshot.hebi8Pa
+      : nextHebi8Pa;
   const roles = reuseUnchanged(room.snapshot.roles, listWorkspaceAgentRoles(rows));
   const nextVoice = getWorkspaceVoiceSetting(rows);
   // Every field counts: a row that only changes `voice` must reach Settings and calls.
@@ -176,6 +197,7 @@ function publish(room: SharedCatalogRoom, rows: WorkspaceFlockRowMap, synced: bo
   );
   if (
     boards === room.snapshot.boards &&
+    hebi8Pa === room.snapshot.hebi8Pa &&
     servers === room.snapshot.servers &&
     roles === room.snapshot.roles &&
     voice === room.snapshot.voice &&
@@ -192,6 +214,7 @@ function publish(room: SharedCatalogRoom, rows: WorkspaceFlockRowMap, synced: bo
   }
   emit(room, {
     boards,
+    hebi8Pa,
     voice,
     promptSuggestions,
     pinnedProjects,

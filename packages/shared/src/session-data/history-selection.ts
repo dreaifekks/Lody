@@ -251,6 +251,8 @@ export function selectHistoryActionRows(
     case 'assistant-token-usage':
     case 'user-status':
     case 'operation-batch-status':
+    case 'pa-delivery':
+    case 'pa-say-meta':
       addWhere((row) => row.id === action.turnId);
       break;
   }

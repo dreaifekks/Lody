@@ -1,5 +1,13 @@
 import type {
   ManagedDaemonUpgradeOptions,
+  PaEnsureResult,
+  PaFlushHoldResult,
+  PaLineExpandResult,
+  PaLineFoldResult,
+  PaLinePinResult,
+  PaLineTreeResult,
+  PaSwitchHostResult,
+  PaUpdateSettingsResult,
   SessionHistoryPublication,
   SessionHistorySubscription,
   SessionHistorySubscriptionResponse,
@@ -734,6 +742,28 @@ type RpcServerDeps = {
   dispatchLocalProjectControl?: (
     request: LocalProjectControlRequest
   ) => Promise<LocalProjectControlResponse>;
+  /** Handle Hebi8 PA RPCs (`pa/*`) forwarded from another machine on the LAN. */
+  handlePaRpc?: (
+    method:
+      | 'pa/ensure'
+      | 'pa/line-tree'
+      | 'pa/line-expand'
+      | 'pa/line-pin'
+      | 'pa/line-fold'
+      | 'pa/switch-host'
+      | 'pa/flush-hold'
+      | 'pa/update-settings',
+    params: unknown
+  ) => Promise<
+    | PaEnsureResult
+    | PaLineTreeResult
+    | PaLineExpandResult
+    | PaLinePinResult
+    | PaLineFoldResult
+    | PaSwitchHostResult
+    | PaFlushHoldResult
+    | PaUpdateSettingsResult
+  >;
   /**
    * Invoked when the request loop hits a non-retriable auth failure
    * (401/403 from the Loro Streams token endpoint). Consumers should use
@@ -2872,6 +2902,25 @@ export class LoroStreamsMachineRpcServer {
           await appendResultResponse(request.replyTo, request.id, request.method, response);
           return;
         }
+        case 'pa/ensure':
+        case 'pa/line-tree':
+        case 'pa/line-expand':
+        case 'pa/line-pin':
+        case 'pa/line-fold':
+        case 'pa/switch-host':
+        case 'pa/flush-hold':
+        case 'pa/update-settings': {
+          if (!this.deps.handlePaRpc) {
+            await appendErrorResponse(request.replyTo, request.id, request.method, {
+              code: LORO_STREAMS_RPC_ERROR_CODES.methodUnavailable,
+              message: 'Hebi8 PA RPC is not available on this machine.',
+            });
+            return;
+          }
+          const response = await this.deps.handlePaRpc(request.method, request.params);
+          await appendResultResponse(request.replyTo, request.id, request.method, response);
+          return;
+        }
       }
     } catch (error) {
       if (
@@ -3108,7 +3157,15 @@ export class LoroStreamsMachineRpcServer {
       | ProjectProbeLocalMemberResult
       | LocalProjectGitStateRpcResponse
       | LocalProjectListBranchesRpcResponse
-      | LocalProjectControlResponse,
+      | LocalProjectControlResponse
+      | PaEnsureResult
+      | PaLineTreeResult
+      | PaLineExpandResult
+      | PaLinePinResult
+      | PaLineFoldResult
+      | PaSwitchHostResult
+      | PaFlushHoldResult
+      | PaUpdateSettingsResult,
     options: {
       readonly codeCollabOwnerSessionId?: string;
       readonly beforeSend?: () => Promise<void>;

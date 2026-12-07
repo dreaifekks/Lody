@@ -1,7 +1,8 @@
 import { useMemo } from 'react';
 import { useAtomValue } from 'jotai';
 import { selectAtom } from 'jotai/utils';
-import { Ban, Check, CircleDashed, X } from 'lucide-react';
+import { Ban, Check, CircleDashed, CornerUpLeft, X } from 'lucide-react';
+import { usePaConversationContext } from '../pa/pa-context';
 import { Spinner } from '@lody/ui/spinner';
 import { Button } from '@lody/ui/button';
 import * as stylex from '@stylexjs/stylex';
@@ -210,6 +211,7 @@ export function CreatedSessionOperationCard({
   onNavigateSession?: (target: SessionNavigationTarget) => void;
 }) {
   const { t } = useTranslation();
+  const paContext = usePaConversationContext();
   const title = useOperationTargetTitle(sessionId, fallbackTitle);
   const identity = useCreatedSessionIdentity(sessionId);
   const agentName = identity ? (identity.roleName ?? identity.providerName) : null;
@@ -296,6 +298,25 @@ export function CreatedSessionOperationCard({
           ) : null}
         </span>
       </Button>
+      {paContext ? (
+        <Button
+          variant="ghost"
+          size="mini"
+          icon
+          aria-label="引用会话"
+          data-testid={`pa-quote-session-card-${sessionId}`}
+          onClick={() =>
+            paContext.onReplyTo({
+              targetId: sessionId,
+              from: 'session_card',
+              linkedSessionId: sessionId,
+              quote: title,
+            })
+          }
+        >
+          <CornerUpLeft size={13} />
+        </Button>
+      ) : null}
     </div>
   );
 }

@@ -70,7 +70,9 @@ import {
   getWorkspaceFlockDocId,
   normalizeBoardMeta,
   workspaceFlockKeys,
+  type WorkspaceHebi8PaSetting,
 } from '@lody/shared';
+import type { PaRuntime } from './pa-runtime';
 import { getLodyDataDir } from '@lody/shared/node/installation-profile';
 import { BoardDirectory, assertBoardProjectInScope } from '@/lib/board-directory';
 import {
@@ -808,6 +810,9 @@ export type SessionExecutionServiceDeps = {
   boardCompactReinjectStore?: BoardCompactReinjectStore;
   /** Optional machine-local store for linear session node rollover state. */
   sessionRolloverStore?: SessionRolloverStore;
+  /** Optional Hebi8 PA runtime and WorkspaceFlock setting lookup. */
+  paRuntime?: PaRuntime;
+  readWorkspacePaSetting?: () => Promise<WorkspaceHebi8PaSetting | null>;
   /** Optional clock / warm-TTL / cold-summarizer / workspace-probe overrides for linear rollover. */
   sessionRolloverAutoEnabled?: boolean;
   sessionRolloverNow?: () => number;
@@ -3138,6 +3143,49 @@ export class SessionExecutionService {
     inputConfig: SessionTurnInputConfig;
   }): Promise<SessionSteerResponse | { response: Promise<SessionSteerResponse> }> {
     let preparedDoc: SessionDocument | undefined;
+    const paSetting = await this.deps.readWorkspacePaSetting?.().catch(() => null);
+    if (paSetting && paSetting.paSessionId === options.sessionId && this.deps.paRuntime) {
+      const doc = await this.deps.workspaceDocument.getOrCreateSessionDoc(options.sessionId);
+      const backend = await this.getSessionBackend(doc, options.sessionId);
+      const existing = await backend.readTurn(options.userTurnId).catch(() => undefined);
+      const text = extractTurnPromptText(
+        resolveSessionExecutionInputBlocks(options.inputConfig),
+        options.inputConfig.prompt
+      );
+      if (!existing || existing.state !== 'ready') {
+        const entry = {
+          id: options.userTurnId,
+          role: 'user' as const,
+          timestamp: options.timestamp,
+          userId: options.userId,
+          status: 'pending' as const,
+          paDelivery: 'queued_mid_round' as const,
+          ...(options.inputConfig.paReplyTo ? { paReplyTo: options.inputConfig.paReplyTo } : {}),
+          inputConfig: options.inputConfig,
+          fileDiff: [],
+          items: text ? [{ type: 'text' as const, text }] : [],
+        };
+        await backend.appendHistoryTurn(entry);
+      }
+      await this.deps.paRuntime.ingestUserTurn(
+        options.sessionId,
+        {
+          userTurnId: options.userTurnId,
+          text,
+          timestamp: options.timestamp,
+          paReplyTo: options.inputConfig.paReplyTo,
+          immediate: options.inputConfig._paImmediate === true,
+        },
+        paSetting
+      );
+      return {
+        type: 'session/steer_response',
+        sessionId: options.sessionId,
+        userTurnId: options.userTurnId,
+        applied: true,
+        disposition: 'applied',
+      };
+    }
     const reject = (
       disposition: Exclude<SessionSteerResponse['disposition'], 'applied'>,
       error?: string
@@ -8091,9 +8139,30 @@ export class SessionExecutionService {
    * after the prompt returns and before `finalizeTurn` clears it.
    */
   private async turnProducedVisibleOutput(sessionId: SessionId, turnId: string): Promise<boolean> {
+    if ((this.deps.paRuntime?.getRoundSayCount(sessionId) ?? 0) > 0) {
+      return true;
+    }
     // No observer wired, or transient state already gone: we cannot tell, and a
     // guess here would fail a turn that actually answered. Fail open.
     return (await this.deps.observePromptContentForTurn?.(sessionId, turnId)) ?? true;
+  }
+
+  private async isPaSessionId(sessionId: SessionId): Promise<boolean> {
+    const setting = await this.deps.readWorkspacePaSetting?.().catch(() => null);
+    return setting?.paSessionId === sessionId;
+  }
+
+  private replacePrimaryPromptTextBlock(
+    blocks: ContentBlock[],
+    replacementText: string
+  ): ContentBlock[] {
+    const next = [...blocks];
+    const textIndex = next.findIndex((block) => block.type === 'text');
+    if (textIndex >= 0) {
+      next[textIndex] = { type: 'text', text: replacementText };
+      return next;
+    }
+    return [{ type: 'text', text: replacementText }, ...next];
   }
 
   /**
@@ -9295,6 +9364,74 @@ export class SessionExecutionService {
       yield* openAssistantEntry();
 
       yield* abortIfCancelled();
+
+      const isPaContinueSession = yield* self.tryPromise(() => self.isPaSessionId(sessionId));
+      if (isPaContinueSession && isUserExplicitCompactTurn) {
+        const backend = yield* self.tryPromise(() => self.getSessionBackend(sessionDoc, sessionId));
+        yield* self.tryPromise(() =>
+          backend.applyHistoryAction({
+            kind: 'assistant-items',
+            turnId: runtime.turnId,
+            mode: 'append',
+            items: [
+              {
+                type: 'text',
+                text: 'Hebi8 使用确定性折叠（右上角上下文树）代替 /compact。',
+              },
+            ],
+          })
+        );
+        yield* self.tryPromise(() =>
+          self.markPromptWorkingEnded(sessionId, sessionDoc, userId, 'prompt_completed')
+        );
+        runtime.finalizeStarted = true;
+        yield* self.tryPromise((signal) =>
+          self.finalizeTurn({
+            sessionId,
+            session: activeSession,
+            sessionDoc,
+            turnId: runtime.turnId,
+            project,
+            producedOutput: true,
+            isTurnCancelled: () => self.isTurnCancelled(sessionId, runtime.turnId),
+            abortSignal: signal,
+          })
+        );
+        runtime.finalizeCompleted = true;
+        if (executionUserTurnId) {
+          yield* self.tryPromise(() =>
+            self.setDispatchHandled(sessionId, sessionDoc, executionUserTurnId)
+          );
+        }
+        return;
+      }
+
+      if (isPaContinueSession && self.deps.paRuntime) {
+        const prepared = yield* self.tryPromise(() =>
+          self.deps.paRuntime!.beginRound({
+            sessionId,
+            userTurnId: executionUserTurnId ?? runtime.turnId,
+            assistantTurnId: runtime.turnId,
+            rawPromptText: turnInputText,
+            paReplyTo: runtime.invocation?.inputConfig?.paReplyTo,
+            freshAcpSession: freshAgentSession || justRolledOverInThisTurn,
+          })
+        );
+        promptBlocks = self.replacePrimaryPromptTextBlock(promptBlocks, prepared.promptText);
+        runtime.afterRelease.push(async () => {
+          const outcome = await self.deps.paRuntime!.finishRound({
+            sessionId,
+            cancelled: runtime.cancelRequested || self.isTurnCancelled(sessionId, runtime.turnId),
+            stopReason: runtime.lastPromptStopReason,
+            promptFailed: runtime.promptFailed,
+          });
+          if (outcome.shouldAutoFold) {
+            await self.deps
+              .paRuntime!.foldCurrentSegment(sessionId, { trigger: 'auto' })
+              .catch(() => undefined);
+          }
+        });
+      }
 
       const rolloverStateBeforeTurn =
         !justRolledOverInThisTurn &&
@@ -10998,7 +11135,9 @@ export class SessionExecutionService {
           self.scheduleCreatedSessionCapabilityUpdate(session, sessionConfig);
           yield* abortIfCancelled({ terminateSession: true });
           // Use the live initialize result, including on the first uncached launch.
+          const isPaStartSession = yield* self.tryPromise(() => self.isPaSessionId(sessionId));
           if (
+            !isPaStartSession &&
             !acpOwnsSessionTitleGeneration(
               sessionConfig.agentCliType,
               sessionConfig.agentType,
@@ -11125,6 +11264,86 @@ export class SessionExecutionService {
             );
           }
           yield* abortIfCancelled();
+
+          const startInputBlocks = resolveSessionExecutionInputBlocks(acpSessionConfig);
+          const startInputText = extractTurnPromptText(startInputBlocks, acpSessionConfig.prompt);
+          if (
+            isPaStartSession &&
+            isExplicitCompactTurnInput(startInputBlocks, acpSessionConfig.prompt)
+          ) {
+            const backend = yield* self.tryPromise(() =>
+              self.getSessionBackend(sessionDoc, sessionId)
+            );
+            yield* self.tryPromise(() =>
+              backend.applyHistoryAction({
+                kind: 'assistant-items',
+                turnId: runtime.turnId,
+                mode: 'append',
+                items: [
+                  {
+                    type: 'text',
+                    text: 'Hebi8 使用确定性折叠（右上角上下文树）代替 /compact。',
+                  },
+                ],
+              })
+            );
+            yield* self.tryPromise(() =>
+              self.markPromptWorkingEnded(
+                sessionId,
+                sessionDoc,
+                sessionConfig.requesterUserId,
+                'prompt_completed'
+              )
+            );
+            runtime.finalizeStarted = true;
+            yield* self.tryPromise((signal) =>
+              self.finalizeTurn({
+                sessionId,
+                session,
+                sessionDoc,
+                turnId: runtime.turnId,
+                project,
+                producedOutput: true,
+                isTurnCancelled: () => self.isTurnCancelled(sessionId, runtime.turnId),
+                abortSignal: signal,
+              })
+            );
+            runtime.finalizeCompleted = true;
+            if (userTurnId) {
+              yield* self.tryPromise(() =>
+                self.setDispatchHandled(sessionId, sessionDoc, userTurnId)
+              );
+            }
+            return undefined;
+          }
+
+          if (isPaStartSession && self.deps.paRuntime) {
+            const prepared = yield* self.tryPromise(() =>
+              self.deps.paRuntime!.beginRound({
+                sessionId,
+                userTurnId: userTurnId ?? runtime.turnId,
+                assistantTurnId: runtime.turnId,
+                rawPromptText: startInputText,
+                paReplyTo: runtime.invocation?.inputConfig?.paReplyTo,
+                freshAcpSession: true,
+              })
+            );
+            promptBlocks = self.replacePrimaryPromptTextBlock(promptBlocks, prepared.promptText);
+            runtime.afterRelease.push(async () => {
+              const outcome = await self.deps.paRuntime!.finishRound({
+                sessionId,
+                cancelled:
+                  runtime.cancelRequested || self.isTurnCancelled(sessionId, runtime.turnId),
+                stopReason: runtime.lastPromptStopReason,
+                promptFailed: runtime.promptFailed,
+              });
+              if (outcome.shouldAutoFold) {
+                await self.deps
+                  .paRuntime!.foldCurrentSegment(sessionId, { trigger: 'auto' })
+                  .catch(() => undefined);
+              }
+            });
+          }
 
           if (!isHiddenSystemDispatchSource(dispatchOptions?.dispatchSource) && existingMeta) {
             runtime.boardCompactionContext = {

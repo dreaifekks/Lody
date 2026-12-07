@@ -1,8 +1,9 @@
 import { loadWorkspaceAgentRoleCatalog } from '@/lib/agent-role-create';
 
 import { registerBoardTools } from './board-tools';
+import { registerPaTools } from './pa-tools';
 import { BoardProjectOutOfScopeError } from '@/lib/board-directory';
-import { LODY_MCP_BOARD_ID_ENV } from './lody-mcp-http-protocol';
+import { LODY_MCP_BOARD_ID_ENV, LODY_MCP_PA_SESSION_ENV } from './lody-mcp-http-protocol';
 import {
   boardDeliveryConfig,
   composeAgentRolePrompt,
@@ -1490,6 +1491,8 @@ export interface McpSessionContext {
   terminal?: true;
   /** Board membership advertised at startup, never used for authorization. */
   boardId?: string;
+  /** Singleton Hebi8 PA flag advertised at startup; daemon rechecks WorkspaceFlock on every call. */
+  paSession?: boolean;
   /** Experimental tools the daemon offered this agent when it started. */
   agentTools?: readonly LodyAgentToolId[];
   /** List commands with open input schemas; see `createToolHelpServer`. */
@@ -1524,6 +1527,7 @@ const getSessionContext = (): McpSessionContext =>
     ),
     localControlSocketPath: readOptionalEnv('LODY_MCP_SOCKET_PATH', 'LODY_PREVIEW_MCP_SOCKET_PATH'),
     workdir: readOptionalEnv('LODY_MCP_WORKDIR', 'LODY_PREVIEW_MCP_WORKDIR') ?? process.cwd(),
+    paSession: readOptionalEnv(LODY_MCP_PA_SESSION_ENV) === '1',
   };
 
 // One connection per machine-level store for the whole MCP server process,
@@ -2143,6 +2147,9 @@ const buildMcpCreateOptions = (
   }
   if (input.useCurrentSessionAsParent !== undefined) {
     options.useCurrentSessionAsParent = input.useCurrentSessionAsParent;
+  }
+  if (ctx.paSession === true) {
+    options.useCurrentSessionAsParent = false;
   }
   if (input.wait !== undefined) {
     options.wait = input.wait;
@@ -5944,6 +5951,7 @@ const LODY_MCP_COVERAGE =
  */
 export function buildLodyMcpServer(options?: {
   boardId?: string;
+  paSession?: boolean;
   agentTools?: readonly LodyAgentToolId[];
   compactTools?: boolean;
 }): McpServer {
@@ -5952,7 +5960,12 @@ export function buildLodyMcpServer(options?: {
 
 export function buildSessionToolServer(
   handlers?: SessionToolHandlers,
-  surface?: { agentTools?: readonly LodyAgentToolId[]; boardId?: string; compactTools?: boolean }
+  surface?: {
+    agentTools?: readonly LodyAgentToolId[];
+    boardId?: string;
+    paSession?: boolean;
+    compactTools?: boolean;
+  }
 ): McpServer {
   // The HTTP host is long-lived and the stdio server normally lives for the
   // Agent session. Initialization is idempotent and local-platform telemetry
@@ -6115,6 +6128,8 @@ export function buildSessionToolServer(
   });
   if (handlers || surface?.boardId || readOptionalEnv(LODY_MCP_BOARD_ID_ENV))
     registerBoardTools(registerSessionTool, getSessionContext);
+  if (handlers || surface?.paSession || readOptionalEnv(LODY_MCP_PA_SESSION_ENV) === '1')
+    registerPaTools(registerSessionTool, getSessionContext);
   registerScheduleWriteTools(registerSessionTool, (request) =>
     agentConfigWrites.schedule(getMcpWorkspaceId(getSessionContext()), request)
   );

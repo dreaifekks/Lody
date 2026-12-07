@@ -7,7 +7,13 @@ import { Archive, LayoutDashboard, Link2, Pencil, Plus, Share2 } from 'lucide-re
 import { useAtomValue, useStore } from 'jotai';
 import { memo, useMemo, useState, type KeyboardEvent } from 'react';
 import { useTranslation } from 'react-i18next';
-import { getSessionRoomId, type BoardMeta, type SessionId, type SessionMeta } from '@lody/shared';
+import {
+  getSessionRoomId,
+  type BoardMeta,
+  type PaLegacyBoardsMode,
+  type SessionId,
+  type SessionMeta,
+} from '@lody/shared';
 import { selectAtom } from 'jotai/utils';
 import { currentWorkspaceIdAtom } from '@/atoms';
 import { allActiveSessionsAtom, sessionMetaAtomFamily } from '@/atoms/doc-meta';
@@ -39,6 +45,7 @@ export interface BoardSidebarItem {
 
 const styles = stylex.create({
   section: { display: 'flex', flexDirection: 'column', gap: '1px', paddingBottom: space[2] },
+  sectionReadonly: { opacity: 0.72 },
   row: {
     display: 'flex',
     alignItems: 'center',
@@ -87,6 +94,7 @@ export function BoardSidebarSection({
   selectedId,
   collapsed,
   isMobile,
+  legacyMode,
   onToggleCollapsed,
   onOpen,
   onCreate,
@@ -96,14 +104,17 @@ export function BoardSidebarSection({
   selectedId?: string | null;
   collapsed: boolean;
   isMobile?: boolean;
+  legacyMode?: PaLegacyBoardsMode;
   onToggleCollapsed: () => void;
   onOpen: (board: BoardSidebarItem) => void;
   onCreate: () => void;
   actions?: BoardSidebarActions;
 }) {
   const { t } = useTranslation();
+  if (legacyMode === 'hidden') return null;
+  const isReadonly = legacyMode === 'readonly';
   return (
-    <div {...stylex.props(styles.section)}>
+    <div {...stylex.props(styles.section, isReadonly && styles.sectionReadonly)}>
       <SidebarSectionHeader
         label={t('boards.title', 'Boards')}
         collapsed={collapsed}
@@ -111,15 +122,17 @@ export function BoardSidebarSection({
         isMobile={isMobile}
         toggleLabel={t('boards.title', 'Boards')}
         action={
-          <Button
-            variant="ghost"
-            size="mini"
-            icon
-            aria-label={t('boards.create', 'New board')}
-            onClick={onCreate}
-          >
-            <Plus size={14} />
-          </Button>
+          isReadonly ? undefined : (
+            <Button
+              variant="ghost"
+              size="mini"
+              icon
+              aria-label={t('boards.create', 'New board')}
+              onClick={onCreate}
+            >
+              <Plus size={14} />
+            </Button>
+          )
         }
       />
       {collapsed

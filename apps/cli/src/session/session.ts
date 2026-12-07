@@ -880,6 +880,7 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
           loadExternalMcpServers: callbacks.loadExternalMcpServers,
           loadLodyAgentTools: callbacks.loadLodyAgentTools,
           loadBoardId: callbacks.loadBoardId,
+          loadIsPaSession: callbacks.loadIsPaSession,
           loadPromptSuggestionsEnabled: callbacks.loadPromptSuggestionsEnabled,
           onExternalMcpServersMounted: (mount) => {
             this.mcpMount = mount;

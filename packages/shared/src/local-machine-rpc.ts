@@ -1,4 +1,22 @@
 import { BoardFileListSchema, BoardFileScopeSchema } from './board-files';
+import {
+  PaEnsureParamsSchema,
+  PaEnsureResultSchema,
+  PaFlushHoldParamsSchema,
+  PaFlushHoldResultSchema,
+  PaLineExpandParamsSchema,
+  PaLineExpandResultSchema,
+  PaLineFoldParamsSchema,
+  PaLineFoldResultSchema,
+  PaLinePinParamsSchema,
+  PaLinePinResultSchema,
+  PaLineTreeParamsSchema,
+  PaLineTreeResultSchema,
+  PaSwitchHostParamsSchema,
+  PaSwitchHostResultSchema,
+  PaUpdateSettingsParamsSchema,
+  PaUpdateSettingsResultSchema,
+} from './hebi8-pa';
 import { SESSION_FILE_MAX_COUNT } from './ai';
 import {
   CodeCollabOpenDiffManifestRequestSchema,
@@ -975,6 +993,38 @@ export const LocalMachineRpcRequestSchema = z.discriminatedUnion('method', [
     params: BoardFileScopeSchema,
   }).strict(),
   BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('pa/ensure'),
+    params: PaEnsureParamsSchema,
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('pa/line-tree'),
+    params: PaLineTreeParamsSchema,
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('pa/line-expand'),
+    params: PaLineExpandParamsSchema,
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('pa/line-pin'),
+    params: PaLinePinParamsSchema,
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('pa/line-fold'),
+    params: PaLineFoldParamsSchema,
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('pa/switch-host'),
+    params: PaSwitchHostParamsSchema,
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('pa/flush-hold'),
+    params: PaFlushHoldParamsSchema,
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('pa/update-settings'),
+    params: PaUpdateSettingsParamsSchema,
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
     method: z.literal('session/cancel'),
     params: z
       .object({
@@ -1298,6 +1348,14 @@ export const LocalMachineRpcResultSchema = z.union([
   CodeNavQueryResponseSchema,
   LanRpcForwardResultSchema,
   BoardFileListSchema,
+  PaEnsureResultSchema,
+  PaLineTreeResultSchema,
+  PaLineExpandResultSchema,
+  PaLinePinResultSchema,
+  PaLineFoldResultSchema,
+  PaSwitchHostResultSchema,
+  PaFlushHoldResultSchema,
+  PaUpdateSettingsResultSchema,
   // Before the looser session responses, which would strip its fields.
   MachineVoiceResponseSchema,
   SessionHistoryReadResponseSchema,

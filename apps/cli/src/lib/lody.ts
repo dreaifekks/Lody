@@ -120,6 +120,7 @@ interface LodyOptions {
   /** Carries a machine RPC request straight to another member; see `MessageHandlerConfig`. */
   askLanMemberDirect?: MessageHandlerConfig['askLanMemberDirect'];
   boardFiles?: MessageHandlerConfig['boardFiles'];
+  transferPaLineDirectory?: MessageHandlerConfig['transferPaLineDirectory'];
   /** The environment variables the LAN keeps for the MCP servers of this workspace. */
   lanEnv?: () => Readonly<Record<string, string>>;
   /** Factory for LAN hub-hosted MCP authentication injected into SessionManager. */
@@ -473,6 +474,7 @@ export class Lody {
         lanWorkspace: options.lanWorkspace,
         askLanMemberDirect: options.askLanMemberDirect,
         boardFiles: options.boardFiles,
+        transferPaLineDirectory: options.transferPaLineDirectory,
         lanEnv: options.lanEnv,
         readWorkspaceAccess: options.readWorkspaceAccess,
         remoteAutomation: options.remoteAutomation,

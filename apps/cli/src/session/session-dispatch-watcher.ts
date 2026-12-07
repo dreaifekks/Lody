@@ -27,12 +27,14 @@ import {
   type SessionMeta,
   SessionStatusFactory,
   type SessionTurnInputConfig,
+  type WorkspaceHebi8PaSetting,
   type WorkspaceId,
   normalizeMcpServerIdSelection,
   getPendingUserTurnActivationId,
   hasPendingUserTurnActivation,
   resolveSessionHistoryStatus,
 } from '@lody/shared';
+import type { PaRuntime } from './pa-runtime';
 import type { Logger } from '@/utils/logger';
 import { formatErrorMessage } from '@/utils/format-error';
 import { startTraceSpan, traceAsync } from '@/utils/trace-span';
@@ -99,6 +101,8 @@ type SessionDispatchWatcherDeps = {
   currentUserId?: string;
   workspaceDocument: LoroDocumentManager;
   executionService: SessionExecutionService;
+  paRuntime?: PaRuntime;
+  readWorkspacePaSetting?: () => Promise<WorkspaceHebi8PaSetting | null>;
   // Required: resolving the requesting user's real name/email is what keeps a
   // dispatched turn's commits attributed to the user who started the session
   // instead of the daemon host's git config.
@@ -1506,6 +1510,41 @@ export class SessionDispatchWatcher {
             (meta.messageQueueUpdatedAt ?? 0) > (meta.messageQueueCheckedAt ?? 0) ||
             this.hasPendingDispatch(sessionId))
         ) {
+          const paSetting = await this.deps.readWorkspacePaSetting?.().catch(() => null);
+          if (paSetting && paSetting.paSessionId === sessionId && this.deps.paRuntime) {
+            const backend = await createSessionBackend(sessionDoc, meta);
+            const entries = await backend.readDispatchHistory([]);
+            for (const entry of entries) {
+              if (entry.role !== 'user') continue;
+              const status = resolveSessionHistoryStatus(entry);
+              if (status === 'handled' || status === 'failed' || status === 'canceled') continue;
+              if (entry.id === meta.processingUserMsgId) continue;
+              const read = await backend.readTurn(entry.id).catch(() => undefined);
+              const fullTurn =
+                read?.state === 'ready' ? (read.turn as SessionHistoryInput) : undefined;
+              const cfg = fullTurn?.inputConfig as SessionTurnInputConfig | undefined;
+              const text =
+                cfg?.prompt?.trim() ||
+                fullTurn?.items
+                  ?.filter((item): item is { type: 'text'; text: string } => item.type === 'text')
+                  .map((item) => item.text)
+                  .join('\n') ||
+                '';
+              await this.deps.paRuntime.ingestUserTurn(
+                sessionId,
+                {
+                  userTurnId: entry.id,
+                  text,
+                  timestamp: fullTurn?.timestamp ?? new Date(getServerNow()).toISOString(),
+                  paReplyTo: fullTurn?.paReplyTo ?? cfg?.paReplyTo,
+                  immediate: cfg?._paImmediate === true,
+                },
+                paSetting
+              );
+            }
+            outcome = 'pa-mid-round-queued';
+            return;
+          }
           // An end-of-turn automatic rollover `:seal` yields immediately when
           // new user work arrives so the user is never stalled waiting for it.
           const sealRelease =
@@ -1599,6 +1638,64 @@ export class SessionDispatchWatcher {
       if (dispatchAction.type !== 'dispatch') {
         outcome = `fresh-action-${dispatchAction.type}`;
         return;
+      }
+
+      const paSettingForDispatch = await this.deps.readWorkspacePaSetting?.().catch(() => null);
+      if (
+        paSettingForDispatch &&
+        paSettingForDispatch.paSessionId === sessionId &&
+        this.deps.paRuntime
+      ) {
+        const backend = await createSessionBackend(sessionDoc, freshMeta);
+        const pendingHistory = await backend.readDispatchHistory([]);
+        const pendingUserIds = pendingHistory
+          .filter((entry) => {
+            if (entry.role !== 'user') return false;
+            const status = resolveSessionHistoryStatus(entry);
+            return status !== 'handled' && status !== 'failed' && status !== 'canceled';
+          })
+          .map((entry) => entry.id);
+        const turnIdsToIngest = pendingUserIds.length > 0 ? pendingUserIds : [nextUserTurn.id];
+        let deferred = false;
+        let releasedId: string | null = null;
+        for (const pendingTurnId of turnIdsToIngest) {
+          const fullTurn =
+            pendingTurnId === nextUserTurn.id
+              ? nextUserTurn
+              : await backend
+                  .readTurn(pendingTurnId)
+                  .then((r) => (r.state === 'ready' ? (r.turn as SessionHistoryInput) : undefined))
+                  .catch(() => undefined);
+          if (!fullTurn) continue;
+          const cfg = fullTurn.inputConfig as SessionTurnInputConfig | undefined;
+          const text =
+            cfg?.prompt?.trim() ||
+            fullTurn.items
+              ?.filter((item): item is { type: 'text'; text: string } => item.type === 'text')
+              .map((item) => item.text)
+              .join('\n') ||
+            '';
+          const decision = await this.deps.paRuntime.ingestUserTurn(
+            sessionId,
+            {
+              userTurnId: fullTurn.id,
+              text,
+              timestamp: fullTurn.timestamp,
+              paReplyTo: fullTurn.paReplyTo ?? cfg?.paReplyTo,
+              immediate: cfg?._paImmediate === true,
+            },
+            paSettingForDispatch
+          );
+          if (decision.action === 'holding' || decision.action === 'queued_mid_round') {
+            deferred = true;
+          } else {
+            releasedId = decision.representativeTurnId;
+          }
+        }
+        if (deferred || (releasedId && releasedId !== nextUserTurn.id)) {
+          outcome = 'pa-hold-or-queued';
+          return;
+        }
       }
 
       const requesterUserId = nextUserTurn.userId ?? freshMeta.userId;
