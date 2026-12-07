@@ -33,7 +33,11 @@ import type { Logger } from '@/utils/logger';
 import { formatErrorMessage } from '@/utils/format-error';
 import { getSessionFileBlobPath } from '@/lib/session-file-blob-store';
 import type { BoardDirectory } from '@/lib/board-directory';
-import { isAllowedPaLineTransferPath, type PaLineStore } from '@/lib/pa-line-store';
+import {
+  isAllowedPaLineTransferPath,
+  parsePendingReactionsFileContent,
+  type PaLineStore,
+} from '@/lib/pa-line-store';
 import {
   fetchFileFromLanMember,
   lanBoardFileClient,
@@ -255,10 +259,19 @@ export class LanFileHandoff {
         }
       }
 
+      let transferredFiles = 0;
       if (targetMachineId === this.options.machineId) {
+        let importedPendingReactions = false;
         for (const file of localFiles) {
           const content = await fs.promises.readFile(file.sourcePath, 'utf8');
           await paLineStore.importLineFile(workspaceId, file.relativePath, content);
+          if (file.relativePath === 'pending-reactions.json') {
+            importedPendingReactions = true;
+          }
+          transferredFiles += 1;
+        }
+        if (!importedPendingReactions) {
+          await paLineStore.writePendingReactions(workspaceId, { items: [], wakes: [] });
         }
       } else {
         const targetRemote = await resolveMember(targetMachineId);
@@ -269,19 +282,27 @@ export class LanFileHandoff {
               path: file.relativePath,
               sourcePath: file.sourcePath,
             });
+            transferredFiles += 1;
           } catch (error) {
             const message = error instanceof Error ? error.message : String(error);
             if (
               file.relativePath === 'pending-reactions.json' &&
-              message.includes('PA_PATH_OUTSIDE')
+              (message.includes('invalid_path') || message.includes('PA_PATH_OUTSIDE'))
             ) {
-              continue;
+              const content = await fs.promises.readFile(file.sourcePath, 'utf8').catch(() => null);
+              const parsed = content !== null ? parsePendingReactionsFileContent(content) : null;
+              if (parsed && parsed.items.length === 0 && parsed.wakes.length === 0) {
+                continue;
+              }
+              throw new Error(
+                'PA_HOST_UPGRADE_REQUIRED:Target host CLI is too old to transfer pending Hebi8 reactions. Consume or remove pending reactions first, or upgrade the target host before switching.'
+              );
             }
             throw error;
           }
         }
       }
-      return { transferredFiles: localFiles.length };
+      return { transferredFiles };
     } finally {
       await fs.promises.rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
     }

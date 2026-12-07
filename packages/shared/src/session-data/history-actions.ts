@@ -16,7 +16,7 @@ import {
   isProvisionalPaSay,
   paSayContentSignature,
   parsePaSayFromMeta,
-  stripPaSayForV1Wire,
+  stampPaSayOntoMeta,
   type PaDeliveryState,
   type PaSayPayload,
 } from '../hebi8-pa';
@@ -26,23 +26,6 @@ import {
   readSessionTurnTokenUsage,
   type SessionTurnTokenUsage,
 } from './token-usage';
-
-const stampPaSayOntoMeta = (rawMeta: unknown, paSay: PaSayPayload): Record<string, unknown> => {
-  const prevMeta =
-    rawMeta && typeof rawMeta === 'object' ? (rawMeta as Record<string, unknown>) : {};
-  const prevLody =
-    prevMeta.lody && typeof prevMeta.lody === 'object'
-      ? (prevMeta.lody as Record<string, unknown>)
-      : {};
-  return {
-    ...prevMeta,
-    lody: {
-      ...prevLody,
-      paSay: stripPaSayForV1Wire(paSay),
-      ...(paSay.timestamp ? { paSayTimestamp: paSay.timestamp } : {}),
-    },
-  };
-};
 
 export type HistoryAction =
   | {

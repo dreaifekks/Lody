@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { z } from 'zod';
 import { Loro } from 'loro-crdt';
 import { Mirror, schema } from 'loro-mirror';
 import {
@@ -925,5 +926,96 @@ describe('Hebi8 PA shared contracts & cross-client backward compatibility', () =
         detail: 'Worker machine offline',
       },
     ]);
+  });
+
+  it('keeps _meta.lody.paSay strictly v1 5-field shape across tool_call_update without rawInput and duplicate tool_call merges', () => {
+    const legacyStrictV1PaSaySchema = z
+      .object({
+        spokeId: z.string().trim().min(1).max(128),
+        parts: z.array(z.string().max(64 * 1024)).max(32),
+        replyTo: z.string().trim().min(1).max(256).optional(),
+        react: z.string().trim().min(1).max(32).optional(),
+        end: z.boolean().optional(),
+      })
+      .strict();
+
+    const stamped = applyHistoryAction(
+      [
+        {
+          id: 'u-agy-1',
+          role: 'user',
+          timestamp: '2026-12-07T12:00:00.000Z',
+          items: [{ type: 'text', text: 'hi' }],
+          fileDiff: [],
+        },
+        {
+          id: 'a-agy-1',
+          role: 'assistant',
+          timestamp: '2026-12-07T12:00:01.000Z',
+          items: [
+            {
+              type: 'tool_call',
+              toolCallId: 'tc-agy-1',
+              toolName: 'mcp_lody_lody_pa_say',
+              title: 'mcp_lody_lody_pa_say',
+              status: 'in_progress',
+              rawInput: { parts: ['hello'] },
+            },
+          ],
+          fileDiff: [],
+        },
+      ],
+      {
+        kind: 'pa-say-meta',
+        turnId: 'a-agy-1',
+        toolCallId: 'tc-agy-1',
+        paSay: {
+          spokeId: 'say_11223344',
+          parts: ['hello'],
+          timestamp: '2026-12-07T12:00:02.000Z',
+        },
+      }
+    );
+
+    const afterUpdate = applyNotificationOnHistory(stamped.turns, [
+      {
+        sessionId: 'sess-pa',
+        update: {
+          sessionUpdate: 'tool_call_update',
+          toolCallId: 'tc-agy-1',
+          title: 'mcp_lody_lody_pa_say',
+          status: 'completed',
+        },
+      },
+      {
+        sessionId: 'sess-pa',
+        update: {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'tc-agy-1',
+          title: 'mcp_lody_lody_pa_say',
+          status: 'completed',
+        },
+      },
+    ] as unknown as AcpSessionNotification[]);
+
+    const assistant = afterUpdate.find((entry) => entry.id === 'a-agy-1');
+    const toolItem = assistant?.items?.find(
+      (item): item is Extract<MessageContent, { type: 'tool_call' }> =>
+        item.type === 'tool_call' && item.toolCallId === 'tc-agy-1'
+    );
+    expect(toolItem).toBeDefined();
+    const lodyMeta = (toolItem?._meta as { lody?: Record<string, unknown> } | undefined)?.lody;
+    expect(lodyMeta?.paSayTimestamp).toBe('2026-12-07T12:00:02.000Z');
+    const legacyParsed = legacyStrictV1PaSaySchema.safeParse(lodyMeta?.paSay);
+    expect(legacyParsed.success).toBe(true);
+    if (legacyParsed.success) {
+      expect(legacyParsed.data.parts).toEqual(['hello']);
+      expect(legacyParsed.data.spokeId).toBe('say_11223344');
+    }
+    expect(parsePaSayFromMeta(toolItem?._meta)).toEqual({
+      spokeId: 'say_11223344',
+      parts: ['hello'],
+      timestamp: '2026-12-07T12:00:02.000Z',
+    });
   });
 });

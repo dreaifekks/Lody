@@ -465,12 +465,96 @@ export class PaRuntime {
     return this.states.get(sessionId)?.pendingReactions.length ?? 0;
   }
 
+  private async stripCanceledWakeFromPendingBatchesLocked(
+    sessionId: SessionId,
+    state: PaSessionState,
+    wakeTurnId: string
+  ): Promise<void> {
+    const nextHolding = state.holdingBatch.filter((item) => item.userTurnId !== wakeTurnId);
+    if (nextHolding.length !== state.holdingBatch.length) {
+      state.holdingBatch = nextHolding;
+      if (state.holdingBatch.length === 0) {
+        this.clearHoldTimer(state);
+        state.holdExpectedNewestId = null;
+      } else {
+        state.holdExpectedNewestId = state.holdingBatch.at(-1)?.userTurnId ?? null;
+      }
+    }
+
+    const nextUnread = state.unreadQueue.filter((item) => item.userTurnId !== wakeTurnId);
+    if (nextUnread.length !== state.unreadQueue.length) {
+      state.unreadQueue = nextUnread;
+      await this.persistUnreadQueue(state);
+    }
+
+    let releasedChanged = false;
+    const promotedReps: string[] = [];
+    for (const [repId, batch] of [...state.releasedBatches.entries()]) {
+      if (state.inRound && state.activeBatchRepresentativeId === repId) continue;
+      const containsWake =
+        batch.memberTurnIds.includes(wakeTurnId) ||
+        batch.members?.some((member) => member.userTurnId === wakeTurnId) === true;
+      if (!containsWake) continue;
+
+      releasedChanged = true;
+      if (batch.members && batch.members.length > 0) {
+        const remainingMembers = batch.members.filter((member) => member.userTurnId !== wakeTurnId);
+        if (remainingMembers.length === 0) {
+          state.releasedBatches.delete(repId);
+        } else {
+          const rebuilt = this.buildReleasedBatchFromMembers(remainingMembers);
+          if (rebuilt.representativeTurnId !== repId) {
+            state.releasedBatches.delete(repId);
+            state.releasedBatches.set(rebuilt.representativeTurnId, rebuilt);
+            promotedReps.push(rebuilt.representativeTurnId);
+          } else {
+            state.releasedBatches.set(repId, rebuilt);
+          }
+        }
+      } else {
+        const remainingIds = batch.memberTurnIds.filter((id) => id !== wakeTurnId);
+        if (remainingIds.length === 0 || repId === wakeTurnId) {
+          state.releasedBatches.delete(repId);
+        } else {
+          const filteredExtra = batch.extraText
+            ?.split('\n\n')
+            .filter((block) => !block.includes(`msg_id=${wakeTurnId}`))
+            .join('\n\n');
+          const { extraText: _dropped, ...rest } = batch;
+          state.releasedBatches.set(repId, {
+            ...rest,
+            memberTurnIds: remainingIds,
+            ...(filteredExtra ? { extraText: filteredExtra } : {}),
+          });
+        }
+      }
+    }
+
+    if (releasedChanged) {
+      await this.persistReleasedBatches(state);
+      for (const newRepId of promotedReps) {
+        await this.options.callbacks?.markUserTurnDelivery?.({
+          sessionId,
+          userTurnId: newRepId,
+          delivery: 'delivered',
+          restoreDispatchable: true,
+        });
+        await this.options.callbacks?.scheduleDispatch?.(sessionId, newRepId);
+      }
+    }
+  }
+
   async recordUserReaction(
     sessionId: SessionId,
     input: PaReactParams,
     setting: Pick<WorkspaceHebi8PaSetting, 'reactionWakeMode'>
   ): Promise<PaReactResult> {
     return await this.runSerialized(sessionId, async (state) => {
+      if (state.transferringHost) {
+        throw new Error(
+          'PA_HOST_TRANSFERRING:Hebi8 host switch is in progress; retry reaction after transfer completes.'
+        );
+      }
       await this.ensureUnreadHydrated(state);
       const targetId = input.targetId.trim();
       const emoji = input.emoji.trim();
@@ -491,8 +575,17 @@ export class PaRuntime {
         const remainingWakes: PaPendingReactionWake[] = [];
         for (const wake of state.pendingReactionWakes) {
           if (wake.targetId === targetId && wake.emoji === emoji) {
-            if (!(state.inRound && state.activeUserTurnId === wake.wakeTurnId)) {
+            const wakeRunningInActiveRound =
+              state.inRound &&
+              (state.activeUserTurnId === wake.wakeTurnId ||
+                state.seenOrConsumedTurnIds.has(wake.wakeTurnId));
+            if (!wakeRunningInActiveRound) {
               state.canceledReactionWakeTurnIds.add(wake.wakeTurnId);
+              await this.stripCanceledWakeFromPendingBatchesLocked(
+                sessionId,
+                state,
+                wake.wakeTurnId
+              );
               await this.options.callbacks?.cancelPendingReactionWake?.({
                 sessionId,
                 userTurnId: wake.wakeTurnId,
@@ -618,6 +711,7 @@ export class PaRuntime {
         state.canceledReactionWakeTurnIds.clear();
         state.seenOrConsumedTurnIds.clear();
         state.unreadHydrated = false;
+        await this.persistPendingReactions(state);
         return;
       }
       if (state.holdingBatch.length > 0 && !state.inRound) {
@@ -1268,7 +1362,23 @@ export class PaRuntime {
         }
       }
 
-      const batch = state.releasedBatches.get(args.userTurnId);
+      let batch = state.releasedBatches.get(args.userTurnId);
+      if (
+        batch?.members &&
+        batch.members.some((member) => state.canceledReactionWakeTurnIds.has(member.userTurnId))
+      ) {
+        const activeBatchMembers = batch.members.filter(
+          (member) => !state.canceledReactionWakeTurnIds.has(member.userTurnId)
+        );
+        if (activeBatchMembers.length > 0) {
+          batch = this.buildReleasedBatchFromMembers(activeBatchMembers);
+          state.releasedBatches.set(args.userTurnId, batch);
+        } else {
+          state.releasedBatches.delete(args.userTurnId);
+          batch = undefined;
+        }
+        await this.persistReleasedBatches(state);
+      }
       const effectiveReplyTo = args.paReplyTo ?? batch?.replyTo;
       const replyLine = formatReplyContext(effectiveReplyTo);
 
@@ -1359,10 +1469,10 @@ export class PaRuntime {
         state.remindedCount = 0;
         const hadReactionsOrWakes =
           state.pendingReactions.length > 0 ||
-          state.pendingReactionWakes.some((wake) => wake.wakeTurnId === args.userTurnId);
+          state.pendingReactionWakes.some((wake) => activeMembers.has(wake.wakeTurnId));
         state.pendingReactions = [];
         state.pendingReactionWakes = state.pendingReactionWakes.filter(
-          (wake) => wake.wakeTurnId !== args.userTurnId
+          (wake) => !activeMembers.has(wake.wakeTurnId)
         );
         if (hadReactionsOrWakes) {
           await this.persistPendingReactions(state);

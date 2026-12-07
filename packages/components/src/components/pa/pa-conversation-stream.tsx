@@ -626,8 +626,7 @@ function PaAssistantActionBar({
 
 export type PaSuppressedDelegations = {
   readonly operationIds: ReadonlySet<string>;
-  readonly kindSessionKeys: ReadonlySet<string>;
-  readonly failedKindSessionKeys: ReadonlySet<string>;
+  readonly adjacentUnscopedKindSessionKeys?: ReadonlySet<string>;
 };
 
 function isPaDelegationCardSuppressed(
@@ -639,11 +638,12 @@ function isPaDelegationCardSuppressed(
     if (card.operationId) {
       return suppressedDelegations.operationIds.has(card.operationId);
     }
-    const key = `${card.kind}:${card.sessionId}`;
-    if (card.status === 'failed') {
-      return suppressedDelegations.failedKindSessionKeys.has(key);
+    if (suppressedDelegations.adjacentUnscopedKindSessionKeys) {
+      return suppressedDelegations.adjacentUnscopedKindSessionKeys.has(
+        `${card.kind}:${card.sessionId}`
+      );
     }
-    return suppressedDelegations.kindSessionKeys.has(key);
+    return false;
   }
   return Boolean(suppressedDelegationSessionIds?.has(card.sessionId));
 }

@@ -15,6 +15,7 @@ import {
   isPaSayToolCall,
   isProvisionalPaSay,
   parsePaSayFromMeta,
+  stampPaSayOntoMeta,
 } from '../hebi8-pa';
 import { Immer, enablePatches, type Patch } from 'immer';
 import {
@@ -1109,32 +1110,36 @@ const mergeToolCallMessage = (
     prevPaSay !== null && !isProvisionalPaSay(prevPaSay, prev.toolCallId);
   const incomingPaSayAuthoritative =
     incomingPaSay !== null && !isProvisionalPaSay(incomingPaSay, incoming.toolCallId);
-  const mergedMeta =
-    incoming._meta !== undefined || prev._meta !== undefined
-      ? prevPaSayAuthoritative && !incomingPaSayAuthoritative
-        ? {
-            ...(incoming._meta && typeof incoming._meta === 'object' ? incoming._meta : {}),
-            ...(prev._meta && typeof prev._meta === 'object' ? prev._meta : {}),
-            lody: {
-              ...(incoming._meta &&
-              typeof incoming._meta === 'object' &&
-              'lody' in incoming._meta &&
-              incoming._meta.lody &&
-              typeof incoming._meta.lody === 'object'
-                ? (incoming._meta.lody as Record<string, unknown>)
-                : {}),
-              ...(prev._meta &&
-              typeof prev._meta === 'object' &&
-              'lody' in prev._meta &&
-              prev._meta.lody &&
-              typeof prev._meta.lody === 'object'
-                ? (prev._meta.lody as Record<string, unknown>)
-                : {}),
-              paSay: prevPaSay,
-            },
-          }
-        : (incoming._meta ?? prev._meta)
-      : undefined;
+  let mergedMeta: ToolCallMessage['_meta'];
+  if (incoming._meta !== undefined || prev._meta !== undefined) {
+    if (prevPaSayAuthoritative && !incomingPaSayAuthoritative) {
+      const mergedBaseMeta: Record<string, unknown> = {
+        ...(incoming._meta && typeof incoming._meta === 'object' ? incoming._meta : {}),
+        ...(prev._meta && typeof prev._meta === 'object' ? prev._meta : {}),
+        lody: {
+          ...(incoming._meta &&
+          typeof incoming._meta === 'object' &&
+          'lody' in incoming._meta &&
+          incoming._meta.lody &&
+          typeof incoming._meta.lody === 'object'
+            ? (incoming._meta.lody as Record<string, unknown>)
+            : {}),
+          ...(prev._meta &&
+          typeof prev._meta === 'object' &&
+          'lody' in prev._meta &&
+          prev._meta.lody &&
+          typeof prev._meta.lody === 'object'
+            ? (prev._meta.lody as Record<string, unknown>)
+            : {}),
+        },
+      };
+      mergedMeta = stampPaSayOntoMeta(mergedBaseMeta, prevPaSay);
+    } else {
+      const selectedMeta = incoming._meta ?? prev._meta;
+      const selectedPaSay = incoming._meta !== undefined ? incomingPaSay : prevPaSay;
+      mergedMeta = selectedPaSay ? stampPaSayOntoMeta(selectedMeta, selectedPaSay) : selectedMeta;
+    }
+  }
 
   return {
     ...prev,
@@ -1500,23 +1505,42 @@ const buildToolCallMessageForHistory = (
     : prevPaSayAuthoritative
       ? prevPaSay
       : (resolvedPaSay ?? prevPaSay);
-  const paSayMeta = chosenPaSay
-    ? {
-        ...(previousTool?._meta && typeof previousTool._meta === 'object'
-          ? previousTool._meta
-          : {}),
-        lody: {
-          ...(previousTool?._meta &&
-          typeof previousTool._meta === 'object' &&
-          'lody' in previousTool._meta &&
-          previousTool._meta.lody &&
-          typeof previousTool._meta.lody === 'object'
-            ? (previousTool._meta.lody as Record<string, unknown>)
+  const updateMeta = (update as ToolCallUpdateWithMeta)._meta;
+  const paSayBaseMeta =
+    previousTool?._meta !== undefined || updateMeta !== undefined
+      ? {
+          ...(previousTool?._meta && typeof previousTool._meta === 'object'
+            ? previousTool._meta
             : {}),
-          paSay: chosenPaSay,
-        },
-      }
-    : previousTool?._meta;
+          ...(updateMeta && typeof updateMeta === 'object' ? updateMeta : {}),
+          ...((previousTool?._meta &&
+            typeof previousTool._meta === 'object' &&
+            'lody' in previousTool._meta) ||
+          (updateMeta && typeof updateMeta === 'object' && 'lody' in updateMeta)
+            ? {
+                lody: {
+                  ...(previousTool?._meta &&
+                  typeof previousTool._meta === 'object' &&
+                  'lody' in previousTool._meta &&
+                  previousTool._meta.lody &&
+                  typeof previousTool._meta.lody === 'object'
+                    ? (previousTool._meta.lody as Record<string, unknown>)
+                    : {}),
+                  ...(updateMeta &&
+                  typeof updateMeta === 'object' &&
+                  'lody' in updateMeta &&
+                  updateMeta.lody &&
+                  typeof updateMeta.lody === 'object'
+                    ? (updateMeta.lody as Record<string, unknown>)
+                    : {}),
+                },
+              }
+            : {}),
+        }
+      : undefined;
+  const paSayMeta = chosenPaSay
+    ? stampPaSayOntoMeta(paSayBaseMeta, chosenPaSay)
+    : (updateMeta ?? previousTool?._meta);
   return {
     type: 'tool_call',
     toolCallId: update.toolCallId,

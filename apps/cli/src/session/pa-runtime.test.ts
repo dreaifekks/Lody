@@ -1324,4 +1324,206 @@ describe('PaRuntime deterministic full-duplex lifecycle', () => {
     runtimeA.dispose();
     runtimeB.dispose();
   });
+
+  it('strips canceled reaction wake from an already-released batch before beginRound and drops solo-wake released batches', async () => {
+    const dir = path.join(tmpDir, 'released-wake');
+    const store = new PaLineStore(() => dir);
+    let wakeSeq = 0;
+    const runtime = new PaRuntime({
+      workspaceId,
+      hostMachineId,
+      lineStore: store,
+      callbacks: {
+        wakeFromReaction: async () => `pa-react-batch-${(wakeSeq += 1)}`,
+        cancelPendingReactionWake: async () => true,
+      },
+    });
+
+    await runtime.recordUserReaction(
+      paSessionId,
+      {
+        turnId: 'a-1',
+        targetId: 'say_rel_1',
+        quote: '确认执行',
+        emoji: '👍',
+        active: true,
+      },
+      { reactionWakeMode: 'confirm_only' }
+    );
+
+    const released = await runtime.ingestPendingBatch(
+      paSessionId,
+      [
+        {
+          userTurnId: 'u-normal-1',
+          text: '顺便看下测试状态',
+          timestamp: '2026-12-07T10:05:00.000Z',
+        },
+        {
+          userTurnId: 'pa-react-batch-1',
+          text: '[Reaction] 用户对 say_rel_1 回应了 👍',
+          timestamp: '2026-12-07T10:05:01.000Z',
+          immediate: true,
+        },
+      ],
+      { holdMs: 1800 }
+    );
+    expect(released).toEqual({ action: 'dispatch_now', representativeTurnId: 'u-normal-1' });
+
+    await runtime.recordUserReaction(
+      paSessionId,
+      {
+        turnId: 'a-1',
+        targetId: 'say_rel_1',
+        quote: '确认执行',
+        emoji: '👍',
+        active: false,
+      },
+      { reactionWakeMode: 'confirm_only' }
+    );
+
+    const persistedBatches = await store.readReleasedBatches(workspaceId);
+    expect(persistedBatches).toHaveLength(1);
+    expect(persistedBatches[0]?.memberTurnIds).toEqual(['u-normal-1']);
+    expect(persistedBatches[0]?.extraText).toBeUndefined();
+
+    const round = await runtime.beginRound({
+      sessionId: paSessionId,
+      userTurnId: 'u-normal-1',
+      assistantTurnId: 'a-normal-1',
+      rawPromptText: '顺便看下测试状态',
+      freshAcpSession: false,
+    });
+    expect(round.promptText).toContain('顺便看下测试状态');
+    expect(round.promptText).not.toContain('pa-react-batch-1');
+    expect(round.promptText).not.toContain('[Reaction]');
+    expect(round.promptText).not.toContain('👍');
+
+    await runtime.finishRound({ sessionId: paSessionId, cancelled: false });
+
+    await runtime.recordUserReaction(
+      paSessionId,
+      {
+        turnId: 'a-normal-1',
+        targetId: 'say_rel_2',
+        quote: '继续',
+        emoji: '👌',
+        active: true,
+      },
+      { reactionWakeMode: 'confirm_only' }
+    );
+    const soloReleased = await runtime.ingestPendingBatch(
+      paSessionId,
+      [
+        {
+          userTurnId: 'pa-react-batch-2',
+          text: '[Reaction] 用户对 say_rel_2 回应了 👌',
+          timestamp: '2026-12-07T10:06:00.000Z',
+          immediate: true,
+        },
+      ],
+      { holdMs: 1800 }
+    );
+    expect(soloReleased).toEqual({
+      action: 'dispatch_now',
+      representativeTurnId: 'pa-react-batch-2',
+    });
+    expect(runtime.isTurnReleased(paSessionId, 'pa-react-batch-2')).toBe(true);
+
+    await runtime.recordUserReaction(
+      paSessionId,
+      {
+        turnId: 'a-normal-1',
+        targetId: 'say_rel_2',
+        quote: '继续',
+        emoji: '👌',
+        active: false,
+      },
+      { reactionWakeMode: 'confirm_only' }
+    );
+    expect(runtime.isTurnReleased(paSessionId, 'pa-react-batch-2')).toBe(false);
+    expect(await store.readReleasedBatches(workspaceId)).toEqual([]);
+
+    runtime.dispose();
+  });
+
+  it('rejects recordUserReaction during transferringHost before mutating Loro history or local state', async () => {
+    const dirA = path.join(tmpDir, 'xfer-a');
+    const dirB = path.join(tmpDir, 'xfer-b');
+    const storeA = new PaLineStore(() => dirA);
+    const storeB = new PaLineStore(() => dirB);
+    const appliedHistoryMutations: Array<{ emoji: string; active: boolean }> = [];
+
+    const runtimeA = new PaRuntime({
+      workspaceId,
+      hostMachineId,
+      lineStore: storeA,
+      callbacks: {
+        applyUserReaction: async ({ emoji, active }) => {
+          appliedHistoryMutations.push({ emoji, active });
+        },
+      },
+    });
+    const runtimeB = new PaRuntime({
+      workspaceId,
+      hostMachineId: 'mac-host-b' as MachineId,
+      lineStore: storeB,
+    });
+
+    await runtimeA.recordUserReaction(
+      paSessionId,
+      {
+        turnId: 'a-xfer-1',
+        targetId: 'say_xfer_1',
+        quote: '待交接',
+        emoji: '👍',
+        active: true,
+      },
+      { reactionWakeMode: 'silent' }
+    );
+    expect(appliedHistoryMutations).toEqual([{ emoji: '👍', active: true }]);
+
+    await runtimeA.beginHostTransfer(paSessionId);
+    const files = await storeA.listTransferableLineFiles(workspaceId);
+    for (const file of files) {
+      await storeB.importLineFile(
+        workspaceId,
+        file.relativePath,
+        fs.readFileSync(file.absolutePath, 'utf8')
+      );
+    }
+
+    await expect(
+      runtimeA.recordUserReaction(
+        paSessionId,
+        {
+          turnId: 'a-xfer-1',
+          targetId: 'say_xfer_1',
+          quote: '待交接',
+          emoji: '👍',
+          active: false,
+        },
+        { reactionWakeMode: 'silent' }
+      )
+    ).rejects.toThrow(/PA_HOST_TRANSFERRING/);
+    expect(appliedHistoryMutations).toEqual([{ emoji: '👍', active: true }]);
+
+    await runtimeA.endHostTransfer(paSessionId, true);
+    expect(await storeA.listTransferableLineFiles(workspaceId)).not.toEqual(
+      expect.arrayContaining([expect.objectContaining({ relativePath: 'pending-reactions.json' })])
+    );
+
+    const roundB = await runtimeB.beginRound({
+      sessionId: paSessionId,
+      userTurnId: 'u-b-1',
+      assistantTurnId: 'a-b-1',
+      rawPromptText: '在 B 上继续',
+      freshAcpSession: false,
+    });
+    expect(roundB.promptText).toContain('say_xfer_1');
+    expect(roundB.promptText).toContain('👍');
+
+    runtimeA.dispose();
+    runtimeB.dispose();
+  });
 });

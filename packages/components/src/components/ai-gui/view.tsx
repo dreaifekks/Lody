@@ -2724,44 +2724,52 @@ const delegationCardKindForOperationKind = (
   return null;
 };
 
-const collectSystemDelegationsFromMessage = (
+const collectSystemOperationIdsFromMessage = (
   message: SessionHistoryParsed,
-  operationIds: Set<string>,
-  kindSessionKeys: Set<string>,
-  failedKindSessionKeys: Set<string>
+  operationIds: Set<string>
 ): void => {
   for (const entry of message.items) {
     if (!hasVisibleOperationContent(entry)) continue;
-    if (entry.type === 'operation_progress') {
+    if (entry.type === 'operation_progress' || entry.type === 'operation_completion') {
       if (entry.operationId) operationIds.add(entry.operationId);
-      const cardKind = delegationCardKindForOperationKind(entry.operationKind);
-      for (const opItem of entry.items) {
-        if (cardKind && opItem.target?.sessionId) {
-          const key = `${cardKind}:${opItem.target.sessionId}`;
-          kindSessionKeys.add(key);
-          if (opItem.status === 'failed') failedKindSessionKeys.add(key);
-        }
-      }
-    } else if (entry.type === 'operation_completion') {
-      if (entry.operationId) operationIds.add(entry.operationId);
-      const cardKind = delegationCardKindForOperationKind(entry.operationKind);
-      for (const opItem of getOperationCompletionItems(entry)) {
-        if (cardKind && opItem.target?.sessionId) {
-          const key = `${cardKind}:${opItem.target.sessionId}`;
-          kindSessionKeys.add(key);
-          if (opItem.status === 'failed') failedKindSessionKeys.add(key);
-        }
-      }
     } else if (entry.type === 'operation_completion_batch') {
       for (const member of entry.members ?? []) {
         if (!hasVisibleOperationContent(member)) continue;
         if (member.operationId) operationIds.add(member.operationId);
+      }
+    }
+  }
+};
+
+const collectUnscopedSystemDelegationKeysFromMessage = (
+  message: SessionHistoryParsed,
+  kindSessionKeys: Set<string>
+): void => {
+  for (const entry of message.items) {
+    if (!hasVisibleOperationContent(entry)) continue;
+    if (entry.type === 'operation_progress') {
+      if (entry.operationId) continue;
+      const cardKind = delegationCardKindForOperationKind(entry.operationKind);
+      for (const opItem of entry.items) {
+        if (cardKind && opItem.target?.sessionId) {
+          kindSessionKeys.add(`${cardKind}:${opItem.target.sessionId}`);
+        }
+      }
+    } else if (entry.type === 'operation_completion') {
+      if (entry.operationId) continue;
+      const cardKind = delegationCardKindForOperationKind(entry.operationKind);
+      for (const opItem of getOperationCompletionItems(entry)) {
+        if (cardKind && opItem.target?.sessionId) {
+          kindSessionKeys.add(`${cardKind}:${opItem.target.sessionId}`);
+        }
+      }
+    } else if (entry.type === 'operation_completion_batch') {
+      for (const member of entry.members ?? []) {
+        if (!hasVisibleOperationContent(member) || member.operationId) continue;
         const cardKind = delegationCardKindForOperationKind(member.operationKind);
         for (const opItem of getOperationCompletionItems(member)) {
           if (cardKind && opItem.target?.sessionId) {
-            const key = `${cardKind}:${opItem.target.sessionId}`;
-            kindSessionKeys.add(key);
-            if (opItem.status === 'failed') failedKindSessionKeys.add(key);
+            kindSessionKeys.add(`${cardKind}:${opItem.target.sessionId}`);
           }
         }
       }
@@ -2769,25 +2777,31 @@ const collectSystemDelegationsFromMessage = (
   }
 };
 
-const collectStreamSystemDelegations = (
-  items: readonly ChatStreamItem[]
-): PaSuppressedDelegations | undefined => {
+const collectStreamSystemOperationIds = (items: readonly ChatStreamItem[]): ReadonlySet<string> => {
   const operationIds = new Set<string>();
-  const kindSessionKeys = new Set<string>();
-  const failedKindSessionKeys = new Set<string>();
   for (const entry of items) {
     if (entry.type !== 'message' || entry.message.role !== 'system') continue;
-    collectSystemDelegationsFromMessage(
-      entry.message,
-      operationIds,
-      kindSessionKeys,
-      failedKindSessionKeys
-    );
+    collectSystemOperationIdsFromMessage(entry.message, operationIds);
   }
-  if (operationIds.size === 0 && kindSessionKeys.size === 0 && failedKindSessionKeys.size === 0) {
-    return undefined;
+  return operationIds;
+};
+
+const collectAdjacentUnscopedSystemDelegationKeys = (
+  items: readonly ChatStreamItem[],
+  position: number
+): ReadonlySet<string> | undefined => {
+  const kindSessionKeys = new Set<string>();
+  for (let idx = position - 1; idx >= 0; idx -= 1) {
+    const candidate = items[idx];
+    if (!candidate || candidate.type !== 'message' || candidate.message.role !== 'system') break;
+    collectUnscopedSystemDelegationKeysFromMessage(candidate.message, kindSessionKeys);
   }
-  return { operationIds, kindSessionKeys, failedKindSessionKeys };
+  for (let idx = position + 1; idx < items.length; idx += 1) {
+    const candidate = items[idx];
+    if (!candidate || candidate.type !== 'message' || candidate.message.role !== 'system') break;
+    collectUnscopedSystemDelegationKeysFromMessage(candidate.message, kindSessionKeys);
+  }
+  return kindSessionKeys.size > 0 ? kindSessionKeys : undefined;
 };
 
 const isPaNativeItemWithSurfaceKey = (
@@ -2840,7 +2854,11 @@ export const buildChatVirtualRows = ({
   paMode?: boolean;
 }): ChatVirtualRow[] => {
   const rows: ChatVirtualRow[] = [];
-  const streamSuppressedDelegations = paMode ? collectStreamSystemDelegations(items) : undefined;
+  const streamOperationIds = paMode ? collectStreamSystemOperationIds(items) : undefined;
+  const sharedStreamSuppressedDelegations: PaSuppressedDelegations | undefined =
+    streamOperationIds && streamOperationIds.size > 0
+      ? { operationIds: streamOperationIds }
+      : undefined;
 
   for (let position = 0; position < items.length; position += 1) {
     const item = items[position];
@@ -2929,12 +2947,23 @@ export const buildChatVirtualRows = ({
             entry.type === 'subagent_task'
         );
       if (hasAnyRenderablePaContent) {
+        const adjacentUnscopedKindSessionKeys = collectAdjacentUnscopedSystemDelegationKeys(
+          items,
+          position
+        );
+        const suppressedDelegations: PaSuppressedDelegations | undefined =
+          adjacentUnscopedKindSessionKeys
+            ? {
+                operationIds: streamOperationIds ?? new Set<string>(),
+                adjacentUnscopedKindSessionKeys,
+              }
+            : sharedStreamSuppressedDelegations;
         rows.push({
           type: 'assistant',
           key: `assistant:${message.id}:pa-turn`,
           messageIndex,
           item,
-          content: { kind: 'pa_turn', suppressedDelegations: streamSuppressedDelegations },
+          content: { kind: 'pa_turn', suppressedDelegations },
           isFirstRowForMessage: true,
           isLastRowForMessage: true,
           endsRound: nextIsUser,
@@ -9091,9 +9120,12 @@ const areAssistantVirtualContentsEqual = (
       const bSup = b.suppressedDelegations;
       if (aSup === bSup) return true;
       if (!aSup || !bSup) return false;
-      const setsEqual = (x: ReadonlySet<string>, y: ReadonlySet<string>): boolean => {
+      const setsEqual = (
+        x: ReadonlySet<string> | undefined,
+        y: ReadonlySet<string> | undefined
+      ): boolean => {
         if (x === y) return true;
-        if (x.size !== y.size) return false;
+        if (!x || !y || x.size !== y.size) return false;
         for (const value of x) {
           if (!y.has(value)) return false;
         }
@@ -9101,8 +9133,7 @@ const areAssistantVirtualContentsEqual = (
       };
       return (
         setsEqual(aSup.operationIds, bSup.operationIds) &&
-        setsEqual(aSup.kindSessionKeys, bSup.kindSessionKeys) &&
-        setsEqual(aSup.failedKindSessionKeys, bSup.failedKindSessionKeys)
+        setsEqual(aSup.adjacentUnscopedKindSessionKeys, bSup.adjacentUnscopedKindSessionKeys)
       );
     }
     default:

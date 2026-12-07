@@ -169,6 +169,19 @@ export type PaPendingReactionsState = {
   wakes: PaPendingReactionWake[];
 };
 
+export function parsePendingReactionsFileContent(raw: string): PaPendingReactionsState | null {
+  try {
+    const parsed = PaPendingReactionsFileSchema.safeParse(JSON.parse(raw));
+    if (!parsed.success) return null;
+    return {
+      items: parsed.data.items,
+      wakes: parsed.data.wakes,
+    };
+  } catch {
+    return null;
+  }
+}
+
 const compareIsoAsc = (a: string, b: string): number => {
   const pa = Date.parse(a);
   const pb = Date.parse(b);
@@ -792,16 +805,25 @@ export class PaLineStore {
       wakes?: readonly PaPendingReactionWake[];
     }
   ): Promise<void> {
+    const wakes = state.wakes ?? [];
     return this.enqueue(workspaceId, async () => {
-      const dirs = (await this.resolveSafeDirs(workspaceId, true))!;
+      const isEmpty = state.items.length === 0 && wakes.length === 0;
+      const dirs = await this.resolveSafeDirs(workspaceId, !isEmpty);
+      if (!dirs) return;
       const reactionsPath = path.join(dirs.lineDir, 'pending-reactions.json');
+      if (isEmpty) {
+        await fs.promises.unlink(reactionsPath).catch((error: NodeJS.ErrnoException) => {
+          if (error?.code !== 'ENOENT') throw error;
+        });
+        return;
+      }
       await this.writeAtomicReplace(
         reactionsPath,
         `${JSON.stringify(
           {
             v: BOARD_LINE_SCHEMA_VERSION,
             items: state.items,
-            wakes: state.wakes ?? [],
+            wakes,
           },
           null,
           2

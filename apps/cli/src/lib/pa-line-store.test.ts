@@ -1,7 +1,11 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { MachineId, MachineMeta } from '@lody/shared';
+import { getLanHubWorkspaceId } from '@lody/shared/lan-hub';
+import { LanFileHandoff } from './lan/lan-file-handoff';
+import { lanPaLineFileClient } from './lan/lan-files';
 import {
   PA_LINE_MAX_PINS,
   PaLineStore,
@@ -119,6 +123,103 @@ describe('PaLineStore', () => {
       expect(importedState.lastDeliveredWatermarkMs).toBe(1_700_000_000_000);
     } finally {
       await fs.promises.rm(targetDir, { recursive: true, force: true });
+    }
+  });
+
+  it('omits empty pending-reactions.json, skips empty rejection without inflating count, and blocks non-empty transfer to older hosts', async () => {
+    const lanId = 'lan_hebi8_compat_test';
+    const lanWorkspaceId = getLanHubWorkspaceId(lanId);
+    const sourceMachine = 'mac-v2' as MachineId;
+    const oldTargetMachine = 'mac-old-0119' as MachineId;
+
+    await store.writeState(lanWorkspaceId, { lastDeliveredWatermarkMs: 1_700_000_001_000 });
+    await store.writePendingReactions(lanWorkspaceId, { items: [], wakes: [] });
+    const emptyFiles = await store.listTransferableLineFiles(lanWorkspaceId);
+    expect(emptyFiles.map((file) => file.relativePath)).toEqual(['state.json']);
+
+    const handoff = new LanFileHandoff({
+      machineId: sourceMachine,
+      logger: { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} } as never,
+      hubs: () => [{ id: lanId, token: 'test-token-1234' } as never],
+      workspace: () =>
+        ({
+          readMachine: async () =>
+            ({
+              id: oldTargetMachine,
+              name: 'Old Host',
+              lanTerminal: { version: 1, host: '127.0.0.1', port: 9999 },
+              protocolCapabilities: { lanFiles: 1 },
+            }) as unknown as MachineMeta,
+        }) as never,
+      localSessions: () => null,
+      paLineStore: store,
+    });
+
+    const putSpy = vi.spyOn(lanPaLineFileClient, 'put');
+    try {
+      putSpy.mockImplementation(async ({ path: relativePath }) => {
+        if (relativePath === 'pending-reactions.json') {
+          throw new Error('invalid_path:Disallowed PA line path "pending-reactions.json"');
+        }
+        return { ok: true, sizeBytes: 16 } as never;
+      });
+
+      const cleanSwitch = await handoff.transferPaLineDirectory(
+        lanWorkspaceId,
+        sourceMachine,
+        oldTargetMachine
+      );
+      expect(cleanSwitch).toEqual({ transferredFiles: 1 });
+      expect(putSpy.mock.calls.map((call) => call[0].path)).toEqual(['state.json']);
+
+      const staleEmptyPath = path.join(
+        tmpDir,
+        'pa',
+        lanWorkspaceId,
+        'line',
+        'pending-reactions.json'
+      );
+      await fs.promises.writeFile(
+        staleEmptyPath,
+        JSON.stringify({ v: 1, items: [], wakes: [] }),
+        'utf8'
+      );
+      putSpy.mockClear();
+      const skippedEmpty = await handoff.transferPaLineDirectory(
+        lanWorkspaceId,
+        sourceMachine,
+        oldTargetMachine
+      );
+      expect(skippedEmpty).toEqual({ transferredFiles: 1 });
+
+      await store.writePendingReactions(lanWorkspaceId, {
+        items: [
+          {
+            targetId: 'say_pending1',
+            emoji: '👍',
+            timestamp: '2026-12-07T12:00:00.000Z',
+          },
+        ],
+        wakes: [],
+      });
+      await expect(
+        handoff.transferPaLineDirectory(lanWorkspaceId, sourceMachine, oldTargetMachine)
+      ).rejects.toThrow(/PA_HOST_UPGRADE_REQUIRED/);
+
+      await store.writePendingReactions(lanWorkspaceId, { items: [], wakes: [] });
+      expect(fs.existsSync(staleEmptyPath)).toBe(false);
+
+      putSpy.mockImplementation(async ({ path: relativePath }) => {
+        if (relativePath === 'state.json') {
+          throw new Error('invalid_path:Disallowed PA line path "state.json"');
+        }
+        return { ok: true, sizeBytes: 16 } as never;
+      });
+      await expect(
+        handoff.transferPaLineDirectory(lanWorkspaceId, sourceMachine, oldTargetMachine)
+      ).rejects.toThrow(/invalid_path:Disallowed PA line path "state\.json"/);
+    } finally {
+      putSpy.mockRestore();
     }
   });
 });

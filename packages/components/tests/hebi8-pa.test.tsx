@@ -1561,9 +1561,7 @@ describe('Hebi8 PA native StyleX components', () => {
       expect(paRow).toBeDefined();
       if (paRow && paRow.type === 'assistant' && paRow.content.kind === 'pa_turn') {
         expect(paRow.content.suppressedDelegations?.operationIds.has('op-1')).toBe(true);
-        expect(
-          paRow.content.suppressedDelegations?.kindSessionKeys.has('create:sess-created-1')
-        ).toBe(true);
+        expect(paRow.content.suppressedDelegations?.adjacentUnscopedKindSessionKeys).toBeUndefined();
       }
 
       const StoryComp = Hebi8PaStoriesMeta.component!;
@@ -1780,6 +1778,91 @@ describe('Hebi8 PA native StyleX components', () => {
     const failedChat = view.container.querySelector('[data-operation-reply-card="failed"]');
     expect(failedChat).not.toBeNull();
     expect(failedChat?.textContent).toContain('Target machine offline');
+
+    const earlierFailedSystemRow: SessionHistoryParsed = {
+      id: 'sys-earlier-failed-chat',
+      role: 'system',
+      timestamp: '2026-12-07T11:05:00.000Z',
+      items: [
+        {
+          type: 'operation_progress',
+          operationId: 'op-earlier-failed-1',
+          operationKind: 'session_chat',
+          items: [
+            {
+              label: 'devNuc · Worker',
+              status: 'failed',
+              target: { sessionId: 'sess-shared-target' as SessionId },
+            },
+          ],
+        },
+      ],
+    };
+    const laterNoOpIdFailedChatTurn: SessionHistoryParsed = {
+      id: 'a-later-wait-chat-fail',
+      role: 'assistant',
+      timestamp: '2026-12-07T11:06:00.000Z',
+      finished: true,
+      items: [
+        {
+          type: 'tool_call',
+          toolCallId: 'tc-chat-wait-fail-no-opid',
+          toolName: 'mcp_lody_lody_session_chat',
+          title: 'Send to worker',
+          status: 'failed',
+          rawInput: {
+            sessionId: 'sess-shared-target',
+            prompt: 'second wait=true attempt without operationId',
+            wait: true,
+          },
+        },
+      ],
+    };
+    const laterRows = buildChatVirtualRows({
+      items: [
+        {
+          type: 'message',
+          sessionId: 'sess-pa' as SessionId,
+          message: earlierFailedSystemRow,
+          turnIndex: 0,
+        },
+        {
+          type: 'message',
+          sessionId: 'sess-pa' as SessionId,
+          message: interveningUser,
+          turnIndex: 1,
+        },
+        {
+          type: 'message',
+          sessionId: 'sess-pa' as SessionId,
+          message: laterNoOpIdFailedChatTurn,
+          turnIndex: 2,
+        },
+      ],
+      lastAssistantMessageId: 'a-later-wait-chat-fail',
+      expansionVersion: 0,
+      paMode: true,
+    });
+    const laterPaRow = laterRows.find(
+      (row) => row.type === 'assistant' && row.content.kind === 'pa_turn'
+    );
+    expect(laterPaRow).toBeDefined();
+    const laterSuppressed =
+      laterPaRow && laterPaRow.type === 'assistant' && laterPaRow.content.kind === 'pa_turn'
+        ? laterPaRow.content.suppressedDelegations
+        : undefined;
+    const laterView = await mount(
+      <PaAssistantTurnView
+        turnId="a-later-wait-chat-fail"
+        items={laterNoOpIdFailedChatTurn.items}
+        suppressedDelegations={laterSuppressed}
+      />
+    );
+    const secondFailedChat = laterView.container.querySelector(
+      '[data-operation-reply-card="failed"]'
+    );
+    expect(secondFailedChat).not.toBeNull();
+    expect(secondFailedChat?.textContent).toContain('second wait=true attempt without operationId');
   });
 
   it('preserves paReactions across buildChatStreamItems beyond 20-turn tail and overlays optimistic toggles via mergePaTurnUserReactions', () => {

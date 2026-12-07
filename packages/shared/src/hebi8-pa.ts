@@ -354,6 +354,23 @@ export function stripPaSayForV1Wire(payload: PaSayPayload): Omit<PaSayPayload, '
   };
 }
 
+export function stampPaSayOntoMeta(rawMeta: unknown, paSay: PaSayPayload): Record<string, unknown> {
+  const prevMeta =
+    rawMeta && typeof rawMeta === 'object' ? (rawMeta as Record<string, unknown>) : {};
+  const prevLody =
+    prevMeta.lody && typeof prevMeta.lody === 'object'
+      ? (prevMeta.lody as Record<string, unknown>)
+      : {};
+  return {
+    ...prevMeta,
+    lody: {
+      ...prevLody,
+      paSay: stripPaSayForV1Wire(paSay),
+      ...(paSay.timestamp ? { paSayTimestamp: paSay.timestamp } : {}),
+    },
+  };
+}
+
 export function paSayPartTargetId(spokeId: string, partIndex: number): string {
   return partIndex === 0 ? spokeId : `${spokeId}:${partIndex}`;
 }
