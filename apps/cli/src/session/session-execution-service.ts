@@ -2000,7 +2000,11 @@ export class SessionExecutionService {
         return;
       }
       const freshMeta = (await sessionDoc.getMetaState?.().catch(() => undefined)) ?? preTurnMeta;
-      if (freshMeta.isArchived || freshMeta.boardRole === 'coordinator') {
+      if (
+        freshMeta.isArchived ||
+        freshMeta.boardRole === 'coordinator' ||
+        (await this.isPaSessionId(sessionId))
+      ) {
         return;
       }
       let rolloverState: SessionRolloverState | undefined;
@@ -2941,7 +2945,8 @@ export class SessionExecutionService {
       compactionResult.compacted &&
       !interruptedExplicitCompact &&
       (compactionResult.reason === 'acp_marker' || compactionResult.reason === 'usage_drop') &&
-      context.preTurnMeta.boardRole !== 'coordinator'
+      context.preTurnMeta.boardRole !== 'coordinator' &&
+      !(await this.isPaSessionId(sessionId))
     ) {
       await this.sessionRollover.markDegradedByNativeCompact(sessionId);
     }
@@ -2984,7 +2989,7 @@ export class SessionExecutionService {
       isMaintenance: this.turnRuntimeBySession.get(sessionId)?.maintenance === true,
       readSessionMeta: () => this.getSessionMeta(sessionId),
       onIdleCompaction: async (sid, meta) => {
-        if (meta?.boardRole !== 'coordinator') {
+        if (meta?.boardRole !== 'coordinator' && !(await this.isPaSessionId(sid))) {
           await this.sessionRollover.markDegradedByNativeCompact(sid);
         }
       },
@@ -3148,10 +3153,13 @@ export class SessionExecutionService {
       const doc = await this.deps.workspaceDocument.getOrCreateSessionDoc(options.sessionId);
       const backend = await this.getSessionBackend(doc, options.sessionId);
       const existing = await backend.readTurn(options.userTurnId).catch(() => undefined);
-      const text = extractTurnPromptText(
-        resolveSessionExecutionInputBlocks(options.inputConfig),
-        options.inputConfig.prompt
-      );
+      const resolvedBlocks = resolveSessionExecutionInputBlocks(options.inputConfig);
+      const text = extractTurnPromptText(resolvedBlocks, options.inputConfig.prompt);
+      const hasAttachments =
+        resolvedBlocks.some((block) => block.type !== 'text') ||
+        Boolean(
+          options.inputConfig.issuePRMentions && options.inputConfig.issuePRMentions.length > 0
+        );
       if (!existing || existing.state !== 'ready') {
         const entry = {
           id: options.userTurnId,
@@ -3166,6 +3174,14 @@ export class SessionExecutionService {
           items: text ? [{ type: 'text' as const, text }] : [],
         };
         await backend.appendHistoryTurn(entry);
+      } else {
+        await backend.applyHistoryAction({
+          kind: 'user-status',
+          turnId: options.userTurnId,
+          status: 'pending',
+          requeueUndelivered: true,
+          clearDeliveredSteer: true,
+        });
       }
       await this.deps.paRuntime.ingestUserTurn(
         options.sessionId,
@@ -3175,6 +3191,7 @@ export class SessionExecutionService {
           timestamp: options.timestamp,
           paReplyTo: options.inputConfig.paReplyTo,
           immediate: options.inputConfig._paImmediate === true,
+          hasAttachments,
         },
         paSetting
       );
@@ -3182,8 +3199,9 @@ export class SessionExecutionService {
         type: 'session/steer_response',
         sessionId: options.sessionId,
         userTurnId: options.userTurnId,
-        applied: true,
-        disposition: 'applied',
+        applied: false,
+        recoveryOwned: true,
+        disposition: 'busy',
       };
     }
     const reject = (
@@ -8152,17 +8170,38 @@ export class SessionExecutionService {
     return setting?.paSessionId === sessionId;
   }
 
-  private replacePrimaryPromptTextBlock(
+  private augmentPromptBlocksForPa(
     blocks: ContentBlock[],
-    replacementText: string
+    prepared: {
+      prefixText: string | null;
+      coalescedExtraText: string | null;
+      primaryOverrideText: string | null;
+    }
   ): ContentBlock[] {
     const next = [...blocks];
-    const textIndex = next.findIndex((block) => block.type === 'text');
-    if (textIndex >= 0) {
-      next[textIndex] = { type: 'text', text: replacementText };
-      return next;
+    if (prepared.primaryOverrideText !== null) {
+      let lastTextIndex = -1;
+      for (let idx = next.length - 1; idx >= 0; idx -= 1) {
+        if (next[idx]?.type === 'text') {
+          lastTextIndex = idx;
+          break;
+        }
+      }
+      if (lastTextIndex >= 0) {
+        next[lastTextIndex] = { type: 'text', text: prepared.primaryOverrideText };
+      } else {
+        next.push({ type: 'text', text: prepared.primaryOverrideText });
+      }
     }
-    return [{ type: 'text', text: replacementText }, ...next];
+    const result: ContentBlock[] = [];
+    if (prepared.prefixText) {
+      result.push({ type: 'text', text: prepared.prefixText });
+    }
+    result.push(...next);
+    if (prepared.coalescedExtraText) {
+      result.push({ type: 'text', text: prepared.coalescedExtraText });
+    }
+    return result;
   }
 
   /**
@@ -9402,6 +9441,11 @@ export class SessionExecutionService {
           yield* self.tryPromise(() =>
             self.setDispatchHandled(sessionId, sessionDoc, executionUserTurnId)
           );
+          if (self.deps.paRuntime) {
+            yield* self.tryPromise(() =>
+              self.deps.paRuntime!.confirmRoundDispatched(sessionId, executionUserTurnId)
+            );
+          }
         }
         return;
       }
@@ -9417,7 +9461,7 @@ export class SessionExecutionService {
             freshAcpSession: freshAgentSession || justRolledOverInThisTurn,
           })
         );
-        promptBlocks = self.replacePrimaryPromptTextBlock(promptBlocks, prepared.promptText);
+        promptBlocks = self.augmentPromptBlocksForPa(promptBlocks, prepared);
         runtime.afterRelease.push(async () => {
           const outcome = await self.deps.paRuntime!.finishRound({
             sessionId,
@@ -9434,6 +9478,7 @@ export class SessionExecutionService {
       }
 
       const rolloverStateBeforeTurn =
+        !isPaContinueSession &&
         !justRolledOverInThisTurn &&
         !isHiddenSystemDispatchSource(dispatchOptions?.dispatchSource) &&
         preTurnMeta &&
@@ -9483,6 +9528,14 @@ export class SessionExecutionService {
       // cannot establish that the replacement did not consume the prompt.
       yield* ownerChanged ? prompt(promptBlocks) : promptWithStaleACPRecovery(promptBlocks);
       const promptCompletedNormally = !runtime.promptFailed;
+      if (isPaContinueSession && self.deps.paRuntime && promptCompletedNormally) {
+        yield* self.tryPromise(() =>
+          self.deps.paRuntime!.confirmRoundDispatched(
+            sessionId,
+            executionUserTurnId ?? runtime.turnId
+          )
+        );
+      }
 
       const completedTurnId = runtime.turnId;
       const completedUserTurnId = runtime.userTurnId ?? executionUserTurnId;
@@ -9721,6 +9774,7 @@ export class SessionExecutionService {
             runtime.invocation?.inputConfig?.prompt
           );
         if (
+          !isPaContinueSession &&
           compactionResult.compacted &&
           !effectiveExplicitCompactTurn &&
           (compactionResult.reason === 'acp_marker' || compactionResult.reason === 'usage_drop') &&
@@ -9745,6 +9799,7 @@ export class SessionExecutionService {
       }
 
       if (
+        !isPaContinueSession &&
         !isHiddenSystemDispatchSource(dispatchOptions?.dispatchSource) &&
         dispatchOptions?.dispatchSource !== 'goal' &&
         !dispatchOptions?.goalControl &&
@@ -10034,7 +10089,9 @@ export class SessionExecutionService {
           // the freshly warmed ACP node. Skips when the turn is pinned to a native
           // automation session ID or the live ACP session still owns unsettled
           // native background work (deferring retirement safely).
+          const isPaLazyRenewExcluded = yield* self.tryPromise(() => self.isPaSessionId(sessionId));
           const isNormalNonSlashUserTurn =
+            !isPaLazyRenewExcluded &&
             isOrdinaryUserContinueTurn &&
             Boolean(preTurnMeta) &&
             !preTurnMeta!.isArchived &&
@@ -11313,6 +11370,11 @@ export class SessionExecutionService {
               yield* self.tryPromise(() =>
                 self.setDispatchHandled(sessionId, sessionDoc, userTurnId)
               );
+              if (self.deps.paRuntime) {
+                yield* self.tryPromise(() =>
+                  self.deps.paRuntime!.confirmRoundDispatched(sessionId, userTurnId)
+                );
+              }
             }
             return undefined;
           }
@@ -11328,7 +11390,7 @@ export class SessionExecutionService {
                 freshAcpSession: true,
               })
             );
-            promptBlocks = self.replacePrimaryPromptTextBlock(promptBlocks, prepared.promptText);
+            promptBlocks = self.augmentPromptBlocksForPa(promptBlocks, prepared);
             runtime.afterRelease.push(async () => {
               const outcome = await self.deps.paRuntime!.finishRound({
                 sessionId,
@@ -11365,6 +11427,11 @@ export class SessionExecutionService {
 
           yield* prompt(promptBlocks);
           const promptCompletedNormally = !runtime.promptFailed;
+          if (isPaStartSession && self.deps.paRuntime && promptCompletedNormally) {
+            yield* self.tryPromise(() =>
+              self.deps.paRuntime!.confirmRoundDispatched(sessionId, userTurnId ?? runtime.turnId)
+            );
+          }
 
           const completedTurnId = runtime.turnId;
           const completedUserTurnId = runtime.userTurnId ?? userTurnId;
@@ -11492,6 +11559,7 @@ export class SessionExecutionService {
               runtime.invocation?.inputConfig?.prompt ?? acpSessionConfig.prompt
             );
             if (
+              !isPaStartSession &&
               compactionResult.compacted &&
               !startExplicitCompact &&
               (compactionResult.reason === 'acp_marker' ||
@@ -11505,6 +11573,7 @@ export class SessionExecutionService {
           }
 
           if (
+            !isPaStartSession &&
             !isHiddenSystemDispatchSource(dispatchOptions?.dispatchSource) &&
             dispatchOptions?.dispatchSource !== 'goal' &&
             !dispatchOptions?.goalControl &&

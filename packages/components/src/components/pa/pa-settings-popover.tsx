@@ -2,6 +2,7 @@ import * as stylex from '@stylexjs/stylex';
 import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
 import { control, radius, space, text, z } from '@lody/ui/tokens/scales.stylex';
 import { Check, Laptop, Server } from 'lucide-react';
+import { useEffect } from 'react';
 import {
   HEBI8_PA_DEFAULT_HOLD_MS,
   isEligiblePaHostMachine,
@@ -129,27 +130,50 @@ export interface PaSettingsPopoverProps {
   machines: readonly MachineMeta[];
   inRound?: boolean;
   switchingHost?: boolean;
+  onClose?: () => void;
   onSelectHost: (machineId: MachineId) => void;
   onChangeHoldMs: (holdMs: number) => void;
   onChangeLegacyBoardsMode: (mode: PaLegacyBoardsMode) => void;
 }
 
+function formatMachineDisplayName(machine: MachineMeta): string {
+  const named = machine.name?.trim();
+  if (named) return named;
+  const hostField = (machine as { hostname?: string }).hostname?.trim();
+  if (hostField) return hostField;
+  return '未命名设备';
+}
+
 /**
  * Compact header settings popover anchored to `<SlidersHorizontal />`:
  * host machine selector (Hub-only `--no-agent` machines disabled), burst hold toggle (`关 / 1.8s`),
- * and legacy Boards visibility toggle (`只读 / 隐藏`). Zero explanatory copy.
+ * and legacy Boards 3-state selector (`只读 / 隐藏 / 完整`). Closes on Escape. Zero explanatory copy.
  */
 export function PaSettingsPopover({
   setting,
   machines,
   inRound = false,
   switchingHost = false,
+  onClose,
   onSelectHost,
   onChangeHoldMs,
   onChangeLegacyBoardsMode,
 }: PaSettingsPopoverProps) {
   const holdEnabled = setting.holdMs > 0;
-  const legacyHidden = setting.legacyBoardsMode === 'hidden';
+  const legacyMode = setting.legacyBoardsMode;
+
+  useEffect(() => {
+    if (!onClose) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown, true);
+    return () => window.removeEventListener('keydown', handleKeyDown, true);
+  }, [onClose]);
 
   return (
     <div
@@ -183,7 +207,7 @@ export function PaSettingsPopover({
               >
                 <Icon size={13} aria-hidden />
                 <span {...stylex.props(styles.machineName)}>
-                  {machine.name?.trim() || machine.id}
+                  {formatMachineDisplayName(machine)}
                 </span>
                 {!eligible ? <span {...stylex.props(styles.hubTag)}>Hub</span> : null}
                 {active ? <Check size={13} aria-hidden {...stylex.props(styles.checkIcon)} /> : null}
@@ -220,19 +244,36 @@ export function PaSettingsPopover({
         <div role="group" aria-label="旧看板" {...stylex.props(styles.segmented)}>
           <button
             type="button"
-            aria-pressed={!legacyHidden}
+            aria-pressed={legacyMode === 'readonly'}
             onClick={() => onChangeLegacyBoardsMode('readonly')}
-            {...stylex.props(styles.segmentButton, !legacyHidden && styles.segmentButtonActive)}
+            {...stylex.props(
+              styles.segmentButton,
+              legacyMode === 'readonly' && styles.segmentButtonActive
+            )}
           >
             只读
           </button>
           <button
             type="button"
-            aria-pressed={legacyHidden}
+            aria-pressed={legacyMode === 'hidden'}
             onClick={() => onChangeLegacyBoardsMode('hidden')}
-            {...stylex.props(styles.segmentButton, legacyHidden && styles.segmentButtonActive)}
+            {...stylex.props(
+              styles.segmentButton,
+              legacyMode === 'hidden' && styles.segmentButtonActive
+            )}
           >
             隐藏
+          </button>
+          <button
+            type="button"
+            aria-pressed={legacyMode === 'active'}
+            onClick={() => onChangeLegacyBoardsMode('active')}
+            {...stylex.props(
+              styles.segmentButton,
+              legacyMode === 'active' && styles.segmentButtonActive
+            )}
+          >
+            完整
           </button>
         </div>
       </div>

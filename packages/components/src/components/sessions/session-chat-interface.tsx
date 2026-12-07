@@ -802,6 +802,7 @@ const styles = stylex.create({
   },
   hiddenHeaderActions: { display: 'none' },
   btwLayoutRow: {
+    position: 'relative',
     display: 'flex',
     minHeight: 0,
     minWidth: 0,
@@ -2922,6 +2923,7 @@ export const SessionChatInterface = memo(
     );
     const [paTreeOpen, setPaTreeOpen] = useState(false);
     const [paSettingsOpen, setPaSettingsOpen] = useState(false);
+    const paSettingsTriggerRef = useRef<HTMLButtonElement | null>(null);
     const [paFocusedNodeId, setPaFocusedNodeId] = useState<string | null>(null);
     const [paReplyTo, setPaReplyTo] = useState<PaReplyTo | null>(null);
     const unreadWorkspaceSessionIds = useMemo(() => {
@@ -8777,9 +8779,10 @@ export const SessionChatInterface = memo(
               {!shouldHideHeader &&
                 (isPaConversation && hebi8PaSetting ? (
                   <SessionConversationPageHeader
+                    sidePanel
                     startSlot={headerStartSlot}
                     titleSlot={<span {...stylex.props(styles.paHeaderTitle)}>{HEBI8_PA_TITLE}</span>}
-                    desktopActionsSlot={
+                    endSlot={
                       <div {...stylex.props(styles.paHeaderActions)}>
                         <Button
                           variant="ghost"
@@ -8799,6 +8802,7 @@ export const SessionChatInterface = memo(
                           />
                         </Button>
                         <Button
+                          ref={paSettingsTriggerRef}
                           variant="ghost"
                           size="small"
                           icon
@@ -8818,6 +8822,10 @@ export const SessionChatInterface = memo(
                             machines={workspaceMachines}
                             inRound={isAgentBusy}
                             switchingHost={hebi8Pa.switchingHost}
+                            onClose={() => {
+                              setPaSettingsOpen(false);
+                              paSettingsTriggerRef.current?.focus();
+                            }}
                             onSelectHost={(machineId) => {
                               void hebi8Pa.switchHost(machineId);
                             }}
@@ -9634,6 +9642,10 @@ export const SessionChatInterface = memo(
                       loading={hebi8Pa.treeLoading}
                       folding={hebi8Pa.folding}
                       focusedNodeId={paFocusedNodeId}
+                      overlay={
+                        isMobile ||
+                        (btwContainerWidth !== null && btwContainerWidth > 0 && btwContainerWidth < 860)
+                      }
                       onClose={() => setPaTreeOpen(false)}
                       onFoldNow={() => {
                         void hebi8Pa.foldCurrentSegment();

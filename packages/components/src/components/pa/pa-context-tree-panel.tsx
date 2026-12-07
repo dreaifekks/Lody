@@ -1,7 +1,8 @@
 import * as stylex from '@stylexjs/stylex';
-import { colors } from '@lody/ui/tokens/colors.stylex';
+import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
 import { control, radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { Button } from '@lody/ui/button';
+import { Spinner } from '@lody/ui/spinner';
 import {
   ChevronDown,
   ChevronRight,
@@ -9,9 +10,10 @@ import {
   FoldVertical,
   GitBranch,
   Pin,
+  RotateCw,
   X,
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   PaExpandedSegmentTurn,
   PaLineExpandResult,
@@ -19,9 +21,29 @@ import type {
   PaLineTreeResult,
 } from '@lody/shared';
 
+const NARROW_MEDIA = '@media (max-width: 859px)';
+
 const styles = stylex.create({
+  backdrop: {
+    display: { default: 'none', [NARROW_MEDIA]: 'block' },
+    position: 'absolute',
+    inset: 0,
+    zIndex: 19,
+    backgroundColor: 'rgba(0, 0, 0, 0.28)',
+    borderWidth: 0,
+    padding: 0,
+    cursor: 'default',
+  },
+  backdropOverlay: {
+    display: 'block',
+  },
   panel: {
-    width: '320px',
+    position: { default: 'relative', [NARROW_MEDIA]: 'absolute' },
+    insetBlock: { default: 'auto', [NARROW_MEDIA]: 0 },
+    insetInlineEnd: { default: 'auto', [NARROW_MEDIA]: 0 },
+    zIndex: { default: 1, [NARROW_MEDIA]: 20 },
+    width: { default: '320px', [NARROW_MEDIA]: 'min(320px, 100%)' },
+    maxWidth: '100%',
     flexShrink: 0,
     display: 'flex',
     flexDirection: 'column',
@@ -31,6 +53,15 @@ const styles = stylex.create({
     borderInlineStartStyle: 'solid',
     borderInlineStartColor: colors.separator,
     backgroundColor: colors.secondaryBackground,
+    boxShadow: { default: 'none', [NARROW_MEDIA]: shadow.popover },
+  },
+  panelOverlay: {
+    position: 'absolute',
+    insetBlock: 0,
+    insetInlineEnd: 0,
+    zIndex: 20,
+    width: 'min(320px, 100%)',
+    boxShadow: shadow.popover,
   },
   header: {
     height: '48px',
@@ -114,28 +145,38 @@ const styles = stylex.create({
     backgroundColor: colors.separator,
     pointerEvents: 'none',
   },
-  nodeRow: {
+  nodeRowWrap: {
     position: 'relative',
     display: 'flex',
     alignItems: 'center',
-    gap: space[1.5],
+    gap: '2px',
     minHeight: '30px',
     width: '100%',
-    paddingInline: space[1.5],
-    paddingBlock: '4px',
-    borderWidth: 0,
     borderRadius: radius.small,
     backgroundColor: { default: 'transparent', ':hover': colors.hoverFill },
-    color: colors.label,
-    fontSize: text.subheadlineSize,
-    textAlign: 'start',
-    cursor: 'pointer',
   },
   nodeRowChild: {
     paddingInlineStart: space[4],
   },
   nodeRowSelected: {
     backgroundColor: colors.selectedFill,
+  },
+  nodeSelectButton: {
+    flex: '1 1 0',
+    minWidth: 0,
+    display: 'flex',
+    alignItems: 'center',
+    gap: space[1.5],
+    minHeight: '30px',
+    paddingInline: space[1.5],
+    paddingBlock: '4px',
+    borderWidth: 0,
+    borderRadius: radius.small,
+    backgroundColor: 'transparent',
+    color: colors.label,
+    fontSize: text.subheadlineSize,
+    textAlign: 'start',
+    cursor: 'pointer',
   },
   nodeDot: {
     width: '7px',
@@ -160,8 +201,9 @@ const styles = stylex.create({
     display: 'inline-flex',
     alignItems: 'center',
     justifyContent: 'center',
-    width: '18px',
-    height: '18px',
+    width: '20px',
+    height: '20px',
+    marginInlineStart: '2px',
     padding: 0,
     borderWidth: 0,
     borderRadius: radius.mini,
@@ -199,7 +241,9 @@ const styles = stylex.create({
   },
   detailDrawer: {
     flexShrink: 0,
-    maxHeight: '52%',
+    height: '44%',
+    minHeight: '176px',
+    maxHeight: '300px',
     display: 'flex',
     flexDirection: 'column',
     borderTopWidth: '1px',
@@ -208,8 +252,9 @@ const styles = stylex.create({
     backgroundColor: colors.elevatedBackground,
   },
   detailHeader: {
+    flexShrink: 0,
     display: 'flex',
-    alignItems: 'center',
+    alignItems: 'flex-start',
     justifyContent: 'space-between',
     gap: space[2],
     paddingInline: space[3],
@@ -223,15 +268,15 @@ const styles = stylex.create({
     minWidth: 0,
     display: 'flex',
     flexDirection: 'column',
-    gap: '1px',
+    gap: '2px',
   },
   detailTitle: {
     fontSize: text.subheadlineSize,
+    lineHeight: text.subheadlineLeading,
     fontWeight: 500,
     color: colors.label,
-    overflow: 'hidden',
-    textOverflow: 'ellipsis',
-    whiteSpace: 'nowrap',
+    whiteSpace: 'normal',
+    wordBreak: 'break-word',
   },
   detailTime: {
     fontSize: text.captionSize,
@@ -249,7 +294,7 @@ const styles = stylex.create({
   },
   detailBody: {
     flex: '1 1 0',
-    minHeight: 0,
+    minHeight: '88px',
     overflowY: 'auto',
     padding: space[3],
     fontSize: text.footnoteSize,
@@ -257,6 +302,7 @@ const styles = stylex.create({
     color: colors.label,
     whiteSpace: 'pre-wrap',
     wordBreak: 'break-word',
+    overflowWrap: 'anywhere',
   },
   rawTurnsList: {
     display: 'flex',
@@ -278,6 +324,43 @@ const styles = stylex.create({
     fontSize: text.captionSize,
     color: colors.secondaryLabel,
     fontVariantNumeric: 'tabular-nums',
+  },
+  rawStatusRow: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: space[2],
+    color: colors.secondaryLabel,
+    fontSize: text.footnoteSize,
+  },
+  rawErrorBox: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: space[2],
+    padding: space[2],
+    borderRadius: radius.small,
+    backgroundColor: colors.secondaryBackground,
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: colors.separator,
+    color: colors.destructive,
+    fontSize: text.footnoteSize,
+  },
+  retryBtn: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: '4px',
+    height: control.small,
+    paddingInline: space[2],
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: colors.separator,
+    borderRadius: radius.small,
+    backgroundColor: { default: colors.background, ':hover': colors.hoverFill },
+    color: colors.label,
+    fontSize: text.footnoteSize,
+    cursor: 'pointer',
+    flexShrink: 0,
   },
   loadMoreBtn: {
     alignSelf: 'center',
@@ -316,6 +399,8 @@ export interface PaContextTreePanelProps {
   loading?: boolean;
   folding?: boolean;
   focusedNodeId?: string | null;
+  /** Force overlay drawer mode (auto-enabled on narrow viewports `< 860px`). */
+  overlay?: boolean;
   onClose: () => void;
   onFoldNow: () => void;
   onTogglePin: (nodeId: string, pinned: boolean) => void;
@@ -326,17 +411,19 @@ export interface PaContextTreePanelProps {
 }
 
 /**
- * Right-hand vertical Git-Tree context panel:
+ * Right-hand vertical Git-Tree context panel (auto-overlays as a drawer on `< 860px`):
  * - 48px header (`<GitBranch /> 上下文`, `<FoldVertical />`, `<X />`)
  * - Pinned `● 当前对话` row with turn count (resets to 0 after fold)
- * - Newest-to-oldest timeline; fold nodes collapse (`N 段`) and chevron toggles children
- *   with `stopPropagation`; clicking a row opens bottom detail with `<Pin />`, `<Eye />`, `<X />`.
+ * - Newest-to-oldest timeline; fold chevron is a sibling native `<button>` (supports Enter/Space)
+ * - Bottom detail drawer preserves selection across tree updates (e.g. Pin), shows full title,
+ *   and renders loading/error/retry states when expanding raw turns.
  */
 export function PaContextTreePanel({
   tree,
   loading = false,
   folding = false,
   focusedNodeId = null,
+  overlay = false,
   onClose,
   onFoldNow,
   onTogglePin,
@@ -346,9 +433,12 @@ export function PaContextTreePanel({
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(focusedNodeId);
   const [rawOpen, setRawOpen] = useState(false);
   const [rawLoading, setRawLoading] = useState(false);
+  const [rawError, setRawError] = useState<string | null>(null);
   const [rawTurns, setRawTurns] = useState<PaExpandedSegmentTurn[]>([]);
   const [rawNextOffset, setRawNextOffset] = useState<number | undefined>(undefined);
   const [rawHasMore, setRawHasMore] = useState(false);
+  const lastFocusedNodeIdRef = useRef<string | null>(focusedNodeId);
+  const rawRequestSeqRef = useRef(0);
 
   const byId = useMemo(() => {
     const map = new Map<string, PaLineTreeNode>();
@@ -358,16 +448,21 @@ export function PaContextTreePanel({
     return map;
   }, [tree?.nodes]);
 
+  const byIdRef = useRef(byId);
+  byIdRef.current = byId;
+
   useEffect(() => {
-    if (!focusedNodeId) return;
+    if (!focusedNodeId || focusedNodeId === lastFocusedNodeIdRef.current) return;
+    lastFocusedNodeIdRef.current = focusedNodeId;
     setSelectedNodeId(focusedNodeId);
     setRawOpen(false);
+    setRawError(null);
     setRawTurns([]);
     const ancestors: string[] = [];
-    let cursor = byId.get(focusedNodeId);
+    let cursor = byIdRef.current.get(focusedNodeId);
     while (cursor?.parentFoldId) {
       ancestors.push(cursor.parentFoldId);
-      cursor = byId.get(cursor.parentFoldId);
+      cursor = byIdRef.current.get(cursor.parentFoldId);
     }
     if (ancestors.length > 0) {
       setExpandedFoldIds((prev) => {
@@ -376,7 +471,7 @@ export function PaContextTreePanel({
         return next;
       });
     }
-  }, [byId, focusedNodeId]);
+  }, [focusedNodeId]);
 
   const topLevelNodes = useMemo(
     () => (tree?.nodes ?? []).filter((node) => !node.parentFoldId),
@@ -396,24 +491,46 @@ export function PaContextTreePanel({
 
   const loadRawPage = useCallback(
     async (nodeId: string, offset: number, append: boolean) => {
+      const seq = ++rawRequestSeqRef.current;
       setRawLoading(true);
+      setRawError(null);
       try {
         const res = await onExpandNode(nodeId, { offset, limit: 20 });
+        if (rawRequestSeqRef.current !== seq) return;
         const pageTurns = res.turns ?? [];
         setRawTurns((prev) => (append ? [...prev, ...pageTurns] : pageTurns));
         setRawHasMore(res.hasMore);
         setRawNextOffset(res.nextOffset);
+      } catch (error) {
+        if (rawRequestSeqRef.current !== seq) return;
+        setRawError(error instanceof Error && error.message.trim() ? error.message : '加载原文失败');
       } finally {
-        setRawLoading(false);
+        if (rawRequestSeqRef.current === seq) {
+          setRawLoading(false);
+        }
       }
     },
     [onExpandNode]
   );
 
+  const handleSelectNode = useCallback((nodeId: string) => {
+    rawRequestSeqRef.current += 1;
+    setSelectedNodeId(nodeId);
+    setRawOpen(false);
+    setRawLoading(false);
+    setRawError(null);
+    setRawTurns([]);
+    setRawHasMore(false);
+    setRawNextOffset(undefined);
+  }, []);
+
   const handleToggleRaw = useCallback(() => {
     if (!selectedNode || selectedNode.kind !== 'segment') return;
     if (rawOpen) {
+      rawRequestSeqRef.current += 1;
       setRawOpen(false);
+      setRawLoading(false);
+      setRawError(null);
       return;
     }
     setRawOpen(true);
@@ -427,35 +544,19 @@ export function PaContextTreePanel({
     const isFold = node.kind === 'fold';
     const isExpanded = isFold && expandedFoldIds.has(node.id);
     const isSelected = selectedNodeId === node.id;
-    const childNodes: PaLineTreeNode[] = isFold && isExpanded
-      ? [...node.covers]
-          .reverse()
-          .map((id) => byId.get(id))
-          .filter((child): child is PaLineTreeNode => child !== undefined)
-      : [];
+    const childNodes: PaLineTreeNode[] =
+      isFold && isExpanded
+        ? [...node.covers]
+            .reverse()
+            .map((id) => byId.get(id))
+            .filter((child): child is PaLineTreeNode => child !== undefined)
+        : [];
 
     return (
       <div key={node.id}>
         <div
-          role="button"
-          tabIndex={0}
-          data-testid={`pa-tree-node-${node.id}`}
-          aria-selected={isSelected}
-          onClick={() => {
-            setSelectedNodeId(node.id);
-            setRawOpen(false);
-            setRawTurns([]);
-          }}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter' || e.key === ' ') {
-              e.preventDefault();
-              setSelectedNodeId(node.id);
-              setRawOpen(false);
-              setRawTurns([]);
-            }
-          }}
           {...stylex.props(
-            styles.nodeRow,
+            styles.nodeRowWrap,
             isChild && styles.nodeRowChild,
             isSelected && styles.nodeRowSelected
           )}
@@ -466,40 +567,35 @@ export function PaContextTreePanel({
               data-testid={`pa-tree-chevron-${node.id}`}
               aria-label={isExpanded ? '收起' : '展开'}
               aria-expanded={isExpanded}
-              onClick={(e) => {
-                e.stopPropagation();
-                toggleFoldExpand(node.id);
-              }}
+              onClick={() => toggleFoldExpand(node.id)}
               {...stylex.props(styles.chevronBtn)}
             >
               {isExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
             </button>
-          ) : (
-            <span
-              aria-hidden
-              {...stylex.props(
-                styles.nodeDot,
-                node.pinned && styles.nodeDotPinned
-              )}
-            />
-          )}
-          {isFold ? (
-            <span
-              aria-hidden
-              {...stylex.props(
-                styles.nodeDot,
-                styles.nodeDotFold,
-                node.pinned && styles.nodeDotPinned
-              )}
-            />
           ) : null}
-          <span {...stylex.props(styles.nodeTitle)}>{node.title}</span>
-          {node.pinned ? <Pin size={11} aria-hidden {...stylex.props(styles.pinGlyph)} /> : null}
-          {isFold ? (
-            <span {...stylex.props(styles.foldBadge)}>{node.coveredSegments} 段</span>
-          ) : (
-            <span {...stylex.props(styles.timeText)}>{formatCompactTime(node.coversTo)}</span>
-          )}
+          <button
+            type="button"
+            data-testid={`pa-tree-node-${node.id}`}
+            aria-pressed={isSelected}
+            onClick={() => handleSelectNode(node.id)}
+            {...stylex.props(styles.nodeSelectButton)}
+          >
+            <span
+              aria-hidden
+              {...stylex.props(
+                styles.nodeDot,
+                isFold && styles.nodeDotFold,
+                node.pinned && styles.nodeDotPinned
+              )}
+            />
+            <span {...stylex.props(styles.nodeTitle)}>{node.title}</span>
+            {node.pinned ? <Pin size={11} aria-hidden {...stylex.props(styles.pinGlyph)} /> : null}
+            {isFold ? (
+              <span {...stylex.props(styles.foldBadge)}>{node.coveredSegments} 段</span>
+            ) : (
+              <span {...stylex.props(styles.timeText)}>{formatCompactTime(node.coversTo)}</span>
+            )}
+          </button>
         </div>
         {childNodes.map((child) => renderNodeRow(child, true))}
       </div>
@@ -507,136 +603,173 @@ export function PaContextTreePanel({
   };
 
   return (
-    <aside
-      aria-label="上下文"
-      data-testid="pa-context-tree-panel"
-      {...stylex.props(styles.panel)}
-    >
-      <div {...stylex.props(styles.header)}>
-        <div {...stylex.props(styles.headerTitle)}>
-          <GitBranch size={14} aria-hidden />
-          <span>上下文</span>
-        </div>
-        <div {...stylex.props(styles.headerActions)}>
-          <Button
-            variant="ghost"
-            size="mini"
-            icon
-            disabled={!canFold}
-            aria-label="折叠当前对话"
-            data-testid="pa-tree-fold-button"
-            onClick={onFoldNow}
-          >
-            <FoldVertical size={15} />
-          </Button>
-          <Button
-            variant="ghost"
-            size="mini"
-            icon
-            aria-label="关闭上下文面板"
-            onClick={onClose}
-          >
-            <X size={15} />
-          </Button>
-        </div>
-      </div>
-
-      <div {...stylex.props(styles.treeScroll)}>
-        <div data-testid="pa-tree-head-row" {...stylex.props(styles.headRow)}>
-          <span aria-hidden {...stylex.props(styles.headDot)} />
-          <span {...stylex.props(styles.headTitle)}>当前对话</span>
-          <span data-testid="pa-tree-head-turns" {...stylex.props(styles.headCount)}>
-            {headTurns}
-          </span>
-        </div>
-
-        {topLevelNodes.length > 0 ? (
-          <div {...stylex.props(styles.railWrap)}>
-            <span aria-hidden {...stylex.props(styles.railLine)} />
-            {topLevelNodes.map((node) => renderNodeRow(node, false))}
+    <>
+      <button
+        type="button"
+        aria-label="关闭上下文面板"
+        data-testid="pa-context-tree-backdrop"
+        tabIndex={-1}
+        onClick={onClose}
+        {...stylex.props(styles.backdrop, overlay && styles.backdropOverlay)}
+      />
+      <aside
+        aria-label="上下文"
+        data-testid="pa-context-tree-panel"
+        data-pa-tree-overlay={overlay ? 'true' : undefined}
+        {...stylex.props(styles.panel, overlay && styles.panelOverlay)}
+      >
+        <div {...stylex.props(styles.header)}>
+          <div {...stylex.props(styles.headerTitle)}>
+            <GitBranch size={14} aria-hidden />
+            <span>上下文</span>
           </div>
-        ) : !loading ? (
-          <div {...stylex.props(styles.emptyNote)}>尚无折叠节点</div>
-        ) : null}
-      </div>
+          <div {...stylex.props(styles.headerActions)}>
+            <Button
+              variant="ghost"
+              size="mini"
+              icon
+              disabled={!canFold}
+              aria-label="折叠当前对话"
+              data-testid="pa-tree-fold-button"
+              onClick={onFoldNow}
+            >
+              <FoldVertical size={15} />
+            </Button>
+            <Button
+              variant="ghost"
+              size="mini"
+              icon
+              aria-label="关闭上下文面板"
+              data-testid="pa-tree-close-button"
+              onClick={onClose}
+            >
+              <X size={15} />
+            </Button>
+          </div>
+        </div>
 
-      {selectedNode ? (
-        <div data-testid="pa-tree-detail" {...stylex.props(styles.detailDrawer)}>
-          <div {...stylex.props(styles.detailHeader)}>
-            <div {...stylex.props(styles.detailMeta)}>
-              <div {...stylex.props(styles.detailTitle)}>{selectedNode.title}</div>
-              <div {...stylex.props(styles.detailTime)}>
-                {formatCompactTime(selectedNode.coversFrom)} — {formatCompactTime(selectedNode.coversTo)}
-              </div>
+        <div {...stylex.props(styles.treeScroll)}>
+          <div data-testid="pa-tree-head-row" {...stylex.props(styles.headRow)}>
+            <span aria-hidden {...stylex.props(styles.headDot)} />
+            <span {...stylex.props(styles.headTitle)}>当前对话</span>
+            <span data-testid="pa-tree-head-turns" {...stylex.props(styles.headCount)}>
+              {headTurns}
+            </span>
+          </div>
+
+          {topLevelNodes.length > 0 ? (
+            <div {...stylex.props(styles.railWrap)}>
+              <span aria-hidden {...stylex.props(styles.railLine)} />
+              {topLevelNodes.map((node) => renderNodeRow(node, false))}
             </div>
-            <div {...stylex.props(styles.detailActions)}>
-              <Button
-                variant="ghost"
-                size="mini"
-                icon
-                aria-label={selectedNode.pinned ? '取消固定' : '固定节点'}
-                aria-pressed={selectedNode.pinned}
-                data-testid="pa-tree-pin-button"
-                onClick={() => onTogglePin(selectedNode.id, !selectedNode.pinned)}
-              >
-                <Pin size={14} {...stylex.props(selectedNode.pinned && styles.iconActive)} />
-              </Button>
-              {selectedNode.kind === 'segment' ? (
+          ) : !loading ? (
+            <div {...stylex.props(styles.emptyNote)}>尚无折叠节点</div>
+          ) : null}
+        </div>
+
+        {selectedNode ? (
+          <div data-testid="pa-tree-detail" {...stylex.props(styles.detailDrawer)}>
+            <div {...stylex.props(styles.detailHeader)}>
+              <div {...stylex.props(styles.detailMeta)}>
+                <div {...stylex.props(styles.detailTitle)}>{selectedNode.title}</div>
+                <div {...stylex.props(styles.detailTime)}>
+                  {formatCompactTime(selectedNode.coversFrom)} —{' '}
+                  {formatCompactTime(selectedNode.coversTo)}
+                </div>
+              </div>
+              <div {...stylex.props(styles.detailActions)}>
                 <Button
                   variant="ghost"
                   size="mini"
                   icon
-                  aria-label="查看原文"
-                  aria-pressed={rawOpen}
-                  data-testid="pa-tree-raw-button"
-                  onClick={handleToggleRaw}
+                  aria-label={selectedNode.pinned ? '取消固定' : '固定节点'}
+                  aria-pressed={selectedNode.pinned}
+                  data-testid="pa-tree-pin-button"
+                  onClick={() => onTogglePin(selectedNode.id, !selectedNode.pinned)}
                 >
-                  <Eye size={14} {...stylex.props(rawOpen && styles.iconActive)} />
+                  <Pin size={14} {...stylex.props(selectedNode.pinned && styles.iconActive)} />
                 </Button>
-              ) : null}
-              <Button
-                variant="ghost"
-                size="mini"
-                icon
-                aria-label="关闭详情"
-                onClick={() => {
-                  setSelectedNodeId(null);
-                  setRawOpen(false);
-                }}
-              >
-                <X size={14} />
-              </Button>
+                {selectedNode.kind === 'segment' ? (
+                  <Button
+                    variant="ghost"
+                    size="mini"
+                    icon
+                    aria-label="查看原文"
+                    aria-pressed={rawOpen}
+                    data-testid="pa-tree-raw-button"
+                    onClick={handleToggleRaw}
+                  >
+                    <Eye size={14} {...stylex.props(rawOpen && styles.iconActive)} />
+                  </Button>
+                ) : null}
+                <Button
+                  variant="ghost"
+                  size="mini"
+                  icon
+                  aria-label="关闭详情"
+                  onClick={() => {
+                    rawRequestSeqRef.current += 1;
+                    setSelectedNodeId(null);
+                    setRawOpen(false);
+                    setRawLoading(false);
+                    setRawError(null);
+                  }}
+                >
+                  <X size={14} />
+                </Button>
+              </div>
+            </div>
+
+            <div {...stylex.props(styles.detailBody)}>
+              {rawOpen && selectedNode.kind === 'segment' ? (
+                <div {...stylex.props(styles.rawTurnsList)}>
+                  {rawLoading && rawTurns.length === 0 ? (
+                    <div data-testid="pa-tree-raw-loading" {...stylex.props(styles.rawStatusRow)}>
+                      <Spinner size="small" label={null} />
+                      <span>加载中…</span>
+                    </div>
+                  ) : null}
+                  {rawError ? (
+                    <div data-testid="pa-tree-raw-error" {...stylex.props(styles.rawErrorBox)}>
+                      <span>{rawError}</span>
+                      <button
+                        type="button"
+                        data-testid="pa-tree-raw-retry"
+                        onClick={() => void loadRawPage(selectedNode.id, 0, false)}
+                        {...stylex.props(styles.retryBtn)}
+                      >
+                        <RotateCw size={12} aria-hidden />
+                        <span>重试</span>
+                      </button>
+                    </div>
+                  ) : null}
+                  {rawTurns.map((turn) => (
+                    <div key={turn.id} {...stylex.props(styles.rawTurnItem)}>
+                      <div {...stylex.props(styles.rawTurnMeta)}>
+                        {turn.role === 'user' ? '用户' : 'Hebi8'} ·{' '}
+                        {formatCompactTime(turn.timestamp)}
+                      </div>
+                      <div>{turn.text}</div>
+                    </div>
+                  ))}
+                  {rawHasMore && rawNextOffset !== undefined ? (
+                    <button
+                      type="button"
+                      disabled={rawLoading}
+                      onClick={() => void loadRawPage(selectedNode.id, rawNextOffset, true)}
+                      {...stylex.props(styles.loadMoreBtn)}
+                    >
+                      {rawLoading ? '…' : '加载更多'}
+                    </button>
+                  ) : null}
+                </div>
+              ) : (
+                selectedNode.summary
+              )}
             </div>
           </div>
-
-          <div {...stylex.props(styles.detailBody)}>
-            {rawOpen && selectedNode.kind === 'segment' ? (
-              <div {...stylex.props(styles.rawTurnsList)}>
-                {rawTurns.map((turn) => (
-                  <div key={turn.id} {...stylex.props(styles.rawTurnItem)}>
-                    <div {...stylex.props(styles.rawTurnMeta)}>
-                      {turn.role === 'user' ? '用户' : 'Hebi8'} · {formatCompactTime(turn.timestamp)}
-                    </div>
-                    <div>{turn.text}</div>
-                  </div>
-                ))}
-                {rawHasMore && rawNextOffset !== undefined ? (
-                  <button
-                    type="button"
-                    disabled={rawLoading}
-                    onClick={() => void loadRawPage(selectedNode.id, rawNextOffset, true)}
-                    {...stylex.props(styles.loadMoreBtn)}
-                  >
-                    {rawLoading ? '…' : '加载更多'}
-                  </button>
-                ) : null}
-              </div>
-            ) : (
-              selectedNode.summary
-            )}
-          </div>
-        </div>
-      ) : null}
-    </aside>
+        ) : null}
+      </aside>
+    </>
   );
 }

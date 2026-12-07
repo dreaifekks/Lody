@@ -66,6 +66,8 @@ export const PaLineStateSchema = z
     v: z.literal(BOARD_LINE_SCHEMA_VERSION),
     /** Fixed watermark `H` (epoch ms) for `<network_delta>` session update delivery. */
     lastDeliveredWatermarkMs: z.number().nonnegative(),
+    /** Tie-breaking session ID for deterministic `<network_delta>` pagination at `lastDeliveredWatermarkMs`. */
+    lastDeliveredWatermarkSessionId: z.string().min(1).max(256).optional(),
     /** Turn ID of the last sealed segment boundary so active-segment turn count resets to 0 after fold. */
     activeSegmentAfterTurnId: z.string().min(1).optional(),
     updatedAt: z.string().min(1),
@@ -82,6 +84,8 @@ export const PaUnreadQueueItemSchema = z
     timestamp: z.string().min(1),
     text: z.string(),
     replyTo: PaReplyToSchema.optional(),
+    hasAttachments: z.boolean().optional(),
+    readNotified: z.boolean().optional(),
     /** Code-point offset already returned by a partial `lody_pa_read` call. */
     offset: z.number().int().min(0).default(0),
   })
@@ -94,8 +98,29 @@ export type PaUnreadQueueItem = {
   timestamp: string;
   text: string;
   replyTo?: PaReplyTo;
+  hasAttachments?: boolean;
+  readNotified?: boolean;
   offset: number;
 };
+
+export const PaReleasedBatchSchema = z
+  .object({
+    representativeTurnId: z.string().min(1).max(256),
+    memberTurnIds: z.array(z.string().min(1).max(256)).min(1),
+    extraText: z.string().optional(),
+    primaryOverrideText: z.string().optional(),
+    replyTo: PaReplyToSchema.optional(),
+    createdAt: z.string().min(1),
+  })
+  .strict();
+export type PaReleasedBatch = z.infer<typeof PaReleasedBatchSchema>;
+
+const PaReleasedBatchesFileSchema = z
+  .object({
+    v: z.literal(BOARD_LINE_SCHEMA_VERSION),
+    batches: z.array(PaReleasedBatchSchema),
+  })
+  .strict();
 
 const PaUnreadQueueFileSchema = z
   .object({
@@ -583,18 +608,40 @@ export class PaLineStore {
 
   writeState(
     workspaceId: string,
-    patch: Partial<Pick<PaLineState, 'lastDeliveredWatermarkMs' | 'activeSegmentAfterTurnId'>>,
+    patch: Partial<
+      Pick<
+        PaLineState,
+        'lastDeliveredWatermarkMs' | 'lastDeliveredWatermarkSessionId' | 'activeSegmentAfterTurnId'
+      >
+    >,
     nowIso: string = new Date().toISOString()
   ): Promise<PaLineState> {
     return this.enqueue(workspaceId, async () => {
       const dirs = (await this.resolveSafeDirs(workspaceId, true))!;
       const prev = await this.readState(workspaceId);
+      let nextWatermarkMs = prev.lastDeliveredWatermarkMs;
+      let nextWatermarkSessionId = prev.lastDeliveredWatermarkSessionId;
+      if (patch.lastDeliveredWatermarkMs !== undefined) {
+        if (patch.lastDeliveredWatermarkMs > prev.lastDeliveredWatermarkMs) {
+          nextWatermarkMs = patch.lastDeliveredWatermarkMs;
+          nextWatermarkSessionId = patch.lastDeliveredWatermarkSessionId;
+        } else if (patch.lastDeliveredWatermarkMs === prev.lastDeliveredWatermarkMs) {
+          const candidateId = patch.lastDeliveredWatermarkSessionId;
+          if (
+            candidateId &&
+            (!prev.lastDeliveredWatermarkSessionId ||
+              candidateId > prev.lastDeliveredWatermarkSessionId)
+          ) {
+            nextWatermarkSessionId = candidateId;
+          }
+        }
+      }
       const next: PaLineState = PaLineStateSchema.parse({
         v: BOARD_LINE_SCHEMA_VERSION,
-        lastDeliveredWatermarkMs:
-          patch.lastDeliveredWatermarkMs !== undefined
-            ? Math.max(prev.lastDeliveredWatermarkMs, patch.lastDeliveredWatermarkMs)
-            : prev.lastDeliveredWatermarkMs,
+        lastDeliveredWatermarkMs: nextWatermarkMs,
+        ...(nextWatermarkSessionId
+          ? { lastDeliveredWatermarkSessionId: nextWatermarkSessionId }
+          : {}),
         ...(patch.activeSegmentAfterTurnId !== undefined
           ? { activeSegmentAfterTurnId: patch.activeSegmentAfterTurnId }
           : prev.activeSegmentAfterTurnId
@@ -607,6 +654,35 @@ export class PaLineStore {
         `${JSON.stringify(next, null, 2)}\n`
       );
       return next;
+    });
+  }
+
+  async readReleasedBatches(workspaceId: string): Promise<PaReleasedBatch[]> {
+    const dirs = await this.resolveSafeDirs(workspaceId, false);
+    if (!dirs) return [];
+    const batchPath = path.join(dirs.paDir, 'released-batches.json');
+    try {
+      const raw = await this.readTextNoFollow(batchPath);
+      const parsed = PaReleasedBatchesFileSchema.safeParse(JSON.parse(raw));
+      return parsed.success ? parsed.data.batches : [];
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        this.logger?.warn(
+          `[pa-line] Ignoring unreadable released-batches.json: ${error instanceof Error ? error.message : String(error)}`
+        );
+      }
+      return [];
+    }
+  }
+
+  writeReleasedBatches(workspaceId: string, batches: readonly PaReleasedBatch[]): Promise<void> {
+    return this.enqueue(workspaceId, async () => {
+      const dirs = (await this.resolveSafeDirs(workspaceId, true))!;
+      const batchPath = path.join(dirs.paDir, 'released-batches.json');
+      await this.writeAtomicReplace(
+        batchPath,
+        `${JSON.stringify({ v: BOARD_LINE_SCHEMA_VERSION, batches }, null, 2)}\n`
+      );
     });
   }
 

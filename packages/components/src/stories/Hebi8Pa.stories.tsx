@@ -1,16 +1,17 @@
 import type { Meta, StoryObj } from '@storybook/react';
 import * as stylex from '@stylexjs/stylex';
-import { colors, darkTheme, lightTheme } from '@lody/ui/tokens/colors.stylex';
+import { colors } from '@lody/ui/tokens/colors.stylex';
 import { radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { Button } from '@lody/ui/button';
-import { GitBranch, SlidersHorizontal } from 'lucide-react';
-import { useState } from 'react';
+import { ArrowDown, ArrowUp, GitBranch, SlidersHorizontal } from 'lucide-react';
+import { useMemo, useRef, useState, type CSSProperties } from 'react';
 import {
   HEBI8_PA_DEFAULT_HOLD_MS,
   HEBI8_PA_TITLE,
   type MachineId,
   type MachineMeta,
   type MessageContent,
+  type PaDeliveryState,
   type PaLineExpandResult,
   type PaLineTreeResult,
   type PaReplyTo,
@@ -29,18 +30,26 @@ import {
   PaUserBubbleView,
 } from '@/components/pa';
 import { CreatedSessionOperationCard } from '@/components/ai-gui/created-session-operation-card';
+import { SessionConversationPageHeader } from '@/components/sessions/session-conversation-page';
+import {
+  createThemeCssVariables,
+  getBundledVSCodeThemeByIdSync,
+} from '@/lib/vscode-theme';
+import {
+  productDarkPalette,
+  productLightPalette,
+} from '@/lib/vscode-theme/lody-ui-palette.stylex';
+
+const MOBILE_MEDIA = '@media (max-width: 767px)';
 
 const storyStyles = stylex.create({
   shell: {
     display: 'flex',
     width: '100%',
-    height: '680px',
+    height: '100vh',
+    minHeight: '100vh',
     backgroundColor: colors.background,
     color: colors.label,
-    borderWidth: '1px',
-    borderStyle: 'solid',
-    borderColor: colors.separator,
-    borderRadius: radius.medium,
     overflow: 'hidden',
     fontFamily: 'system-ui, -apple-system, sans-serif',
   },
@@ -52,32 +61,16 @@ const storyStyles = stylex.create({
     borderInlineEndWidth: '1px',
     borderInlineEndStyle: 'solid',
     borderInlineEndColor: colors.separator,
-    display: 'flex',
+    display: { default: 'flex', [MOBILE_MEDIA]: 'none' },
     flexDirection: 'column',
     gap: space[2],
-  },
-  sidebarHint: {
-    fontSize: text.captionSize,
-    color: colors.tertiaryLabel,
-    paddingInline: space[2],
-    paddingTop: space[2],
   },
   mainCol: {
     flex: '1 1 0',
     minWidth: 0,
     display: 'flex',
     flexDirection: 'column',
-  },
-  header: {
-    height: '48px',
-    flexShrink: 0,
-    display: 'flex',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingInline: space[4],
-    borderBottomWidth: '1px',
-    borderBottomStyle: 'solid',
-    borderBottomColor: colors.separator,
+    minHeight: 0,
   },
   headerTitle: {
     fontSize: text.headlineSize,
@@ -90,10 +83,16 @@ const storyStyles = stylex.create({
     alignItems: 'center',
     gap: space[1],
   },
+  headerIconActive: {
+    color: colors.accent,
+  },
   bodyRow: {
+    position: 'relative',
     flex: '1 1 0',
     minHeight: 0,
+    minWidth: 0,
     display: 'flex',
+    overflow: 'hidden',
   },
   streamCol: {
     flex: '1 1 0',
@@ -105,19 +104,21 @@ const storyStyles = stylex.create({
   streamScroll: {
     flex: '1 1 0',
     minHeight: 0,
+    minWidth: 0,
     overflowY: 'auto',
-    paddingInline: space[6],
+    paddingInline: { default: space[6], [MOBILE_MEDIA]: space[3] },
     paddingBlock: space[4],
     display: 'flex',
     flexDirection: 'column',
     gap: space[4],
   },
   composerShell: {
-    paddingInline: space[6],
+    paddingInline: { default: space[6], [MOBILE_MEDIA]: space[3] },
     paddingBottom: space[4],
     display: 'flex',
     flexDirection: 'column',
     gap: space[1.5],
+    minWidth: 0,
   },
   composerBox: {
     display: 'flex',
@@ -129,10 +130,49 @@ const storyStyles = stylex.create({
     borderWidth: '1px',
     borderStyle: 'solid',
     borderColor: colors.separator,
+    minWidth: 0,
   },
-  composerInput: {
+  composerRow: {
+    display: 'flex',
+    alignItems: 'flex-end',
+    gap: space[2],
+    minWidth: 0,
+  },
+  composerTextarea: {
+    flex: '1 1 0',
+    minWidth: 0,
+    minHeight: '22px',
+    maxHeight: '120px',
+    resize: 'none',
+    borderWidth: 0,
+    outline: 'none',
+    padding: 0,
+    backgroundColor: 'transparent',
+    color: colors.label,
     fontSize: text.bodySize,
-    color: colors.tertiaryLabel,
+    lineHeight: text.bodyLeading,
+    fontFamily: 'inherit',
+  },
+  composerActions: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: '6px',
+    flexShrink: 0,
+  },
+  stopGlyph: {
+    width: '9px',
+    height: '9px',
+    borderRadius: '2px',
+    backgroundColor: 'currentColor',
+  },
+  navNotice: {
+    alignSelf: 'flex-start',
+    paddingInline: space[2],
+    paddingBlock: '3px',
+    borderRadius: radius.small,
+    backgroundColor: colors.trayBackground,
+    color: colors.secondaryLabel,
+    fontSize: text.footnoteSize,
   },
 });
 
@@ -259,10 +299,10 @@ const SYNTHETIC_PA_SAY_ITEMS: MessageContent[] = [
         paSay: {
           spokeId: 'say_a1b2c3d4',
           parts: [
-            '已经帮你在 devNuc 开了独立任务跑回归测试。',
-            '顺便看了一眼 hetz Hub，目前在线且只跑 streams，不会抢 PA 宿主。',
+            'hetz 纯 Hub 这边心跳和流式同步都正常，Mac mini 上那个 PR 审查会话刚出结果。',
+            '我顺手在 devNuc 开了个顶层会话去跑回归验证，跑完会在列表里标绿。',
           ],
-          replyTo: 'u_turn_1',
+          replyTo: 'turn-u-1',
           react: '👍',
         },
       },
@@ -270,33 +310,47 @@ const SYNTHETIC_PA_SAY_ITEMS: MessageContent[] = [
   },
 ];
 
+const SYNTHETIC_FALLBACK_ITEMS: MessageContent[] = [
+  {
+    type: 'text',
+    text: '未调用 lody_pa_say 时，普通可见文本直接平铺显示在主轨上，避免丢失回复。',
+  },
+];
+
+type StoryUserMessage = {
+  id: string;
+  text: string;
+  delivery: PaDeliveryState;
+  replyTo?: PaReplyTo;
+  reactions?: string[];
+};
+
 function Hebi8PaShowcase({
-  theme,
-  initialTreeOpen = true,
+  themeMode,
+  initialTreeOpen = false,
   initialSettingsOpen = false,
-  showBurstStates = true,
+  initialUnreadCount = 2,
+  showDeliveryCues = false,
+  showFallbackTurn = false,
 }: {
-  theme: 'light' | 'dark';
+  themeMode: 'light' | 'dark';
   initialTreeOpen?: boolean;
   initialSettingsOpen?: boolean;
-  showBurstStates?: boolean;
+  initialUnreadCount?: number;
+  showDeliveryCues?: boolean;
+  showFallbackTurn?: boolean;
 }) {
   const [treeOpen, setTreeOpen] = useState(initialTreeOpen);
   const [settingsOpen, setSettingsOpen] = useState(initialSettingsOpen);
   const [focusedNodeId, setFocusedNodeId] = useState<string | null>(
     initialTreeOpen ? 'seg_cc33dd44' : null
   );
+  const [replyTo, setReplyTo] = useState<PaReplyTo | null>(null);
+  const [unreadCount, setUnreadCount] = useState(initialUnreadCount);
+  const [draft, setDraft] = useState('');
+  const [busy, setBusy] = useState(showDeliveryCues);
+  const [openedSessionId, setOpenedSessionId] = useState<string | null>(null);
   const [tree, setTree] = useState<PaLineTreeResult>(SYNTHETIC_TREE);
-  const [unreadCount, setUnreadCount] = useState(2);
-  const [replyTo, setReplyTo] = useState<PaReplyTo | null>(
-    showBurstStates
-      ? {
-          targetId: 'say_a1b2c3d4',
-          from: 'pa',
-          quote: '顺便看了一眼 hetz Hub，目前在线且只跑 streams，不会抢 PA 宿主。',
-        }
-      : null
-  );
   const [setting, setSetting] = useState<WorkspaceHebi8PaSetting>({
     v: 1,
     paSessionId: SYNTHETIC_PA_SESSION,
@@ -304,121 +358,239 @@ function Hebi8PaShowcase({
     legacyBoardsMode: 'readonly',
     holdMs: HEBI8_PA_DEFAULT_HOLD_MS,
   });
+  const [extraMessages, setExtraMessages] = useState<StoryUserMessage[]>(() =>
+    showDeliveryCues
+      ? [
+          {
+            id: 'turn-u-2',
+            text: '顺便帮我确认一下 iOS 旧客户端会不会被新字段卡住',
+            delivery: 'holding',
+          },
+          {
+            id: 'turn-u-3',
+            text: '推理中再补一句：别把 hetz 选成 PA 宿主',
+            delivery: 'queued_mid_round',
+          },
+        ]
+      : []
+  );
+  const settingsBtnRef = useRef<HTMLButtonElement | null>(null);
 
-  const quoteLookup = new Map<string, { from: PaReplyTo['from']; quote: string }>([
-    ['u_turn_1', { from: 'user', quote: '帮我盯一下 devNuc 的测试，顺便看下 hetz' }],
-    [
-      'say_a1b2c3d4',
-      {
-        from: 'pa',
-        quote: '顺便看了一眼 hetz Hub，目前在线且只跑 streams，不会抢 PA 宿主。',
-      },
-    ],
-  ]);
+  const themeVars = useMemo(() => {
+    const bundled = getBundledVSCodeThemeByIdSync(themeMode === 'dark' ? 'vesper' : 'lody-light');
+    return bundled ? (createThemeCssVariables(bundled) as CSSProperties) : undefined;
+  }, [themeMode]);
+
+  const palette = themeMode === 'dark' ? productDarkPalette : productLightPalette;
+
+  const quoteLookup = useMemo(
+    () =>
+      new Map<string, { from: PaReplyTo['from']; quote: string }>([
+        ['turn-u-1', { from: 'user', quote: '帮我看看 devNuc 和 Mac mini 今天跑得怎么样' }],
+      ]),
+    []
+  );
+
+  const handleTogglePin = (nodeId: string, pinned: boolean) => {
+    setTree((prev) => {
+      const nextPins = pinned
+        ? [...new Set([...prev.pins, nodeId])]
+        : prev.pins.filter((id) => id !== nodeId);
+      return {
+        ...prev,
+        pins: nextPins,
+        nodes: prev.nodes.map((node) => (node.id === nodeId ? { ...node, pinned } : node)),
+      };
+    });
+  };
+
+  const handleFoldNow = () => {
+    setTree((prev) => ({
+      ...prev,
+      headTurns: 0,
+      nodes: [
+        {
+          id: `seg_new_${prev.nodes.length}`,
+          kind: 'segment',
+          seq: prev.nodes.length + 10,
+          level: 0,
+          coversFrom: '2026-12-07T09:45:00Z',
+          coversTo: '2026-12-07T10:12:00Z',
+          title: '当前对话已折叠节点',
+          tags: ['manual'],
+          summary: '手动触发确定性折叠生成的最新段摘要，当前活跃段轮数已归零。',
+          summaryQuality: 'written',
+          turnCount: prev.headTurns,
+          pinned: false,
+        },
+        ...prev.nodes,
+      ],
+    }));
+  };
 
   const handleExpandNode = async (nodeId: string): Promise<PaLineExpandResult> => ({
     type: 'pa/line-expand',
     paSessionId: SYNTHETIC_PA_SESSION,
-    node: { id: nodeId },
+    node: { id: nodeId, kind: 'segment' },
     pinned: tree.pins.includes(nodeId),
     offset: 0,
     limit: 20,
-    totalTurns: 2,
     hasMore: false,
     turns: [
       {
-        id: 't1',
+        id: 'raw-u-1',
         role: 'user',
-        timestamp: '2026-12-07T08:15:00Z',
-        text: '我们把 Hebi8 PA 宿主放到 devNuc，hetz 保持 pure Hub。',
+        timestamp: '2026-12-07T08:16:00Z',
+        text: 'hetz 只跑 Hub，不要在上面跑 agent。',
       },
       {
-        id: 't2',
+        id: 'raw-a-1',
         role: 'assistant',
-        timestamp: '2026-12-07T08:15:18Z',
-        text: '收到，已经按这个基线锁定 hostMachineId 校验逻辑。',
+        timestamp: '2026-12-07T08:16:12Z',
+        text: '收到，已将 hetz 标记为 --no-agent 纯 Hub，PA 宿主固定在 devNuc。',
       },
     ],
   });
 
-  return (
-    <div {...stylex.props(theme === 'dark' ? darkTheme : lightTheme, storyStyles.shell)}>
-      <div {...stylex.props(storyStyles.sidebar)}>
-        <Hebi8PaSidebarRow selected hasUnreadMessages={false} onOpen={() => undefined} />
-        <div {...stylex.props(storyStyles.sidebarHint)}>Projects · devNuc / Mac mini</div>
-      </div>
+  const handleSendText = (raw: string, immediate = false) => {
+    const trimmed = raw.trim();
+    if (!trimmed) return;
+    const delivery: PaDeliveryState = busy
+      ? 'queued_mid_round'
+      : !immediate && setting.holdMs > 0
+        ? 'holding'
+        : 'delivered';
+    setExtraMessages((prev) => [
+      ...prev,
+      {
+        id: `turn-live-${prev.length + 1}`,
+        text: trimmed,
+        delivery,
+        ...(replyTo ? { replyTo } : {}),
+      },
+    ]);
+    setDraft('');
+    setReplyTo(null);
+  };
 
-      <div {...stylex.props(storyStyles.mainCol)}>
-        <div {...stylex.props(storyStyles.header)}>
-          <span {...stylex.props(storyStyles.headerTitle)}>{HEBI8_PA_TITLE}</span>
-          <div {...stylex.props(storyStyles.headerActions)}>
-            <Button
-              variant="ghost"
-              size="small"
-              icon
-              aria-label="上下文"
-              onClick={() => {
-                setTreeOpen((prev) => !prev);
-                setSettingsOpen(false);
-              }}
-            >
-              <GitBranch size={16} />
-            </Button>
-            <Button
-              variant="ghost"
-              size="small"
-              icon
-              aria-label="Hebi8 设置"
-              onClick={() => setSettingsOpen((prev) => !prev)}
-            >
-              <SlidersHorizontal size={16} />
-            </Button>
-            {settingsOpen ? (
-              <PaSettingsPopover
-                setting={setting}
-                machines={SYNTHETIC_MACHINES}
-                onSelectHost={(hostMachineId) =>
-                  setSetting((prev) => ({ ...prev, hostMachineId }))
-                }
-                onChangeHoldMs={(holdMs) => setSetting((prev) => ({ ...prev, holdMs }))}
-                onChangeLegacyBoardsMode={(legacyBoardsMode) =>
-                  setSetting((prev) => ({ ...prev, legacyBoardsMode }))
-                }
-              />
-            ) : null}
-          </div>
+  const handleFlushHold = (turnId?: string) => {
+    setExtraMessages((prev) =>
+      prev.map((msg) =>
+        msg.delivery === 'holding' && (!turnId || msg.id === turnId)
+          ? { ...msg, delivery: 'delivered' }
+          : msg
+      )
+    );
+  };
+
+  const paContextValue = useMemo(
+    () => ({
+      isPa: true as const,
+      reactionsByTargetId: new Map<string, string[]>([['turn-u-1', ['👍']]]),
+      quoteLookupByTargetId: quoteLookup,
+      onFocusTreeNode: (nodeId: string) => {
+        setFocusedNodeId(nodeId);
+        setTreeOpen(true);
+      },
+      onReplyTo: (target: PaReplyTo) => setReplyTo(target),
+      onFlushHold: () => handleFlushHold(),
+    }),
+    [quoteLookup]
+  );
+
+  return (
+    <PaConversationContext.Provider value={paContextValue}>
+      <div style={themeVars} {...stylex.props(palette, storyStyles.shell)}>
+        <div {...stylex.props(storyStyles.sidebar)}>
+          <Hebi8PaSidebarRow
+            selected={true}
+            isWorking={busy}
+            hasUnreadMessages={false}
+            onOpen={() => {}}
+          />
         </div>
 
-        <div {...stylex.props(storyStyles.bodyRow)}>
-          <PaConversationContext.Provider
-            value={{
-              isPa: true,
-              reactionsByTargetId: new Map([['u_turn_1', ['👍']]]),
-              quoteLookupByTargetId: quoteLookup,
-              onReplyTo: setReplyTo,
-              onFlushHold: () => undefined,
-              onFocusTreeNode: (nodeId) => {
-                setTreeOpen(true);
-                setFocusedNodeId(nodeId);
-              },
-            }}
-          >
+        <div {...stylex.props(storyStyles.mainCol)}>
+          <SessionConversationPageHeader
+            sidePanel
+            titleSlot={<span {...stylex.props(storyStyles.headerTitle)}>{HEBI8_PA_TITLE}</span>}
+            endSlot={
+              <div {...stylex.props(storyStyles.headerActions)}>
+                <Button
+                  variant="ghost"
+                  size="small"
+                  icon
+                  aria-label="上下文"
+                  aria-pressed={treeOpen}
+                  data-testid="pa-header-tree-toggle"
+                  onClick={() => {
+                    setTreeOpen((prev) => !prev);
+                    setSettingsOpen(false);
+                  }}
+                >
+                  <GitBranch
+                    size={16}
+                    {...stylex.props(treeOpen && storyStyles.headerIconActive)}
+                  />
+                </Button>
+                <Button
+                  ref={settingsBtnRef}
+                  variant="ghost"
+                  size="small"
+                  icon
+                  aria-label="Hebi8 设置"
+                  aria-pressed={settingsOpen}
+                  data-testid="pa-header-settings-toggle"
+                  onClick={() => setSettingsOpen((prev) => !prev)}
+                >
+                  <SlidersHorizontal
+                    size={16}
+                    {...stylex.props(settingsOpen && storyStyles.headerIconActive)}
+                  />
+                </Button>
+                {settingsOpen ? (
+                  <PaSettingsPopover
+                    setting={setting}
+                    machines={SYNTHETIC_MACHINES}
+                    inRound={busy}
+                    onClose={() => {
+                      setSettingsOpen(false);
+                      settingsBtnRef.current?.focus();
+                    }}
+                    onSelectHost={(hostMachineId) =>
+                      setSetting((prev) => ({ ...prev, hostMachineId }))
+                    }
+                    onChangeHoldMs={(holdMs) => setSetting((prev) => ({ ...prev, holdMs }))}
+                    onChangeLegacyBoardsMode={(legacyBoardsMode) =>
+                      setSetting((prev) => ({ ...prev, legacyBoardsMode }))
+                    }
+                  />
+                ) : null}
+              </div>
+            }
+          />
+
+          <div {...stylex.props(storyStyles.bodyRow)}>
             <div {...stylex.props(storyStyles.streamCol)}>
               <div {...stylex.props(storyStyles.streamScroll)}>
                 <PaFoldRolloverDivider
                   meta={{
                     kind: 'pa_fold_rollover',
-                    trigger: 'manual',
+                    trigger: 'auto',
                     status: 'done',
                     nodeId: 'seg_cc33dd44',
                     usedBefore: 146_000,
                     usedAfter: 11_000,
                   }}
+                  onFocusNode={(nodeId) => {
+                    setFocusedNodeId(nodeId);
+                    setTreeOpen(true);
+                  }}
                 />
 
                 <PaUserBubbleView
-                  turnId="u_turn_1"
-                  text="帮我盯一下 devNuc 的测试，顺便看下 hetz"
+                  turnId="turn-u-1"
+                  text="帮我看看 devNuc 和 Mac mini 今天跑得怎么样"
                   paDelivery="delivered"
                   reactions={['👍']}
                   onReplyTo={setReplyTo}
@@ -431,118 +603,176 @@ function Hebi8PaShowcase({
                   onReplyTo={setReplyTo}
                   sessionCards={[
                     {
-                      id: 'card-1',
-                      sessionId: 'sess-worker-1',
-                      title: 'devNuc · vitest 回归检查',
+                      id: 'op-1',
+                      sessionId: 'sess-dev-regression',
+                      title: 'devNuc · Lody 回归测试',
                       element: (
                         <CreatedSessionOperationCard
-                          sessionId={'sess-worker-1' as SessionId}
-                          fallbackTitle="devNuc · vitest 回归检查"
+                          sessionId={'sess-dev-regression' as SessionId}
+                          fallbackTitle="devNuc · Lody 回归测试"
                           status="running"
+                          onNavigateSession={({ sessionId }) => setOpenedSessionId(sessionId)}
                         />
                       ),
                     },
                   ]}
                 />
 
-                {showBurstStates ? (
-                  <>
-                    <PaUserBubbleView
-                      turnId="u_turn_2"
-                      text="对了，等它跑完顺便把 typecheck 也跑一下"
-                      paDelivery="queued_mid_round"
-                    />
-                    <PaUserBubbleView
-                      turnId="u_turn_3"
-                      text="如果失败直接贴报错行号"
-                      paDelivery="holding"
-                      onFlushHold={() => undefined}
-                    />
-                  </>
+                {openedSessionId ? (
+                  <div data-testid="story-opened-session" {...stylex.props(storyStyles.navNotice)}>
+                    已打开关联会话 · {openedSessionId}
+                  </div>
                 ) : null}
+
+                {showFallbackTurn ? (
+                  <PaAssistantTurnView items={SYNTHETIC_FALLBACK_ITEMS} />
+                ) : null}
+
+                {extraMessages.map((msg) => (
+                  <PaUserBubbleView
+                    key={msg.id}
+                    turnId={msg.id}
+                    text={msg.text}
+                    paDelivery={msg.delivery}
+                    paReplyTo={msg.replyTo}
+                    reactions={msg.reactions}
+                    onReplyTo={setReplyTo}
+                    onFlushHold={
+                      msg.delivery === 'holding' ? () => handleFlushHold(msg.id) : undefined
+                    }
+                  />
+                ))}
               </div>
 
               <div {...stylex.props(storyStyles.composerShell)}>
                 <PaUnreadUpdatesChip
                   unreadCount={unreadCount}
-                  onInspectUpdates={() => setUnreadCount(0)}
+                  onInspectUpdates={() => {
+                    setUnreadCount(0);
+                    handleSendText('帮我汇总刚才更新的会话进展', true);
+                  }}
                   onDismiss={() => setUnreadCount(0)}
                 />
                 <div {...stylex.props(storyStyles.composerBox)}>
                   <PaReplyChip replyTo={replyTo} onClear={() => setReplyTo(null)} />
-                  <div {...stylex.props(storyStyles.composerInput)}>发消息…</div>
+                  <div {...stylex.props(storyStyles.composerRow)}>
+                    <textarea
+                      aria-label="发消息"
+                      data-testid="story-pa-composer-input"
+                      rows={1}
+                      placeholder="发消息…"
+                      value={draft}
+                      onChange={(event) => setDraft(event.target.value)}
+                      onKeyDown={(event) => {
+                        if (event.key === 'Enter' && !event.shiftKey) {
+                          event.preventDefault();
+                          handleSendText(draft, event.metaKey || event.ctrlKey);
+                        }
+                      }}
+                      {...stylex.props(storyStyles.composerTextarea)}
+                    />
+                    <div {...stylex.props(storyStyles.composerActions)}>
+                      {busy ? (
+                        <>
+                          {draft.trim() ? (
+                            <Button
+                              variant="secondary"
+                              size="small"
+                              shape="pill"
+                              icon
+                              aria-label="排队发送"
+                              onClick={() => handleSendText(draft)}
+                            >
+                              <ArrowDown size={14} />
+                            </Button>
+                          ) : null}
+                          <Button
+                            variant="solid"
+                            size="small"
+                            shape="pill"
+                            icon
+                            aria-label="停止"
+                            onClick={() => setBusy(false)}
+                          >
+                            <span {...stylex.props(storyStyles.stopGlyph)} aria-hidden />
+                          </Button>
+                        </>
+                      ) : (
+                        <Button
+                          variant="solid"
+                          size="small"
+                          shape="pill"
+                          icon
+                          disabled={!draft.trim()}
+                          aria-label="发送"
+                          onClick={() => handleSendText(draft)}
+                        >
+                          <ArrowUp size={14} />
+                        </Button>
+                      )}
+                    </div>
+                  </div>
                 </div>
               </div>
             </div>
-          </PaConversationContext.Provider>
 
-          {treeOpen ? (
-            <PaContextTreePanel
-              tree={tree}
-              focusedNodeId={focusedNodeId}
-              onClose={() => setTreeOpen(false)}
-              onFoldNow={() => setTree((prev) => ({ ...prev, headTurns: 0 }))}
-              onTogglePin={(nodeId, pinned) => {
-                setTree((prev) => ({
-                  ...prev,
-                  pins: pinned
-                    ? [...new Set([...prev.pins, nodeId])]
-                    : prev.pins.filter((id) => id !== nodeId),
-                  nodes: prev.nodes.map((node) =>
-                    node.id === nodeId ? { ...node, pinned } : node
-                  ),
-                }));
-              }}
-              onExpandNode={handleExpandNode}
-            />
-          ) : null}
+            {treeOpen ? (
+              <PaContextTreePanel
+                tree={tree}
+                focusedNodeId={focusedNodeId}
+                onClose={() => setTreeOpen(false)}
+                onFoldNow={handleFoldNow}
+                onTogglePin={handleTogglePin}
+                onExpandNode={handleExpandNode}
+              />
+            ) : null}
+          </div>
         </div>
       </div>
-    </div>
+    </PaConversationContext.Provider>
   );
 }
 
 const meta: Meta<typeof Hebi8PaShowcase> = {
-  title: 'PA/Hebi8Pa',
+  title: 'PA/Hebi8',
   component: Hebi8PaShowcase,
-  parameters: { layout: 'fullscreen' },
+  parameters: {
+    layout: 'fullscreen',
+  },
 };
 
 export default meta;
 type Story = StoryObj<typeof Hebi8PaShowcase>;
 
-export const LodyLightMainAndTree: Story = {
+export const LightConversation: Story = {
   args: {
-    theme: 'light',
+    themeMode: 'light',
+    initialTreeOpen: false,
+    initialSettingsOpen: false,
+    initialUnreadCount: 2,
+    showDeliveryCues: false,
+    showFallbackTurn: false,
+  },
+};
+
+export const DarkConversationWithContextTree: Story = {
+  args: {
+    themeMode: 'dark',
     initialTreeOpen: true,
     initialSettingsOpen: false,
-    showBurstStates: true,
+    initialUnreadCount: 2,
+    showDeliveryCues: true,
+    showFallbackTurn: true,
   },
 };
 
-export const VesperDarkMainAndTree: Story = {
+export const LightSettingsPopover: Story = {
   args: {
-    theme: 'dark',
-    initialTreeOpen: true,
-    initialSettingsOpen: false,
-    showBurstStates: true,
-  },
-};
-
-export const SettingsPopoverLight: Story = {
-  args: {
-    theme: 'light',
+    themeMode: 'light',
     initialTreeOpen: false,
     initialSettingsOpen: true,
-    showBurstStates: false,
-  },
-};
-
-export const SettingsPopoverDark: Story = {
-  args: {
-    theme: 'dark',
-    initialTreeOpen: false,
-    initialSettingsOpen: true,
-    showBurstStates: false,
+    initialUnreadCount: 0,
+    showDeliveryCues: false,
+    showFallbackTurn: false,
   },
 };

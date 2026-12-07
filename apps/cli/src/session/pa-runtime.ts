@@ -25,6 +25,7 @@ import {
   normalizePaLineTitle,
   serializePaLineTreeNodes,
   type PaLineStore,
+  type PaReleasedBatch,
   type PaUnreadQueueItem,
 } from '@/lib/pa-line-store';
 import { isHumanUserTurn } from '@/orchestration/board-fold-opening';
@@ -58,6 +59,13 @@ export interface PaIncomingUserTurn {
   timestamp: string;
   paReplyTo?: PaReplyTo;
   immediate?: boolean;
+  /** True when the turn carries non-text structured blocks (images, files, code/visual refs). */
+  hasAttachments?: boolean;
+}
+
+/** Whether raw user input begins with a slash control command (never coalesced with normal text). */
+export function isPaControlCommand(text: string): boolean {
+  return text.trim().startsWith('/');
 }
 
 export interface PaReadUnreadResult {
@@ -96,12 +104,13 @@ export interface PaSegmentSummaryResult {
 }
 
 export interface PaRuntimeCallbacks {
-  /** Update a user turn's `paDelivery` field (and optionally mark `status: 'handled'`). */
+  /** Update a user turn's `paDelivery` field (and optionally mark `handled` or restore dispatchable `pending`). */
   markUserTurnDelivery?: (args: {
     sessionId: SessionId;
     userTurnId: string;
     delivery: PaDeliveryState;
     markHandled?: boolean;
+    restoreDispatchable?: boolean;
   }) => Promise<void>;
   /** Trigger `SessionDispatchWatcher` to re-check and dispatch a released PA turn. */
   scheduleDispatch?: (sessionId: SessionId, userTurnId: string) => Promise<void> | void;
@@ -139,24 +148,26 @@ type PaHeldMessage = {
   text: string;
   timestamp: string;
   paReplyTo?: PaReplyTo;
+  hasAttachments?: boolean;
+  overridePrimaryText?: string;
 };
 
 type PaSessionState = {
   inRound: boolean;
+  transferringHost: boolean;
   activeTurnId: string | null;
   activeUserTurnId: string | null;
+  activeBatchRepresentativeId: string | null;
+  pendingWatermark: { ms: number; sessionId?: string } | null;
   roundSayCount: number;
   holdingBatch: PaHeldMessage[];
   holdTimer: ReturnType<typeof setTimeout> | null;
   holdExpectedNewestId: string | null;
   unreadQueue: PaUnreadQueueItem[];
   unreadHydrated: boolean;
-  unreadReadOffset: number;
   remindedCount: number;
-  /** Turn IDs released from HoldMS / flushUnread that may bypass HoldMS when dispatched. */
-  releasedTurnIds: Set<string>;
-  /** Coalesced prompt text keyed by the representative (last) userTurnId in a burst. */
-  mergedPromptByTurnId: Map<string, string>;
+  /** Durable released batches keyed by their queue-head `representativeTurnId`. */
+  releasedBatches: Map<string, PaReleasedBatch>;
   /** Prepared 6-section opening text to inject at the start of the next fresh ACP round. */
   pendingOpeningText: string | null;
   /** Serialized async lock chain per session (prevents HoldMS expiry / ingress races). */
@@ -165,23 +176,25 @@ type PaSessionState = {
 
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 const DEFAULT_CONTEXT_BUDGET = 200_000;
-const AUTO_FOLD_THRESHOLD_RATIO = 0.72;
+const PA_AUTO_FOLD_MAX_TOKENS = 150_000;
+const PA_AUTO_FOLD_WINDOW_RATIO = 0.4;
 
 function createEmptySessionState(): PaSessionState {
   return {
     inRound: false,
+    transferringHost: false,
     activeTurnId: null,
     activeUserTurnId: null,
+    activeBatchRepresentativeId: null,
+    pendingWatermark: null,
     roundSayCount: 0,
     holdingBatch: [],
     holdTimer: null,
     holdExpectedNewestId: null,
     unreadQueue: [],
     unreadHydrated: false,
-    unreadReadOffset: 0,
     remindedCount: 0,
-    releasedTurnIds: new Set(),
-    mergedPromptByTurnId: new Map(),
+    releasedBatches: new Map(),
     pendingOpeningText: null,
     serialChain: Promise.resolve(),
   };
@@ -322,7 +335,19 @@ export class PaRuntime {
         state.unreadQueue.push(...persisted);
       }
     } catch {
-      return;
+      void 0;
+    }
+    try {
+      const persistedBatches = await this.options.lineStore.readReleasedBatches(
+        this.options.workspaceId
+      );
+      for (const batch of persistedBatches) {
+        if (!state.releasedBatches.has(batch.representativeTurnId)) {
+          state.releasedBatches.set(batch.representativeTurnId, batch);
+        }
+      }
+    } catch {
+      void 0;
     }
   }
 
@@ -334,8 +359,22 @@ export class PaRuntime {
     }
   }
 
+  private async persistReleasedBatches(state: PaSessionState): Promise<void> {
+    try {
+      await this.options.lineStore.writeReleasedBatches(this.options.workspaceId, [
+        ...state.releasedBatches.values(),
+      ]);
+    } catch {
+      return;
+    }
+  }
+
   isInRound(sessionId: SessionId): boolean {
     return this.states.get(sessionId)?.inRound === true;
+  }
+
+  isTransferringHost(sessionId: SessionId): boolean {
+    return this.states.get(sessionId)?.transferringHost === true;
   }
 
   getRoundSayCount(sessionId: SessionId): number {
@@ -348,6 +387,43 @@ export class PaRuntime {
 
   getHoldingCount(sessionId: SessionId): number {
     return this.states.get(sessionId)?.holdingBatch.length ?? 0;
+  }
+
+  /**
+   * Freeze PA dispatch and HoldMS timers inside the session's serial boundary before
+   * transferring `line/` files to another host. Rejects with `PA_BUSY` if a round is active.
+   */
+  async beginHostTransfer(sessionId: SessionId): Promise<void> {
+    await this.runSerialized(sessionId, async (state) => {
+      if (state.inRound) {
+        throw new Error('PA_BUSY:Cannot switch Hebi8 host while a response is in progress.');
+      }
+      if (state.transferringHost) {
+        throw new Error('PA_BUSY:A Hebi8 host transfer is already in progress.');
+      }
+      this.clearHoldTimer(state);
+      state.transferringHost = true;
+    });
+  }
+
+  /**
+   * Complete or roll back a PA host transfer inside the session's serial boundary.
+   */
+  async endHostTransfer(sessionId: SessionId, succeeded: boolean): Promise<void> {
+    await this.runSerialized(sessionId, async (state) => {
+      state.transferringHost = false;
+      if (succeeded) {
+        this.clearHoldTimer(state);
+        state.holdingBatch = [];
+        state.holdExpectedNewestId = null;
+        return;
+      }
+      if (state.holdingBatch.length > 0 && !state.inRound) {
+        const batch = state.holdingBatch.splice(0, state.holdingBatch.length);
+        state.holdExpectedNewestId = null;
+        await this.releaseBatchForDispatch(sessionId, state, batch, true, false);
+      }
+    });
   }
 
   /**
@@ -367,7 +443,168 @@ export class PaRuntime {
    * and should dispatch immediately without re-entering HoldMS.
    */
   isTurnReleased(sessionId: SessionId, userTurnId: string): boolean {
-    return this.states.get(sessionId)?.releasedTurnIds.has(userTurnId) === true;
+    return this.states.get(sessionId)?.releasedBatches.has(userTurnId) === true;
+  }
+
+  /**
+   * Atomically ingest a chronological slice of ready user turns (from watcher scan or direct send).
+   * - Separates slash control commands from normal burst messages
+   * - Preserves structured-attachment turns on their own dispatch boundary
+   * - Uses queue head `batch[0]` as `representativeTurnId` so `holdMs=0` bursts never deadlock
+   * - Persists released batch members without prematurely marking siblings `handled`
+   */
+  async ingestPendingBatch(
+    sessionId: SessionId,
+    turns: readonly PaIncomingUserTurn[],
+    setting: Pick<WorkspaceHebi8PaSetting, 'holdMs'>
+  ): Promise<
+    | { action: 'queued_mid_round' }
+    | { action: 'holding'; holdMs: number }
+    | { action: 'dispatch_now'; representativeTurnId: string }
+  > {
+    return await this.runSerialized(sessionId, async (state) => {
+      await this.ensureUnreadHydrated(state);
+      if (turns.length === 0) {
+        return { action: 'holding', holdMs: 0 };
+      }
+      if (state.transferringHost) {
+        return { action: 'holding', holdMs: 250 };
+      }
+
+      const first = turns[0]!;
+      if (state.releasedBatches.has(first.userTurnId)) {
+        return { action: 'dispatch_now', representativeTurnId: first.userTurnId };
+      }
+      for (const batch of state.releasedBatches.values()) {
+        if (batch.memberTurnIds.includes(first.userTurnId)) {
+          return { action: 'dispatch_now', representativeTurnId: batch.representativeTurnId };
+        }
+      }
+
+      if (state.inRound) {
+        let added = false;
+        for (const turn of turns) {
+          if (isPaControlCommand(turn.text)) {
+            continue;
+          }
+          if (!state.unreadQueue.some((item) => item.userTurnId === turn.userTurnId)) {
+            state.unreadQueue.push({
+              id: turn.userTurnId,
+              userTurnId: turn.userTurnId,
+              userId: 'user',
+              text: turn.text,
+              timestamp: turn.timestamp,
+              ...(turn.paReplyTo ? { replyTo: turn.paReplyTo } : {}),
+              ...(turn.hasAttachments ? { hasAttachments: true } : {}),
+              offset: 0,
+            });
+            added = true;
+          }
+          await this.options.callbacks?.markUserTurnDelivery?.({
+            sessionId,
+            userTurnId: turn.userTurnId,
+            delivery: 'queued_mid_round',
+          });
+        }
+        if (added) {
+          await this.persistUnreadQueue(state);
+        }
+        return { action: 'queued_mid_round' };
+      }
+
+      if (isPaControlCommand(first.text)) {
+        if (state.holdingBatch.length > 0) {
+          this.clearHoldTimer(state);
+          const flushed = state.holdingBatch.splice(0, state.holdingBatch.length);
+          state.holdExpectedNewestId = null;
+          const representative = await this.releaseBatchForDispatch(
+            sessionId,
+            state,
+            flushed,
+            false,
+            false
+          );
+          return { action: 'dispatch_now', representativeTurnId: representative };
+        }
+        const representative = await this.releaseBatchForDispatch(
+          sessionId,
+          state,
+          [
+            {
+              userTurnId: first.userTurnId,
+              text: first.text,
+              timestamp: first.timestamp,
+              ...(first.paReplyTo ? { paReplyTo: first.paReplyTo } : {}),
+              ...(first.hasAttachments ? { hasAttachments: true } : {}),
+            },
+          ],
+          false,
+          false
+        );
+        return { action: 'dispatch_now', representativeTurnId: representative };
+      }
+
+      const burst: PaIncomingUserTurn[] = [first];
+      for (const candidate of turns.slice(1)) {
+        if (isPaControlCommand(candidate.text) || candidate.hasAttachments) {
+          break;
+        }
+        burst.push(candidate);
+      }
+
+      const holdMs = clampHoldMs(setting.holdMs);
+      const mustDispatchNow = holdMs <= 0 || burst.some((item) => item.immediate === true);
+      if (mustDispatchNow) {
+        this.clearHoldTimer(state);
+        const batch: PaHeldMessage[] = [...state.holdingBatch];
+        for (const item of burst) {
+          if (batch.length > 0 && item.hasAttachments) {
+            break;
+          }
+          if (!batch.some((existing) => existing.userTurnId === item.userTurnId)) {
+            batch.push({
+              userTurnId: item.userTurnId,
+              text: item.text,
+              timestamp: item.timestamp,
+              ...(item.paReplyTo ? { paReplyTo: item.paReplyTo } : {}),
+              ...(item.hasAttachments ? { hasAttachments: true } : {}),
+            });
+          }
+        }
+        state.holdingBatch = [];
+        state.holdExpectedNewestId = null;
+        const representative = await this.releaseBatchForDispatch(
+          sessionId,
+          state,
+          batch,
+          false,
+          false
+        );
+        return { action: 'dispatch_now', representativeTurnId: representative };
+      }
+
+      for (const item of burst) {
+        if (state.holdingBatch.length > 0 && item.hasAttachments) {
+          break;
+        }
+        if (!state.holdingBatch.some((existing) => existing.userTurnId === item.userTurnId)) {
+          state.holdingBatch.push({
+            userTurnId: item.userTurnId,
+            text: item.text,
+            timestamp: item.timestamp,
+            ...(item.paReplyTo ? { paReplyTo: item.paReplyTo } : {}),
+            ...(item.hasAttachments ? { hasAttachments: true } : {}),
+          });
+        }
+        await this.options.callbacks?.markUserTurnDelivery?.({
+          sessionId,
+          userTurnId: item.userTurnId,
+          delivery: 'holding',
+        });
+      }
+      this.armHoldTimer(sessionId, state, holdMs);
+      return { action: 'holding', holdMs };
+    });
   }
 
   /**
@@ -387,68 +624,7 @@ export class PaRuntime {
     | { action: 'holding'; holdMs: number }
     | { action: 'dispatch_now'; representativeTurnId: string }
   > {
-    return await this.runSerialized(sessionId, async (state) => {
-      await this.ensureUnreadHydrated(state);
-
-      if (state.releasedTurnIds.has(turn.userTurnId)) {
-        return { action: 'dispatch_now', representativeTurnId: turn.userTurnId };
-      }
-
-      if (state.inRound) {
-        if (!state.unreadQueue.some((item) => item.userTurnId === turn.userTurnId)) {
-          state.unreadQueue.push({
-            id: turn.userTurnId,
-            userTurnId: turn.userTurnId,
-            userId: 'user',
-            text: turn.text,
-            timestamp: turn.timestamp,
-            ...(turn.paReplyTo ? { replyTo: turn.paReplyTo } : {}),
-            offset: 0,
-          });
-          await this.persistUnreadQueue(state);
-        }
-        await this.options.callbacks?.markUserTurnDelivery?.({
-          sessionId,
-          userTurnId: turn.userTurnId,
-          delivery: 'queued_mid_round',
-        });
-        return { action: 'queued_mid_round' };
-      }
-
-      const holdMs = clampHoldMs(setting.holdMs);
-      if (holdMs <= 0 || turn.immediate === true) {
-        this.clearHoldTimer(state);
-        const batch: PaHeldMessage[] = [...state.holdingBatch];
-        if (!batch.some((item) => item.userTurnId === turn.userTurnId)) {
-          batch.push({
-            userTurnId: turn.userTurnId,
-            text: turn.text,
-            timestamp: turn.timestamp,
-            ...(turn.paReplyTo ? { paReplyTo: turn.paReplyTo } : {}),
-          });
-        }
-        state.holdingBatch = [];
-        state.holdExpectedNewestId = null;
-        const representative = await this.releaseBatchForDispatch(sessionId, state, batch, false);
-        return { action: 'dispatch_now', representativeTurnId: representative };
-      }
-
-      if (!state.holdingBatch.some((item) => item.userTurnId === turn.userTurnId)) {
-        state.holdingBatch.push({
-          userTurnId: turn.userTurnId,
-          text: turn.text,
-          timestamp: turn.timestamp,
-          ...(turn.paReplyTo ? { paReplyTo: turn.paReplyTo } : {}),
-        });
-      }
-      await this.options.callbacks?.markUserTurnDelivery?.({
-        sessionId,
-        userTurnId: turn.userTurnId,
-        delivery: 'holding',
-      });
-      this.armHoldTimer(sessionId, state, holdMs);
-      return { action: 'holding', holdMs };
-    });
+    return await this.ingestPendingBatch(sessionId, [turn], setting);
   }
 
   /**
@@ -460,6 +636,9 @@ export class PaRuntime {
     return await this.runSerialized(sessionId, async (state) => {
       this.clearHoldTimer(state);
       if (state.holdingBatch.length === 0) {
+        return { flushedCount: 0 };
+      }
+      if (state.transferringHost) {
         return { flushedCount: 0 };
       }
       if (state.inRound) {
@@ -474,6 +653,7 @@ export class PaRuntime {
               text: msg.text,
               timestamp: msg.timestamp,
               ...(msg.paReplyTo ? { replyTo: msg.paReplyTo } : {}),
+              ...(msg.hasAttachments ? { hasAttachments: true } : {}),
               offset: 0,
             });
           }
@@ -492,7 +672,8 @@ export class PaRuntime {
         sessionId,
         state,
         batch,
-        true
+        true,
+        false
       );
       return { flushedCount: batch.length, representativeTurnId };
     });
@@ -536,6 +717,9 @@ export class PaRuntime {
         this.armHoldTimer(sessionId, state, holdMs);
         return;
       }
+      if (state.transferringHost) {
+        return;
+      }
       if (state.inRound) {
         const promoted = state.holdingBatch.splice(0, state.holdingBatch.length);
         state.holdExpectedNewestId = null;
@@ -548,6 +732,7 @@ export class PaRuntime {
               text: msg.text,
               timestamp: msg.timestamp,
               ...(msg.paReplyTo ? { replyTo: msg.paReplyTo } : {}),
+              ...(msg.hasAttachments ? { hasAttachments: true } : {}),
               offset: 0,
             });
           }
@@ -562,7 +747,7 @@ export class PaRuntime {
       }
       const batch = state.holdingBatch.splice(0, state.holdingBatch.length);
       state.holdExpectedNewestId = null;
-      await this.releaseBatchForDispatch(sessionId, state, batch, true);
+      await this.releaseBatchForDispatch(sessionId, state, batch, true, false);
     });
   }
 
@@ -570,24 +755,41 @@ export class PaRuntime {
     sessionId: SessionId,
     state: PaSessionState,
     batch: readonly PaHeldMessage[],
-    triggerDispatch: boolean
+    triggerDispatch: boolean,
+    restoreDispatchable: boolean
   ): Promise<string> {
-    const representative = batch.at(-1)!;
-    for (let i = 0; i < batch.length; i += 1) {
-      const msg = batch[i]!;
-      const isLast = i === batch.length - 1;
-      await this.options.callbacks?.markUserTurnDelivery?.({
-        sessionId,
-        userTurnId: msg.userTurnId,
-        delivery: 'delivered',
-        ...(isLast ? {} : { markHandled: true }),
-      });
-    }
-    const mergedText = formatCoalescedPaMessagesForPrompt(batch);
-    if (batch.length > 1 || representative.paReplyTo) {
-      state.mergedPromptByTurnId.set(representative.userTurnId, mergedText);
-    }
-    state.releasedTurnIds.add(representative.userTurnId);
+    const representative = batch[0]!;
+    const siblings = batch.slice(1);
+    const extraText =
+      siblings.length > 0
+        ? siblings
+            .map((msg, idx) => {
+              const header = `[${idx + 2}/${batch.length}] (${msg.timestamp}, msg_id=${msg.userTurnId})`;
+              return `${header}\n${formatSinglePaMessageForPrompt(msg)}`;
+            })
+            .join('\n\n')
+        : undefined;
+
+    const released: PaReleasedBatch = {
+      representativeTurnId: representative.userTurnId,
+      memberTurnIds: batch.map((msg) => msg.userTurnId),
+      ...(extraText ? { extraText } : {}),
+      ...(representative.overridePrimaryText !== undefined
+        ? { primaryOverrideText: representative.overridePrimaryText }
+        : {}),
+      ...(representative.paReplyTo ? { replyTo: representative.paReplyTo } : {}),
+      createdAt: new Date(this.clock.now()).toISOString(),
+    };
+    state.releasedBatches.set(representative.userTurnId, released);
+    await this.persistReleasedBatches(state);
+
+    await this.options.callbacks?.markUserTurnDelivery?.({
+      sessionId,
+      userTurnId: representative.userTurnId,
+      delivery: 'delivered',
+      ...(restoreDispatchable ? { restoreDispatchable: true } : {}),
+    });
+
     if (triggerDispatch) {
       await this.options.callbacks?.scheduleDispatch?.(sessionId, representative.userTurnId);
     }
@@ -595,10 +797,9 @@ export class PaRuntime {
   }
 
   /**
-   * Mark a PA round as started and construct any prompt prefix/override:
-   * - Fold-rollover 6-section opening (if a fold just sealed a segment or fresh ACP session)
-   * - Fixed-watermark `<network_delta>` (if non-PA top-level sessions updated past `H`)
-   * - Coalesced burst / `paReplyTo` formatted text
+   * Prepare a PA round's prompt augmentation (6-section opening + `<network_delta>` +
+   * coalesced follow-up messages) without mutating `inRound` until all fallible reads
+   * succeed. Watermark and sibling `handled` commits wait for `confirmRoundDispatched`.
    */
   async beginRound(args: {
     sessionId: SessionId;
@@ -609,47 +810,14 @@ export class PaRuntime {
     freshAcpSession: boolean;
   }): Promise<{
     promptText: string;
+    prefixText: string | null;
+    coalescedExtraText: string | null;
+    primaryOverrideText: string | null;
     injectedOpening: boolean;
     injectedNetworkDelta: boolean;
   }> {
     return await this.runSerialized(args.sessionId, async (state) => {
       await this.ensureUnreadHydrated(state);
-      state.inRound = true;
-      state.activeTurnId = args.assistantTurnId;
-      state.activeUserTurnId = args.userTurnId;
-      state.roundSayCount = 0;
-      state.remindedCount = 0;
-      state.releasedTurnIds.delete(args.userTurnId);
-
-      if (state.holdingBatch.length > 0) {
-        this.clearHoldTimer(state);
-        const promoted = state.holdingBatch.splice(0, state.holdingBatch.length);
-        state.holdExpectedNewestId = null;
-        for (const msg of promoted) {
-          if (msg.userTurnId === args.userTurnId) continue;
-          if (!state.unreadQueue.some((item) => item.userTurnId === msg.userTurnId)) {
-            state.unreadQueue.push({
-              id: msg.userTurnId,
-              userTurnId: msg.userTurnId,
-              userId: 'user',
-              text: msg.text,
-              timestamp: msg.timestamp,
-              ...(msg.paReplyTo ? { replyTo: msg.paReplyTo } : {}),
-              offset: 0,
-            });
-          }
-          await this.options.callbacks?.markUserTurnDelivery?.({
-            sessionId: args.sessionId,
-            userTurnId: msg.userTurnId,
-            delivery: 'queued_mid_round',
-          });
-        }
-        await this.persistUnreadQueue(state);
-      }
-
-      const sections: string[] = [];
-      let injectedOpening = false;
-      let injectedNetworkDelta = false;
 
       let openingText = state.pendingOpeningText;
       if (!openingText && args.freshAcpSession) {
@@ -664,12 +832,9 @@ export class PaRuntime {
           nowIso: new Date(this.clock.now()).toISOString(),
         });
       }
-      if (openingText) {
-        sections.push(openingText);
-        state.pendingOpeningText = null;
-        injectedOpening = true;
-      }
 
+      let deltaXml: string | null = null;
+      let pendingWatermark: { ms: number; sessionId?: string } | null = null;
       if (this.options.callbacks?.listWorkspaceSessions) {
         const lineState = await this.options.lineStore.readState(this.options.workspaceId);
         const sessions = await this.options.callbacks.listWorkspaceSessions();
@@ -677,37 +842,148 @@ export class PaRuntime {
           sessions,
           paSessionId: args.sessionId,
           watermarkMs: lineState.lastDeliveredWatermarkMs,
+          watermarkSessionId: lineState.lastDeliveredWatermarkSessionId,
         });
         if (delta.xml) {
-          sections.push(delta.xml);
-          injectedNetworkDelta = true;
-        }
-        if (delta.nextWatermarkMs > lineState.lastDeliveredWatermarkMs) {
-          await this.options.lineStore.writeState(this.options.workspaceId, {
-            ...lineState,
-            lastDeliveredWatermarkMs: delta.nextWatermarkMs,
-          });
+          deltaXml = delta.xml;
+          if (
+            delta.nextWatermarkMs > lineState.lastDeliveredWatermarkMs ||
+            (delta.nextWatermarkMs === lineState.lastDeliveredWatermarkMs &&
+              delta.nextWatermarkSessionId &&
+              delta.nextWatermarkSessionId !== lineState.lastDeliveredWatermarkSessionId)
+          ) {
+            pendingWatermark = {
+              ms: delta.nextWatermarkMs,
+              ...(delta.nextWatermarkSessionId ? { sessionId: delta.nextWatermarkSessionId } : {}),
+            };
+          }
         }
       }
 
-      const coalesced = state.mergedPromptByTurnId.get(args.userTurnId);
-      state.mergedPromptByTurnId.delete(args.userTurnId);
-      const userBody =
-        coalesced ??
-        formatSinglePaMessageForPrompt({
-          userTurnId: args.userTurnId,
-          text: args.rawPromptText,
-          timestamp: new Date(this.clock.now()).toISOString(),
-          paReplyTo: args.paReplyTo,
-        });
-      sections.push(userBody);
+      const batch = state.releasedBatches.get(args.userTurnId);
+      const effectiveReplyTo = args.paReplyTo ?? batch?.replyTo;
+      const replyLine = formatReplyContext(effectiveReplyTo);
+
+      const prefixSections: string[] = [];
+      let injectedOpening = false;
+      let injectedNetworkDelta = false;
+      if (openingText) {
+        prefixSections.push(openingText);
+        injectedOpening = true;
+      }
+      if (deltaXml) {
+        prefixSections.push(deltaXml);
+        injectedNetworkDelta = true;
+      }
+      if (replyLine) {
+        prefixSections.push(replyLine);
+      }
+
+      const coalescedExtraText = batch?.extraText ?? null;
+      const primaryOverrideText = batch?.primaryOverrideText ?? null;
+      const primaryBody = primaryOverrideText ?? args.rawPromptText;
+      const combinedSections = [
+        ...prefixSections,
+        primaryBody,
+        ...(coalescedExtraText ? [coalescedExtraText] : []),
+      ];
+
+      state.inRound = true;
+      state.activeTurnId = args.assistantTurnId;
+      state.activeUserTurnId = args.userTurnId;
+      state.activeBatchRepresentativeId = batch ? args.userTurnId : null;
+      state.pendingWatermark = pendingWatermark;
+      state.roundSayCount = 0;
+      state.remindedCount = 0;
+      if (openingText) {
+        state.pendingOpeningText = null;
+      }
+
+      if (state.holdingBatch.length > 0) {
+        this.clearHoldTimer(state);
+        const promoted = state.holdingBatch.splice(0, state.holdingBatch.length);
+        state.holdExpectedNewestId = null;
+        const activeMembers = new Set(batch?.memberTurnIds ?? [args.userTurnId]);
+        for (const msg of promoted) {
+          if (activeMembers.has(msg.userTurnId)) continue;
+          if (!state.unreadQueue.some((item) => item.userTurnId === msg.userTurnId)) {
+            state.unreadQueue.push({
+              id: msg.userTurnId,
+              userTurnId: msg.userTurnId,
+              userId: 'user',
+              text: msg.text,
+              timestamp: msg.timestamp,
+              ...(msg.paReplyTo ? { replyTo: msg.paReplyTo } : {}),
+              ...(msg.hasAttachments ? { hasAttachments: true } : {}),
+              offset: 0,
+            });
+          }
+          await this.options.callbacks?.markUserTurnDelivery?.({
+            sessionId: args.sessionId,
+            userTurnId: msg.userTurnId,
+            delivery: 'queued_mid_round',
+          });
+        }
+        await this.persistUnreadQueue(state);
+      }
 
       return {
-        promptText: sections.join('\n\n'),
+        promptText: combinedSections.join('\n\n'),
+        prefixText: prefixSections.length > 0 ? prefixSections.join('\n\n') : null,
+        coalescedExtraText,
+        primaryOverrideText,
         injectedOpening,
         injectedNetworkDelta,
       };
     });
+  }
+
+  /**
+   * Commit pending watermark advancement and settle coalesced sibling turn IDs once
+   * the representative turn has actually been delivered into the ACP prompt call.
+   */
+  async confirmRoundDispatched(sessionId: SessionId, userTurnId?: string): Promise<void> {
+    await this.runSerialized(sessionId, async (state) => {
+      await this.commitPendingRoundDispatchedLocked(sessionId, state, userTurnId);
+    });
+  }
+
+  private async commitPendingRoundDispatchedLocked(
+    sessionId: SessionId,
+    state: PaSessionState,
+    explicitTurnId?: string
+  ): Promise<void> {
+    const watermark = state.pendingWatermark;
+    if (watermark) {
+      state.pendingWatermark = null;
+      await this.options.lineStore.writeState(this.options.workspaceId, {
+        lastDeliveredWatermarkMs: watermark.ms,
+        ...(watermark.sessionId ? { lastDeliveredWatermarkSessionId: watermark.sessionId } : {}),
+      });
+    }
+    const repId = explicitTurnId ?? state.activeBatchRepresentativeId;
+    if (!repId) return;
+    const batch = state.releasedBatches.get(repId);
+    if (!batch) {
+      if (state.activeBatchRepresentativeId === repId) {
+        state.activeBatchRepresentativeId = null;
+      }
+      return;
+    }
+    for (const memberId of batch.memberTurnIds) {
+      if (memberId === repId) continue;
+      await this.options.callbacks?.markUserTurnDelivery?.({
+        sessionId,
+        userTurnId: memberId,
+        delivery: 'delivered',
+        markHandled: true,
+      });
+    }
+    state.releasedBatches.delete(repId);
+    if (state.activeBatchRepresentativeId === repId) {
+      state.activeBatchRepresentativeId = null;
+    }
+    await this.persistReleasedBatches(state);
   }
 
   /** Update the tracked active assistant turn ID once ACP binds/rotates it. */
@@ -769,16 +1045,17 @@ export class PaRuntime {
 
   /**
    * Handle `lody_pa_read`: consume pending mid-round unread messages strictly within 16 KiB UTF-8
-   * per call, advancing code-point `unreadReadOffset` on oversized items, and updating consumed
-   * user turns to `paDelivery: 'delivered'` + `status: 'handled'`.
+   * per call, persisting code-point `entry.offset` on every partial page, keeping structured
+   * attachment turns unconsumed for full next-turn ACP delivery, and updating fully consumed
+   * plain-text turns to `paDelivery: 'delivered'` + `status: 'handled'`.
    */
   async readUnread(sessionId: SessionId): Promise<PaReadUnreadResult> {
     return await this.runSerialized(sessionId, async (state) => {
       await this.ensureUnreadHydrated(state);
 
-      if (state.unreadQueue.length === 0) {
+      const actionableCount = state.unreadQueue.filter((item) => !item.readNotified).length;
+      if (actionableCount === 0) {
         state.remindedCount = 0;
-        state.unreadReadOffset = 0;
         return {
           unreadCount: 0,
           remainingCount: 0,
@@ -790,14 +1067,52 @@ export class PaRuntime {
 
       const chunks: string[] = [];
       const deliveredTurnIds: string[] = [];
+      let notifiedAttachmentCount = 0;
       let usedBytes = 0;
       let truncated = false;
       let displayedIndex = 0;
+      let queueIdx = 0;
 
-      while (state.unreadQueue.length > 0) {
-        const entry = state.unreadQueue[0]!;
+      while (queueIdx < state.unreadQueue.length) {
+        const entry = state.unreadQueue[queueIdx]!;
+        if (entry.readNotified) {
+          queueIdx += 1;
+          continue;
+        }
+        if (entry.hasAttachments) {
+          const separator = chunks.length > 0 ? '\n\n' : '';
+          const replyLine = formatReplyContext(entry.replyTo);
+          const header = `[${displayedIndex + 1}] ${entry.timestamp} user (msg_id=${entry.userTurnId}, attachments_pending_next_turn)`;
+          const bodyText = entry.text.trim();
+          const notice =
+            '[Contains image/file or structured attachment(s); full payload will be delivered on the next turn]';
+          const candidate = `${separator}${header}\n${replyLine ? `${replyLine}\n` : ''}${bodyText ? `${bodyText}\n` : ''}${notice}`;
+          const candidateBytes = Buffer.byteLength(candidate, 'utf8');
+          if (chunks.length > 0 && usedBytes + candidateBytes > PA_READ_MAX_BYTES) {
+            truncated = true;
+            break;
+          }
+          chunks.push(
+            candidateBytes <= PA_READ_MAX_BYTES
+              ? candidate
+              : fitCodePointsToUtf8Budget(
+                  `${separator}${header}\n`,
+                  Array.from(`${bodyText ? `${bodyText}\n` : ''}${notice}`),
+                  0,
+                  '',
+                  PA_READ_MAX_BYTES - usedBytes
+                ).slice
+          );
+          usedBytes += Buffer.byteLength(chunks.at(-1)!, 'utf8');
+          entry.readNotified = true;
+          notifiedAttachmentCount += 1;
+          displayedIndex += 1;
+          queueIdx += 1;
+          continue;
+        }
+
         const bodyChars: string[] = Array.from(entry.text);
-        const startOffset = displayedIndex === 0 ? state.unreadReadOffset : 0;
+        const startOffset = entry.offset;
         const separator = chunks.length > 0 ? '\n\n' : '';
         const replyLine = formatReplyContext(entry.replyTo);
         const continuationTag = startOffset > 0 ? ` (continued from char ${startOffset})` : '';
@@ -823,12 +1138,11 @@ export class PaRuntime {
           );
           if (fitted.truncated && fitted.consumedChars > 0) {
             chunks.push(minimalPrefix + fitted.slice + continuationFooter);
-            state.unreadReadOffset = startOffset + fitted.consumedChars;
+            entry.offset = startOffset + fitted.consumedChars;
             truncated = true;
           } else {
             chunks.push(minimalPrefix + fitted.slice);
-            state.unreadQueue.shift();
-            state.unreadReadOffset = 0;
+            state.unreadQueue.splice(queueIdx, 1);
             deliveredTurnIds.push(entry.userTurnId);
           }
           break;
@@ -860,10 +1174,9 @@ export class PaRuntime {
                   .slice;
           chunks.push(finalChunk);
           usedBytes += Buffer.byteLength(finalChunk, 'utf8');
-          state.unreadReadOffset = startOffset + consumed;
-          if (state.unreadReadOffset >= bodyChars.length) {
-            state.unreadQueue.shift();
-            state.unreadReadOffset = 0;
+          entry.offset = startOffset + consumed;
+          if (entry.offset >= bodyChars.length) {
+            state.unreadQueue.splice(queueIdx, 1);
             deliveredTurnIds.push(entry.userTurnId);
           } else {
             truncated = true;
@@ -874,21 +1187,21 @@ export class PaRuntime {
         const chunk = prefix + fitted.slice;
         chunks.push(chunk);
         usedBytes += Buffer.byteLength(chunk, 'utf8');
-        state.unreadQueue.shift();
-        state.unreadReadOffset = 0;
+        state.unreadQueue.splice(queueIdx, 1);
         deliveredTurnIds.push(entry.userTurnId);
         displayedIndex += 1;
       }
 
-      if (state.unreadQueue.length > 0) {
-        const tailNote = `\n\n(${state.unreadQueue.length} more unread message${state.unreadQueue.length === 1 ? '' : 's'} remaining; call lody_pa_read again.)`;
+      const remainingActionable = state.unreadQueue.filter((item) => !item.readNotified).length;
+      if (remainingActionable > 0) {
+        const tailNote = `\n\n(${remainingActionable} more unread message${remainingActionable === 1 ? '' : 's'} remaining; call lody_pa_read again.)`;
         if (usedBytes + Buffer.byteLength(tailNote, 'utf8') <= PA_READ_MAX_BYTES) {
           chunks.push(tailNote);
         }
         truncated = true;
       }
 
-      state.remindedCount = state.unreadQueue.length;
+      state.remindedCount = remainingActionable;
       await this.persistUnreadQueue(state);
 
       for (const userTurnId of deliveredTurnIds) {
@@ -900,9 +1213,15 @@ export class PaRuntime {
         });
       }
 
+      const partialReadHead = state.unreadQueue.some(
+        (item) => !item.readNotified && item.offset > 0
+      );
       return {
-        unreadCount: deliveredTurnIds.length + (truncated && state.unreadReadOffset > 0 ? 1 : 0),
-        remainingCount: state.unreadQueue.length,
+        unreadCount:
+          deliveredTurnIds.length +
+          notifiedAttachmentCount +
+          (truncated && partialReadHead ? 1 : 0),
+        remainingCount: remainingActionable,
         truncated,
         deliveredTurnIds,
         text: chunks.join(''),
@@ -917,16 +1236,17 @@ export class PaRuntime {
   consumeStepUnreadReminder(sessionId: SessionId): string | null {
     const state = this.states.get(sessionId);
     if (!state || !state.inRound) return null;
-    if (state.unreadQueue.length <= state.remindedCount) return null;
-    state.remindedCount = state.unreadQueue.length;
-    const count = state.unreadQueue.length;
-    return `[Unread user messages waiting: ${count} (readable via lody_pa_read)]`;
+    const actionable = state.unreadQueue.filter((item) => !item.readNotified).length;
+    if (actionable <= state.remindedCount) return null;
+    state.remindedCount = actionable;
+    return `[Unread user messages waiting: ${actionable} (readable via lody_pa_read)]`;
   }
 
   /**
    * Finalize an active PA round. If the round ended normally (`end_turn`, not cancelled) and
-   * `paUnreadQueue` is still non-empty (e.g. a model that did not call `lody_pa_read`),
-   * automatically drains `paUnreadQueue` (`flushUnread`) and triggers immediate next-round dispatch.
+   * `paUnreadQueue` is still non-empty (e.g. a model that did not call `lody_pa_read`, a partial
+   * oversized read, or a queued structured-attachment turn), durably promotes the unread tail
+   * into a dispatchable batch BEFORE clearing `unread-queue.json`.
    */
   async finishRound(args: {
     sessionId: SessionId;
@@ -941,6 +1261,12 @@ export class PaRuntime {
   }> {
     return await this.runSerialized(args.sessionId, async (state) => {
       const hadSay = state.roundSayCount > 0;
+      if (!args.cancelled && !args.promptFailed) {
+        await this.commitPendingRoundDispatchedLocked(args.sessionId, state);
+      } else {
+        state.pendingWatermark = null;
+        state.activeBatchRepresentativeId = null;
+      }
       state.inRound = false;
       state.activeTurnId = null;
       state.activeUserTurnId = null;
@@ -948,22 +1274,38 @@ export class PaRuntime {
       state.remindedCount = 0;
 
       if (!args.cancelled && !args.promptFailed && state.unreadQueue.length > 0) {
-        const remaining = state.unreadQueue.splice(0, state.unreadQueue.length);
-        state.unreadReadOffset = 0;
-        await this.persistUnreadQueue(state);
+        const batchItems: PaUnreadQueueItem[] = [state.unreadQueue[0]!];
+        for (const candidate of state.unreadQueue.slice(1)) {
+          if (batchItems[0]!.hasAttachments || candidate.hasAttachments) break;
+          if (isPaControlCommand(candidate.text)) break;
+          batchItems.push(candidate);
+        }
+        const heldBatch: PaHeldMessage[] = batchItems.map((item) => {
+          const remainingText =
+            item.offset > 0 ? Array.from(item.text).slice(item.offset).join('') : item.text;
+          return {
+            userTurnId: item.userTurnId,
+            text: remainingText,
+            timestamp: item.timestamp,
+            ...(item.replyTo ? { paReplyTo: item.replyTo } : {}),
+            ...(item.hasAttachments ? { hasAttachments: true } : {}),
+            ...(item.offset > 0 && !item.hasAttachments
+              ? { overridePrimaryText: remainingText }
+              : {}),
+          };
+        });
         const representativeTurnId = await this.releaseBatchForDispatch(
           args.sessionId,
           state,
-          remaining.map((item) => ({
-            userTurnId: item.userTurnId,
-            text: item.text,
-            timestamp: item.timestamp,
-            ...(item.replyTo ? { paReplyTo: item.replyTo } : {}),
-          })),
+          heldBatch,
+          false,
           true
         );
+        state.unreadQueue.splice(0, batchItems.length);
+        await this.persistUnreadQueue(state);
+        await this.options.callbacks?.scheduleDispatch?.(args.sessionId, representativeTurnId);
         return {
-          flushedUnreadCount: remaining.length,
+          flushedUnreadCount: batchItems.length,
           representativeTurnId,
           hadSay,
           shouldAutoFold: false,
@@ -976,7 +1318,11 @@ export class PaRuntime {
         const usage = meta?.contextWindowUsage;
         if (usage && usage.used > 0) {
           const budget = usage.size > 0 ? usage.size : DEFAULT_CONTEXT_BUDGET;
-          if (usage.used / budget >= AUTO_FOLD_THRESHOLD_RATIO) {
+          const threshold = Math.min(
+            PA_AUTO_FOLD_MAX_TOKENS,
+            Math.floor(budget * PA_AUTO_FOLD_WINDOW_RATIO)
+          );
+          if (usage.used >= threshold) {
             shouldAutoFold = true;
           }
         }

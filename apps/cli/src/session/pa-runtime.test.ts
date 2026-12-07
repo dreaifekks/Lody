@@ -8,9 +8,12 @@ import type {
   PaSayPayload,
   SessionHistoryInput,
   SessionId,
+  SessionMeta,
   WorkspaceId,
 } from '@lody/shared';
+import { applyHistoryAction } from '@lody/shared/session-data';
 import { PaLineStore } from '@/lib/pa-line-store';
+import { findNextDispatchableUserTurn } from './session-dispatch-logic';
 import { PA_READ_MAX_BYTES, PaRuntime } from './pa-runtime';
 
 describe('PaRuntime deterministic full-duplex lifecycle', () => {
@@ -39,6 +42,10 @@ describe('PaRuntime deterministic full-duplex lifecycle', () => {
       markHandled?: boolean;
     }> = [];
     const dispatches: string[] = [];
+    let firstDispatchResolve!: () => void;
+    const firstDispatchReady = new Promise<void>((resolve) => {
+      firstDispatchResolve = resolve;
+    });
 
     const runtime = new PaRuntime({
       workspaceId,
@@ -50,6 +57,7 @@ describe('PaRuntime deterministic full-duplex lifecycle', () => {
         },
         scheduleDispatch: (_sid, userTurnId) => {
           dispatches.push(userTurnId);
+          firstDispatchResolve();
         },
       },
     });
@@ -74,27 +82,36 @@ describe('PaRuntime deterministic full-duplex lifecycle', () => {
     expect(dispatches).toEqual([]);
 
     await vi.advanceTimersByTimeAsync(800);
-    expect(dispatches).toEqual(['u2']);
+    await firstDispatchReady;
+    expect(dispatches).toEqual(['u1']);
     expect(deliveryUpdates).toContainEqual({
       userTurnId: 'u1',
       delivery: 'delivered',
-      markHandled: true,
-    });
-    expect(deliveryUpdates).toContainEqual({
-      userTurnId: 'u2',
-      delivery: 'delivered',
       markHandled: undefined,
     });
+    expect(
+      deliveryUpdates.some((entry) => entry.userTurnId === 'u2' && entry.markHandled === true)
+    ).toBe(false);
 
     const started = await runtime.beginRound({
       sessionId: paSessionId,
-      userTurnId: 'u2',
+      userTurnId: 'u1',
       assistantTurnId: 'a1',
-      rawPromptText: '第二句补充',
+      rawPromptText: '第一句',
       freshAcpSession: false,
     });
     expect(started.promptText).toContain('第一句');
     expect(started.promptText).toContain('第二句补充');
+    expect(started.coalescedExtraText).toContain('第二句补充');
+    expect(started.primaryOverrideText).toBeNull();
+
+    await runtime.confirmRoundDispatched(paSessionId, 'u1');
+    expect(deliveryUpdates).toContainEqual({
+      userTurnId: 'u2',
+      delivery: 'delivered',
+      markHandled: true,
+    });
+    expect(await store.readReleasedBatches(workspaceId)).toEqual([]);
 
     await runtime.finishRound({ sessionId: paSessionId, cancelled: false, stopReason: 'end_turn' });
 
@@ -105,7 +122,7 @@ describe('PaRuntime deterministic full-duplex lifecycle', () => {
     );
     const flushed = await runtime.flushHold(paSessionId);
     expect(flushed).toEqual({ flushedCount: 1, representativeTurnId: 'u3' });
-    expect(dispatches).toEqual(['u2', 'u3']);
+    expect(dispatches).toEqual(['u1', 'u3']);
 
     const r4 = await runtime.ingestUserTurn(
       paSessionId,
@@ -294,6 +311,492 @@ describe('PaRuntime deterministic full-duplex lifecycle', () => {
     expect(nextRound.injectedOpening).toBe(true);
     expect(nextRound.promptText).toContain('lody_pa_line_expand');
     expect(nextRound.promptText).toContain('继续下一步');
+    runtime.dispose();
+  });
+
+  it('restores steer-marked mid-round turns to dispatchable pending before clearing unread-queue.json on end_turn', async () => {
+    const dispatches: string[] = [];
+    const queueSizesDuringRestore: number[] = [];
+    let history: SessionHistoryInput[] = [
+      {
+        id: 'u_mid_steer',
+        role: 'user',
+        timestamp: '2026-12-07T10:00:05.000Z',
+        status: 'pending_apply',
+        inputConfig: {
+          prompt: '桌面端推理中途插话',
+          _lodyDeliveryKind: 'steer',
+        },
+        fileDiff: [],
+        items: [{ type: 'text', text: '桌面端推理中途插话' }],
+      },
+    ];
+    const meta = {
+      id: paSessionId,
+      machineId: hostMachineId,
+      latestUserMsgId: 'u_mid_steer',
+    } as SessionMeta;
+
+    expect(findNextDispatchableUserTurn(history, meta)).toBeNull();
+
+    const runtime = new PaRuntime({
+      workspaceId,
+      hostMachineId,
+      lineStore: store,
+      callbacks: {
+        markUserTurnDelivery: async ({ userTurnId, delivery, restoreDispatchable }) => {
+          if (restoreDispatchable) {
+            const onDisk = await store.readUnreadQueue(workspaceId);
+            queueSizesDuringRestore.push(onDisk.length);
+            const updated = applyHistoryAction(history, {
+              kind: 'user-status',
+              turnId: userTurnId,
+              status: 'pending',
+              requeueUndelivered: true,
+              clearDeliveredSteer: true,
+            });
+            history = updated.turns;
+          }
+          const deliveryUpdated = applyHistoryAction(history, {
+            kind: 'pa-delivery',
+            turnId: userTurnId,
+            delivery,
+          });
+          history = deliveryUpdated.turns;
+        },
+        scheduleDispatch: (_sid, userTurnId) => {
+          dispatches.push(userTurnId);
+        },
+      },
+    });
+
+    await runtime.beginRound({
+      sessionId: paSessionId,
+      userTurnId: 'u_active',
+      assistantTurnId: 'a_active',
+      rawPromptText: '正在处理',
+      freshAcpSession: false,
+    });
+    await runtime.ingestUserTurn(
+      paSessionId,
+      {
+        userTurnId: 'u_mid_steer',
+        text: '桌面端推理中途插话',
+        timestamp: '2026-12-07T10:00:05.000Z',
+      },
+      { holdMs: 1800 }
+    );
+
+    const outcome = await runtime.finishRound({
+      sessionId: paSessionId,
+      cancelled: false,
+      stopReason: 'end_turn',
+    });
+    expect(outcome.flushedUnreadCount).toBe(1);
+    expect(outcome.representativeTurnId).toBe('u_mid_steer');
+    expect(queueSizesDuringRestore).toEqual([1]);
+    expect(await store.readUnreadQueue(workspaceId)).toEqual([]);
+    expect(dispatches).toEqual(['u_mid_steer']);
+
+    const nextDispatchable = findNextDispatchableUserTurn(history, meta);
+    expect(nextDispatchable?.id).toBe('u_mid_steer');
+    expect(nextDispatchable?.status).toBe('pending');
+    expect(nextDispatchable?.inputConfig?._lodyDeliveryKind).toBeUndefined();
+    runtime.dispose();
+  });
+
+  it('batches concurrent holdMs=0 arrivals under queue-head representative without deadlocking', async () => {
+    const handled: string[] = [];
+    const runtime = new PaRuntime({
+      workspaceId,
+      hostMachineId,
+      lineStore: store,
+      callbacks: {
+        markUserTurnDelivery: async ({ userTurnId, markHandled }) => {
+          if (markHandled) handled.push(userTurnId);
+        },
+      },
+    });
+
+    const turns = [
+      { userTurnId: 'uA', text: '第一条并发', timestamp: '2026-12-07T10:00:00.000Z' },
+      { userTurnId: 'uB', text: '第二条并发', timestamp: '2026-12-07T10:00:00.100Z' },
+    ];
+    const firstPass = await runtime.ingestPendingBatch(paSessionId, turns, { holdMs: 0 });
+    expect(firstPass).toEqual({ action: 'dispatch_now', representativeTurnId: 'uA' });
+
+    const secondPass = await runtime.ingestPendingBatch(paSessionId, turns, { holdMs: 0 });
+    expect(secondPass).toEqual({ action: 'dispatch_now', representativeTurnId: 'uA' });
+    expect(handled).toEqual([]);
+
+    const prepared = await runtime.beginRound({
+      sessionId: paSessionId,
+      userTurnId: 'uA',
+      assistantTurnId: 'aA',
+      rawPromptText: '第一条并发',
+      freshAcpSession: false,
+    });
+    expect(prepared.coalescedExtraText).toContain('第二条并发');
+    expect(handled).toEqual([]);
+
+    await runtime.confirmRoundDispatched(paSessionId, 'uA');
+    expect(handled).toEqual(['uB']);
+    runtime.dispose();
+  });
+
+  it('keeps slash control commands separated from bursts and recovers persisted released batches across restarts', async () => {
+    const runtime1 = new PaRuntime({
+      workspaceId,
+      hostMachineId,
+      lineStore: store,
+    });
+
+    const res = await runtime1.ingestPendingBatch(
+      paSessionId,
+      [
+        { userTurnId: 'u_text', text: '正文消息', timestamp: '2026-12-07T10:00:00.000Z' },
+        { userTurnId: 'u_cmd', text: '/compact', timestamp: '2026-12-07T10:00:00.100Z' },
+      ],
+      { holdMs: 0 }
+    );
+    expect(res).toEqual({ action: 'dispatch_now', representativeTurnId: 'u_text' });
+
+    const preparedSingle = await runtime1.beginRound({
+      sessionId: paSessionId,
+      userTurnId: 'u_text',
+      assistantTurnId: 'a_text',
+      rawPromptText: '正文消息',
+      freshAcpSession: false,
+    });
+    expect(preparedSingle.coalescedExtraText).toBeNull();
+
+    await runtime1.ingestUserTurn(
+      paSessionId,
+      { userTurnId: 'u_mid_cmd', text: '/compact', timestamp: '2026-12-07T10:00:05.000Z' },
+      { holdMs: 1800 }
+    );
+    expect(runtime1.getUnreadCount(paSessionId)).toBe(0);
+
+    await runtime1.confirmRoundDispatched(paSessionId, 'u_text');
+    await runtime1.finishRound({
+      sessionId: paSessionId,
+      cancelled: false,
+      stopReason: 'end_turn',
+    });
+
+    await runtime1.ingestPendingBatch(
+      paSessionId,
+      [
+        { userTurnId: 'u_b1', text: '断电前第一条', timestamp: '2026-12-07T10:01:00.000Z' },
+        { userTurnId: 'u_b2', text: '断电前第二条', timestamp: '2026-12-07T10:01:00.500Z' },
+      ],
+      { holdMs: 0 }
+    );
+    const persistedBeforeRestart = await store.readReleasedBatches(workspaceId);
+    expect(persistedBeforeRestart).toHaveLength(1);
+    expect(persistedBeforeRestart[0]?.memberTurnIds).toEqual(['u_b1', 'u_b2']);
+    runtime1.dispose();
+
+    const runtime2 = new PaRuntime({
+      workspaceId,
+      hostMachineId,
+      lineStore: store,
+    });
+    const recovered = await runtime2.beginRound({
+      sessionId: paSessionId,
+      userTurnId: 'u_b1',
+      assistantTurnId: 'a_b1',
+      rawPromptText: '断电前第一条',
+      freshAcpSession: false,
+    });
+    expect(recovered.coalescedExtraText).toContain('断电前第二条');
+    runtime2.dispose();
+  });
+
+  it('keeps structured-attachment mid-round turns unconsumed in lody_pa_read and flushes them intact for next turn', async () => {
+    const handled: string[] = [];
+    const dispatches: string[] = [];
+    const runtime = new PaRuntime({
+      workspaceId,
+      hostMachineId,
+      lineStore: store,
+      callbacks: {
+        markUserTurnDelivery: async ({ userTurnId, markHandled }) => {
+          if (markHandled) handled.push(userTurnId);
+        },
+        scheduleDispatch: (_sid, userTurnId) => {
+          dispatches.push(userTurnId);
+        },
+      },
+    });
+
+    await runtime.beginRound({
+      sessionId: paSessionId,
+      userTurnId: 'u_start',
+      assistantTurnId: 'a_start',
+      rawPromptText: '开始',
+      freshAcpSession: false,
+    });
+
+    await runtime.ingestUserTurn(
+      paSessionId,
+      {
+        userTurnId: 'u_with_image',
+        text: '看这张截图',
+        timestamp: '2026-12-07T10:00:10.000Z',
+        hasAttachments: true,
+      },
+      { holdMs: 1800 }
+    );
+
+    const read1 = await runtime.readUnread(paSessionId);
+    expect(read1.unreadCount).toBe(1);
+    expect(read1.deliveredTurnIds).toEqual([]);
+    expect(read1.text).toContain('attachments_pending_next_turn');
+    expect(handled).toEqual([]);
+    expect(runtime.consumeStepUnreadReminder(paSessionId)).toBeNull();
+
+    const read2 = await runtime.readUnread(paSessionId);
+    expect(read2.unreadCount).toBe(0);
+    expect(read2.text).toBe('No unread messages.');
+
+    const finished = await runtime.finishRound({
+      sessionId: paSessionId,
+      cancelled: false,
+      stopReason: 'end_turn',
+    });
+    expect(finished.flushedUnreadCount).toBe(1);
+    expect(finished.representativeTurnId).toBe('u_with_image');
+    expect(dispatches).toEqual(['u_with_image']);
+
+    const nextPrepared = await runtime.beginRound({
+      sessionId: paSessionId,
+      userTurnId: 'u_with_image',
+      assistantTurnId: 'a_next',
+      rawPromptText: '看这张截图',
+      freshAcpSession: false,
+    });
+    expect(nextPrepared.primaryOverrideText).toBeNull();
+    runtime.dispose();
+  });
+
+  it('rolls back cleanly if beginRound fails before mutating inRound state', async () => {
+    const runtime = new PaRuntime({
+      workspaceId,
+      hostMachineId,
+      lineStore: store,
+      callbacks: {
+        readSessionHistory: async () => {
+          throw new Error('DISK_READ_FAILED');
+        },
+      },
+    });
+
+    await expect(
+      runtime.beginRound({
+        sessionId: paSessionId,
+        userTurnId: 'u_fail',
+        assistantTurnId: 'a_fail',
+        rawPromptText: '测试失败回滚',
+        freshAcpSession: true,
+      })
+    ).rejects.toThrow(/DISK_READ_FAILED/);
+    expect(runtime.isInRound(paSessionId)).toBe(false);
+
+    const idleResult = await runtime.ingestUserTurn(
+      paSessionId,
+      { userTurnId: 'u_after', text: '后续消息', timestamp: '2026-12-07T10:00:05.000Z' },
+      { holdMs: 0 }
+    );
+    expect(idleResult).toEqual({ action: 'dispatch_now', representativeTurnId: 'u_after' });
+    runtime.dispose();
+  });
+
+  it('persists partial read offset across restarts and flushes only the unread tail on end_turn', async () => {
+    const prefixMarker = 'START_PAGE_ONE_MARKER_';
+    const tailMarker = '_END_TAIL_MARKER';
+    const bigBody = `${prefixMarker}${'中'.repeat(7_500)}${tailMarker}`;
+
+    const runtime1 = new PaRuntime({
+      workspaceId,
+      hostMachineId,
+      lineStore: store,
+    });
+
+    await runtime1.beginRound({
+      sessionId: paSessionId,
+      userTurnId: 'u0',
+      assistantTurnId: 'a0',
+      rawPromptText: 'start',
+      freshAcpSession: false,
+    });
+    await runtime1.ingestUserTurn(
+      paSessionId,
+      { userTurnId: 'u_long', text: bigBody, timestamp: '2026-12-07T10:00:01.000Z' },
+      { holdMs: 1800 }
+    );
+
+    const page1 = await runtime1.readUnread(paSessionId);
+    expect(page1.truncated).toBe(true);
+    expect(page1.text).toContain(prefixMarker);
+
+    const persistedQueue = await store.readUnreadQueue(workspaceId);
+    expect(persistedQueue).toHaveLength(1);
+    const savedOffset = persistedQueue[0]!.offset;
+    expect(savedOffset).toBeGreaterThan(0);
+    runtime1.dispose();
+
+    const expectedTail = Array.from(bigBody).slice(savedOffset).join('');
+    const runtime2 = new PaRuntime({
+      workspaceId,
+      hostMachineId,
+      lineStore: store,
+    });
+    await runtime2.beginRound({
+      sessionId: paSessionId,
+      userTurnId: 'u_resume',
+      assistantTurnId: 'a_resume',
+      rawPromptText: 'resume',
+      freshAcpSession: false,
+    });
+    const finishOutcome = await runtime2.finishRound({
+      sessionId: paSessionId,
+      cancelled: false,
+      stopReason: 'end_turn',
+    });
+    expect(finishOutcome.flushedUnreadCount).toBe(1);
+    expect(finishOutcome.representativeTurnId).toBe('u_long');
+
+    const tailRound = await runtime2.beginRound({
+      sessionId: paSessionId,
+      userTurnId: 'u_long',
+      assistantTurnId: 'a_tail',
+      rawPromptText: bigBody,
+      freshAcpSession: false,
+    });
+    expect(tailRound.primaryOverrideText).toBe(expectedTail);
+    expect(tailRound.primaryOverrideText).not.toContain(prefixMarker);
+    expect(tailRound.primaryOverrideText).toContain(tailMarker);
+    runtime2.dispose();
+  });
+
+  it('commits network_delta watermark only after confirmRoundDispatched and leaves it untouched on promptFailed', async () => {
+    const runtime = new PaRuntime({
+      workspaceId,
+      hostMachineId,
+      lineStore: store,
+      callbacks: {
+        listWorkspaceSessions: async () => [
+          {
+            id: 'sess-alpha' as SessionId,
+            title: 'Alpha fix',
+            statusType: 'idle',
+            updatedAtMs: 5_000,
+          },
+        ],
+      },
+    });
+
+    const round1 = await runtime.beginRound({
+      sessionId: paSessionId,
+      userTurnId: 'u1',
+      assistantTurnId: 'a1',
+      rawPromptText: '看看进展',
+      freshAcpSession: false,
+    });
+    expect(round1.injectedNetworkDelta).toBe(true);
+    expect((await store.readState(workspaceId)).lastDeliveredWatermarkMs).toBe(0);
+
+    await runtime.finishRound({
+      sessionId: paSessionId,
+      cancelled: false,
+      promptFailed: true,
+    });
+    expect((await store.readState(workspaceId)).lastDeliveredWatermarkMs).toBe(0);
+
+    const round2 = await runtime.beginRound({
+      sessionId: paSessionId,
+      userTurnId: 'u2',
+      assistantTurnId: 'a2',
+      rawPromptText: '再看一次',
+      freshAcpSession: false,
+    });
+    expect(round2.injectedNetworkDelta).toBe(true);
+    await runtime.confirmRoundDispatched(paSessionId, 'u2');
+
+    const committedState = await store.readState(workspaceId);
+    expect(committedState.lastDeliveredWatermarkMs).toBe(5_000);
+    expect(committedState.lastDeliveredWatermarkSessionId).toBe('sess-alpha');
+    runtime.dispose();
+  });
+
+  it('triggers idle auto-fold at min(150_000, 40% of context budget)', async () => {
+    let usage = { used: 79_999, size: 200_000 };
+    const runtime = new PaRuntime({
+      workspaceId,
+      hostMachineId,
+      lineStore: store,
+      callbacks: {
+        readSessionMeta: async () =>
+          ({ id: paSessionId, contextWindowUsage: usage }) as SessionMeta,
+      },
+    });
+
+    const runCheck = async (used: number, size: number) => {
+      usage = { used, size };
+      await runtime.beginRound({
+        sessionId: paSessionId,
+        userTurnId: `u_${used}_${size}`,
+        assistantTurnId: `a_${used}_${size}`,
+        rawPromptText: 'check',
+        freshAcpSession: false,
+      });
+      return await runtime.finishRound({
+        sessionId: paSessionId,
+        cancelled: false,
+        stopReason: 'end_turn',
+      });
+    };
+
+    expect((await runCheck(79_999, 200_000)).shouldAutoFold).toBe(false);
+    expect((await runCheck(80_000, 200_000)).shouldAutoFold).toBe(true);
+    expect((await runCheck(149_999, 1_000_000)).shouldAutoFold).toBe(false);
+    expect((await runCheck(150_000, 1_000_000)).shouldAutoFold).toBe(true);
+    runtime.dispose();
+  });
+
+  it('serializes beginHostTransfer / endHostTransfer and rejects host transfer while inRound', async () => {
+    const runtime = new PaRuntime({
+      workspaceId,
+      hostMachineId,
+      lineStore: store,
+    });
+
+    await runtime.beginRound({
+      sessionId: paSessionId,
+      userTurnId: 'u_busy',
+      assistantTurnId: 'a_busy',
+      rawPromptText: 'running',
+      freshAcpSession: false,
+    });
+    await expect(runtime.beginHostTransfer(paSessionId)).rejects.toThrow(/PA_BUSY/);
+    await runtime.finishRound({ sessionId: paSessionId, cancelled: false, stopReason: 'end_turn' });
+
+    await runtime.beginHostTransfer(paSessionId);
+    expect(runtime.isTransferringHost(paSessionId)).toBe(true);
+    const heldDuringTransfer = await runtime.ingestUserTurn(
+      paSessionId,
+      {
+        userTurnId: 'u_during_transfer',
+        text: '迁移中消息',
+        timestamp: '2026-12-07T10:05:00.000Z',
+      },
+      { holdMs: 0 }
+    );
+    expect(heldDuringTransfer.action).toBe('holding');
+
+    await runtime.endHostTransfer(paSessionId, false);
+    expect(runtime.isTransferringHost(paSessionId)).toBe(false);
     runtime.dispose();
   });
 });

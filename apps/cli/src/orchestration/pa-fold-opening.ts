@@ -502,17 +502,21 @@ export type PaNetworkDeltaSession = {
 export type PaNetworkDeltaResult = {
   readonly xml: string | null;
   readonly nextWatermarkMs: number;
+  readonly nextWatermarkSessionId?: string;
   readonly changedSessionIds: SessionId[];
+  readonly omittedCount: number;
 };
 
 /**
- * Compute `<network_delta>` for non-PA top-level sessions whose `updatedAtMs > watermarkMs`.
+ * Compute `<network_delta>` for non-PA top-level sessions strictly after cursor
+ * `(watermarkMs, watermarkSessionId)`, sorted ascending so the cursor advances ONLY
+ * to the last entry actually delivered within the `<= 4,000` token budget.
  * Returns `xml: null` when no sessions changed (no empty injection, no idle wakeups).
- * Strictly bounded to `<= 4,000` estimated tokens.
  */
 export function buildPaNetworkDelta(input: {
   readonly paSessionId: SessionId;
   readonly watermarkMs: number;
+  readonly watermarkSessionId?: string;
   readonly sessions: readonly PaNetworkDeltaSession[];
   readonly maxTokens?: number;
 }): PaNetworkDeltaResult {
@@ -520,38 +524,34 @@ export function buildPaNetworkDelta(input: {
     PA_NETWORK_DELTA_MAX_TOKENS,
     input.maxTokens ?? PA_NETWORK_DELTA_MAX_TOKENS
   );
+  const cursorId = input.watermarkSessionId ?? '';
   const changed = input.sessions
-    .filter(
-      (s) =>
-        s.id !== input.paSessionId &&
-        !s.parentSessionId &&
-        !s.isArchived &&
-        Number.isFinite(s.updatedAtMs) &&
-        s.updatedAtMs > input.watermarkMs
-    )
-    .sort((a, b) => b.updatedAtMs - a.updatedAtMs || a.id.localeCompare(b.id));
+    .filter((s) => {
+      if (s.id === input.paSessionId || s.parentSessionId || s.isArchived) return false;
+      if (!Number.isFinite(s.updatedAtMs)) return false;
+      if (s.updatedAtMs > input.watermarkMs) return true;
+      return s.updatedAtMs === input.watermarkMs && cursorId.length > 0 && s.id > cursorId;
+    })
+    .sort((a, b) => a.updatedAtMs - b.updatedAtMs || a.id.localeCompare(b.id));
 
   if (changed.length === 0) {
     return {
       xml: null,
       nextWatermarkMs: input.watermarkMs,
+      ...(input.watermarkSessionId ? { nextWatermarkSessionId: input.watermarkSessionId } : {}),
       changedSessionIds: [],
+      omittedCount: 0,
     };
   }
 
-  let nextWatermarkMs = input.watermarkMs;
-  for (const s of changed) {
-    if (s.updatedAtMs > nextWatermarkMs) nextWatermarkMs = s.updatedAtMs;
-  }
-
-  const openTag = `<network_delta watermark_from_ms="${input.watermarkMs}" watermark_to_ms="${nextWatermarkMs}">`;
+  const probeOpenTag = `<network_delta watermark_from_ms="${input.watermarkMs}" watermark_to_ms="${changed.at(-1)!.updatedAtMs}">`;
   const closeTag = '</network_delta>';
-  const envelopeTokens = estimateTokenCount(`${openTag}\n\n${closeTag}`);
+  const envelopeTokens = estimateTokenCount(`${probeOpenTag}\n\n${closeTag}`);
   const reserveOverflowLine = 20;
   const bodyBudget = Math.max(0, maxTokens - envelopeTokens - reserveOverflowLine);
 
   const lines: string[] = [];
-  const includedIds: SessionId[] = [];
+  const included: PaNetworkDeltaSession[] = [];
   let used = 0;
   for (const s of changed) {
     const title = (s.title?.trim() || '(untitled)').replace(/\s+/g, ' ').slice(0, 120);
@@ -560,22 +560,35 @@ export function buildPaNetworkDelta(input: {
     const atIso = new Date(s.updatedAtMs).toISOString();
     const line = `- [${status}] ${title}${where ? ` (${where})` : ''} · id=${s.id} · at=${atIso}`;
     const tok = estimateTokenCount(`${line}\n`);
-    if (used + tok > bodyBudget) break;
+    if (lines.length > 0 && used + tok > bodyBudget) break;
+    if (lines.length === 0 && tok > bodyBudget) {
+      const clipped = truncateToTokenBudget(line, Math.max(16, bodyBudget), 'tail');
+      lines.push(clipped);
+      included.push(s);
+      used += estimateTokenCount(`${clipped}\n`);
+      break;
+    }
     lines.push(line);
-    includedIds.push(s.id);
+    included.push(s);
     used += tok;
   }
 
-  const omitted = changed.length - lines.length;
-  if (omitted > 0) {
-    lines.push(`- … ${omitted} more updated session(s)`);
+  const lastDelivered = included.at(-1)!;
+  const nextWatermarkMs = lastDelivered.updatedAtMs;
+  const nextWatermarkSessionId = lastDelivered.id;
+  const omittedCount = changed.length - included.length;
+  if (omittedCount > 0) {
+    lines.push(`- … ${omittedCount} more updated session(s) pending next turn`);
   }
 
+  const openTag = `<network_delta watermark_from_ms="${input.watermarkMs}" watermark_to_ms="${nextWatermarkMs}">`;
   const xml = `${openTag}\n${lines.join('\n')}\n${closeTag}`;
   return {
     xml: estimateTokenCount(xml) <= maxTokens ? xml : truncateToTokenBudget(xml, maxTokens, 'tail'),
     nextWatermarkMs,
-    changedSessionIds: includedIds,
+    nextWatermarkSessionId,
+    changedSessionIds: included.map((s) => s.id),
+    omittedCount,
   };
 }
 

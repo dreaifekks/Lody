@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { useMemo, useState } from 'react';
 import { useAtomValue } from 'jotai';
 import { selectAtom } from 'jotai/utils';
 import { Ban, Check, CircleDashed, CornerUpLeft, X } from 'lucide-react';
@@ -130,6 +130,23 @@ export function useCreatedSessionIdentity(sessionId: SessionId): CreatedSessionI
 const styles = stylex.create({
   // A single shrinkable track: the nowrap row must ellipsize, not widen the card.
   root: { display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', minWidth: 0 },
+  rootWithPaQuote: {
+    display: 'grid',
+    gridTemplateColumns: 'minmax(0, 1fr) auto',
+    alignItems: 'center',
+    gap: '4px',
+    minWidth: 0,
+  },
+  paQuoteAction: {
+    opacity: { default: 0, ':focus-visible': 1 },
+    pointerEvents: { default: 'none', ':focus-visible': 'auto' },
+    transitionProperty: 'opacity',
+    transitionDuration: '120ms',
+  },
+  paQuoteActionVisible: {
+    opacity: 1,
+    pointerEvents: 'auto',
+  },
   /**
    * Who runs the Session, at the row's end where a status word used to sit: the
    * leading mark already says how the Session is doing.
@@ -212,6 +229,7 @@ export function CreatedSessionOperationCard({
 }) {
   const { t } = useTranslation();
   const paContext = usePaConversationContext();
+  const [hovered, setHovered] = useState(false);
   const title = useOperationTargetTitle(sessionId, fallbackTitle);
   const identity = useCreatedSessionIdentity(sessionId);
   const agentName = identity ? (identity.roleName ?? identity.providerName) : null;
@@ -238,7 +256,12 @@ export function CreatedSessionOperationCard({
           ? Ban
           : CircleDashed;
   return (
-    <div data-session-relation-card="opened" {...stylex.props(styles.root)}>
+    <div
+      data-session-relation-card="opened"
+      onMouseEnter={paContext ? () => setHovered(true) : undefined}
+      onMouseLeave={paContext ? () => setHovered(false) : undefined}
+      {...stylex.props(paContext ? styles.rootWithPaQuote : styles.root)}
+    >
       <Button
         variant="ghost"
         size="small"
@@ -305,6 +328,7 @@ export function CreatedSessionOperationCard({
           icon
           aria-label="引用会话"
           data-testid={`pa-quote-session-card-${sessionId}`}
+          xstyle={[styles.paQuoteAction, hovered && styles.paQuoteActionVisible]}
           onClick={() =>
             paContext.onReplyTo({
               targetId: sessionId,

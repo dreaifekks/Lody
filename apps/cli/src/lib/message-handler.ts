@@ -53,6 +53,7 @@ import {
   HEBI8_PA_DEFAULT_HOLD_MS,
   HEBI8_PA_MAX_HOLD_MS,
   HEBI8_PA_TITLE,
+  deriveDeterministicPaSessionId,
   getMachineFlockAgentConfigs,
   getWorkspaceFlockDocId,
   getWorkspaceHebi8PaSetting,
@@ -3866,7 +3867,13 @@ export class MessageHandler {
       hostMachineId: this.machineId,
       lineStore: this.paLineStore,
       callbacks: {
-        markUserTurnDelivery: async ({ sessionId, userTurnId, delivery, markHandled }) => {
+        markUserTurnDelivery: async ({
+          sessionId,
+          userTurnId,
+          delivery,
+          markHandled,
+          restoreDispatchable,
+        }) => {
           const doc = await this.workspaceDocument.getOrCreateSessionDoc(sessionId);
           const backend = await this.getSessionBackend(doc);
           await backend.applyHistoryAction({
@@ -3874,7 +3881,14 @@ export class MessageHandler {
             turnId: userTurnId,
             paDelivery: delivery,
           });
-          if (markHandled) {
+          if (restoreDispatchable) {
+            await backend.applyHistoryAction({
+              kind: 'user-status',
+              turnId: userTurnId,
+              status: 'pending',
+              clearDeliveredSteer: true,
+            });
+          } else if (markHandled) {
             await backend.applyHistoryAction({
               kind: 'user-status',
               turnId: userTurnId,
@@ -9962,6 +9976,19 @@ export class MessageHandler {
     return machines;
   }
 
+  private async readMachineAgentConfigCount(machineId: MachineId): Promise<number | undefined> {
+    try {
+      const machineFlockId = getMachineFlockDocId(this.workspaceId, machineId);
+      const handle = await this.workspaceDocument.repo.openFlockDoc(machineFlockId);
+      const configs = Object.values(
+        getMachineFlockAgentConfigs(readMachineFlockRowsFromFlock(handle.flock))
+      );
+      return configs.length;
+    } catch {
+      return undefined;
+    }
+  }
+
   private async resolveDefaultAgentConfigForMachine(
     machineId: MachineId
   ): Promise<{ id?: AgentConfigId; cliType?: AgentConfigCliType; agentType?: string }> {
@@ -10045,29 +10072,43 @@ export class MessageHandler {
 
       const machines = await this.listWorkspaceMachineMetas();
       const findMachine = (id: string) => machines.find((m) => m.id === id);
+      const checkEligible = async (candidate: MachineMeta): Promise<boolean> => {
+        const configCount = await this.readMachineAgentConfigCount(candidate.id as MachineId);
+        return isEligiblePaHostMachine(candidate, configCount);
+      };
       let chosenHost: MachineId | undefined;
       if (params.hostMachineId) {
         const candidate = findMachine(params.hostMachineId);
-        if (candidate && !isEligiblePaHostMachine(candidate)) {
+        if (!candidate) {
+          throw new Error(
+            `PA_HOST_NOT_FOUND:Machine "${params.hostMachineId}" does not exist in this workspace.`
+          );
+        }
+        if (!(await checkEligible(candidate))) {
           throw new Error('PA_HOST_HUB_ONLY:Hub-only (--no-agent) machines cannot host Hebi8 PA.');
         }
-        chosenHost = params.hostMachineId as MachineId;
+        chosenHost = candidate.id as MachineId;
       } else {
         const selfMeta = findMachine(this.machineId);
-        if (!selfMeta || isEligiblePaHostMachine(selfMeta)) {
+        if (selfMeta && (await checkEligible(selfMeta))) {
           chosenHost = this.machineId;
         } else {
-          const fallback = machines.find((m) => isEligiblePaHostMachine(m));
-          if (!fallback) {
+          for (const candidate of machines) {
+            if (await checkEligible(candidate)) {
+              chosenHost = candidate.id as MachineId;
+              break;
+            }
+          }
+          if (!chosenHost) {
             throw new Error(
               'PA_NO_ELIGIBLE_HOST:No agent-capable machine is available to host Hebi8 PA.'
             );
           }
-          chosenHost = fallback.id as MachineId;
         }
       }
 
-      const paSessionId = (existing?.paSessionId ?? uuidV4()) as SessionId;
+      const paSessionId = (existing?.paSessionId ??
+        deriveDeterministicPaSessionId(this.workspaceId)) as SessionId;
       const nowIso = new Date(getServerNow()).toISOString();
       const agentDefaults = await this.resolveDefaultAgentConfigForMachine(chosenHost);
       await this.workspaceDocument.getOrCreateSessionDoc(paSessionId);
@@ -10121,7 +10162,13 @@ export class MessageHandler {
       const targetHostId = params.targetMachineId as MachineId;
       const machines = await this.listWorkspaceMachineMetas();
       const targetMeta = machines.find((m) => m.id === targetHostId);
-      if (targetMeta && !isEligiblePaHostMachine(targetMeta)) {
+      if (!targetMeta) {
+        throw new Error(
+          `PA_HOST_NOT_FOUND:Machine "${targetHostId}" does not exist in this workspace.`
+        );
+      }
+      const targetConfigCount = await this.readMachineAgentConfigCount(targetHostId);
+      if (!isEligiblePaHostMachine(targetMeta, targetConfigCount)) {
         throw new Error(
           'PA_HOST_HUB_ONLY:Cannot switch Hebi8 PA to a Hub-only (--no-agent) machine.'
         );
@@ -10131,54 +10178,90 @@ export class MessageHandler {
         return { ok: true, setting, syncedFiles: 0 };
       }
 
-      if (setting.hostMachineId === this.machineId) {
-        if (this.paRuntime.isInRound(setting.paSessionId)) {
-          throw new Error('PA_BUSY:Cannot switch Hebi8 host while a response is in progress.');
-        }
-      } else {
-        const metaRow = await this.workspaceDocument.repo.getDocMeta(
-          getSessionRoomId(setting.paSessionId)
-        );
-        const statusType = (metaRow?.meta as SessionMeta | undefined)?.status?.type;
-        if (
-          statusType === 'running' ||
-          statusType === 'initializing' ||
-          statusType === 'requestPermission'
-        ) {
-          throw new Error('PA_BUSY:Cannot switch Hebi8 host while a response is in progress.');
+      if (setting.hostMachineId !== this.machineId) {
+        try {
+          return await this.forwardPaRpcToHost<PaSwitchHostResult>(
+            setting.hostMachineId,
+            'pa/switch-host',
+            params
+          );
+        } catch (error) {
+          const msg = error instanceof Error ? error.message : String(error);
+          if (msg.includes('PA_BUSY') || msg.includes('PA_HOST_')) {
+            throw error;
+          }
+          const metaRow = await this.workspaceDocument.repo.getDocMeta(
+            getSessionRoomId(setting.paSessionId)
+          );
+          const statusType = (metaRow?.meta as SessionMeta | undefined)?.status?.type;
+          if (
+            statusType === 'running' ||
+            statusType === 'initializing' ||
+            statusType === 'requestPermission'
+          ) {
+            throw new Error('PA_BUSY:Cannot switch Hebi8 host while a response is in progress.');
+          }
+          let syncedFiles = 0;
+          if (this.transferPaLineDirectory) {
+            const transfer = await this.transferPaLineDirectory(
+              setting.hostMachineId,
+              targetHostId
+            );
+            syncedFiles = transfer.transferredFiles;
+          }
+          const targetDefaults = await this.resolveDefaultAgentConfigForMachine(targetHostId);
+          await this.workspaceDocument.repo.upsertDocMeta(getSessionRoomId(setting.paSessionId), {
+            machineId: targetHostId,
+            acpSessionId: undefined,
+            acpSessionReplaced: true,
+            title: HEBI8_PA_TITLE,
+            titleSource: 'user',
+            ...(targetDefaults.id ? { agentConfigId: targetDefaults.id } : {}),
+            ...(targetDefaults.cliType ? { cliType: targetDefaults.cliType } : {}),
+            ...(targetDefaults.agentType ? { agentType: targetDefaults.agentType } : {}),
+          } satisfies Partial<SessionMeta>);
+          const updated: WorkspaceHebi8PaSetting = {
+            ...setting,
+            hostMachineId: targetHostId,
+          };
+          await this.writeWorkspacePaSetting(updated);
+          return { ok: true, setting: updated, syncedFiles };
         }
       }
 
-      let syncedFiles = 0;
-      if (this.transferPaLineDirectory) {
-        const transfer = await this.transferPaLineDirectory(setting.hostMachineId, targetHostId);
-        syncedFiles = transfer.transferredFiles;
-      }
-
-      if (setting.hostMachineId === this.machineId) {
+      await this.paRuntime.beginHostTransfer(setting.paSessionId);
+      let transferSucceeded = false;
+      try {
+        let syncedFiles = 0;
+        if (this.transferPaLineDirectory) {
+          const transfer = await this.transferPaLineDirectory(setting.hostMachineId, targetHostId);
+          syncedFiles = transfer.transferredFiles;
+        }
         await this.sessionManager
           .requestSessionTerminate(setting.paSessionId, true)
           .catch(() => undefined);
+        const targetDefaults = await this.resolveDefaultAgentConfigForMachine(targetHostId);
+        await this.workspaceDocument.repo.upsertDocMeta(getSessionRoomId(setting.paSessionId), {
+          machineId: targetHostId,
+          acpSessionId: undefined,
+          acpSessionReplaced: true,
+          title: HEBI8_PA_TITLE,
+          titleSource: 'user',
+          ...(targetDefaults.id ? { agentConfigId: targetDefaults.id } : {}),
+          ...(targetDefaults.cliType ? { cliType: targetDefaults.cliType } : {}),
+          ...(targetDefaults.agentType ? { agentType: targetDefaults.agentType } : {}),
+        } satisfies Partial<SessionMeta>);
+
+        const updated: WorkspaceHebi8PaSetting = {
+          ...setting,
+          hostMachineId: targetHostId,
+        };
+        await this.writeWorkspacePaSetting(updated);
+        transferSucceeded = true;
+        return { ok: true, setting: updated, syncedFiles };
+      } finally {
+        await this.paRuntime.endHostTransfer(setting.paSessionId, transferSucceeded);
       }
-
-      const targetDefaults = await this.resolveDefaultAgentConfigForMachine(targetHostId);
-      await this.workspaceDocument.repo.upsertDocMeta(getSessionRoomId(setting.paSessionId), {
-        machineId: targetHostId,
-        acpSessionId: undefined,
-        acpSessionReplaced: true,
-        title: HEBI8_PA_TITLE,
-        titleSource: 'user',
-        ...(targetDefaults.id ? { agentConfigId: targetDefaults.id } : {}),
-        ...(targetDefaults.cliType ? { cliType: targetDefaults.cliType } : {}),
-        ...(targetDefaults.agentType ? { agentType: targetDefaults.agentType } : {}),
-      } satisfies Partial<SessionMeta>);
-
-      const updated: WorkspaceHebi8PaSetting = {
-        ...setting,
-        hostMachineId: targetHostId,
-      };
-      await this.writeWorkspacePaSetting(updated);
-      return { ok: true, setting: updated, syncedFiles };
     }
 
     if (setting.hostMachineId !== this.machineId) {

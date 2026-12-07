@@ -9,12 +9,16 @@ const styles = stylex.create({
     display: 'flex',
     justifyContent: 'center',
     paddingBottom: space[1.5],
+    minWidth: 0,
+    maxWidth: '100%',
   },
   unreadPill: {
     display: 'inline-flex',
     alignItems: 'center',
     gap: space[1.5],
     height: '26px',
+    maxWidth: '100%',
+    minWidth: 0,
     paddingInlineStart: space[2],
     paddingInlineEnd: space[1],
     borderRadius: radius.full,
@@ -30,12 +34,23 @@ const styles = stylex.create({
     display: 'inline-flex',
     alignItems: 'center',
     gap: space[1.5],
+    minWidth: 0,
+    maxWidth: '100%',
     borderWidth: 0,
     backgroundColor: 'transparent',
     color: colors.label,
     fontSize: text.footnoteSize,
     cursor: 'pointer',
     padding: 0,
+    whiteSpace: 'nowrap',
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+  },
+  unreadText: {
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    minWidth: 0,
   },
   unreadDot: {
     width: '6px',
@@ -105,7 +120,7 @@ export function PaUnreadUpdatesChip({
           {...stylex.props(styles.unreadButton)}
         >
           <span aria-hidden {...stylex.props(styles.unreadDot)} />
-          <span>{unreadCount} 个会话有更新</span>
+          <span {...stylex.props(styles.unreadText)}>{unreadCount} 个会话有更新</span>
         </button>
         <button
           type="button"

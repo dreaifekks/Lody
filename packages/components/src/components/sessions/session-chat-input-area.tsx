@@ -318,6 +318,7 @@ const styles = stylex.create({
   },
   stopGlyphMobile: { width: 'calc(var(--spacing) * 3)', height: 'calc(var(--spacing) * 3)' },
   stopGlyphDesktop: { width: 'calc(var(--spacing) * 2.5)', height: 'calc(var(--spacing) * 2.5)' },
+  paBusyActions: { display: 'inline-flex', alignItems: 'center', gap: '6px' },
   sendIconMobile: { width: 'calc(var(--spacing) * 5)', height: 'calc(var(--spacing) * 5)' },
   sendIconDesktop: { width: 'calc(var(--spacing) * 4)', height: 'calc(var(--spacing) * 4)' },
   continueIcon: { fill: 'currentColor' },
@@ -3221,7 +3222,7 @@ export const SessionChatInputArea = memo(
         {t('archive.restore', 'Restore session')}
       </Button>
     ) : paMode && canStopAgent && !isArchived && !scheduled.at && !queueEdit ? (
-      <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+      <span {...stylex.props(styles.paBusyActions)}>
         {hasSendableContent ? (
           <Button
             data-testid="pa-composer-queue-send"

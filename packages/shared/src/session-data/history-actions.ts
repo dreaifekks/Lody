@@ -10,7 +10,11 @@ import {
   buildToolCallFromPermissionRequest,
 } from './permission-request';
 import type { MessageContent } from '../ai';
-import type { PaDeliveryState, PaSayPayload } from '../hebi8-pa';
+import {
+  provisionalPaSaySpokeId,
+  type PaDeliveryState,
+  type PaSayPayload,
+} from '../hebi8-pa';
 import type { SessionEntry, SessionTurnStatus } from './domain';
 import {
   addSessionTurnTokenUsage,
@@ -56,6 +60,8 @@ export type HistoryAction =
       /** Settle only input no execution has claimed: every copy is still pending or seen. */
       onlyAwaitingStart?: boolean;
       deliveredSteer?: boolean;
+      /** Clear any previously stamped `_lodyDeliveryKind: 'steer'` marker when restoring PA dispatchability. */
+      clearDeliveredSteer?: boolean;
       /** Execution-owned steer projection cannot regress a terminal or ordinary input. */
       steerProjection?: boolean;
     }
@@ -150,6 +156,10 @@ function applyUserStatus(
     entry.read = action.status !== 'pending' && action.status !== 'pending_apply';
     if (action.deliveredSteer)
       entry.inputConfig = { ...entry.inputConfig, _lodyDeliveryKind: 'steer' };
+    if (action.clearDeliveredSteer && entry.inputConfig?._lodyDeliveryKind === 'steer') {
+      const { _lodyDeliveryKind: _removed, ...restConfig } = entry.inputConfig;
+      entry.inputConfig = restConfig;
+    }
   };
   if (action.steerProjection) {
     // A projection records a verdict; it never regresses a terminal or ordinary input.
@@ -394,23 +404,29 @@ export function applyHistoryAction(
       target.items ??= [];
       const existing = [...target.items]
         .reverse()
-        .find(
-          (item): item is Extract<MessageContent, { type: 'tool_call' }> =>
-            item.type === 'tool_call' &&
-            ((action.toolCallId !== undefined && item.toolCallId === action.toolCallId) ||
-              (action.toolCallId === undefined &&
-                (item.toolName === 'lody_pa_say' ||
-                  item.toolName?.endsWith('__lody_pa_say') === true ||
-                  item.title === 'lody_pa_say') &&
-                !(
-                  item._meta &&
-                  typeof item._meta === 'object' &&
-                  'lody' in item._meta &&
-                  item._meta.lody &&
-                  typeof item._meta.lody === 'object' &&
-                  'paSay' in (item._meta.lody as Record<string, unknown>)
-                )))
-        );
+        .find((item): item is Extract<MessageContent, { type: 'tool_call' }> => {
+          if (item.type !== 'tool_call') return false;
+          if (action.toolCallId !== undefined) return item.toolCallId === action.toolCallId;
+          const isSayCall =
+            item.toolName === 'lody_pa_say' ||
+            item.toolName?.endsWith('__lody_pa_say') === true ||
+            item.title === 'lody_pa_say';
+          if (!isSayCall) return false;
+          const existingPaSay =
+            item._meta &&
+            typeof item._meta === 'object' &&
+            'lody' in item._meta &&
+            item._meta.lody &&
+            typeof item._meta.lody === 'object' &&
+            'paSay' in (item._meta.lody as Record<string, unknown>)
+              ? ((item._meta.lody as Record<string, unknown>).paSay as
+                  | { spokeId?: unknown }
+                  | undefined)
+              : undefined;
+          if (!existingPaSay || typeof existingPaSay.spokeId !== 'string') return true;
+          if (existingPaSay.spokeId === action.paSay.spokeId) return true;
+          return existingPaSay.spokeId === provisionalPaSaySpokeId(item.toolCallId);
+        });
       if (existing) {
         const prevMeta =
           existing._meta && typeof existing._meta === 'object'

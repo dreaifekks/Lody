@@ -126,21 +126,38 @@ describe('PA fold opening, network_delta watermark, and <=32KiB node expand', ()
     expect(empty.nextWatermarkMs).toBe(1_000);
 
     const manySessions = Array.from({ length: 300 }, (_, i) => ({
-      id: `sess-${i}` as SessionId,
+      id: `sess-${String(i).padStart(3, '0')}` as SessionId,
       title: `Task ${i} ${'long-description-'.repeat(8)}`,
       machineId: 'mac-dev' as MachineId,
       projectLabel: 'lody',
       status: 'idle',
       updatedAtMs: 2_000 + i * 10,
     }));
-    const delta = buildPaNetworkDelta({
+    const page1 = buildPaNetworkDelta({
       paSessionId,
       watermarkMs: 1_000,
       sessions: manySessions,
     });
-    expect(delta.xml).not.toBeNull();
-    expect(estimateTokenCount(delta.xml!)).toBeLessThanOrEqual(PA_NETWORK_DELTA_MAX_TOKENS);
-    expect(delta.nextWatermarkMs).toBe(2_000 + 299 * 10);
+    expect(page1.xml).not.toBeNull();
+    expect(estimateTokenCount(page1.xml!)).toBeLessThanOrEqual(PA_NETWORK_DELTA_MAX_TOKENS);
+    expect(page1.changedSessionIds.length).toBeGreaterThan(0);
+    expect(page1.changedSessionIds.length).toBeLessThan(300);
+    expect(page1.omittedCount).toBe(300 - page1.changedSessionIds.length);
+    const lastPage1Index = page1.changedSessionIds.length - 1;
+    expect(page1.nextWatermarkMs).toBe(2_000 + lastPage1Index * 10);
+    expect(page1.nextWatermarkSessionId).toBe(page1.changedSessionIds[lastPage1Index]);
+
+    const page2 = buildPaNetworkDelta({
+      paSessionId,
+      watermarkMs: page1.nextWatermarkMs,
+      watermarkSessionId: page1.nextWatermarkSessionId,
+      sessions: manySessions,
+    });
+    expect(page2.xml).not.toBeNull();
+    expect(page2.changedSessionIds[0]).toBe(
+      `sess-${String(page1.changedSessionIds.length).padStart(3, '0')}`
+    );
+    expect(page2.changedSessionIds.some((id) => page1.changedSessionIds.includes(id))).toBe(false);
   });
 
   it('paginates expandPaLineNode strictly <= 32 KiB UTF-8 with charOffset continuation', async () => {

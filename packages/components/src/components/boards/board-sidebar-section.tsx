@@ -142,6 +142,7 @@ export function BoardSidebarSection({
               key={board.id}
               board={board}
               selected={board.id === selectedId}
+              readOnly={isReadonly}
               // Conversation rows keep their menus to the desktop too.
               actions={isMobile ? undefined : actions}
               onOpen={onOpen}
@@ -154,11 +155,13 @@ export function BoardSidebarSection({
 function BoardSidebarRowView({
   board,
   selected,
+  readOnly = false,
   actions,
   onOpen,
 }: {
   board: BoardSidebarItem;
   selected: boolean;
+  readOnly?: boolean;
   actions?: BoardSidebarActions;
   onOpen: (board: BoardSidebarItem) => void;
 }) {
@@ -199,7 +202,7 @@ function BoardSidebarRowView({
         isWorking={board.activity.isWorking}
         hasUnreadMessages={board.activity.hasUnreadMessages}
         archive={
-          actions ? (
+          actions && !readOnly ? (
             <SidebarRowArchiveButton
               label={t('boards.settings.archive', 'Archive Board')}
               confirmLabel={t('common.confirm', 'Confirm')}
@@ -215,23 +218,31 @@ function BoardSidebarRowView({
     <ContextMenu.Root onOpenChange={setMenuOpen}>
       <ContextMenu.Trigger>{row}</ContextMenu.Trigger>
       <ContextMenu.Content minWidth={180}>
-        <ContextMenu.Item icon={Pencil} onClick={() => actions.onRename(board)}>
-          {t('boards.rename', 'Rename Board')}
-        </ContextMenu.Item>
-        <ContextMenu.Separator />
+        {!readOnly ? (
+          <>
+            <ContextMenu.Item icon={Pencil} onClick={() => actions.onRename(board)}>
+              {t('boards.rename', 'Rename Board')}
+            </ContextMenu.Item>
+            <ContextMenu.Separator />
+          </>
+        ) : null}
         <ContextMenu.Item icon={Link2} onClick={() => actions.onCopyUrl(board)}>
           {t('boards.copyUrl', 'Copy Board URL')}
         </ContextMenu.Item>
-        {actions.onShare ? (
+        {!readOnly && actions.onShare ? (
           <ContextMenu.Item icon={Share2} onClick={() => actions.onShare?.(board)}>
             {t('sharing.manager.title', 'Share')}
           </ContextMenu.Item>
         ) : null}
         <SessionWindowMenuItem sessionId={board.coordinatorSessionId} />
-        <ContextMenu.Separator />
-        <ContextMenu.Item icon={Archive} onClick={() => actions.onArchive(board)}>
-          {t('boards.settings.archive', 'Archive Board')}
-        </ContextMenu.Item>
+        {!readOnly ? (
+          <>
+            <ContextMenu.Separator />
+            <ContextMenu.Item icon={Archive} onClick={() => actions.onArchive(board)}>
+              {t('boards.settings.archive', 'Archive Board')}
+            </ContextMenu.Item>
+          </>
+        ) : null}
       </ContextMenu.Content>
     </ContextMenu.Root>
   );
@@ -241,6 +252,7 @@ const BoardSidebarRow = memo(
   BoardSidebarRowView,
   (previous, next) =>
     previous.selected === next.selected &&
+    previous.readOnly === next.readOnly &&
     previous.actions === next.actions &&
     previous.onOpen === next.onOpen &&
     previous.board.id === next.board.id &&

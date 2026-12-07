@@ -7,6 +7,7 @@ import {
   HEBI8_PA_TITLE,
   applyNotificationOnHistory,
   buildPendingUserHistoryEntry,
+  deriveDeterministicPaSessionId,
   extractPaSaysFromHistoryItems,
   extractPaVisibleAssistantText,
   getWorkspaceHebi8PaSetting,
@@ -29,6 +30,7 @@ import {
   type WorkspaceFlockWritableFlock,
   type WorkspaceHebi8PaSetting,
 } from '../src';
+import { applyHistoryAction } from '../src/session-data/history-actions';
 import { createSessionMirror } from '../src/session-mirror';
 
 class FakeWorkspaceFlock implements WorkspaceFlockWritableFlock {
@@ -90,14 +92,22 @@ describe('Hebi8 PA shared contracts & cross-client backward compatibility', () =
     expect(isPaSession({ id: 'sess-other' as SessionId }, setting)).toBe(false);
   });
 
-  it('rejects --no-agent Hub-only machines as PA hosts while allowing agent hosts', () => {
+  it('rejects --no-agent Hub-only machines even with protocolCapabilities and derives deterministic RFC UUIDs', () => {
     const pureHub = {
       id: 'mac-hetz' as MachineId,
       lanHubRole: { hosting: true },
       lanAgents: [],
+      protocolCapabilities: { lanFiles: true },
     } as unknown as MachineMeta;
     expect(isEligiblePaHostMachine(pureHub, 0)).toBe(false);
     expect(isEligiblePaHostMachine(pureHub)).toBe(false);
+
+    const zeroConfigNonHub = {
+      id: 'mac-empty' as MachineId,
+      lanHubRole: { hosting: false },
+      lanAgents: [],
+    } as unknown as MachineMeta;
+    expect(isEligiblePaHostMachine(zeroConfigNonHub, 0)).toBe(false);
 
     const agentHost = {
       id: 'mac-dev' as MachineId,
@@ -112,6 +122,77 @@ describe('Hebi8 PA shared contracts & cross-client backward compatibility', () =
       lanAgents: [{ id: 'codex', name: 'Codex', status: 'ready' }],
     } as unknown as MachineMeta;
     expect(isEligiblePaHostMachine(hybridHost, 1)).toBe(true);
+
+    const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+    const idA1 = deriveDeterministicPaSessionId('ws-alpha');
+    const idA2 = deriveDeterministicPaSessionId('ws-alpha');
+    const idB = deriveDeterministicPaSessionId('ws-beta');
+    expect(idA1).toMatch(uuidRe);
+    expect(idA1).toBe(idA2);
+    expect(idA1).not.toBe(idB);
+  });
+
+  it('deduplicates provisional in_progress lody_pa_say and updates it in place on pa-say-meta', () => {
+    const initialHistory: SessionHistoryInput[] = [
+      {
+        id: 'u-1',
+        role: 'user',
+        timestamp: '2026-12-07T10:00:00.000Z',
+        status: 'processing',
+        inputConfig: { _lodyDeliveryKind: 'steer', prompt: 'hello' },
+        items: [{ type: 'text', text: 'hello' }],
+        fileDiff: [],
+      },
+    ];
+    const inProgressHistory = applyNotificationOnHistory(initialHistory, [
+      {
+        sessionId: 'sess-pa-1',
+        update: {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'tc-live-1',
+          title: 'lody_pa_say',
+          status: 'in_progress',
+          rawInput: { parts: ['只出现一次的气泡'] },
+        },
+      },
+    ] as unknown as AcpSessionNotification[]);
+
+    const assistantEntry = inProgressHistory.find((e) => e.role === 'assistant')!;
+    const stamped = applyHistoryAction(inProgressHistory, {
+      kind: 'pa-say-meta',
+      turnId: assistantEntry.id,
+      paSay: { spokeId: 'say_deadbeef', parts: ['只出现一次的气泡'] },
+    });
+    expect(stamped.matched).toBe(true);
+    const updatedAssistant = stamped.turns.find((e) => e.id === assistantEntry.id)!;
+    const toolCalls = (updatedAssistant.items ?? []).filter((item) => item.type === 'tool_call');
+    expect(toolCalls).toHaveLength(1);
+    const says = extractPaSaysFromHistoryItems(updatedAssistant.items as MessageContent[]);
+    expect(says).toHaveLength(1);
+    expect(says[0]?.spokeId).toBe('say_deadbeef');
+
+    const withDuplicateSynthetic: MessageContent[] = [
+      ...(updatedAssistant.items as MessageContent[]),
+      {
+        type: 'tool_call',
+        toolCallId: 'pa_say_say_deadbeef',
+        toolName: 'lody_pa_say',
+        title: 'lody_pa_say',
+        status: 'completed',
+        _meta: { lody: { paSay: { spokeId: 'say_deadbeef', parts: ['只出现一次的气泡'] } } },
+      },
+    ];
+    expect(extractPaSaysFromHistoryItems(withDuplicateSynthetic)).toHaveLength(1);
+
+    const restored = applyHistoryAction(stamped.turns, {
+      kind: 'user-status',
+      turnId: 'u-1',
+      status: 'pending',
+      clearDeliveredSteer: true,
+    });
+    const u1 = restored.turns.find((e) => e.id === 'u-1')!;
+    expect(u1.status).toBe('pending');
+    expect(u1.inputConfig?._lodyDeliveryKind).toBeUndefined();
   });
 
   it('preserves _meta.lody.paSay in history-apply and extracts visible text with 0-say fallback', () => {

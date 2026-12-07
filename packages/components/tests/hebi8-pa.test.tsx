@@ -7,6 +7,7 @@ import {
   type MachineId,
   type MachineMeta,
   type MessageContent,
+  type PaLineExpandResult,
   type PaLineTreeResult,
   type SessionId,
   type WorkspaceHebi8PaSetting,
@@ -15,12 +16,14 @@ import {
   Hebi8PaSidebarRow,
   PaAssistantTurnView,
   PaContextTreePanel,
+  PaConversationContext,
   PaFoldRolloverDivider,
   PaReplyChip,
   PaSettingsPopover,
   PaUnreadUpdatesChip,
   PaUserBubbleView,
 } from '../src/components/pa';
+import { CreatedSessionOperationCard } from '../src/components/ai-gui/created-session-operation-card';
 import { BoardSidebarSection } from '../src/components/boards/board-sidebar-section';
 
 vi.mock('react-i18next', () => ({
@@ -41,6 +44,11 @@ async function mount(element: ReactNode) {
   });
   const handle = {
     container,
+    rerender: async (nextElement: ReactNode) => {
+      await act(async () => {
+        root.render(nextElement);
+      });
+    },
     unmount: () => {
       act(() => root.unmount());
       container.remove();
@@ -253,23 +261,37 @@ describe('Hebi8 PA native StyleX components', () => {
     expect(onClear).toHaveBeenCalledTimes(1);
   });
 
-  it('supports vertical Git-Tree chevron stopPropagation, node detail, pin, raw expand, and fold action', async () => {
+  it('supports vertical Git-Tree chevron toggle, node detail, pin without selection jump, raw error retry, overlay backdrop, and fold action', async () => {
     const onFoldNow = vi.fn();
     const onTogglePin = vi.fn();
-    const onExpandNode = vi.fn(async () => ({
-      nodeId: 'seg_child1',
-      kind: 'segment' as const,
-      turns: [
-        {
-          id: 'u-1',
-          role: 'user' as const,
-          timestamp: '2026-12-07T08:00:00.000Z',
-          text: '原始对话第一条',
-        },
-      ],
-      hasMore: false,
-      total: 1,
-    }));
+    const onClose = vi.fn();
+    let failRawOnce = true;
+    const onExpandNode = vi.fn(
+      async (): Promise<PaLineExpandResult> => {
+        if (failRawOnce) {
+          failRawOnce = false;
+          throw new Error('RPC_TIMEOUT');
+        }
+        return {
+          type: 'pa/line-expand',
+          paSessionId: 'sess-pa',
+          node: { id: 'seg_child1', kind: 'segment' },
+          pinned: false,
+          offset: 0,
+          limit: 20,
+          totalTurns: 1,
+          turns: [
+            {
+              id: 'u-1',
+              role: 'user',
+              timestamp: '2026-12-07T08:00:00.000Z',
+              text: '原始对话第一条',
+            },
+          ],
+          hasMore: false,
+        };
+      }
+    );
 
     const tree: PaLineTreeResult = {
       paSessionId: 'sess-pa' as SessionId,
@@ -330,7 +352,9 @@ describe('Hebi8 PA native StyleX components', () => {
     const view = await mount(
       <PaContextTreePanel
         tree={tree}
-        onClose={vi.fn()}
+        focusedNodeId="seg_top1"
+        overlay={true}
+        onClose={onClose}
         onFoldNow={onFoldNow}
         onTogglePin={onTogglePin}
         onExpandNode={onExpandNode}
@@ -338,38 +362,75 @@ describe('Hebi8 PA native StyleX components', () => {
     );
 
     expect(view.container.querySelector('[data-testid="pa-tree-head-turns"]')?.textContent).toBe('3');
-    // Child segment hidden while fold is collapsed.
     expect(view.container.querySelector('[data-testid="pa-tree-node-seg_child1"]')).toBeNull();
+    expect(view.container.querySelector('[data-testid="pa-tree-detail"]')?.textContent).toContain(
+      '最近一段摘要正文'
+    );
 
-    // Clicking chevron expands children WITHOUT opening detail drawer (stopPropagation).
     const chevron = view.container.querySelector(
       '[data-testid="pa-tree-chevron-fld_early1"]'
     ) as HTMLButtonElement;
+    expect(chevron.tagName).toBe('BUTTON');
+    expect(chevron.parentElement?.getAttribute('role')).not.toBe('button');
+    expect(chevron.getAttribute('aria-expanded')).toBe('false');
     await act(async () => {
       chevron.click();
     });
+    expect(chevron.getAttribute('aria-expanded')).toBe('true');
     expect(view.container.querySelector('[data-testid="pa-tree-node-seg_child1"]')).not.toBeNull();
-    expect(view.container.querySelector('[data-testid="pa-tree-detail"]')).toBeNull();
+    expect(view.container.querySelector('[data-testid="pa-tree-detail"]')?.textContent).toContain(
+      '最近一段摘要正文'
+    );
 
-    // Clicking child segment opens detail drawer with summary, pin, and raw toggle.
     const childRow = view.container.querySelector(
       '[data-testid="pa-tree-node-seg_child1"]'
     ) as HTMLElement;
     await act(async () => {
       childRow.click();
     });
-    const detail = view.container.querySelector('[data-testid="pa-tree-detail"]')!;
-    expect(detail.textContent).toContain('子段摘要内容');
+    expect(view.container.querySelector('[data-testid="pa-tree-detail"]')?.textContent).toContain(
+      '子段摘要内容'
+    );
 
     await act(async () => {
       (view.container.querySelector('[data-testid="pa-tree-pin-button"]') as HTMLButtonElement).click();
     });
     expect(onTogglePin).toHaveBeenCalledWith('seg_child1', true);
 
+    const updatedTree: PaLineTreeResult = {
+      ...tree,
+      pins: ['seg_top1', 'seg_child1'],
+      nodes: tree.nodes.map((node) =>
+        node.id === 'seg_child1' ? { ...node, pinned: true } : node
+      ),
+    };
+    await view.rerender(
+      <PaContextTreePanel
+        tree={updatedTree}
+        focusedNodeId="seg_top1"
+        overlay={true}
+        onClose={onClose}
+        onFoldNow={onFoldNow}
+        onTogglePin={onTogglePin}
+        onExpandNode={onExpandNode}
+      />
+    );
+    expect(view.container.querySelector('[data-testid="pa-tree-detail"]')?.textContent).toContain(
+      '子段摘要内容'
+    );
+
     await act(async () => {
       (view.container.querySelector('[data-testid="pa-tree-raw-button"]') as HTMLButtonElement).click();
     });
     expect(onExpandNode).toHaveBeenCalledWith('seg_child1', { offset: 0, limit: 20 });
+    expect(view.container.querySelector('[data-testid="pa-tree-raw-error"]')?.textContent).toContain(
+      'RPC_TIMEOUT'
+    );
+
+    await act(async () => {
+      (view.container.querySelector('[data-testid="pa-tree-raw-retry"]') as HTMLButtonElement).click();
+    });
+    expect(view.container.querySelector('[data-testid="pa-tree-raw-error"]')).toBeNull();
     expect(view.container.querySelector('[data-testid="pa-tree-detail"]')?.textContent).toContain(
       '原始对话第一条'
     );
@@ -378,12 +439,95 @@ describe('Hebi8 PA native StyleX components', () => {
       (view.container.querySelector('[data-testid="pa-tree-fold-button"]') as HTMLButtonElement).click();
     });
     expect(onFoldNow).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      (
+        view.container.querySelector('[data-testid="pa-context-tree-backdrop"]') as HTMLButtonElement
+      ).click();
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
   });
 
-  it('disables Hub-only hosts in PaSettingsPopover and toggles holdMs and legacyBoardsMode', async () => {
+  it('renders exactly one reply action on CreatedSessionOperationCard inside PA assistant turn', async () => {
+    const onReplyTo = vi.fn();
+    const onNavigateSession = vi.fn();
+    const childSessionId = 'sess-child-1' as SessionId;
+    const items: MessageContent[] = [
+      {
+        type: 'operation_progress',
+        operationId: 'op-1',
+        kind: 'create',
+        status: 'running',
+        targetSessionId: childSessionId,
+        targetTitle: 'fix-pr-184',
+      } as unknown as MessageContent,
+      {
+        type: 'tool_call',
+        toolCallId: 'tc-say-card',
+        title: 'lody_pa_say',
+        status: 'completed',
+        _meta: {
+          lody: {
+            paSay: {
+              spokeId: 'say_card0001',
+              parts: ['已经派给子会话。'],
+            },
+          },
+        },
+      },
+    ];
+
+    const view = await mount(
+      <PaConversationContext.Provider
+        value={{
+          isPa: true,
+          reactionsByTargetId: new Map(),
+          quoteLookupByTargetId: new Map(),
+          onFocusTreeNode: vi.fn(),
+          onReplyTo,
+          onFlushHold: vi.fn(),
+        }}
+      >
+        <PaAssistantTurnView
+          items={items}
+          onReplyTo={onReplyTo}
+          sessionCards={[
+            {
+              id: childSessionId,
+              sessionId: childSessionId,
+              title: 'fix-pr-184',
+              element: (
+                <CreatedSessionOperationCard
+                  sessionId={childSessionId}
+                  fallbackTitle="fix-pr-184"
+                  status="running"
+                  onNavigateSession={onNavigateSession}
+                />
+              ),
+            },
+          ]}
+        />
+      </PaConversationContext.Provider>
+    );
+
+    const quoteButtons = [...view.container.querySelectorAll('button[aria-label="引用会话"]')];
+    expect(quoteButtons).toHaveLength(1);
+    await act(async () => {
+      (quoteButtons[0] as HTMLButtonElement).click();
+    });
+    expect(onReplyTo).toHaveBeenCalledWith({
+      targetId: childSessionId,
+      from: 'session_card',
+      linkedSessionId: childSessionId,
+      quote: 'fix-pr-184',
+    });
+  });
+
+  it('disables Hub-only hosts even with protocolCapabilities, falls back unnamed devices, closes on Escape, and toggles 3-state legacyBoardsMode', async () => {
     const onSelectHost = vi.fn();
     const onChangeHoldMs = vi.fn();
     const onChangeLegacyBoardsMode = vi.fn();
+    const onClose = vi.fn();
 
     const setting: WorkspaceHebi8PaSetting = {
       v: 1,
@@ -407,10 +551,17 @@ describe('Hebi8 PA native StyleX components', () => {
         lanAgents: [{ id: 'codex', name: 'Codex', status: 'ready' }],
       },
       {
+        id: 'mac-unnamed-uuid-9999' as MachineId,
+        name: '   ',
+        lanHubRole: { hosting: false },
+        lanAgents: [{ id: 'codex', name: 'Codex', status: 'ready' }],
+      },
+      {
         id: 'mac-hetz' as MachineId,
         name: 'hetz',
         lanHubRole: { hosting: true },
         lanAgents: [],
+        protocolCapabilities: ['acp_v1'],
       },
     ] as unknown as MachineMeta[];
 
@@ -418,6 +569,7 @@ describe('Hebi8 PA native StyleX components', () => {
       <PaSettingsPopover
         setting={setting}
         machines={machines}
+        onClose={onClose}
         onSelectHost={onSelectHost}
         onChangeHoldMs={onChangeHoldMs}
         onChangeLegacyBoardsMode={onChangeLegacyBoardsMode}
@@ -428,6 +580,10 @@ describe('Hebi8 PA native StyleX components', () => {
     const hetzBtn = buttons.find((b) => b.textContent?.includes('hetz'))!;
     expect(hetzBtn.disabled).toBe(true);
     expect(hetzBtn.textContent).toContain('Hub');
+
+    const unnamedBtn = buttons.find((b) => b.textContent?.includes('未命名设备'))!;
+    expect(unnamedBtn).toBeDefined();
+    expect(view.container.textContent).not.toContain('mac-unnamed-uuid-9999');
 
     const miniBtn = buttons.find((b) => b.textContent?.includes('Mac mini'))!;
     expect(miniBtn.disabled).toBe(false);
@@ -447,10 +603,22 @@ describe('Hebi8 PA native StyleX components', () => {
       hideBoardsBtn.click();
     });
     expect(onChangeLegacyBoardsMode).toHaveBeenCalledWith('hidden');
+
+    const activeBoardsBtn = buttons.find((b) => b.textContent?.trim() === '完整')!;
+    await act(async () => {
+      activeBoardsBtn.click();
+    });
+    expect(onChangeLegacyBoardsMode).toHaveBeenCalledWith('active');
+
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
   });
 
-  it('renders Hebi8PaSidebarRow and respects legacyBoardsMode hidden/readonly in BoardSidebarSection', async () => {
+  it('renders Hebi8PaSidebarRow and enforces hidden/readonly write guards in BoardSidebarSection', async () => {
     const onOpenPa = vi.fn();
+    const onOpenBoard = vi.fn();
     const rowView = await mount(
       <Hebi8PaSidebarRow selected={false} hasUnreadMessages={true} onOpen={onOpenPa} />
     );
@@ -463,13 +631,27 @@ describe('Hebi8 PA native StyleX components', () => {
     });
     expect(onOpenPa).toHaveBeenCalledTimes(1);
 
+    const sampleBoard = {
+      id: 'bd-legacy-1',
+      name: 'Legacy Board',
+      coordinatorSessionId: 'sess-coord-1' as SessionId,
+      activity: { isWaitingPermission: false, isWorking: false, hasUnreadMessages: false },
+    };
+    const boardActions = {
+      onRename: vi.fn(),
+      onCopyUrl: vi.fn(),
+      onShare: vi.fn(),
+      onArchive: vi.fn(),
+    };
+
     const hiddenBoards = await mount(
       <BoardSidebarSection
-        boards={[]}
+        boards={[sampleBoard]}
         collapsed={false}
         legacyMode="hidden"
+        actions={boardActions}
         onToggleCollapsed={vi.fn()}
-        onOpen={vi.fn()}
+        onOpen={onOpenBoard}
         onCreate={vi.fn()}
       />
     );
@@ -477,16 +659,26 @@ describe('Hebi8 PA native StyleX components', () => {
 
     const readonlyBoards = await mount(
       <BoardSidebarSection
-        boards={[]}
+        boards={[sampleBoard]}
         collapsed={false}
         legacyMode="readonly"
+        actions={boardActions}
         onToggleCollapsed={vi.fn()}
-        onOpen={vi.fn()}
+        onOpen={onOpenBoard}
         onCreate={vi.fn()}
       />
     );
     expect(readonlyBoards.container.textContent).toContain('Boards');
-    // Create button is hidden in readonly mode.
-    expect(readonlyBoards.container.querySelector('button[aria-label="New Board"]')).toBeNull();
+    expect(readonlyBoards.container.textContent).toContain('Legacy Board');
+    expect(readonlyBoards.container.querySelector('button[aria-label="New board"]')).toBeNull();
+    expect(readonlyBoards.container.querySelector('button[aria-label="Archive Board"]')).toBeNull();
+
+    const boardRow = readonlyBoards.container.querySelector(
+      '[data-id="bd-legacy-1"]'
+    ) as HTMLElement;
+    await act(async () => {
+      boardRow.click();
+    });
+    expect(onOpenBoard).toHaveBeenCalledWith(sampleBoard);
   });
 });

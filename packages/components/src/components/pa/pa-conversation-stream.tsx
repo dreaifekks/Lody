@@ -18,6 +18,7 @@ const styles = stylex.create({
     flexDirection: 'column',
     gap: space[2],
     width: '100%',
+    minWidth: 0,
   },
   workToggle: {
     display: 'inline-flex',
@@ -54,13 +55,15 @@ const styles = stylex.create({
     fontSize: text.footnoteSize,
     lineHeight: text.footnoteLeading,
     whiteSpace: 'pre-wrap',
+    overflowWrap: 'anywhere',
   },
   bubbleRow: {
     position: 'relative',
     display: 'flex',
     alignItems: 'flex-end',
     gap: space[1.5],
-    maxWidth: '84%',
+    maxWidth: 'min(84%, 100%)',
+    minWidth: 0,
   },
   bubbleRowUser: {
     alignSelf: 'flex-end',
@@ -69,10 +72,20 @@ const styles = stylex.create({
   bubbleRowAssistant: {
     alignSelf: 'flex-start',
   },
+  userBubbleColumn: {
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'flex-end',
+    gap: '4px',
+    width: '100%',
+    minWidth: 0,
+  },
   assistantBubble: {
     display: 'flex',
     flexDirection: 'column',
     gap: space[1.5],
+    minWidth: 0,
+    maxWidth: '100%',
     paddingInline: space[3],
     paddingBlock: space[2],
     borderRadius: radius.large,
@@ -82,11 +95,14 @@ const styles = stylex.create({
     lineHeight: text.bodyLeading,
     whiteSpace: 'pre-wrap',
     wordBreak: 'break-word',
+    overflowWrap: 'anywhere',
   },
   userBubble: {
     display: 'flex',
     flexDirection: 'column',
     gap: space[1.5],
+    minWidth: 0,
+    maxWidth: '100%',
     paddingInline: space[3],
     paddingBlock: space[2],
     borderRadius: radius.large,
@@ -96,14 +112,15 @@ const styles = stylex.create({
     lineHeight: text.bodyLeading,
     whiteSpace: 'pre-wrap',
     wordBreak: 'break-word',
+    overflowWrap: 'anywhere',
     borderWidth: '1px',
     borderStyle: 'solid',
     borderColor: 'transparent',
   },
   userBubbleQueued: {
     borderStyle: 'dashed',
-    borderColor: colors.separator,
-    backgroundColor: 'transparent',
+    borderColor: `color-mix(in oklab, ${colors.accent} 55%, ${colors.separator})`,
+    backgroundColor: `color-mix(in oklab, ${colors.wellBackground} 40%, transparent)`,
   },
   userBubbleHolding: {
     borderStyle: 'dashed',
@@ -122,6 +139,7 @@ const styles = stylex.create({
     fontSize: text.footnoteSize,
     lineHeight: text.footnoteLeading,
     overflow: 'hidden',
+    minWidth: 0,
   },
   quoteText: {
     overflow: 'hidden',
@@ -139,8 +157,16 @@ const styles = stylex.create({
     borderRadius: radius.small,
     backgroundColor: { default: 'transparent', ':hover': colors.hoverFill },
     color: { default: colors.tertiaryLabel, ':hover': colors.label },
+    opacity: { default: 0, ':focus-visible': 1 },
+    pointerEvents: { default: 'none', ':focus-visible': 'auto' },
     cursor: 'pointer',
     flexShrink: 0,
+    transitionProperty: 'opacity, background-color, color',
+    transitionDuration: '120ms',
+  },
+  hoverActionVisible: {
+    opacity: 1,
+    pointerEvents: 'auto',
   },
   flushButton: {
     display: 'inline-flex',
@@ -189,12 +215,14 @@ const styles = stylex.create({
     color: colors.label,
     whiteSpace: 'pre-wrap',
     wordBreak: 'break-word',
+    overflowWrap: 'anywhere',
+    minWidth: 0,
   },
   cardSlotWrap: {
     display: 'flex',
     alignItems: 'center',
-    gap: space[1.5],
     width: '100%',
+    minWidth: 0,
   },
   cardSlotBody: {
     flex: '1 1 0',
@@ -217,11 +245,61 @@ export interface PaAssistantTurnViewProps {
   }[];
 }
 
+function PaAssistantBubbleItem({
+  say,
+  part,
+  partIdx,
+  resolvedQuote,
+  onReplyTo,
+}: {
+  say: PaSayPayload;
+  part: string;
+  partIdx: number;
+  resolvedQuote?: { from: PaReplyTo['from']; quote: string };
+  onReplyTo?: (target: PaReplyTo) => void;
+}) {
+  const [hovered, setHovered] = useState(false);
+  return (
+    <div
+      data-testid="pa-say-bubble"
+      onMouseEnter={() => setHovered(true)}
+      onMouseLeave={() => setHovered(false)}
+      {...stylex.props(styles.bubbleRow, styles.bubbleRowAssistant)}
+    >
+      <div {...stylex.props(styles.assistantBubble)}>
+        {partIdx === 0 && resolvedQuote ? (
+          <div {...stylex.props(styles.quoteBar)}>
+            <span {...stylex.props(styles.quoteText)}>{resolvedQuote.quote}</span>
+          </div>
+        ) : null}
+        <span>{part}</span>
+      </div>
+      {onReplyTo ? (
+        <button
+          type="button"
+          aria-label="引用回复"
+          data-testid={`pa-reply-btn-${say.spokeId}-${partIdx}`}
+          onClick={() =>
+            onReplyTo({
+              targetId: say.spokeId,
+              from: 'pa',
+              quote: part.slice(0, 140),
+            })
+          }
+          {...stylex.props(styles.hoverAction, hovered && styles.hoverActionVisible)}
+        >
+          <CornerUpLeft size={13} />
+        </button>
+      ) : null}
+    </div>
+  );
+}
+
 /**
  * Native Hebi8 PA assistant turn view:
  * - When `>= 1` `lody_pa_say` calls exist: folds thought/tool/raw text into a borderless
  *   single-line toggle (`思考中` / `工作了 Xs`) and renders `parts` as compact bubbles with
- *   optional 2px quote bars, hover `<CornerUpLeft />`, and emoji reaction pills.
+ *   optional 2px quote bars, hover-only `<CornerUpLeft />`, and emoji reaction pills.
  * - When `0` `lody_pa_say` calls exist: falls back to plain main-rail visible text.
  */
 export function PaAssistantTurnView({
@@ -244,23 +322,6 @@ export function PaAssistantTurnView({
         {sessionCards?.map((card) => (
           <div key={card.id} {...stylex.props(styles.cardSlotWrap)}>
             <div {...stylex.props(styles.cardSlotBody)}>{card.element}</div>
-            {onReplyTo ? (
-              <button
-                type="button"
-                aria-label="引用会话"
-                onClick={() =>
-                  onReplyTo({
-                    targetId: card.sessionId ?? card.id,
-                    from: 'session_card',
-                    ...(card.sessionId ? { linkedSessionId: card.sessionId } : {}),
-                    quote: card.title,
-                  })
-                }
-                {...stylex.props(styles.hoverAction)}
-              >
-                <CornerUpLeft size={13} />
-              </button>
-            ) : null}
           </div>
         ))}
       </div>
@@ -286,43 +347,6 @@ export function PaAssistantTurnView({
     : durationSeconds !== undefined && durationSeconds >= 1
       ? `工作了 ${Math.round(durationSeconds)}s`
       : '工作了 1s';
-
-  const renderSayPayload = (say: PaSayPayload) => {
-    const resolvedQuote = say.replyTo ? quoteLookup?.get(say.replyTo) : undefined;
-    return say.parts.map((part, partIdx) => (
-      <div
-        key={`${say.spokeId}-${partIdx}`}
-        data-testid="pa-say-bubble"
-        {...stylex.props(styles.bubbleRow, styles.bubbleRowAssistant)}
-      >
-        <div {...stylex.props(styles.assistantBubble)}>
-          {partIdx === 0 && resolvedQuote ? (
-            <div {...stylex.props(styles.quoteBar)}>
-              <span {...stylex.props(styles.quoteText)}>{resolvedQuote.quote}</span>
-            </div>
-          ) : null}
-          <span>{part}</span>
-        </div>
-        {onReplyTo ? (
-          <button
-            type="button"
-            aria-label="引用回复"
-            data-testid={`pa-reply-btn-${say.spokeId}-${partIdx}`}
-            onClick={() =>
-              onReplyTo({
-                targetId: say.spokeId,
-                from: 'pa',
-                quote: part.slice(0, 140),
-              })
-            }
-            {...stylex.props(styles.hoverAction)}
-          >
-            <CornerUpLeft size={13} />
-          </button>
-        ) : null}
-      </div>
-    ));
-  };
 
   return (
     <div data-testid="pa-assistant-turn" {...stylex.props(styles.turnStack)}>
@@ -352,28 +376,23 @@ export function PaAssistantTurnView({
         </div>
       ) : null}
 
-      {paSays.flatMap((say) => renderSayPayload(say))}
+      {paSays.flatMap((say) => {
+        const resolvedQuote = say.replyTo ? quoteLookup?.get(say.replyTo) : undefined;
+        return say.parts.map((part, partIdx) => (
+          <PaAssistantBubbleItem
+            key={`${say.spokeId}-${partIdx}`}
+            say={say}
+            part={part}
+            partIdx={partIdx}
+            resolvedQuote={resolvedQuote}
+            onReplyTo={onReplyTo}
+          />
+        ));
+      })}
 
       {sessionCards?.map((card) => (
         <div key={card.id} {...stylex.props(styles.cardSlotWrap)}>
           <div {...stylex.props(styles.cardSlotBody)}>{card.element}</div>
-          {onReplyTo ? (
-            <button
-              type="button"
-              aria-label="引用会话"
-              onClick={() =>
-                onReplyTo({
-                  targetId: card.sessionId ?? card.id,
-                  from: 'session_card',
-                  ...(card.sessionId ? { linkedSessionId: card.sessionId } : {}),
-                  quote: card.title,
-                })
-              }
-              {...stylex.props(styles.hoverAction)}
-            >
-              <CornerUpLeft size={13} />
-            </button>
-          ) : null}
         </div>
       ))}
     </div>
@@ -394,7 +413,7 @@ export interface PaUserBubbleViewProps {
  * Native Hebi8 PA user bubble with delivery-state micro-cues:
  * - `queued_mid_round`: dashed border + 12px `<Clock3 />`
  * - `holding`: accent dashed border + clickable `<ArrowUp />` immediate flush
- * - Hover `<CornerUpLeft />` reply quote trigger
+ * - Hover-only `<CornerUpLeft />` reply quote trigger
  * - Quiet emoji reaction pills attached when PA reacted to this turn
  */
 export function PaUserBubbleView({
@@ -406,14 +425,17 @@ export function PaUserBubbleView({
   onReplyTo,
   onFlushHold,
 }: PaUserBubbleViewProps) {
+  const [hovered, setHovered] = useState(false);
   const isQueued = paDelivery === 'queued_mid_round';
   const isHolding = paDelivery === 'holding';
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: '4px' }}>
+    <div {...stylex.props(styles.userBubbleColumn)}>
       <div
         data-testid={`pa-user-bubble-${turnId}`}
         data-pa-delivery={paDelivery ?? 'delivered'}
+        onMouseEnter={() => setHovered(true)}
+        onMouseLeave={() => setHovered(false)}
         {...stylex.props(styles.bubbleRow, styles.bubbleRowUser)}
       >
         <div
@@ -461,7 +483,7 @@ export function PaUserBubbleView({
                 quote: body.slice(0, 140),
               })
             }
-            {...stylex.props(styles.hoverAction)}
+            {...stylex.props(styles.hoverAction, hovered && styles.hoverActionVisible)}
           >
             <CornerUpLeft size={13} />
           </button>

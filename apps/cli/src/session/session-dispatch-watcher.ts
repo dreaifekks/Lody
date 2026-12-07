@@ -38,7 +38,7 @@ import type { PaRuntime } from './pa-runtime';
 import type { Logger } from '@/utils/logger';
 import { formatErrorMessage } from '@/utils/format-error';
 import { startTraceSpan, traceAsync } from '@/utils/trace-span';
-import type { LoroDocumentManager } from '@/lib/loro/doc';
+import type { LoroDocumentManager, SessionDocument } from '@/lib/loro/doc';
 import { subscribeSessionChanges } from '@/lib/loro/doc';
 import { SessionExecutionService, type SessionDispatchSource } from './session-execution-service';
 import {
@@ -851,6 +851,14 @@ export class SessionDispatchWatcher {
         `[${sessionId}] RPC turn ${userTurnId} stashed for dispatch (duplicate=${wasStashed})`
       );
       this.deps.executionService.preemptAutoRolloverSealIfActive?.(sessionId);
+      if (this.deps.paRuntime?.isInRound(sessionId)) {
+        void this.tryIngestPaMidRoundRpcTurn(
+          sessionId,
+          userTurnId,
+          pendingEntry,
+          offer.inputConfig
+        );
+      }
       this.activateRpcTurn(sessionId);
       return finish(wasStashed ? 'duplicate' : 'accepted');
     } catch (error) {
@@ -1349,6 +1357,9 @@ export class SessionDispatchWatcher {
                   .catch(() => undefined);
               }
               void this.enqueueCancelCheck(sessionId, lifecycleGeneration);
+              if (this.deps.paRuntime?.isInRound(sessionId)) {
+                void this.enqueuePaMidRoundHistoryScan(sessionId, sessionDoc);
+              }
               void this.enqueueSessionCheck(sessionId, { lifecycleGeneration });
             }
           });
@@ -1512,36 +1523,7 @@ export class SessionDispatchWatcher {
         ) {
           const paSetting = await this.deps.readWorkspacePaSetting?.().catch(() => null);
           if (paSetting && paSetting.paSessionId === sessionId && this.deps.paRuntime) {
-            const backend = await createSessionBackend(sessionDoc, meta);
-            const entries = await backend.readDispatchHistory([]);
-            for (const entry of entries) {
-              if (entry.role !== 'user') continue;
-              const status = resolveSessionHistoryStatus(entry);
-              if (status === 'handled' || status === 'failed' || status === 'canceled') continue;
-              if (entry.id === meta.processingUserMsgId) continue;
-              const read = await backend.readTurn(entry.id).catch(() => undefined);
-              const fullTurn =
-                read?.state === 'ready' ? (read.turn as SessionHistoryInput) : undefined;
-              const cfg = fullTurn?.inputConfig as SessionTurnInputConfig | undefined;
-              const text =
-                cfg?.prompt?.trim() ||
-                fullTurn?.items
-                  ?.filter((item): item is { type: 'text'; text: string } => item.type === 'text')
-                  .map((item) => item.text)
-                  .join('\n') ||
-                '';
-              await this.deps.paRuntime.ingestUserTurn(
-                sessionId,
-                {
-                  userTurnId: entry.id,
-                  text,
-                  timestamp: fullTurn?.timestamp ?? new Date(getServerNow()).toISOString(),
-                  paReplyTo: fullTurn?.paReplyTo ?? cfg?.paReplyTo,
-                  immediate: cfg?._paImmediate === true,
-                },
-                paSetting
-              );
-            }
+            await this.scanAndIngestPaMidRoundTurns(sessionId, sessionDoc, meta, paSetting);
             outcome = 'pa-mid-round-queued';
             return;
           }
@@ -1648,7 +1630,9 @@ export class SessionDispatchWatcher {
       ) {
         const backend = await createSessionBackend(sessionDoc, freshMeta);
         const pendingHistory = await backend.readDispatchHistory([]);
-        const pendingUserIds = pendingHistory
+        const startIdx = pendingHistory.findIndex((entry) => entry.id === nextUserTurn.id);
+        const sliceFromHead = startIdx >= 0 ? pendingHistory.slice(startIdx) : [];
+        const pendingUserIds = sliceFromHead
           .filter((entry) => {
             if (entry.role !== 'user') return false;
             const status = resolveSessionHistoryStatus(entry);
@@ -1656,8 +1640,14 @@ export class SessionDispatchWatcher {
           })
           .map((entry) => entry.id);
         const turnIdsToIngest = pendingUserIds.length > 0 ? pendingUserIds : [nextUserTurn.id];
-        let deferred = false;
-        let releasedId: string | null = null;
+        const incomingBatch: Array<{
+          userTurnId: string;
+          text: string;
+          timestamp: string;
+          paReplyTo?: SessionTurnInputConfig['paReplyTo'];
+          immediate: boolean;
+          hasAttachments: boolean;
+        }> = [];
         for (const pendingTurnId of turnIdsToIngest) {
           const fullTurn =
             pendingTurnId === nextUserTurn.id
@@ -1667,32 +1657,18 @@ export class SessionDispatchWatcher {
                   .then((r) => (r.state === 'ready' ? (r.turn as SessionHistoryInput) : undefined))
                   .catch(() => undefined);
           if (!fullTurn) continue;
-          const cfg = fullTurn.inputConfig as SessionTurnInputConfig | undefined;
-          const text =
-            cfg?.prompt?.trim() ||
-            fullTurn.items
-              ?.filter((item): item is { type: 'text'; text: string } => item.type === 'text')
-              .map((item) => item.text)
-              .join('\n') ||
-            '';
-          const decision = await this.deps.paRuntime.ingestUserTurn(
-            sessionId,
-            {
-              userTurnId: fullTurn.id,
-              text,
-              timestamp: fullTurn.timestamp,
-              paReplyTo: fullTurn.paReplyTo ?? cfg?.paReplyTo,
-              immediate: cfg?._paImmediate === true,
-            },
-            paSettingForDispatch
-          );
-          if (decision.action === 'holding' || decision.action === 'queued_mid_round') {
-            deferred = true;
-          } else {
-            releasedId = decision.representativeTurnId;
-          }
+          incomingBatch.push(this.extractPaIncomingTurn(fullTurn));
         }
-        if (deferred || (releasedId && releasedId !== nextUserTurn.id)) {
+        const decision = await this.deps.paRuntime.ingestPendingBatch(
+          sessionId,
+          incomingBatch,
+          paSettingForDispatch
+        );
+        if (
+          decision.action === 'holding' ||
+          decision.action === 'queued_mid_round' ||
+          decision.representativeTurnId !== nextUserTurn.id
+        ) {
           outcome = 'pa-hold-or-queued';
           return;
         }
@@ -3796,5 +3772,123 @@ export class SessionDispatchWatcher {
     this.deps.executionService.clearTerminalUserTurnStatusWithoutEntry?.(sessionId, turn.id);
     this.consumeStashedRpcTurn(sessionId, turn.id);
     return true;
+  }
+
+  private readonly paMidRoundScanChains = new Map<SessionId, Promise<void>>();
+
+  private extractPaIncomingTurn(fullTurn: SessionHistoryInput): {
+    userTurnId: string;
+    text: string;
+    timestamp: string;
+    paReplyTo?: SessionTurnInputConfig['paReplyTo'];
+    immediate: boolean;
+    hasAttachments: boolean;
+  } {
+    const cfg = fullTurn.inputConfig as SessionTurnInputConfig | undefined;
+    const text =
+      cfg?.prompt?.trim() ||
+      fullTurn.items
+        ?.filter((item): item is { type: 'text'; text: string } => item.type === 'text')
+        .map((item) => item.text)
+        .join('\n') ||
+      '';
+    const hasConfigAttachments =
+      Boolean(cfg?.inputBlocks?.some((block) => block.type !== 'text')) ||
+      Boolean(cfg?.issuePRMentions && cfg.issuePRMentions.length > 0);
+    const hasItemAttachments = Boolean(fullTurn.items?.some((item) => item.type !== 'text'));
+    return {
+      userTurnId: fullTurn.id,
+      text,
+      timestamp: fullTurn.timestamp ?? new Date(getServerNow()).toISOString(),
+      paReplyTo: fullTurn.paReplyTo ?? cfg?.paReplyTo,
+      immediate: cfg?._paImmediate === true,
+      hasAttachments: hasConfigAttachments || hasItemAttachments,
+    };
+  }
+
+  private async tryIngestPaMidRoundRpcTurn(
+    sessionId: SessionId,
+    userTurnId: string,
+    pendingEntry: Omit<SessionHistoryInput, 'id'>,
+    inputConfig: SessionTurnInputConfig
+  ): Promise<void> {
+    if (!this.deps.paRuntime?.isInRound(sessionId)) return;
+    const paSetting = await this.deps.readWorkspacePaSetting?.().catch(() => null);
+    if (!paSetting || paSetting.paSessionId !== sessionId) return;
+    const fullTurn = { ...pendingEntry, id: userTurnId } as SessionHistoryInput;
+    const incoming = this.extractPaIncomingTurn(fullTurn);
+    if (incoming.text.trim().startsWith('/')) return;
+    try {
+      const sessionDoc = await this.deps.workspaceDocument.getOrCreateSessionDoc(sessionId);
+      const record = await this.deps.workspaceDocument.repo.getDocMeta(getSessionRoomId(sessionId));
+      const meta = record?.meta as SessionMeta | undefined;
+      const backend = await createSessionBackend(sessionDoc, meta);
+      const existing = await backend.readTurn(userTurnId).catch(() => undefined);
+      if (!existing || existing.state !== 'ready') {
+        await backend.appendHistoryTurn({
+          ...fullTurn,
+          status: 'pending',
+          paDelivery: 'queued_mid_round',
+          ...(inputConfig.paReplyTo ? { paReplyTo: inputConfig.paReplyTo } : {}),
+        });
+      }
+      await this.deps.paRuntime.ingestUserTurn(sessionId, incoming, paSetting);
+    } catch {
+      return;
+    }
+  }
+
+  private enqueuePaMidRoundHistoryScan(
+    sessionId: SessionId,
+    sessionDoc: SessionDocument
+  ): Promise<void> {
+    const previous = this.paMidRoundScanChains.get(sessionId) ?? Promise.resolve();
+    const next = previous
+      .catch(() => undefined)
+      .then(async () => {
+        if (!this.deps.paRuntime?.isInRound(sessionId)) return;
+        const paSetting = await this.deps.readWorkspacePaSetting?.().catch(() => null);
+        if (!paSetting || paSetting.paSessionId !== sessionId) return;
+        const meta = await sessionDoc.getMetaState?.().catch(() => undefined);
+        if (!meta) return;
+        await this.scanAndIngestPaMidRoundTurns(sessionId, sessionDoc, meta, paSetting);
+      })
+      .finally(() => {
+        if (this.paMidRoundScanChains.get(sessionId) === next) {
+          this.paMidRoundScanChains.delete(sessionId);
+        }
+      });
+    this.paMidRoundScanChains.set(sessionId, next);
+    void next.catch(() => undefined);
+    return next;
+  }
+
+  private async scanAndIngestPaMidRoundTurns(
+    sessionId: SessionId,
+    sessionDoc: SessionDocument,
+    meta: SessionMeta,
+    paSetting: { holdMs: number }
+  ): Promise<void> {
+    if (!this.deps.paRuntime) return;
+    const activeTurnId =
+      this.deps.executionService.getActiveUserTurnId?.(sessionId) ?? meta.processingUserMsgId;
+    const backend = await createSessionBackend(sessionDoc, meta);
+    const entries = await backend.readDispatchHistory([]);
+    for (const entry of entries) {
+      if (entry.role !== 'user') continue;
+      if (entry.inputConfig?._lodyDeliveryKind === 'steer') continue;
+      if (entry.status === 'prepared' && entry.id !== getPendingUserTurnActivationId(meta)) {
+        continue;
+      }
+      const status = resolveSessionHistoryStatus(entry);
+      if (status === 'handled' || status === 'failed' || status === 'canceled') continue;
+      if (entry.id === activeTurnId || entry.id === meta.processingUserMsgId) continue;
+      const read = await backend.readTurn(entry.id).catch(() => undefined);
+      const fullTurn = read?.state === 'ready' ? (read.turn as SessionHistoryInput) : undefined;
+      if (!fullTurn) continue;
+      const incoming = this.extractPaIncomingTurn(fullTurn);
+      if (incoming.text.trim().startsWith('/')) continue;
+      await this.deps.paRuntime.ingestUserTurn(sessionId, incoming, paSetting);
+    }
   }
 }
