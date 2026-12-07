@@ -44,26 +44,24 @@ export const PaQuickReactionsSchema = z.array(z.string().trim().min(1).max(16)).
  * `['setting', 'hebi8Pa']`. Clients that predate this key return `undefined`
  * from `parseWorkspaceFlockKey` and ignore it safely.
  */
-export const WorkspaceHebi8PaSettingSchema = z
-  .object({
-    v: z.literal(1),
-    paSessionId: z.string().trim().min(1).max(256),
-    hostMachineId: z.string().trim().min(1).max(256),
-    legacyBoardsMode: PaLegacyBoardsModeSchema,
-    holdMs: z
-      .number()
-      .int()
-      .min(HEBI8_PA_MIN_HOLD_MS)
-      .max(HEBI8_PA_MAX_HOLD_MS)
-      .default(HEBI8_PA_DEFAULT_HOLD_MS),
-    messageStyle: PaMessageStyleSchema.default('lody'),
-    displayName: z.string().trim().min(1).max(48).default(HEBI8_PA_TITLE),
-    avatar: z.string().trim().max(512).default(''),
-    quickReactions: PaQuickReactionsSchema.default([...HEBI8_PA_DEFAULT_QUICK_REACTIONS]),
-    reactionWakeMode: PaReactionWakeModeSchema.default('silent'),
-    attentionPromptScope: PaAttentionPromptScopeSchema.default('low_stimulus'),
-  })
-  .strict();
+export const WorkspaceHebi8PaSettingSchema = z.object({
+  v: z.literal(1),
+  paSessionId: z.string().trim().min(1).max(256),
+  hostMachineId: z.string().trim().min(1).max(256),
+  legacyBoardsMode: PaLegacyBoardsModeSchema,
+  holdMs: z
+    .number()
+    .int()
+    .min(HEBI8_PA_MIN_HOLD_MS)
+    .max(HEBI8_PA_MAX_HOLD_MS)
+    .default(HEBI8_PA_DEFAULT_HOLD_MS),
+  messageStyle: PaMessageStyleSchema.optional(),
+  displayName: z.string().trim().min(1).max(48).optional(),
+  avatar: z.string().trim().max(512).optional(),
+  quickReactions: PaQuickReactionsSchema.optional(),
+  reactionWakeMode: PaReactionWakeModeSchema.optional(),
+  attentionPromptScope: PaAttentionPromptScopeSchema.optional(),
+});
 
 export type WorkspaceHebi8PaSetting = {
   v: 1;
@@ -149,13 +147,38 @@ export function normalizeWorkspaceHebi8PaSetting(
     hostMachineId: parsed.data.hostMachineId as MachineId,
     legacyBoardsMode: parsed.data.legacyBoardsMode,
     holdMs: parsed.data.holdMs,
-    messageStyle: parsed.data.messageStyle,
-    displayName: parsed.data.displayName,
-    avatar: parsed.data.avatar,
-    quickReactions: parsed.data.quickReactions,
-    reactionWakeMode: parsed.data.reactionWakeMode,
-    attentionPromptScope: parsed.data.attentionPromptScope,
+    messageStyle: parsed.data.messageStyle ?? 'lody',
+    displayName: parsed.data.displayName ?? HEBI8_PA_TITLE,
+    avatar: parsed.data.avatar ?? '',
+    quickReactions: parsed.data.quickReactions ?? [...HEBI8_PA_DEFAULT_QUICK_REACTIONS],
+    reactionWakeMode: parsed.data.reactionWakeMode ?? 'silent',
+    attentionPromptScope: parsed.data.attentionPromptScope ?? 'low_stimulus',
   };
+}
+
+export function toV1WorkspaceHebi8PaSetting(
+  setting: Pick<
+    WorkspaceHebi8PaSetting,
+    'v' | 'paSessionId' | 'hostMachineId' | 'legacyBoardsMode' | 'holdMs'
+  >
+): WorkspaceHebi8PaSetting {
+  return {
+    v: 1,
+    paSessionId: setting.paSessionId,
+    hostMachineId: setting.hostMachineId,
+    legacyBoardsMode: setting.legacyBoardsMode,
+    holdMs: setting.holdMs,
+  };
+}
+
+export function formatPaSettingForSchemaVersion(
+  setting: ResolvedWorkspaceHebi8PaSetting,
+  schemaVersion?: number
+): WorkspaceHebi8PaSetting {
+  if (typeof schemaVersion === 'number' && schemaVersion >= 2) {
+    return setting;
+  }
+  return toV1WorkspaceHebi8PaSetting(setting);
 }
 
 /** Whether `session` (or a `sessionId`) is the workspace's singleton Hebi8 PA session. */
@@ -311,17 +334,29 @@ export const PaReplyToSchema = z
 export type PaReplyTo = z.infer<typeof PaReplyToSchema>;
 
 /** Structured outbound payload stored in `_meta.lody.paSay` on `lody_pa_say` tool calls. */
-export const PaSayPayloadSchema = z
-  .object({
-    spokeId: z.string().trim().min(1).max(128),
-    parts: z.array(z.string().max(64 * 1024)).max(32),
-    replyTo: z.string().trim().min(1).max(256).optional(),
-    react: z.string().trim().min(1).max(32).optional(),
-    end: z.boolean().optional(),
-    timestamp: z.string().min(1).max(64).optional(),
-  })
-  .strict();
+export const PaSayPayloadSchema = z.object({
+  spokeId: z.string().trim().min(1).max(128),
+  parts: z.array(z.string().max(64 * 1024)).max(32),
+  replyTo: z.string().trim().min(1).max(256).optional(),
+  react: z.string().trim().min(1).max(32).optional(),
+  end: z.boolean().optional(),
+  timestamp: z.string().min(1).max(64).optional(),
+});
 export type PaSayPayload = z.infer<typeof PaSayPayloadSchema>;
+
+export function stripPaSayForV1Wire(payload: PaSayPayload): Omit<PaSayPayload, 'timestamp'> {
+  return {
+    spokeId: payload.spokeId,
+    parts: payload.parts,
+    ...(payload.replyTo ? { replyTo: payload.replyTo } : {}),
+    ...(payload.react ? { react: payload.react } : {}),
+    ...(payload.end ? { end: true } : {}),
+  };
+}
+
+export function paSayPartTargetId(spokeId: string, partIndex: number): string {
+  return partIndex === 0 ? spokeId : `${spokeId}:${partIndex}`;
+}
 
 export const PaReactionsMapSchema = z.record(
   z.string().trim().min(1).max(256),
@@ -407,6 +442,7 @@ export function isPaReadToolCall(toolCall: ToolCallLike): boolean {
 export type PaDelegationCardDescriptor = {
   readonly kind: 'create' | 'chat';
   readonly sessionId: SessionId;
+  readonly operationId?: string;
   readonly title?: string;
   readonly status: 'running' | 'succeeded' | 'failed';
   readonly detail?: string;
@@ -466,6 +502,7 @@ export function extractDelegationCardsFromToolCall(
         : 'running';
 
   const inputRecord = asRecord(toolArguments(toolCall));
+  const inputOperationId = pickNonEmptyString(inputRecord?.['operationId']);
   const fallbackTitle = pickNonEmptyString(
     inputRecord?.['title'],
     inputRecord?.['sessionTitle'],
@@ -487,16 +524,20 @@ export function extractDelegationCardsFromToolCall(
   }
 
   const cards: PaDelegationCardDescriptor[] = [];
-  const seenIds = new Set<string>();
+  const seenKeys = new Set<string>();
   const addCard = (
     sessionIdRaw: unknown,
     titleRaw?: unknown,
     detailRaw?: unknown,
-    itemStatusRaw?: unknown
+    itemStatusRaw?: unknown,
+    operationIdRaw?: unknown
   ) => {
     const sessionId = pickNonEmptyString(sessionIdRaw);
-    if (!sessionId || seenIds.has(sessionId)) return;
-    seenIds.add(sessionId);
+    if (!sessionId) return;
+    const operationId = pickNonEmptyString(operationIdRaw, inputOperationId);
+    const dedupKey = `${operationId ?? ''}\0${sessionId}`;
+    if (seenKeys.has(dedupKey)) return;
+    seenKeys.add(dedupKey);
     const derivedStatus: PaDelegationCardDescriptor['status'] =
       itemStatusRaw === 'failed'
         ? 'failed'
@@ -510,6 +551,7 @@ export function extractDelegationCardsFromToolCall(
     cards.push({
       kind,
       sessionId: sessionId as SessionId,
+      ...(operationId ? { operationId } : {}),
       ...(title ? { title } : {}),
       status: derivedStatus,
       ...(detail ? { detail } : {}),
@@ -519,6 +561,13 @@ export function extractDelegationCardsFromToolCall(
   for (const rec of outputRecords) {
     const nestedSession = asRecord(rec['session']);
     const nestedTarget = asRecord(rec['target']);
+    const nestedOperation = asRecord(rec['operation']);
+    const recOperationId = pickNonEmptyString(
+      rec['operationId'],
+      nestedOperation?.['operationId'],
+      nestedOperation?.['id'],
+      inputOperationId
+    );
     const directId = pickNonEmptyString(
       rec['sessionId'],
       rec['createdSessionId'],
@@ -542,7 +591,8 @@ export function extractDelegationCardsFromToolCall(
           rec['error'],
           rec['message']
         ),
-        rec['status']
+        rec['status'],
+        recOperationId
       );
     }
     for (const listKey of ['items', 'results', 'sessions', 'targets'] as const) {
@@ -568,7 +618,8 @@ export function extractDelegationCardsFromToolCall(
             itemError?.['message'],
             item['error']
           ),
-          item['status']
+          item['status'],
+          pickNonEmptyString(item['operationId'], recOperationId)
         );
       }
     }
@@ -580,7 +631,7 @@ export function extractDelegationCardsFromToolCall(
       inputRecord?.['targetSessionId']
     );
     if (inputSessionId) {
-      addCard(inputSessionId, fallbackTitle);
+      addCard(inputSessionId, fallbackTitle, undefined, undefined, inputOperationId);
     }
   }
 
@@ -604,35 +655,71 @@ const asRecord = (value: unknown): Record<string, unknown> | undefined =>
     ? (value as Record<string, unknown>)
     : undefined;
 
-/** Parse a `PaSayPayload` from a `_meta.lody.paSay` dictionary, if valid. */
+const normalizePaSayTimestamp = (value: unknown): string | undefined => {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 64) return undefined;
+  return trimmed;
+};
+
+/** Parse a `PaSayPayload` from a `_meta.lody.paSay` dictionary, reading sibling `_meta.lody.paSayTimestamp` if present. */
 export function parsePaSayFromMeta(meta: unknown): PaSayPayload | null {
   const record = asRecord(meta);
   const lody = asRecord(record?.lody);
   const candidate = lody?.paSay;
   if (!candidate) return null;
   const parsed = PaSayPayloadSchema.safeParse(candidate);
-  return parsed.success ? parsed.data : null;
+  if (!parsed.success) return null;
+  const timestamp =
+    normalizePaSayTimestamp(lody?.paSayTimestamp) ?? normalizePaSayTimestamp(parsed.data.timestamp);
+  return {
+    ...stripPaSayForV1Wire(parsed.data),
+    ...(timestamp ? { timestamp } : {}),
+  };
 }
 
-/**
- * Try to parse a `PaSayPayload` from a tool call's `_meta.lody.paSay`, or
- * reconstruct it from a `lody_pa_say` tool call's `rawOutput` / `content` JSON / `rawInput`
- * when an ACP adapter did not forward `_meta`.
- */
-export function extractPaSayFromToolCall(
-  toolCall: Pick<
-    Extract<MessageContent, { type: 'tool_call' }>,
-    'toolCallId' | 'title' | 'toolName' | 'rawInput' | 'rawOutput' | 'content' | '_meta' | 'status'
-  >
-): PaSayPayload | null {
+type PaSayToolCallLike = Pick<
+  Extract<MessageContent, { type: 'tool_call' }>,
+  'toolCallId' | 'title' | 'toolName' | 'rawInput' | 'rawOutput' | 'content' | '_meta' | 'status'
+>;
+
+type ResolvedPaSayFromToolCall = {
+  payload: PaSayPayload;
+  authoritative: boolean;
+  synthetic: boolean;
+};
+
+function parsePaSayFromRecord(record: Record<string, unknown>): PaSayPayload | null {
+  const parsed = PaSayPayloadSchema.safeParse(record.paSay ?? record);
+  if (!parsed.success) return null;
+  const timestamp =
+    normalizePaSayTimestamp(record.paSayTimestamp) ??
+    normalizePaSayTimestamp(parsed.data.timestamp);
+  return {
+    ...stripPaSayForV1Wire(parsed.data),
+    ...(timestamp ? { timestamp } : {}),
+  };
+}
+
+function resolvePaSayFromToolCall(toolCall: PaSayToolCallLike): ResolvedPaSayFromToolCall | null {
+  if (toolCall.status === 'failed') return null;
+  const isSynthetic = toolCall.toolCallId.startsWith('pa_say_');
   const fromMeta = parsePaSayFromMeta(toolCall._meta);
-  if (fromMeta) return fromMeta;
+  if (fromMeta) {
+    return {
+      payload: fromMeta,
+      authoritative: isSynthetic || !isProvisionalPaSay(fromMeta, toolCall.toolCallId),
+      synthetic: isSynthetic,
+    };
+  }
   if (!isPaSayToolCall(toolCall)) return null;
 
   const rawOut = asRecord(toolCall.rawOutput);
   if (rawOut) {
-    const parsedOut = PaSayPayloadSchema.safeParse(rawOut.paSay ?? rawOut);
-    if (parsedOut.success) return parsedOut.data;
+    const parsedOut = parsePaSayFromRecord(rawOut);
+    if (parsedOut) {
+      return { payload: parsedOut, authoritative: true, synthetic: isSynthetic };
+    }
   }
   for (const block of toolCall.content ?? []) {
     if (block.type === 'content' && block.content.type === 'text') {
@@ -640,8 +727,12 @@ export function extractPaSayFromToolCall(
       if (text.startsWith('{')) {
         try {
           const decoded = asRecord(JSON.parse(text));
-          const parsed = PaSayPayloadSchema.safeParse(decoded?.paSay ?? decoded);
-          if (parsed.success) return parsed.data;
+          if (decoded) {
+            const parsed = parsePaSayFromRecord(decoded);
+            if (parsed) {
+              return { payload: parsed, authoritative: true, synthetic: isSynthetic };
+            }
+          }
         } catch {
           continue;
         }
@@ -660,12 +751,25 @@ export function extractPaSayFromToolCall(
   const end = args.end === true ? true : undefined;
   if (parts.length === 0 && !react && !end) return null;
   return {
-    spokeId: `say_${toolCall.toolCallId.slice(-8) || 'fallback'}`,
-    parts,
-    ...(replyTo ? { replyTo } : {}),
-    ...(react ? { react } : {}),
-    ...(end ? { end } : {}),
+    payload: {
+      spokeId: provisionalPaSaySpokeId(toolCall.toolCallId),
+      parts,
+      ...(replyTo ? { replyTo } : {}),
+      ...(react ? { react } : {}),
+      ...(end ? { end } : {}),
+    },
+    authoritative: false,
+    synthetic: isSynthetic,
   };
+}
+
+/**
+ * Try to parse a `PaSayPayload` from a tool call's `_meta.lody.paSay`, or
+ * reconstruct it from a `lody_pa_say` tool call's `rawOutput` / `content` JSON / `rawInput`
+ * when an ACP adapter did not forward `_meta`. Failed tool calls return `null`.
+ */
+export function extractPaSayFromToolCall(toolCall: PaSayToolCallLike): PaSayPayload | null {
+  return resolvePaSayFromToolCall(toolCall)?.payload ?? null;
 }
 
 /** Compute the provisional fallback spokeId derived from a streaming `toolCallId`. */
@@ -674,7 +778,7 @@ export function provisionalPaSaySpokeId(toolCallId: string): string {
 }
 
 export function isProvisionalPaSay(payload: PaSayPayload, toolCallId: string): boolean {
-  if (toolCallId === `pa_say_${payload.spokeId}`) return false;
+  if (toolCallId.startsWith('pa_say_')) return false;
   return payload.spokeId === provisionalPaSaySpokeId(toolCallId);
 }
 
@@ -687,59 +791,129 @@ export function paSayContentSignature(payload: PaSayPayload): string {
   ]);
 }
 
-/**
- * Extract all `PaSayPayload` objects emitted during an assistant turn (in order),
- * deduplicating by `toolCallId`, `spokeId`, and provisional-vs-authoritative overlap.
- */
-export function extractPaSaysFromHistoryItems(
+export type ResolvedPaSayTimelineItem = {
+  readonly itemIndex: number;
+  readonly toolCallId: string;
+  readonly say: PaSayPayload;
+};
+
+export function resolvePaSayTimelineItems(
   items: readonly MessageContent[] | undefined
-): PaSayPayload[] {
+): ResolvedPaSayTimelineItem[] {
   if (!items || items.length === 0) return [];
-  const extracted: Array<{
+  type ExtractedEntry = {
+    itemIndex: number;
     toolCallId: string;
     payload: PaSayPayload;
-    provisional: boolean;
+    authoritative: boolean;
+    synthetic: boolean;
     signature: string;
-  }> = [];
+  };
+  const extracted: ExtractedEntry[] = [];
   const seenToolCallIds = new Map<string, number>();
 
-  for (const item of items) {
+  for (let itemIndex = 0; itemIndex < items.length; itemIndex += 1) {
+    const item = items[itemIndex]!;
     if (item.type !== 'tool_call') continue;
     if (item.status === 'failed') continue;
-    const payload = extractPaSayFromToolCall(item);
-    if (!payload) continue;
-    const provisional = payload.spokeId === provisionalPaSaySpokeId(item.toolCallId);
-    const entry = {
+    const resolved = resolvePaSayFromToolCall(item);
+    if (!resolved) continue;
+    const entry: ExtractedEntry = {
+      itemIndex,
       toolCallId: item.toolCallId,
-      payload,
-      provisional,
-      signature: paSayContentSignature(payload),
+      payload: resolved.payload,
+      authoritative: resolved.authoritative,
+      synthetic: resolved.synthetic,
+      signature: paSayContentSignature(resolved.payload),
     };
     const existingIdx = seenToolCallIds.get(item.toolCallId);
     if (existingIdx !== undefined) {
-      extracted[existingIdx] = entry;
+      const prev = extracted[existingIdx]!;
+      const mergedTimestamp = entry.payload.timestamp ?? prev.payload.timestamp;
+      extracted[existingIdx] = {
+        ...entry,
+        itemIndex: prev.itemIndex,
+        payload: {
+          ...stripPaSayForV1Wire(entry.payload),
+          ...(mergedTimestamp ? { timestamp: mergedTimestamp } : {}),
+        },
+      };
     } else {
       seenToolCallIds.set(item.toolCallId, extracted.length);
       extracted.push(entry);
     }
   }
 
-  const authoritativeSignatures = new Set(
-    extracted.filter((entry) => !entry.provisional).map((entry) => entry.signature)
-  );
-  const seenSpokeIds = new Set<string>();
-  const out: PaSayPayload[] = [];
+  const bySpokeId: ExtractedEntry[] = [];
+  const spokeIdIndex = new Map<string, number>();
   for (const entry of extracted) {
-    if (entry.provisional && authoritativeSignatures.has(entry.signature)) {
+    const existingIdx = spokeIdIndex.get(entry.payload.spokeId);
+    if (existingIdx === undefined) {
+      spokeIdIndex.set(entry.payload.spokeId, bySpokeId.length);
+      bySpokeId.push(entry);
       continue;
     }
-    if (seenSpokeIds.has(entry.payload.spokeId)) {
-      continue;
-    }
-    seenSpokeIds.add(entry.payload.spokeId);
-    out.push(entry.payload);
+    const prev = bySpokeId[existingIdx]!;
+    const preferNext =
+      (entry.authoritative && !prev.authoritative) ||
+      (entry.authoritative === prev.authoritative && !entry.synthetic && prev.synthetic);
+    const chosen = preferNext ? entry : prev;
+    const other = preferNext ? prev : entry;
+    const mergedTimestamp = chosen.payload.timestamp ?? other.payload.timestamp;
+    bySpokeId[existingIdx] = {
+      ...chosen,
+      itemIndex: Math.min(prev.itemIndex, entry.itemIndex),
+      payload: {
+        ...stripPaSayForV1Wire(chosen.payload),
+        ...(mergedTimestamp ? { timestamp: mergedTimestamp } : {}),
+      },
+    };
   }
+
+  const consumedProvisionals = new Set<number>();
+  const itemIndexOverrides = new Map<number, number>();
+  for (let authIdx = 0; authIdx < bySpokeId.length; authIdx += 1) {
+    const auth = bySpokeId[authIdx]!;
+    if (!auth.authoritative || !auth.synthetic) continue;
+    const matchIdx = bySpokeId.findIndex(
+      (candidate, idx) =>
+        idx !== authIdx &&
+        !candidate.authoritative &&
+        !candidate.synthetic &&
+        !consumedProvisionals.has(idx) &&
+        candidate.signature === auth.signature
+    );
+    if (matchIdx >= 0) {
+      consumedProvisionals.add(matchIdx);
+      itemIndexOverrides.set(
+        authIdx,
+        Math.min(auth.itemIndex, bySpokeId[matchIdx]!.itemIndex)
+      );
+    }
+  }
+
+  const out: ResolvedPaSayTimelineItem[] = [];
+  for (let idx = 0; idx < bySpokeId.length; idx += 1) {
+    if (consumedProvisionals.has(idx)) continue;
+    const entry = bySpokeId[idx]!;
+    out.push({
+      itemIndex: itemIndexOverrides.get(idx) ?? entry.itemIndex,
+      toolCallId: entry.toolCallId,
+      say: entry.payload,
+    });
+  }
+  out.sort((a, b) => a.itemIndex - b.itemIndex);
   return out;
+}
+
+/**
+ * Extract all `PaSayPayload` objects emitted during an assistant turn (in order),
+ * deduplicating by `toolCallId`, `spokeId`, and synthetic-vs-provisional overlap.
+ */
+export function extractPaSaysFromHistoryItems(
+  items: readonly MessageContent[] | undefined
+): PaSayPayload[] {
+  return resolvePaSayTimelineItems(items).map((entry) => entry.say);
 }
 
 /**
@@ -886,6 +1060,7 @@ export const PaEnsureParamsSchema = z
     modeId: z.string().trim().min(1).max(128).optional(),
     legacyBoardsMode: PaLegacyBoardsModeSchema.optional(),
     holdMs: z.number().int().min(HEBI8_PA_MIN_HOLD_MS).max(HEBI8_PA_MAX_HOLD_MS).optional(),
+    schemaVersion: z.number().int().min(1).max(100).optional(),
   })
   .strict();
 export type PaEnsureParams = z.infer<typeof PaEnsureParamsSchema>;
@@ -897,7 +1072,7 @@ export const PaEnsureResultSchema = z
   })
   .strict();
 export type PaEnsureResult = {
-  setting: ResolvedWorkspaceHebi8PaSetting;
+  setting: WorkspaceHebi8PaSetting;
   created: boolean;
 };
 
@@ -1026,6 +1201,7 @@ export type PaLineFoldResult = z.infer<typeof PaLineFoldResultSchema>;
 export const PaSwitchHostParamsSchema = z
   .object({
     targetMachineId: z.string().trim().min(1).max(256),
+    schemaVersion: z.number().int().min(1).max(100).optional(),
   })
   .strict();
 export type PaSwitchHostParams = z.infer<typeof PaSwitchHostParamsSchema>;
@@ -1039,7 +1215,7 @@ export const PaSwitchHostResultSchema = z
   .strict();
 export type PaSwitchHostResult = {
   ok: true;
-  setting: ResolvedWorkspaceHebi8PaSetting;
+  setting: WorkspaceHebi8PaSetting;
   syncedFiles: number;
 };
 
@@ -1063,6 +1239,7 @@ export const PaUpdateSettingsParamsSchema = z
     quickReactions: PaQuickReactionsSchema.optional(),
     reactionWakeMode: PaReactionWakeModeSchema.optional(),
     attentionPromptScope: PaAttentionPromptScopeSchema.optional(),
+    schemaVersion: z.number().int().min(1).max(100).optional(),
   })
   .strict();
 export type PaUpdateSettingsParams = z.infer<typeof PaUpdateSettingsParamsSchema>;
@@ -1075,7 +1252,7 @@ export const PaUpdateSettingsResultSchema = z
   .strict();
 export type PaUpdateSettingsResult = {
   ok: true;
-  setting: ResolvedWorkspaceHebi8PaSetting;
+  setting: WorkspaceHebi8PaSetting;
 };
 
 export const PaReactParamsSchema = z

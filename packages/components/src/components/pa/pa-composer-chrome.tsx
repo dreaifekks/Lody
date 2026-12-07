@@ -177,6 +177,16 @@ const styles = stylex.create({
     whiteSpace: 'nowrap',
     color: colors.label,
   },
+  attentionSpacerOne: {
+    height: '48px',
+    flexShrink: 0,
+    pointerEvents: 'none',
+  },
+  attentionSpacerTwo: {
+    height: '84px',
+    flexShrink: 0,
+    pointerEvents: 'none',
+  },
 });
 
 export interface PaAttentionPromptsProps {
@@ -233,6 +243,23 @@ export function PaAttentionPrompts({
         </div>
       </ConversationColumn>
     </div>
+  );
+}
+
+export interface PaAttentionScrollSpacerProps {
+  promptCount: number;
+}
+
+export function PaAttentionScrollSpacer({ promptCount }: PaAttentionScrollSpacerProps) {
+  const visibleCount = Math.min(2, Math.max(0, promptCount));
+  if (visibleCount === 0) return null;
+  return (
+    <div
+      aria-hidden="true"
+      data-testid="pa-attention-scroll-spacer"
+      data-prompt-count={visibleCount}
+      {...stylex.props(visibleCount >= 2 ? styles.attentionSpacerTwo : styles.attentionSpacerOne)}
+    />
   );
 }
 

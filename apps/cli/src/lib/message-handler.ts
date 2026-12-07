@@ -54,6 +54,7 @@ import {
   HEBI8_PA_MAX_HOLD_MS,
   HEBI8_PA_TITLE,
   deriveDeterministicPaSessionId,
+  formatPaSettingForSchemaVersion,
   getMachineFlockAgentConfigs,
   getWorkspaceFlockDocId,
   getWorkspaceHebi8PaSetting,
@@ -3917,8 +3918,11 @@ export class MessageHandler {
           };
         },
         stampPaSayMeta: async ({ sessionId, assistantTurnId, payload }) => {
-          if (this.store.has(sessionId) && this.store.get(sessionId).acpUpdateBuffer.length > 0) {
-            await this.flushACPUpdatesNow(sessionId).catch(() => undefined);
+          if (this.store.has(sessionId)) {
+            const acpState = this.store.get(sessionId);
+            if (acpState.acpUpdateBuffer.length > 0 || acpState.acpFlushInFlight) {
+              await this.flushACPUpdatesNow(sessionId).catch(() => undefined);
+            }
           }
           const doc = await this.workspaceDocument.getOrCreateSessionDoc(sessionId);
           const backend = await this.getSessionBackend(doc);
@@ -4069,7 +4073,21 @@ export class MessageHandler {
             lastMessageAt: nowMs,
           } satisfies Partial<SessionMeta>);
           void this.sessionDispatchWatcher?.enqueueSessionCheck(sessionId);
-          return true;
+          return turnId;
+        },
+        cancelPendingReactionWake: async ({ sessionId, userTurnId }) => {
+          const doc = await this.workspaceDocument.getOrCreateSessionDoc(sessionId);
+          const backend = await this.getSessionBackend(doc);
+          const result = await backend.applyHistoryAction({
+            kind: 'user-status',
+            turnId: userTurnId,
+            status: 'canceled',
+            onlyAwaitingStart: true,
+          });
+          if (result.matched) {
+            this.sessionDispatchWatcher?.discardRpcTurn(sessionId, userTurnId);
+          }
+          return result.matched;
         },
       },
     });
@@ -10139,7 +10157,10 @@ export class MessageHandler {
           getSessionRoomId(existing.paSessionId)
         );
         if (existingRow && !isLoroRepoDocDeleted(existingRow)) {
-          return { setting: existing, created: false };
+          return {
+            setting: formatPaSettingForSchemaVersion(existing, params.schemaVersion),
+            created: false,
+          };
         }
       }
 
@@ -10212,7 +10233,10 @@ export class MessageHandler {
         attentionPromptScope: existing?.attentionPromptScope,
       })!;
       await this.writeWorkspacePaSetting(nextSetting);
-      return { setting: nextSetting, created: true };
+      return {
+        setting: formatPaSettingForSchemaVersion(nextSetting, params.schemaVersion),
+        created: true,
+      };
     }
 
     const setting = await this.readWorkspacePaSetting({ sync: true });
@@ -10251,7 +10275,10 @@ export class MessageHandler {
         throw new Error('PA_INVALID_SETTINGS:Failed to validate Hebi8 settings update.');
       }
       await this.writeWorkspacePaSetting(updated);
-      return { ok: true, setting: updated };
+      return {
+        ok: true,
+        setting: formatPaSettingForSchemaVersion(updated, params.schemaVersion),
+      };
     }
 
     if (method === 'pa/switch-host') {
@@ -10272,15 +10299,30 @@ export class MessageHandler {
       }
 
       if (setting.hostMachineId === targetHostId) {
-        return { ok: true, setting, syncedFiles: 0 };
+        return {
+          ok: true,
+          setting: formatPaSettingForSchemaVersion(setting, params.schemaVersion),
+          syncedFiles: 0,
+        };
       }
 
       if (setting.hostMachineId !== this.machineId) {
-        return await this.forwardPaRpcToHost<PaSwitchHostResult>(
+        const forwarded = await this.forwardPaRpcToHost<PaSwitchHostResult>(
           setting.hostMachineId,
           'pa/switch-host',
-          params
+          { targetMachineId: params.targetMachineId }
         );
+        const mergedSetting = normalizeWorkspaceHebi8PaSetting({
+          ...setting,
+          ...forwarded.setting,
+          hostMachineId: forwarded.setting.hostMachineId,
+        });
+        return {
+          ...forwarded,
+          setting: mergedSetting
+            ? formatPaSettingForSchemaVersion(mergedSetting, params.schemaVersion)
+            : forwarded.setting,
+        };
       }
 
       await this.paRuntime.beginHostTransfer(setting.paSessionId);
@@ -10312,7 +10354,11 @@ export class MessageHandler {
         };
         await this.writeWorkspacePaSetting(updated);
         transferSucceeded = true;
-        return { ok: true, setting: updated, syncedFiles };
+        return {
+          ok: true,
+          setting: formatPaSettingForSchemaVersion(updated, params.schemaVersion),
+          syncedFiles,
+        };
       } finally {
         await this.paRuntime.endHostTransfer(setting.paSessionId, transferSucceeded);
       }

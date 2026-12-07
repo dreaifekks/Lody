@@ -263,11 +263,22 @@ export class LanFileHandoff {
       } else {
         const targetRemote = await resolveMember(targetMachineId);
         for (const file of localFiles) {
-          await lanPaLineFileClient.put({
-            ...targetRemote,
-            path: file.relativePath,
-            sourcePath: file.sourcePath,
-          });
+          try {
+            await lanPaLineFileClient.put({
+              ...targetRemote,
+              path: file.relativePath,
+              sourcePath: file.sourcePath,
+            });
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            if (
+              file.relativePath === 'pending-reactions.json' &&
+              message.includes('PA_PATH_OUTSIDE')
+            ) {
+              continue;
+            }
+            throw error;
+          }
         }
       }
       return { transferredFiles: localFiles.length };

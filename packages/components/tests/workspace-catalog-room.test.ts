@@ -8,6 +8,8 @@ import {
   type AgentRoleId,
   type LocalProjectId,
   type MachineId,
+  type SessionId,
+  type WorkspaceHebi8PaSetting,
   type WorkspaceMcpServerMeta,
   type WorkspaceVoiceSetting,
 } from '@lody/shared';
@@ -104,6 +106,11 @@ function createRuntime(
     emitVoice: (value: WorkspaceVoiceSetting) => {
       for (const listener of listeners) {
         listener({ events: [{ key: workspaceFlockKeys.voiceSetting(), value }] });
+      }
+    },
+    emitHebi8Pa: (value: WorkspaceHebi8PaSetting) => {
+      for (const listener of listeners) {
+        listener({ events: [{ key: workspaceFlockKeys.hebi8PaSetting(), value }] });
       }
     },
     emitPromptSuggestions: (enabled: boolean) => {
@@ -223,6 +230,77 @@ describe('workspace MCP catalog room', () => {
     harness.emitVoice({ ...agent, voice: 'sol' });
     expect(seen.at(-1)?.voice).toBe(sol);
     expect(stable).not.toBe(sol);
+
+    lease.release();
+  });
+
+  it('publishes Hebi8 PA snapshot updates when any v2 field changes and preserves identity when unchanged', async () => {
+    const harness = createRuntime('workspace-hebi8-pa', []);
+    const seen: WorkspaceCatalogSnapshot[] = [];
+    const lease = acquireWorkspaceCatalog(harness.runtime, (snapshot) => seen.push(snapshot));
+    await settle();
+
+    const base: WorkspaceHebi8PaSetting = {
+      v: 1,
+      paSessionId: 'sess-pa-1' as SessionId,
+      hostMachineId: 'machine-1' as MachineId,
+      legacyBoardsMode: 'readonly',
+      holdMs: 1800,
+      messageStyle: 'lody',
+      displayName: 'Hebi8',
+      avatar: '',
+      quickReactions: ['👍', '👌'],
+      reactionWakeMode: 'silent',
+      attentionPromptScope: 'low_stimulus',
+    };
+
+    harness.emitHebi8Pa(base);
+    const first = seen.at(-1)?.hebi8Pa;
+    expect(first?.messageStyle).toBe('lody');
+    const publishedCount = seen.length;
+
+    harness.emitHebi8Pa({ ...base, quickReactions: ['👍', '👌'] });
+    expect(seen.length).toBe(publishedCount);
+    expect(seen.at(-1)?.hebi8Pa).toBe(first);
+
+    harness.emitHebi8Pa({ ...base, messageStyle: 'telegram' });
+    expect(seen.at(-1)?.hebi8Pa?.messageStyle).toBe('telegram');
+
+    harness.emitHebi8Pa({ ...base, messageStyle: 'telegram', displayName: '小蛇' });
+    expect(seen.at(-1)?.hebi8Pa?.displayName).toBe('小蛇');
+
+    harness.emitHebi8Pa({ ...base, messageStyle: 'telegram', displayName: '小蛇', avatar: '🐍' });
+    expect(seen.at(-1)?.hebi8Pa?.avatar).toBe('🐍');
+
+    harness.emitHebi8Pa({
+      ...base,
+      messageStyle: 'telegram',
+      displayName: '小蛇',
+      avatar: '🐍',
+      quickReactions: ['👌', '👍'],
+    });
+    expect(seen.at(-1)?.hebi8Pa?.quickReactions).toEqual(['👌', '👍']);
+
+    harness.emitHebi8Pa({
+      ...base,
+      messageStyle: 'telegram',
+      displayName: '小蛇',
+      avatar: '🐍',
+      quickReactions: ['👌', '👍'],
+      reactionWakeMode: 'confirm_only',
+    });
+    expect(seen.at(-1)?.hebi8Pa?.reactionWakeMode).toBe('confirm_only');
+
+    harness.emitHebi8Pa({
+      ...base,
+      messageStyle: 'telegram',
+      displayName: '小蛇',
+      avatar: '🐍',
+      quickReactions: ['👌', '👍'],
+      reactionWakeMode: 'confirm_only',
+      attentionPromptScope: 'blockers_only',
+    });
+    expect(seen.at(-1)?.hebi8Pa?.attentionPromptScope).toBe('blockers_only');
 
     lease.release();
   });

@@ -2772,7 +2772,7 @@ export function LoroAppSidebar({
         workspaceId: scopedWorkspaceId,
         machineId: hostId,
         method: 'pa/ensure',
-        params: {},
+        params: { schemaVersion: 2 },
       } as Parameters<typeof send>[0]);
       if (response?.ok) {
         const result = response.result as PaEnsureResult;

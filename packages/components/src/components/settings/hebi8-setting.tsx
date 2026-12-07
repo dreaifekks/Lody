@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useState } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { useAtomValue } from 'jotai';
-import { Check, Laptop, Plus, RotateCcw, Server, X } from 'lucide-react';
+import { useTranslation } from 'react-i18next';
+import { AlertCircle, Check, Laptop, Plus, RotateCcw, Server, X } from 'lucide-react';
 import { Button } from '@lody/ui/button';
 import { Input } from '@lody/ui/input';
 import { colors } from '@lody/ui/tokens/colors.stylex';
@@ -247,6 +248,43 @@ const styles = stylex.create({
     lineHeight: text.footnoteLeading,
     color: colors.tertiaryLabel,
   },
+  errorBanner: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: space[2],
+    paddingInline: space[3],
+    paddingBlock: space[2],
+    borderRadius: radius.small,
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: `color-mix(in oklab, ${colors.destructive} 35%, ${colors.separator})`,
+    backgroundColor: `color-mix(in oklab, ${colors.destructive} 10%, transparent)`,
+    color: colors.destructive,
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
+  },
+  errorIcon: {
+    flexShrink: 0,
+  },
+  errorText: {
+    flex: '1 1 0',
+    minWidth: 0,
+    overflowWrap: 'anywhere',
+  },
+  errorDismissBtn: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    width: '20px',
+    height: '20px',
+    padding: 0,
+    borderWidth: 0,
+    borderRadius: radius.full,
+    backgroundColor: { default: 'transparent', ':hover': colors.hoverFill },
+    color: 'inherit',
+    cursor: 'pointer',
+    flexShrink: 0,
+  },
 });
 
 function formatMachineName(machine: MachineMeta): string {
@@ -264,6 +302,8 @@ export interface Hebi8SettingsViewProps {
   inRound?: boolean;
   switchingHost?: boolean;
   initializing?: boolean;
+  error?: string | null;
+  onDismissError?: () => void;
   onInitialize?: () => void;
   onUpdateSettings: (patch: PaUpdateSettingsParams) => void;
   onSwitchHost: (machineId: MachineId) => void;
@@ -276,10 +316,13 @@ export function Hebi8SettingsView({
   inRound = false,
   switchingHost = false,
   initializing = false,
+  error = null,
+  onDismissError,
   onInitialize,
   onUpdateSettings,
   onSwitchHost,
 }: Hebi8SettingsViewProps) {
+  const { t } = useTranslation();
   const persistedDisplayName = setting?.displayName?.trim() || HEBI8_PA_TITLE;
   const persistedAvatar = setting?.avatar?.trim() ?? '';
   const persistedQuickReactions =
@@ -299,9 +342,28 @@ export function Hebi8SettingsView({
     setAvatarDraft(persistedAvatar);
   }, [persistedAvatar]);
 
+  const errorBanner = error ? (
+    <div role="alert" data-testid="hebi8-settings-error" {...stylex.props(styles.errorBanner)}>
+      <AlertCircle size={14} aria-hidden="true" {...stylex.props(styles.errorIcon)} />
+      <span {...stylex.props(styles.errorText)}>{error}</span>
+      {onDismissError ? (
+        <button
+          type="button"
+          aria-label="关闭错误提示"
+          data-testid="hebi8-settings-error-dismiss"
+          onClick={onDismissError}
+          {...stylex.props(styles.errorDismissBtn)}
+        >
+          <X size={12} />
+        </button>
+      ) : null}
+    </div>
+  ) : null;
+
   if (!setting) {
     return (
       <div data-testid="hebi8-settings-view" {...stylex.props(surface.container)}>
+        {errorBanner}
         <CompactSection title="Hebi8">
           <CompactRow label="工作区助手">
             <Button
@@ -371,8 +433,11 @@ export function Hebi8SettingsView({
     persistedQuickReactions.length === HEBI8_PA_DEFAULT_QUICK_REACTIONS.length &&
     persistedQuickReactions.every((item, idx) => item === HEBI8_PA_DEFAULT_QUICK_REACTIONS[idx]);
 
+  const crossSessionPromptsLabel = t('settings.hebi8.crossSessionPrompts', '跨会话提示');
+
   return (
     <div data-testid="hebi8-settings-view" {...stylex.props(surface.container)}>
+      {errorBanner}
       <CompactSection title="外观与身份">
         <CompactRow label="对话样式">
           <div role="group" aria-label="对话样式" {...stylex.props(styles.segmented)}>
@@ -638,8 +703,12 @@ export function Hebi8SettingsView({
       </CompactSection>
 
       <CompactSection title="注意力与工作区">
-        <CompactRow label="右上方快捷提示">
-          <div role="group" aria-label="右上方快捷提示" {...stylex.props(styles.segmented)}>
+        <CompactRow label={crossSessionPromptsLabel}>
+          <div
+            role="group"
+            aria-label={crossSessionPromptsLabel}
+            {...stylex.props(styles.segmented)}
+          >
             {(
               [
                 ['low_stimulus', '低刺激'],
@@ -725,9 +794,12 @@ export function Hebi8Setting() {
   const handleInitialize = () => {
     if (initializing) return;
     setInitializing(true);
-    void hebi8Pa.ensurePa().finally(() => {
-      setInitializing(false);
-    });
+    void hebi8Pa
+      .ensurePa()
+      .catch(() => null)
+      .finally(() => {
+        setInitializing(false);
+      });
   };
 
   return (
@@ -738,6 +810,8 @@ export function Hebi8Setting() {
       inRound={inRound}
       switchingHost={hebi8Pa.switchingHost}
       initializing={initializing}
+      error={hebi8Pa.error}
+      onDismissError={hebi8Pa.clearError}
       onInitialize={
         workspaceId && (localMachineId ?? setting?.hostMachineId) ? handleInitialize : undefined
       }

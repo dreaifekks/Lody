@@ -131,9 +131,10 @@ import {
   BoardMaintenanceMetaSchema,
   PaFoldRolloverNoticeMetaSchema,
   SessionRolloverNoticeMetaSchema,
+  extractDelegationCardsFromToolCall,
   extractPaSaysFromHistoryItems,
   isPaNativeAssistantItem,
-  isPaSurfaceToolCall,
+  isPaSayToolCall,
 } from '@lody/shared';
 import { BoardMaintenanceDivider } from '../boards/board-maintenance-divider';
 import { SessionRolloverDivider } from './session-rollover-divider';
@@ -141,7 +142,9 @@ import {
   PaAssistantTurnView,
   PaFoldRolloverDivider,
   PaUserBubbleView,
+  mergePaTurnUserReactions,
   usePaConversationContext,
+  type PaSuppressedDelegations,
 } from '../pa';
 import { scrollDebug } from '@/hooks/scroll-debug-log';
 import { readSessionTurnTokenUsage, type SessionTurnTokenUsage } from '@lody/shared/session-data';
@@ -1808,7 +1811,7 @@ type AssistantVirtualContent =
       /** Suppresses finished timestamp/duration/fork while background wakeup work streams. */
       suppressFinishedMetadata?: boolean;
     }
-  | { kind: 'pa_turn'; suppressedDelegationSessionIds?: ReadonlySet<string> };
+  | { kind: 'pa_turn'; suppressedDelegations?: PaSuppressedDelegations };
 
 type AssistantChatVirtualRow = {
   type: 'assistant';
@@ -2709,52 +2712,98 @@ const segmentHasNonCommentaryFinalContent = (
   return false;
 };
 
-const collectSystemDelegationSessionIdsFromMessage = (
+const delegationCardKindForOperationKind = (
+  operationKind: string | undefined
+): 'create' | 'chat' | null => {
+  if (operationKind === 'session_create' || operationKind === 'session_create_many') {
+    return 'create';
+  }
+  if (operationKind === 'session_chat' || operationKind === 'session_chat_many') {
+    return 'chat';
+  }
+  return null;
+};
+
+const collectSystemDelegationsFromMessage = (
   message: SessionHistoryParsed,
-  target: Set<string>
+  operationIds: Set<string>,
+  kindSessionKeys: Set<string>,
+  failedKindSessionKeys: Set<string>
 ): void => {
   for (const entry of message.items) {
     if (!hasVisibleOperationContent(entry)) continue;
     if (entry.type === 'operation_progress') {
+      if (entry.operationId) operationIds.add(entry.operationId);
+      const cardKind = delegationCardKindForOperationKind(entry.operationKind);
       for (const opItem of entry.items) {
-        if (opItem.target?.sessionId) target.add(opItem.target.sessionId);
+        if (cardKind && opItem.target?.sessionId) {
+          const key = `${cardKind}:${opItem.target.sessionId}`;
+          kindSessionKeys.add(key);
+          if (opItem.status === 'failed') failedKindSessionKeys.add(key);
+        }
       }
     } else if (entry.type === 'operation_completion') {
+      if (entry.operationId) operationIds.add(entry.operationId);
+      const cardKind = delegationCardKindForOperationKind(entry.operationKind);
       for (const opItem of getOperationCompletionItems(entry)) {
-        if (opItem.target?.sessionId) target.add(opItem.target.sessionId);
-      }
-      if (entry.operationKind === 'board_report' && entry.completion.type === 'result') {
-        for (const ev of entry.completion.value.boardReport?.events ?? []) {
-          if (ev.sessionId) target.add(ev.sessionId);
+        if (cardKind && opItem.target?.sessionId) {
+          const key = `${cardKind}:${opItem.target.sessionId}`;
+          kindSessionKeys.add(key);
+          if (opItem.status === 'failed') failedKindSessionKeys.add(key);
         }
       }
     } else if (entry.type === 'operation_completion_batch') {
       for (const member of entry.members ?? []) {
         if (!hasVisibleOperationContent(member)) continue;
+        if (member.operationId) operationIds.add(member.operationId);
+        const cardKind = delegationCardKindForOperationKind(member.operationKind);
         for (const opItem of getOperationCompletionItems(member)) {
-          if (opItem.target?.sessionId) target.add(opItem.target.sessionId);
+          if (cardKind && opItem.target?.sessionId) {
+            const key = `${cardKind}:${opItem.target.sessionId}`;
+            kindSessionKeys.add(key);
+            if (opItem.status === 'failed') failedKindSessionKeys.add(key);
+          }
         }
       }
     }
   }
 };
 
-const collectAdjacentSystemDelegationSessionIds = (
-  items: ChatStreamItem[],
-  position: number
-): ReadonlySet<string> | undefined => {
-  const sessionIds = new Set<string>();
-  for (let idx = position - 1; idx >= 0; idx -= 1) {
-    const entry = items[idx];
-    if (!entry || entry.type !== 'message' || entry.message.role !== 'system') break;
-    collectSystemDelegationSessionIdsFromMessage(entry.message, sessionIds);
+const collectStreamSystemDelegations = (
+  items: readonly ChatStreamItem[]
+): PaSuppressedDelegations | undefined => {
+  const operationIds = new Set<string>();
+  const kindSessionKeys = new Set<string>();
+  const failedKindSessionKeys = new Set<string>();
+  for (const entry of items) {
+    if (entry.type !== 'message' || entry.message.role !== 'system') continue;
+    collectSystemDelegationsFromMessage(
+      entry.message,
+      operationIds,
+      kindSessionKeys,
+      failedKindSessionKeys
+    );
   }
-  for (let idx = position + 1; idx < items.length; idx += 1) {
-    const entry = items[idx];
-    if (!entry || entry.type !== 'message' || entry.message.role !== 'system') break;
-    collectSystemDelegationSessionIdsFromMessage(entry.message, sessionIds);
+  if (operationIds.size === 0 && kindSessionKeys.size === 0 && failedKindSessionKeys.size === 0) {
+    return undefined;
   }
-  return sessionIds.size > 0 ? sessionIds : undefined;
+  return { operationIds, kindSessionKeys, failedKindSessionKeys };
+};
+
+const isPaNativeItemWithSurfaceKey = (
+  entry: MessageContent,
+  surfaceKey: AgentSurfaceKey
+): boolean => {
+  if (entry.type !== 'tool_call') {
+    return isPaNativeAssistantItem(entry);
+  }
+  if (isPaSayToolCall(entry)) return false;
+  if (entry.kind === 'switch_mode') return true;
+  if (entry.permissionRequest && parseAskUserQuestionPermissionMeta(entry.permissionRequest._meta)) {
+    return true;
+  }
+  if (isSurfaceToolCall(surfaceKey, entry)) return true;
+  return extractDelegationCardsFromToolCall(entry).length > 0;
 };
 
 // Exported for tests only (chat-virtual-rows-identity.test.ts).
@@ -2791,6 +2840,7 @@ export const buildChatVirtualRows = ({
   paMode?: boolean;
 }): ChatVirtualRow[] => {
   const rows: ChatVirtualRow[] = [];
+  const streamSuppressedDelegations = paMode ? collectStreamSystemDelegations(items) : undefined;
 
   for (let position = 0; position < items.length; position += 1) {
     const item = items[position];
@@ -2875,20 +2925,16 @@ export const buildChatVirtualRows = ({
         message.items.some(
           (entry) =>
             (entry.type === 'text' && entry.text.trim().length > 0) ||
-            isPaNativeAssistantItem(entry) ||
+            isPaNativeItemWithSurfaceKey(entry, surfaceKey) ||
             entry.type === 'subagent_task'
         );
       if (hasAnyRenderablePaContent) {
-        const suppressedDelegationSessionIds = collectAdjacentSystemDelegationSessionIds(
-          items,
-          position
-        );
         rows.push({
           type: 'assistant',
           key: `assistant:${message.id}:pa-turn`,
           messageIndex,
           item,
-          content: { kind: 'pa_turn', suppressedDelegationSessionIds },
+          content: { kind: 'pa_turn', suppressedDelegations: streamSuppressedDelegations },
           isFirstRowForMessage: true,
           isLastRowForMessage: true,
           endsRound: nextIsUser,
@@ -9041,14 +9087,23 @@ const areAssistantVirtualContentsEqual = (
       );
     case 'pa_turn': {
       if (b.kind !== 'pa_turn') return false;
-      const aSet = a.suppressedDelegationSessionIds;
-      const bSet = b.suppressedDelegationSessionIds;
-      if (aSet === bSet) return true;
-      if (!aSet || !bSet || aSet.size !== bSet.size) return false;
-      for (const value of aSet) {
-        if (!bSet.has(value)) return false;
-      }
-      return true;
+      const aSup = a.suppressedDelegations;
+      const bSup = b.suppressedDelegations;
+      if (aSup === bSup) return true;
+      if (!aSup || !bSup) return false;
+      const setsEqual = (x: ReadonlySet<string>, y: ReadonlySet<string>): boolean => {
+        if (x === y) return true;
+        if (x.size !== y.size) return false;
+        for (const value of x) {
+          if (!y.has(value)) return false;
+        }
+        return true;
+      };
+      return (
+        setsEqual(aSup.operationIds, bSup.operationIds) &&
+        setsEqual(aSup.kindSessionKeys, bSup.kindSessionKeys) &&
+        setsEqual(aSup.failedKindSessionKeys, bSup.failedKindSessionKeys)
+      );
     }
     default:
       return false;
@@ -9128,12 +9183,18 @@ const AssistantChatItem = memo(function AssistantChatItem({
   const { content } = row;
   const isMobile = useIsMobile();
   const paContext = usePaConversationContext();
+  const surfaceKey = useAtomValue(agentSurfaceKeyAtom);
   const sessionLinkNavigate = useSessionLinkNavigator();
   if (paContext && content.kind === 'pa_turn') {
     const durationMs = resolveSessionHistoryDurationMs(message);
     const planAwaitingDecision = hasUnansweredPlanApproval(message.items);
     const planRenderedSeparately = hasSeparatePlanItem(message.items);
     const hasSubagentTasks = collectSubagentTasks(message.items).length > 0;
+    const turnUserReactions = mergePaTurnUserReactions(
+      message.paReactions,
+      paContext.optimisticUserReactionsByTurnId?.get(message.id),
+      paContext.usesPerTurnReactions ? undefined : paContext.userReactionsByTargetId
+    );
     const planHeader =
       message.plan && message.plan.length > 0 ? (
         <AssistantPlanVirtualRow
@@ -9169,16 +9230,17 @@ const AssistantChatItem = memo(function AssistantChatItem({
           avatar={paContext.avatar}
           quickReactions={paContext.quickReactions}
           quoteLookup={paContext.quoteLookupByTargetId}
-          userReactionsByTargetId={paContext.userReactionsByTargetId}
+          userReactionsByTargetId={turnUserReactions}
           conversationFontSize={conversationFontSize}
           onFilePathClick={onFilePathClick}
           onNavigateSession={sessionLinkNavigate ?? undefined}
           planHeader={planHeader}
           subagentTasksFooter={subagentTasksFooter}
-          suppressedDelegationSessionIds={content.suppressedDelegationSessionIds}
+          surfaceKey={surfaceKey}
+          suppressedDelegations={content.suppressedDelegations}
           renderNativeItem={(nativeItem, itemIndex) => {
             if (nativeItem.type === 'tool_call') {
-              if (isPaSurfaceToolCall(nativeItem)) {
+              if (isSurfaceToolCall(surfaceKey, nativeItem)) {
                 return <AgentSurfaceToolCall toolCall={nativeItem} />;
               }
               if (

@@ -8277,5 +8277,6 @@
   "sessions.resendUndelivered.failedDescription": "This message failed before completing. Resend the same content as a new message?",
   "settings.agentRoles.form.machine": "Machine",
   "settings.tabs.hebi8": "Hebi8",
-  "settings.categories.hebi8.description": "Appearance, host machine, reactions, and attention prompts"
+  "settings.categories.hebi8.description": "Оформление, хост, реакции и подсказки между сессиями",
+  "settings.hebi8.crossSessionPrompts": "Подсказки между сессиями"
 }

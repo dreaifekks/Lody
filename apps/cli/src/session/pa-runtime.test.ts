@@ -1199,4 +1199,129 @@ describe('PaRuntime deterministic full-duplex lifecycle', () => {
     expect(removed).toEqual({ ok: true, queued: false, woke: false });
     runtime.dispose();
   });
+
+  it('cancels unstarted reaction wake turn when user un-reacts and hands off pendingReactions across host switches', async () => {
+    const dirA = path.join(tmpDir, 'host-a');
+    const dirB = path.join(tmpDir, 'host-b');
+    const storeA = new PaLineStore(() => dirA);
+    const storeB = new PaLineStore(() => dirB);
+
+    const canceledWakes: string[] = [];
+    const runtimeA = new PaRuntime({
+      workspaceId,
+      hostMachineId,
+      lineStore: storeA,
+      callbacks: {
+        wakeFromReaction: async () => 'pa-react-wake-1',
+        cancelPendingReactionWake: async ({ userTurnId }) => {
+          canceledWakes.push(userTurnId);
+          return true;
+        },
+      },
+    });
+    const runtimeB = new PaRuntime({
+      workspaceId,
+      hostMachineId: 'mac-host-b' as MachineId,
+      lineStore: storeB,
+    });
+
+    const woke = await runtimeA.recordUserReaction(
+      paSessionId,
+      {
+        turnId: 'a-1',
+        targetId: 'say_wake0001',
+        quote: '请确认',
+        emoji: '👍',
+        active: true,
+      },
+      { reactionWakeMode: 'confirm_only' }
+    );
+    expect(woke).toEqual({ ok: true, queued: false, woke: true });
+
+    await runtimeA.recordUserReaction(
+      paSessionId,
+      {
+        turnId: 'a-1',
+        targetId: 'say_wake0001',
+        quote: '请确认',
+        emoji: '👍',
+        active: false,
+      },
+      { reactionWakeMode: 'confirm_only' }
+    );
+    expect(canceledWakes).toEqual(['pa-react-wake-1']);
+
+    const staleDispatch = await runtimeA.ingestPendingBatch(
+      paSessionId,
+      [
+        {
+          userTurnId: 'pa-react-wake-1',
+          text: '[Reaction] 用户对 say_wake0001 回应了 👍',
+          timestamp: '2026-12-07T10:00:01.000Z',
+          immediate: true,
+        },
+      ],
+      { holdMs: 0 }
+    );
+    expect(staleDispatch).toEqual({ action: 'ignored' });
+
+    await runtimeA.recordUserReaction(
+      paSessionId,
+      {
+        turnId: 'a-2',
+        targetId: 'say_handoff1',
+        quote: '交接给 B',
+        emoji: '🎉',
+        active: true,
+      },
+      { reactionWakeMode: 'silent' }
+    );
+    await runtimeA.beginHostTransfer(paSessionId);
+    const filesAToB = await storeA.listTransferableLineFiles(workspaceId);
+    expect(filesAToB.some((file) => file.relativePath === 'pending-reactions.json')).toBe(true);
+    for (const file of filesAToB) {
+      await storeB.importLineFile(
+        workspaceId,
+        file.relativePath,
+        fs.readFileSync(file.absolutePath, 'utf8')
+      );
+    }
+    await runtimeA.endHostTransfer(paSessionId, true);
+    expect(runtimeA.getPendingReactionCount(paSessionId)).toBe(0);
+
+    await runtimeB.recordUserReaction(
+      paSessionId,
+      {
+        turnId: 'a-2',
+        targetId: 'say_handoff1',
+        quote: '交接给 B',
+        emoji: '🎉',
+        active: false,
+      },
+      { reactionWakeMode: 'silent' }
+    );
+    await runtimeB.beginHostTransfer(paSessionId);
+    const filesBToA = await storeB.listTransferableLineFiles(workspaceId);
+    for (const file of filesBToA) {
+      await storeA.importLineFile(
+        workspaceId,
+        file.relativePath,
+        fs.readFileSync(file.absolutePath, 'utf8')
+      );
+    }
+    await runtimeB.endHostTransfer(paSessionId, true);
+
+    const roundAfterReturn = await runtimeA.beginRound({
+      sessionId: paSessionId,
+      userTurnId: 'u-after-return',
+      assistantTurnId: 'a-after-return',
+      rawPromptText: '回到 A 继续',
+      freshAcpSession: false,
+    });
+    expect(roundAfterReturn.promptText).not.toContain('say_handoff1');
+    expect(roundAfterReturn.promptText).not.toContain('🎉');
+
+    runtimeA.dispose();
+    runtimeB.dispose();
+  });
 });

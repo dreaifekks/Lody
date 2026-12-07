@@ -205,15 +205,26 @@ export function useHebi8Pa({
 
   const targetMachineId = localMachineId ?? setting?.hostMachineId ?? null;
 
+  const clearError = useCallback(() => {
+    setError(null);
+  }, []);
+
   const ensurePa = useCallback(
     async (params: PaEnsureParams = {}): Promise<PaEnsureResult | null> => {
-      if (!workspaceId || !targetMachineId) return null;
-      return await sendPaRpc<PaEnsureResult>(
-        workspaceId,
-        targetMachineId,
-        'pa/ensure',
-        params as Record<string, unknown>
-      );
+      if (!workspaceId || !targetMachineId) {
+        setError('当前无可用宿主机，无法初始化 Hebi8');
+        return null;
+      }
+      setError(null);
+      try {
+        return await sendPaRpc<PaEnsureResult>(workspaceId, targetMachineId, 'pa/ensure', {
+          schemaVersion: 2,
+          ...params,
+        } as Record<string, unknown>);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+        return null;
+      }
     },
     [targetMachineId, workspaceId]
   );
@@ -265,12 +276,23 @@ export function useHebi8Pa({
   const setNodePinned = useCallback(
     async (nodeId: string, pinned: boolean): Promise<PaLinePinResult | null> => {
       if (!workspaceId || !targetMachineId) return null;
-      const result = await sendPaRpc<PaLinePinResult>(workspaceId, targetMachineId, 'pa/line-pin', {
-        nodeId,
-        pinned,
-      });
-      await refreshTree();
-      return result;
+      setError(null);
+      try {
+        const result = await sendPaRpc<PaLinePinResult>(
+          workspaceId,
+          targetMachineId,
+          'pa/line-pin',
+          {
+            nodeId,
+            pinned,
+          }
+        );
+        await refreshTree();
+        return result;
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+        return null;
+      }
     },
     [refreshTree, targetMachineId, workspaceId]
   );
@@ -306,7 +328,7 @@ export function useHebi8Pa({
           workspaceId,
           targetMachineId,
           'pa/switch-host',
-          { targetMachineId: targetHostMachineId }
+          { targetMachineId: targetHostMachineId, schemaVersion: 2 }
         );
         await refreshTree();
         return result;
@@ -322,18 +344,35 @@ export function useHebi8Pa({
 
   const flushHold = useCallback(async (): Promise<PaFlushHoldResult | null> => {
     if (!workspaceId || !targetMachineId) return null;
-    return await sendPaRpc<PaFlushHoldResult>(workspaceId, targetMachineId, 'pa/flush-hold', {});
+    try {
+      return await sendPaRpc<PaFlushHoldResult>(workspaceId, targetMachineId, 'pa/flush-hold', {});
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+      return null;
+    }
   }, [targetMachineId, workspaceId]);
 
   const updateSettings = useCallback(
     async (patch: PaUpdateSettingsParams): Promise<PaUpdateSettingsResult | null> => {
-      if (!workspaceId || !targetMachineId) return null;
-      return await sendPaRpc<PaUpdateSettingsResult>(
-        workspaceId,
-        targetMachineId,
-        'pa/update-settings',
-        patch as Record<string, unknown>
-      );
+      if (!workspaceId || !targetMachineId) {
+        setError('当前无可用宿主机，设置未保存');
+        return null;
+      }
+      setError(null);
+      try {
+        return await sendPaRpc<PaUpdateSettingsResult>(
+          workspaceId,
+          targetMachineId,
+          'pa/update-settings',
+          {
+            schemaVersion: 2,
+            ...patch,
+          } as Record<string, unknown>
+        );
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+        return null;
+      }
     },
     [targetMachineId, workspaceId]
   );
@@ -341,12 +380,17 @@ export function useHebi8Pa({
   const sendReaction = useCallback(
     async (params: PaReactParams): Promise<PaReactResult | null> => {
       if (!workspaceId || !targetMachineId) return null;
-      return await sendPaRpc<PaReactResult>(
-        workspaceId,
-        targetMachineId,
-        'pa/react',
-        params as Record<string, unknown>
-      );
+      try {
+        return await sendPaRpc<PaReactResult>(
+          workspaceId,
+          targetMachineId,
+          'pa/react',
+          params as Record<string, unknown>
+        );
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+        return null;
+      }
     },
     [targetMachineId, workspaceId]
   );
@@ -423,6 +467,7 @@ export function useHebi8Pa({
     folding,
     switchingHost,
     error,
+    clearError,
     ensurePa,
     refreshTree,
     expandNode,

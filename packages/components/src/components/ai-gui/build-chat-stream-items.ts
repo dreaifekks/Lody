@@ -39,6 +39,7 @@ type CachedChatStreamMessageItem = {
   readonly rawModelInfo: unknown;
   readonly rawFileDiff: unknown;
   readonly rawPlan: unknown;
+  readonly rawPaReactions: unknown;
   /** Preceding user-turn config attached for assistant header display. */
   readonly rawTurnInputConfig: unknown;
 };
@@ -90,6 +91,9 @@ function canReuseCachedMessageItem(
     cached.rawFileDiff === entry.fileDiff &&
     cached.item.message.finished === entry.finished &&
     cached.rawPlan === entry.plan &&
+    cached.item.message.paDelivery === entry.paDelivery &&
+    cached.item.message.paReplyTo === entry.paReplyTo &&
+    cached.rawPaReactions === entry.paReactions &&
     cached.rawTurnInputConfig === expectedInputConfig
   );
 }
@@ -109,6 +113,7 @@ function createCachedMessageItem(
     rawModelInfo: entry.modelInfo,
     rawFileDiff: entry.fileDiff,
     rawPlan: entry.plan,
+    rawPaReactions: entry.paReactions,
     rawTurnInputConfig: message.inputConfig,
   };
 }
@@ -277,6 +282,9 @@ export function buildChatStreamItems(
       fileDiff: entry.fileDiff,
       finished: entry.finished,
       plan: entry.plan,
+      ...(entry.paDelivery !== undefined ? { paDelivery: entry.paDelivery } : {}),
+      ...(entry.paReplyTo !== undefined ? { paReplyTo: entry.paReplyTo } : {}),
+      ...(entry.paReactions !== undefined ? { paReactions: entry.paReactions } : {}),
       // User turns keep their own config; assistant turns inherit the
       // preceding user's so the header can list mode / effort / plan / fast.
       inputConfig: expectedInputConfig,

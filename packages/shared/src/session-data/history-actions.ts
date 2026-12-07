@@ -16,6 +16,7 @@ import {
   isProvisionalPaSay,
   paSayContentSignature,
   parsePaSayFromMeta,
+  stripPaSayForV1Wire,
   type PaDeliveryState,
   type PaSayPayload,
 } from '../hebi8-pa';
@@ -25,6 +26,23 @@ import {
   readSessionTurnTokenUsage,
   type SessionTurnTokenUsage,
 } from './token-usage';
+
+const stampPaSayOntoMeta = (rawMeta: unknown, paSay: PaSayPayload): Record<string, unknown> => {
+  const prevMeta =
+    rawMeta && typeof rawMeta === 'object' ? (rawMeta as Record<string, unknown>) : {};
+  const prevLody =
+    prevMeta.lody && typeof prevMeta.lody === 'object'
+      ? (prevMeta.lody as Record<string, unknown>)
+      : {};
+  return {
+    ...prevMeta,
+    lody: {
+      ...prevLody,
+      paSay: stripPaSayForV1Wire(paSay),
+      ...(paSay.timestamp ? { paSayTimestamp: paSay.timestamp } : {}),
+    },
+  };
+};
 
 export type HistoryAction =
   | {
@@ -343,20 +361,9 @@ export function applyHistoryAction(
           if (incomingSay && !isProvisionalPaSay(incomingSay, item.toolCallId)) {
             return item;
           }
-          const prevMeta =
-            item._meta && typeof item._meta === 'object'
-              ? (item._meta as Record<string, unknown>)
-              : {};
-          const prevLody =
-            prevMeta.lody && typeof prevMeta.lody === 'object'
-              ? (prevMeta.lody as Record<string, unknown>)
-              : {};
           return {
             ...item,
-            _meta: {
-              ...prevMeta,
-              lody: { ...prevLody, paSay: prevSay },
-            },
+            _meta: stampPaSayOntoMeta(item._meta, prevSay),
           };
         });
 
@@ -399,6 +406,33 @@ export function applyHistoryAction(
           ) {
             continue;
           }
+          if (prevItem.toolCallId.startsWith('pa_say_')) {
+            const prevSig = paSayContentSignature(prevSay);
+            const matchingProvisionalIdx = mergedItems.findIndex((candidate) => {
+              if (candidate.type !== 'tool_call' || candidate.status === 'failed') return false;
+              if (candidate.toolCallId.startsWith('pa_say_') || !isPaSayToolCall(candidate)) {
+                return false;
+              }
+              const candidateMetaSay = parsePaSayFromMeta(candidate._meta);
+              if (candidateMetaSay && !isProvisionalPaSay(candidateMetaSay, candidate.toolCallId)) {
+                return false;
+              }
+              const candidateSay = candidateMetaSay ?? extractPaSayFromToolCall(candidate);
+              return candidateSay !== null && paSayContentSignature(candidateSay) === prevSig;
+            });
+            if (matchingProvisionalIdx >= 0) {
+              const matched = mergedItems[matchingProvisionalIdx] as Extract<
+                MessageContent,
+                { type: 'tool_call' }
+              >;
+              mergedItems[matchingProvisionalIdx] = {
+                ...matched,
+                _meta: stampPaSayOntoMeta(matched._meta, prevSay),
+              };
+              presentAuthoritativeSpokeIds.add(prevSay.spokeId);
+              continue;
+            }
+          }
           let insertAt = 0;
           for (let back = prevIdx - 1; back >= 0; back -= 1) {
             const anchorIdx = findItemIndex(mergedItems, prevItems[back]!);
@@ -407,7 +441,10 @@ export function applyHistoryAction(
               break;
             }
           }
-          mergedItems.splice(insertAt, 0, prevItem);
+          mergedItems.splice(insertAt, 0, {
+            ...prevItem,
+            _meta: stampPaSayOntoMeta(prevItem._meta, prevSay),
+          });
           presentAuthoritativeSpokeIds.add(prevSay.spokeId);
           presentToolCallIds.add(prevItem.toolCallId);
         }
@@ -540,18 +577,7 @@ export function applyHistoryAction(
           : undefined;
       const existing = bySpokeId ?? byToolCallId ?? byProvisional;
       if (existing) {
-        const prevMeta =
-          existing._meta && typeof existing._meta === 'object'
-            ? (existing._meta as Record<string, unknown>)
-            : {};
-        const prevLody =
-          prevMeta.lody && typeof prevMeta.lody === 'object'
-            ? (prevMeta.lody as Record<string, unknown>)
-            : {};
-        existing._meta = {
-          ...prevMeta,
-          lody: { ...prevLody, paSay: action.paSay },
-        };
+        existing._meta = stampPaSayOntoMeta(existing._meta, action.paSay);
         return { turns: history, matched: true };
       }
       const readable = action.paSay.parts.join('\n\n') || action.paSay.react || 'ok';
@@ -562,7 +588,7 @@ export function applyHistoryAction(
         title: 'lody_pa_say',
         status: 'completed',
         content: [{ type: 'content', content: { type: 'text', text: readable } }],
-        _meta: { lody: { paSay: action.paSay } },
+        _meta: stampPaSayOntoMeta(undefined, action.paSay),
       });
       return { turns: history, matched: true };
     }

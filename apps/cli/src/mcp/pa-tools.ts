@@ -3,6 +3,7 @@ import {
   getWorkspaceFlockDocId,
   getWorkspaceHebi8PaSetting,
   readWorkspaceFlockRowsFromFlock,
+  stripPaSayForV1Wire,
   type SessionId,
   type WorkspaceId,
 } from '@lody/shared';
@@ -129,8 +130,14 @@ export function registerPaTools(
       try {
         const { sessionId, runtime } = await authorizePaCaller();
         const result = await runtime.recordSay(sessionId, input);
+        const wireResult = {
+          ok: true as const,
+          spokeId: result.spokeId,
+          paSay: stripPaSayForV1Wire(result.paSay),
+          ...(result.paSay.timestamp ? { paSayTimestamp: result.paSay.timestamp } : {}),
+        };
         return {
-          content: [{ type: 'text', text: JSON.stringify(result) }],
+          content: [{ type: 'text', text: JSON.stringify(wireResult) }],
         };
       } catch (error) {
         return {

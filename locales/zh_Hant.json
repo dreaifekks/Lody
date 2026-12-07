@@ -8135,5 +8135,6 @@
   "sessions.resendUndelivered.failedDescription": "这条消息未能完成处理。要将相同内容作为新消息重新发送吗？",
   "settings.agentRoles.form.machine": "机器",
   "settings.tabs.hebi8": "Hebi8",
-  "settings.categories.hebi8.description": "對話樣式、身分頭像、宿主機與注意力提示"
+  "settings.categories.hebi8.description": "對話樣式、身分頭像、宿主機與跨會話提示",
+  "settings.hebi8.crossSessionPrompts": "跨會話提示"
 }

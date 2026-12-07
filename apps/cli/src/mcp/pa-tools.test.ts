@@ -160,6 +160,8 @@ describe('PA MCP tools daemon authorization & step-wise unread reminder', () => 
       expect(parsedSay.ok).toBe(true);
       expect(parsedSay.spokeId).toMatch(/^say_[0-9a-f]{8}$/);
       expect(parsedSay.paSay.parts).toEqual(['主线第一条消息']);
+      expect(parsedSay.paSay.timestamp).toBeUndefined();
+      expect(typeof parsedSay.paSayTimestamp).toBe('string');
 
       const seg = await lineStore.appendSegment(WORKSPACE, {
         title: 'Pinned Segment',

@@ -7,6 +7,7 @@ import {
   extractPaSaysFromHistoryItems,
   findFreshSessionPresenceState,
   isPaSession,
+  paSayPartTargetId,
   type PaReplyTo,
 } from '@lody/shared';
 import { useWorkspaceCatalog } from '@/hooks/use-workspace-catalog';
@@ -16,12 +17,14 @@ import { lodyPresenceNowMsAtom, lodyPresenceStatesAtom } from '@/atoms/presence'
 import { sessionHasUnreadMessages } from '@/lib/session-read-receipt';
 import {
   PaAttentionPrompts,
+  PaAttentionScrollSpacer,
   PaContextTreePanel,
   PaConversationContext,
   PaSettingsPopover,
   useHebi8Pa,
   type PaAttentionPromptItem,
   type PaConversationContextValue,
+  type PaOptimisticTurnReactions,
 } from '../pa';
 import { useBoardMaintenanceRequest } from '../boards/board-lifecycle';
 import { BoardMembershipDialog } from '../boards/board-membership-dialog';
@@ -8732,6 +8735,65 @@ export const SessionChatInterface = memo(
       [dispatchPrompt, hebi8Pa, onNavigateSession]
     );
 
+    const [optimisticPaReactions, setOptimisticPaReactions] = useState<
+      Readonly<
+        Record<
+          string,
+          { turnId: string; targetId: string; emoji: string; active: boolean; seq: number }
+        >
+      >
+    >({});
+    const optimisticPaReactionSeqRef = useRef(0);
+
+    useEffect(() => {
+      setOptimisticPaReactions({});
+    }, [session.id]);
+
+    useEffect(() => {
+      if (!isPaConversation) return;
+      setOptimisticPaReactions((prev) => {
+        const keys = Object.keys(prev);
+        if (keys.length === 0) return prev;
+        let changed = false;
+        const next = { ...prev };
+        for (const key of keys) {
+          const item = prev[key]!;
+          let turn = sessionHistory.find((entry) => entry.id === item.turnId);
+          if (!turn && conversationView) {
+            const idx = conversationView.indexOf(item.turnId);
+            if (idx >= 0) {
+              turn = conversationView.turn(idx);
+            }
+          }
+          if (!turn) continue;
+          const persisted = turn.paReactions?.[item.targetId] ?? [];
+          if (persisted.includes(item.emoji) === item.active) {
+            delete next[key];
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+    }, [conversationVersion, conversationView, isPaConversation, sessionHistory]);
+
+    const optimisticUserReactionsByTurnId = useMemo(() => {
+      const byTurn = new Map<string, Map<string, Map<string, boolean>>>();
+      for (const entry of Object.values(optimisticPaReactions)) {
+        let byTarget = byTurn.get(entry.turnId);
+        if (!byTarget) {
+          byTarget = new Map();
+          byTurn.set(entry.turnId, byTarget);
+        }
+        let byEmoji = byTarget.get(entry.targetId);
+        if (!byEmoji) {
+          byEmoji = new Map();
+          byTarget.set(entry.targetId, byEmoji);
+        }
+        byEmoji.set(entry.emoji, entry.active);
+      }
+      return byTurn as ReadonlyMap<string, PaOptimisticTurnReactions>;
+    }, [optimisticPaReactions]);
+
     const paContextValue = useMemo<PaConversationContextValue | null>(() => {
       if (!isPaConversation) return null;
       const reactionsByTargetId = new Map<string, string[]>();
@@ -8779,13 +8841,14 @@ export const SessionChatInterface = memo(
             }
           }
           for (const say of says) {
-            const firstPart = say.parts[0];
-            if (firstPart) {
-              quoteLookupByTargetId.set(say.spokeId, {
-                from: 'pa',
-                quote: firstPart.slice(0, 140),
-              });
-            }
+            say.parts.forEach((part, partIdx) => {
+              if (part) {
+                quoteLookupByTargetId.set(paSayPartTargetId(say.spokeId, partIdx), {
+                  from: 'pa',
+                  quote: part.slice(0, 140),
+                });
+              }
+            });
             if (say.react) {
               const target = say.replyTo ?? entry.userTurnId ?? lastUserTurnId;
               if (target) {
@@ -8798,6 +8861,17 @@ export const SessionChatInterface = memo(
             }
           }
         }
+      }
+      for (const entry of Object.values(optimisticPaReactions)) {
+        const list = [...(userReactionsByTargetId.get(entry.targetId) ?? [])];
+        const idx = list.indexOf(entry.emoji);
+        if (entry.active && idx === -1) {
+          list.push(entry.emoji);
+        } else if (!entry.active && idx !== -1) {
+          list.splice(idx, 1);
+        }
+        if (list.length > 0) userReactionsByTargetId.set(entry.targetId, list);
+        else userReactionsByTargetId.delete(entry.targetId);
       }
       const displayName = hebi8PaSetting?.displayName?.trim() || HEBI8_PA_TITLE;
       const avatar = hebi8PaSetting?.avatar?.trim() ?? '';
@@ -8814,6 +8888,8 @@ export const SessionChatInterface = memo(
         quickReactions,
         reactionsByTargetId,
         userReactionsByTargetId,
+        optimisticUserReactionsByTurnId,
+        usesPerTurnReactions: true,
         quoteLookupByTargetId,
         userProfile: {
           name: currentUser?.name ?? null,
@@ -8826,22 +8902,12 @@ export const SessionChatInterface = memo(
         onToggleReaction: ({ turnId, targetId, quote, emoji, active }) => {
           const trimmedEmoji = emoji.trim();
           if (!trimmedEmoji) return;
-          void updateHistoryEntry(turnId, (entry) => {
-            const nextMap: Record<string, string[]> = { ...(entry.paReactions ?? {}) };
-            const existing = [...(nextMap[targetId] ?? [])];
-            if (active) {
-              if (!existing.includes(trimmedEmoji)) existing.push(trimmedEmoji);
-              nextMap[targetId] = existing;
-            } else {
-              const filtered = existing.filter((item) => item !== trimmedEmoji);
-              if (filtered.length > 0) nextMap[targetId] = filtered;
-              else delete nextMap[targetId];
-            }
-            return {
-              ...entry,
-              paReactions: Object.keys(nextMap).length > 0 ? nextMap : undefined,
-            };
-          });
+          const key = `${turnId}\0${targetId}\0${trimmedEmoji}`;
+          const seq = (optimisticPaReactionSeqRef.current += 1);
+          setOptimisticPaReactions((prev) => ({
+            ...prev,
+            [key]: { turnId, targetId, emoji: trimmedEmoji, active, seq },
+          }));
           void hebi8Pa
             .sendReaction({
               turnId,
@@ -8850,7 +8916,23 @@ export const SessionChatInterface = memo(
               emoji: trimmedEmoji,
               active,
             })
-            .catch(() => {});
+            .then((result) => {
+              if (result?.ok) return;
+              setOptimisticPaReactions((prev) => {
+                if (prev[key]?.seq !== seq) return prev;
+                const next = { ...prev };
+                delete next[key];
+                return next;
+              });
+            })
+            .catch(() => {
+              setOptimisticPaReactions((prev) => {
+                if (prev[key]?.seq !== seq) return prev;
+                const next = { ...prev };
+                delete next[key];
+                return next;
+              });
+            });
         },
         onFlushHold: () => {
           void hebi8Pa.flushHold();
@@ -8869,8 +8951,9 @@ export const SessionChatInterface = memo(
       hebi8PaSetting?.messageStyle,
       hebi8PaSetting?.quickReactions,
       isPaConversation,
+      optimisticPaReactions,
+      optimisticUserReactionsByTurnId,
       sessionHistory,
-      updateHistoryEntry,
     ]);
 
     return (
@@ -9263,6 +9346,13 @@ export const SessionChatInterface = memo(
                                                       />
                                                     ))}
                                                   </ConversationColumn>
+                                                ) : null}
+                                                {isPaConversation &&
+                                                !isBtwOverlayActive &&
+                                                hebi8Pa.attentionPrompts.length > 0 ? (
+                                                  <PaAttentionScrollSpacer
+                                                    promptCount={hebi8Pa.attentionPrompts.length}
+                                                  />
                                                 ) : null}
                                               </>
                                             )

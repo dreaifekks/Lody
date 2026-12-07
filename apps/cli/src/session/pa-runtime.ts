@@ -28,6 +28,8 @@ import {
   normalizePaLineTitle,
   serializePaLineTreeNodes,
   type PaLineStore,
+  type PaPendingReaction,
+  type PaPendingReactionWake,
   type PaReleasedBatch,
   type PaReleasedBatchMember,
   type PaUnreadQueueItem,
@@ -162,15 +164,12 @@ export interface PaRuntimeCallbacks {
     quote?: string;
     emoji: string;
     reactionLine: string;
-  }) => Promise<boolean>;
+  }) => Promise<string | boolean | null | undefined>;
+  cancelPendingReactionWake?: (args: {
+    sessionId: SessionId;
+    userTurnId: string;
+  }) => Promise<boolean | void>;
 }
-
-type PaPendingReaction = {
-  targetId: string;
-  quote?: string;
-  emoji: string;
-  timestamp: string;
-};
 
 const PA_MAX_PENDING_REACTIONS = 50;
 
@@ -210,6 +209,8 @@ type PaSessionState = {
   /** Durable released batches keyed by their queue-head `representativeTurnId`. */
   releasedBatches: Map<string, PaReleasedBatch>;
   pendingReactions: PaPendingReaction[];
+  pendingReactionWakes: PaPendingReactionWake[];
+  canceledReactionWakeTurnIds: Set<string>;
   /** Prepared 6-section opening text to inject at the start of the next fresh ACP round. */
   pendingOpeningText: string | null;
   /** Serialized async lock chain per session (prevents HoldMS expiry / ingress races). */
@@ -240,6 +241,8 @@ function createEmptySessionState(): PaSessionState {
     seenOrConsumedTurnIds: new Set(),
     releasedBatches: new Map(),
     pendingReactions: [],
+    pendingReactionWakes: [],
+    canceledReactionWakeTurnIds: new Set(),
     pendingOpeningText: null,
     serialChain: Promise.resolve(),
   };
@@ -394,11 +397,35 @@ export class PaRuntime {
     } catch {
       void 0;
     }
+    try {
+      const persistedReactions = await this.options.lineStore.readPendingReactions(
+        this.options.workspaceId
+      );
+      if (persistedReactions.items.length > 0 && state.pendingReactions.length === 0) {
+        state.pendingReactions.push(...persistedReactions.items);
+      }
+      if (persistedReactions.wakes.length > 0 && state.pendingReactionWakes.length === 0) {
+        state.pendingReactionWakes.push(...persistedReactions.wakes);
+      }
+    } catch {
+      void 0;
+    }
   }
 
   private async persistUnreadQueue(state: PaSessionState): Promise<void> {
     try {
       await this.options.lineStore.writeUnreadQueue(this.options.workspaceId, state.unreadQueue);
+    } catch {
+      return;
+    }
+  }
+
+  private async persistPendingReactions(state: PaSessionState): Promise<void> {
+    try {
+      await this.options.lineStore.writePendingReactions(this.options.workspaceId, {
+        items: state.pendingReactions,
+        wakes: state.pendingReactionWakes,
+      });
     } catch {
       return;
     }
@@ -461,6 +488,22 @@ export class PaRuntime {
         state.pendingReactions = state.pendingReactions.filter(
           (item) => !(item.targetId === targetId && item.emoji === emoji)
         );
+        const remainingWakes: PaPendingReactionWake[] = [];
+        for (const wake of state.pendingReactionWakes) {
+          if (wake.targetId === targetId && wake.emoji === emoji) {
+            if (!(state.inRound && state.activeUserTurnId === wake.wakeTurnId)) {
+              state.canceledReactionWakeTurnIds.add(wake.wakeTurnId);
+              await this.options.callbacks?.cancelPendingReactionWake?.({
+                sessionId,
+                userTurnId: wake.wakeTurnId,
+              });
+            }
+          } else {
+            remainingWakes.push(wake);
+          }
+        }
+        state.pendingReactionWakes = remainingWakes;
+        await this.persistPendingReactions(state);
         return { ok: true, queued: false, woke: false };
       }
       const entry: PaPendingReaction = {
@@ -493,20 +536,37 @@ export class PaRuntime {
           (wakeMode === 'confirm_only' && PA_CONFIRM_REACTION_EMOJIS.has(emoji)));
       if (shouldWake && this.options.callbacks?.wakeFromReaction) {
         const reactionLine = formatPaReactionLine(entry);
-        const woke = await this.options.callbacks.wakeFromReaction({
+        const wakeResult = await this.options.callbacks.wakeFromReaction({
           sessionId,
           targetId,
           ...(quote ? { quote } : {}),
           emoji,
           reactionLine,
         });
+        const woke = Boolean(wakeResult);
         if (woke) {
           state.pendingReactions = state.pendingReactions.filter(
             (item) => !(item.targetId === targetId && item.emoji === emoji)
           );
+          if (typeof wakeResult === 'string' && wakeResult.trim().length > 0) {
+            const wakeTurnId = wakeResult.trim();
+            state.pendingReactionWakes = [
+              ...state.pendingReactionWakes.filter(
+                (item) => !(item.targetId === targetId && item.emoji === emoji)
+              ),
+              {
+                targetId,
+                emoji,
+                wakeTurnId,
+                timestamp: entry.timestamp,
+              },
+            ];
+          }
+          await this.persistPendingReactions(state);
           return { ok: true, queued: false, woke: true };
         }
       }
+      await this.persistPendingReactions(state);
       return { ok: true, queued: true, woke: false };
     });
   }
@@ -536,6 +596,7 @@ export class PaRuntime {
         throw new Error('PA_BUSY:A Hebi8 host transfer is already in progress.');
       }
       this.clearHoldTimer(state);
+      await this.persistPendingReactions(state);
       state.transferringHost = true;
     });
   }
@@ -550,6 +611,13 @@ export class PaRuntime {
         this.clearHoldTimer(state);
         state.holdingBatch = [];
         state.holdExpectedNewestId = null;
+        state.unreadQueue = [];
+        state.releasedBatches.clear();
+        state.pendingReactions = [];
+        state.pendingReactionWakes = [];
+        state.canceledReactionWakeTurnIds.clear();
+        state.seenOrConsumedTurnIds.clear();
+        state.unreadHydrated = false;
         return;
       }
       if (state.holdingBatch.length > 0 && !state.inRound) {
@@ -609,6 +677,33 @@ export class PaRuntime {
       if (state.transferringHost) {
         return { action: 'holding', holdMs: 250 };
       }
+
+      const activeTurns: PaIncomingUserTurn[] = [];
+      for (const turn of turns) {
+        if (state.canceledReactionWakeTurnIds.has(turn.userTurnId)) {
+          continue;
+        }
+        if (turn.userTurnId.startsWith('pa-react-')) {
+          const wakeState = await this.options.callbacks?.readUserTurnState?.({
+            sessionId,
+            userTurnId: turn.userTurnId,
+          });
+          if (
+            wakeState &&
+            (wakeState.status === 'canceled' ||
+              wakeState.status === 'handled' ||
+              wakeState.status === 'failed')
+          ) {
+            state.canceledReactionWakeTurnIds.add(turn.userTurnId);
+            continue;
+          }
+        }
+        activeTurns.push(turn);
+      }
+      if (activeTurns.length === 0) {
+        return { action: 'ignored' };
+      }
+      turns = activeTurns;
 
       const first = turns[0]!;
       if (state.releasedBatches.has(first.userTurnId)) {
@@ -1235,6 +1330,7 @@ export class PaRuntime {
       const prevUnreadQueue = [...state.unreadQueue];
       const prevSeenIds = new Set(state.seenOrConsumedTurnIds);
       const prevPendingReactions = [...state.pendingReactions];
+      const prevPendingReactionWakes = [...state.pendingReactionWakes];
 
       try {
         this.clearHoldTimer(state);
@@ -1261,7 +1357,16 @@ export class PaRuntime {
         state.pendingWatermark = pendingWatermark;
         state.roundSayCount = 0;
         state.remindedCount = 0;
+        const hadReactionsOrWakes =
+          state.pendingReactions.length > 0 ||
+          state.pendingReactionWakes.some((wake) => wake.wakeTurnId === args.userTurnId);
         state.pendingReactions = [];
+        state.pendingReactionWakes = state.pendingReactionWakes.filter(
+          (wake) => wake.wakeTurnId !== args.userTurnId
+        );
+        if (hadReactionsOrWakes) {
+          await this.persistPendingReactions(state);
+        }
         state.seenOrConsumedTurnIds = new Set(activeMembers);
         for (const msg of promotedMessages) {
           state.seenOrConsumedTurnIds.add(msg.userTurnId);
@@ -1283,6 +1388,8 @@ export class PaRuntime {
         state.unreadQueue = prevUnreadQueue;
         state.seenOrConsumedTurnIds = prevSeenIds;
         state.pendingReactions = prevPendingReactions;
+        state.pendingReactionWakes = prevPendingReactionWakes;
+        await this.persistPendingReactions(state);
         if (state.holdingBatch.length > 0 && state.lastHoldMs > 0) {
           this.armHoldTimer(args.sessionId, state, state.lastHoldMs);
         }
@@ -1586,6 +1693,9 @@ export class PaRuntime {
 
       state.remindedCount = remainingActionable;
       await this.persistUnreadQueue(state);
+      if (consumedReactionCount > 0) {
+        await this.persistPendingReactions(state);
+      }
 
       for (const userTurnId of deliveredTurnIds) {
         state.seenOrConsumedTurnIds.add(userTurnId);

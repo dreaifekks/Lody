@@ -10,16 +10,19 @@ import {
   type MessageContent,
   type PaLineExpandResult,
   type PaLineTreeResult,
+  type SessionHistory,
   type SessionHistoryParsed,
   type SessionId,
   type SessionMeta,
   type SessionStatus,
   type WorkspaceHebi8PaSetting,
+  type WorkspaceId,
 } from '@lody/shared';
 import {
   Hebi8PaSidebarRow,
   PaAssistantTurnView,
   PaAttentionPrompts,
+  PaAttentionScrollSpacer,
   PaContextTreePanel,
   PaConversationContext,
   PaFoldRolloverDivider,
@@ -27,18 +30,26 @@ import {
   PaSettingsPopover,
   PaUnreadUpdatesChip,
   PaUserBubbleView,
+  mergePaTurnUserReactions,
   selectPaAttentionPrompts,
+  useHebi8Pa,
 } from '../src/components/pa';
 import { Hebi8SettingsView } from '../src/components/settings/hebi8-setting';
 import { LoroSidebar } from '../src/components/loro-sidebar';
+import { buildChatStreamItems } from '../src/components/ai-gui/build-chat-stream-items';
 import { CreatedSessionOperationCard } from '../src/components/ai-gui/created-session-operation-card';
 import { SessionLinkProvider } from '../src/components/ai-gui/session-link-context';
 import { buildChatVirtualRows } from '../src/components/ai-gui/view';
+import { createConversationViewFromHistory } from '../src/lib/conversation-view';
 import { SESSION_DEEP_LINK_EVENT } from '../src/lib/session-deep-link';
 import { BoardSidebarSection } from '../src/components/boards/board-sidebar-section';
 import Hebi8PaStoriesMeta, {
+  AttentionPromptsBottomScrollRealComposer,
   DarkConversationWithContextTree,
   NativeSurfacesInPaTurn,
+  SettingsHebi8InitError,
+  SettingsHebi8PageDark,
+  SidebarWithRealLoroSidebar,
 } from '../src/stories/Hebi8Pa.stories';
 
 vi.mock('react-i18next', () => ({
@@ -151,7 +162,7 @@ describe('Hebi8 PA native StyleX components', () => {
       replyBtn.click();
     });
     expect(onReplyTo).toHaveBeenCalledWith({
-      targetId: 'say_aa11bb22',
+      targetId: 'say_aa11bb22:1',
       from: 'pa',
       quote: '第二条气泡',
     });
@@ -1356,6 +1367,7 @@ describe('Hebi8 PA native StyleX components', () => {
             sessionId={'sess-pa' as SessionId}
             items={items}
             durationSeconds={5}
+            surfaceKey="review+widget"
             onNavigateSession={onNavigateSession}
             onFilePathClick={onFilePathClick}
             renderNativeItem={renderNative}
@@ -1426,6 +1438,7 @@ describe('Hebi8 PA native StyleX components', () => {
             sessionId={'sess-pa' as SessionId}
             items={items}
             durationSeconds={5}
+            surfaceKey="review+widget"
             suppressedDelegationSessionIds={new Set(['sess-created-1'])}
             onNavigateSession={onNavigateSession}
             onFilePathClick={onFilePathClick}
@@ -1498,6 +1511,30 @@ describe('Hebi8 PA native StyleX components', () => {
           },
         ],
       };
+      const gatedOffRows = buildChatVirtualRows({
+        items: [
+          {
+            type: 'message',
+            sessionId: 'sess-pa' as SessionId,
+            message: assistantWidgetOnly,
+            turnIndex: 0,
+          },
+          {
+            type: 'message',
+            sessionId: 'sess-pa' as SessionId,
+            message: adjacentSystemProgress,
+            turnIndex: 1,
+          },
+        ],
+        lastAssistantMessageId: 'a-widget-only',
+        expansionVersion: 0,
+        surfaceKey: '',
+        paMode: true,
+      });
+      expect(
+        gatedOffRows.find((row) => row.type === 'assistant' && row.content.kind === 'pa_turn')
+      ).toBeUndefined();
+
       const virtualRows = buildChatVirtualRows({
         items: [
           {
@@ -1515,6 +1552,7 @@ describe('Hebi8 PA native StyleX components', () => {
         ],
         lastAssistantMessageId: 'a-widget-only',
         expansionVersion: 0,
+        surfaceKey: 'widget',
         paMode: true,
       });
       const paRow = virtualRows.find(
@@ -1522,7 +1560,10 @@ describe('Hebi8 PA native StyleX components', () => {
       );
       expect(paRow).toBeDefined();
       if (paRow && paRow.type === 'assistant' && paRow.content.kind === 'pa_turn') {
-        expect(paRow.content.suppressedDelegationSessionIds?.has('sess-created-1')).toBe(true);
+        expect(paRow.content.suppressedDelegations?.operationIds.has('op-1')).toBe(true);
+        expect(
+          paRow.content.suppressedDelegations?.kindSessionKeys.has('create:sess-created-1')
+        ).toBe(true);
       }
 
       const StoryComp = Hebi8PaStoriesMeta.component!;
@@ -1540,5 +1581,333 @@ describe('Hebi8 PA native StyleX components', () => {
     } finally {
       window.removeEventListener(SESSION_DEEP_LINK_EVENT, onDeepLink);
     }
+  });
+
+  it('gives each part of a multi-part say independent reaction pills/toggle, ignores failed say, deduplicates synthetic+provisional, and gates surfaces by surfaceKey', async () => {
+    const toggled: Array<{ targetId: string; emoji: string; active: boolean }> = [];
+    const items: MessageContent[] = [
+      {
+        type: 'tool_call',
+        toolCallId: 'pa_say_say_deadbeef',
+        toolName: 'lody_pa_say',
+        title: 'lody_pa_say',
+        status: 'completed',
+        _meta: {
+          lody: {
+            paSay: {
+              spokeId: 'say_deadbeef',
+              parts: ['第一段气泡', '第二段气泡'],
+            },
+            paSayTimestamp: '2026-12-07T10:30:00.000Z',
+          },
+        },
+      },
+      {
+        type: 'tool_call',
+        toolCallId: 'tc-provisional-race',
+        toolName: 'mcp_lody_lody_pa_say',
+        title: 'lody_pa_say',
+        status: 'completed',
+        rawInput: { parts: ['第一段气泡', '第二段气泡'] },
+      },
+      {
+        type: 'tool_call',
+        toolCallId: 'tc-failed-say',
+        toolName: 'mcp_lody_lody_pa_say',
+        title: 'lody_pa_say',
+        status: 'failed',
+        rawInput: { parts: ['失败气泡不能出现'] },
+      },
+      {
+        type: 'tool_call',
+        toolCallId: 'tc-widget-gated',
+        toolName: 'mcp_lody_lody_show_widget',
+        title: 'Cluster Status',
+        status: 'completed',
+        rawInput: {
+          title: 'Cluster Status',
+          widget_code: '<div>Gated</div>',
+        },
+      },
+    ];
+
+    const reactionsByTarget = new Map<string, string[]>([
+      ['say_deadbeef', ['👍']],
+      ['say_deadbeef:1', ['🎉']],
+    ]);
+
+    const view = await mount(
+      <PaAssistantTurnView
+        turnId="turn-multi-1"
+        items={items}
+        messageStyle="telegram"
+        surfaceKey=""
+        userReactionsByTargetId={reactionsByTarget}
+        onToggleReaction={({ targetId, emoji, active }) => toggled.push({ targetId, emoji, active })}
+      />
+    );
+
+    const bubbles = [...view.container.querySelectorAll('[data-testid="pa-say-bubble"]')];
+    expect(bubbles).toHaveLength(2);
+    expect(view.container.textContent).not.toContain('失败气泡不能出现');
+    expect(view.container.querySelector('iframe[title="Cluster Status"]')).toBeNull();
+
+    expect(bubbles[0]?.querySelector('[data-testid="pa-reaction-pill-say_deadbeef-👍"]')).not.toBeNull();
+    expect(bubbles[0]?.querySelector('[data-testid="pa-reaction-pill-say_deadbeef:1-🎉"]')).toBeNull();
+    expect(bubbles[1]?.querySelector('[data-testid="pa-reaction-pill-say_deadbeef:1-🎉"]')).not.toBeNull();
+
+    const trigger0 = bubbles[0]?.querySelector(
+      '[data-testid="pa-react-trigger-say_deadbeef-0"]'
+    ) as HTMLButtonElement;
+    await act(async () => {
+      trigger0.click();
+    });
+    const picker0 = view.container.querySelector(
+      '[data-testid="pa-reaction-picker-say_deadbeef-0"]'
+    );
+    expect(picker0?.getAttribute('data-picker-align')).toBe('end');
+    const thumb0 = view.container.querySelector(
+      '[data-testid="pa-reaction-option-say_deadbeef-0-👍"]'
+    ) as HTMLButtonElement;
+    expect(thumb0.getAttribute('aria-pressed')).toBe('true');
+    await act(async () => {
+      thumb0.click();
+    });
+    expect(toggled).toEqual([{ targetId: 'say_deadbeef', emoji: '👍', active: false }]);
+  });
+
+  it('deduplicates delegation cards across user interruptions by operationId without swallowing failed chat cards to the same session', async () => {
+    const createTurn: SessionHistoryParsed = {
+      id: 'a-create-1',
+      role: 'assistant',
+      timestamp: '2026-12-07T11:00:00.000Z',
+      finished: true,
+      items: [
+        {
+          type: 'tool_call',
+          toolCallId: 'tc-create-op',
+          toolName: 'mcp_lody_lody_session_create',
+          title: 'Create worker',
+          status: 'completed',
+          rawOutput: {
+            operationId: 'op-create-1',
+            sessionId: 'sess-shared-target',
+            title: 'devNuc · Worker',
+            status: 'running',
+          },
+        },
+        {
+          type: 'tool_call',
+          toolCallId: 'tc-chat-failed-op',
+          toolName: 'mcp_lody_lody_session_chat',
+          title: 'Follow up',
+          status: 'failed',
+          rawInput: {
+            operationId: 'op-chat-failed-2',
+            sessionId: 'sess-shared-target',
+            prompt: 'continue',
+          },
+          rawOutput: {
+            operationId: 'op-chat-failed-2',
+            sessionId: 'sess-shared-target',
+            status: 'failed',
+            error: 'Target machine offline',
+          },
+        },
+      ],
+    };
+    const interveningUser: SessionHistoryParsed = {
+      id: 'u-intervene',
+      role: 'user',
+      timestamp: '2026-12-07T11:00:02.000Z',
+      items: [{ type: 'text', text: '中途插一句' }],
+    };
+    const delayedSystemProgress: SessionHistoryParsed = {
+      id: 'sys-op-create-1',
+      role: 'system',
+      timestamp: '2026-12-07T11:00:03.000Z',
+      items: [
+        {
+          type: 'operation_progress',
+          operationId: 'op-create-1',
+          operationKind: 'session_create',
+          items: [
+            {
+              label: 'devNuc · Worker',
+              status: 'running',
+              target: { sessionId: 'sess-shared-target' as SessionId },
+            },
+          ],
+        },
+      ],
+    };
+
+    const rows = buildChatVirtualRows({
+      items: [
+        { type: 'message', sessionId: 'sess-pa' as SessionId, message: createTurn, turnIndex: 0 },
+        {
+          type: 'message',
+          sessionId: 'sess-pa' as SessionId,
+          message: interveningUser,
+          turnIndex: 1,
+        },
+        {
+          type: 'message',
+          sessionId: 'sess-pa' as SessionId,
+          message: delayedSystemProgress,
+          turnIndex: 2,
+        },
+      ],
+      lastAssistantMessageId: 'a-create-1',
+      expansionVersion: 0,
+      paMode: true,
+    });
+    const paRow = rows.find((row) => row.type === 'assistant' && row.content.kind === 'pa_turn');
+    expect(paRow).toBeDefined();
+    const suppressedDelegations =
+      paRow && paRow.type === 'assistant' && paRow.content.kind === 'pa_turn'
+        ? paRow.content.suppressedDelegations
+        : undefined;
+
+    const view = await mount(
+      <PaAssistantTurnView
+        turnId="a-create-1"
+        items={createTurn.items}
+        suppressedDelegations={suppressedDelegations}
+      />
+    );
+    expect(view.container.querySelector('[data-session-relation-card="opened"]')).toBeNull();
+    const failedChat = view.container.querySelector('[data-operation-reply-card="failed"]');
+    expect(failedChat).not.toBeNull();
+    expect(failedChat?.textContent).toContain('Target machine offline');
+  });
+
+  it('preserves paReactions across buildChatStreamItems beyond 20-turn tail and overlays optimistic toggles via mergePaTurnUserReactions', () => {
+    const history: SessionHistory[] = [
+      {
+        id: 'a-old-turn-0',
+        role: 'assistant',
+        timestamp: '2026-12-07T08:00:00.000Z',
+        finished: true,
+        items: [{ type: 'text', text: '很早以前的回复' }],
+        fileDiff: [],
+        paReactions: { say_old_0: ['👍'] },
+      },
+      ...Array.from({ length: 24 }, (_, idx) => ({
+        id: `u-tail-${idx}`,
+        role: 'user' as const,
+        timestamp: `2026-12-07T09:${String(idx).padStart(2, '0')}:00.000Z`,
+        items: [{ type: 'text' as const, text: `msg ${idx}` }],
+        fileDiff: [],
+      })),
+    ];
+    const convView = createConversationViewFromHistory({
+      sessionId: 'sess-pa' as SessionId,
+      getHistory: () => history,
+      subscribe: () => () => {},
+    });
+    const stream = buildChatStreamItems(convView, 'sess-pa' as SessionId);
+    const firstItem = stream.items[0];
+    expect(firstItem?.type).toBe('message');
+    if (firstItem?.type === 'message') {
+      expect(firstItem.message.paReactions).toEqual({ say_old_0: ['👍'] });
+      const merged = mergePaTurnUserReactions(
+        firstItem.message.paReactions,
+        new Map([['say_old_0', new Map([['👍', false], ['🎉', true]])]])
+      );
+      expect(merged.get('say_old_0')).toEqual(['🎉']);
+    }
+  });
+
+  it('surfaces visible error alerts in Hebi8SettingsView & useHebi8Pa without unhandled rejections, uses 跨会话提示 copy, and renders scroll spacer & new stories', async () => {
+    const onDismissError = vi.fn();
+    const uninitErr = await mount(
+      <Hebi8SettingsView
+        setting={null}
+        machines={[]}
+        error="PA_HOST_OFFLINE: 目标宿主机离线"
+        onDismissError={onDismissError}
+        onInitialize={() => {}}
+        onUpdateSettings={() => {}}
+        onSwitchHost={() => {}}
+      />
+    );
+    const alert = uninitErr.container.querySelector('[data-testid="hebi8-settings-error"]');
+    expect(alert?.textContent).toContain('PA_HOST_OFFLINE');
+    await act(async () => {
+      (
+        uninitErr.container.querySelector(
+          '[data-testid="hebi8-settings-error-dismiss"]'
+        ) as HTMLButtonElement
+      ).click();
+    });
+    expect(onDismissError).toHaveBeenCalledTimes(1);
+
+    const initialized = await mount(
+      <Hebi8SettingsView
+        setting={{
+          v: 1,
+          paSessionId: 'sess-pa' as SessionId,
+          hostMachineId: 'mac-a' as MachineId,
+          legacyBoardsMode: 'readonly',
+          holdMs: HEBI8_PA_DEFAULT_HOLD_MS,
+          messageStyle: 'lody',
+          displayName: 'Hebi8',
+          avatar: '',
+          quickReactions: [...HEBI8_PA_DEFAULT_QUICK_REACTIONS],
+          reactionWakeMode: 'silent',
+          attentionPromptScope: 'low_stimulus',
+        }}
+        machines={[]}
+        onUpdateSettings={() => {}}
+        onSwitchHost={() => {}}
+      />
+    );
+    expect(initialized.container.textContent).toContain('跨会话提示');
+    expect(initialized.container.textContent).not.toContain('右上方快捷提示');
+
+    let hookApi: ReturnType<typeof useHebi8Pa> | null = null;
+    function HookProbe() {
+      hookApi = useHebi8Pa({
+        workspaceId: 'ws-err' as WorkspaceId,
+        localMachineId: 'mac-offline' as MachineId,
+        setting: null,
+      });
+      return <div data-testid="hook-err">{hookApi.error ?? ''}</div>;
+    }
+    const probeView = await mount(<HookProbe />);
+    await act(async () => {
+      const res = await hookApi!.ensurePa();
+      expect(res).toBeNull();
+    });
+    expect(probeView.container.querySelector('[data-testid="hook-err"]')?.textContent).toContain(
+      'Local machine RPC is unavailable'
+    );
+
+    const spacerZero = await mount(<PaAttentionScrollSpacer promptCount={0} />);
+    expect(spacerZero.container.querySelector('[data-testid="pa-attention-scroll-spacer"]')).toBeNull();
+    const spacerTwo = await mount(<PaAttentionScrollSpacer promptCount={2} />);
+    expect(
+      spacerTwo.container
+        .querySelector('[data-testid="pa-attention-scroll-spacer"]')
+        ?.getAttribute('data-prompt-count')
+    ).toBe('2');
+
+    const darkSettings = await mount(SettingsHebi8PageDark.render!({} as never, {} as never));
+    expect(darkSettings.container.querySelector('[data-testid="hebi8-settings-view"]')).not.toBeNull();
+
+    const initErrStory = await mount(SettingsHebi8InitError.render!({} as never, {} as never));
+    expect(initErrStory.container.querySelector('[data-testid="hebi8-settings-error"]')).not.toBeNull();
+
+    const sidebarStory = await mount(SidebarWithRealLoroSidebar.render!({} as never, {} as never));
+    expect(sidebarStory.container.querySelector('[data-testid="hebi8-pa-sidebar-row"]')).not.toBeNull();
+
+    const composerStory = await mount(
+      AttentionPromptsBottomScrollRealComposer.render!({} as never, {} as never)
+    );
+    expect(composerStory.container.querySelector('[data-testid="pa-attention-prompts"]')).not.toBeNull();
+    expect(
+      composerStory.container.querySelector('[data-testid="pa-attention-scroll-spacer"]')
+    ).not.toBeNull();
   });
 });

@@ -6,12 +6,15 @@ import {
   HEBI8_PA_DEFAULT_QUICK_REACTIONS,
   HEBI8_PA_MAX_HOLD_MS,
   HEBI8_PA_TITLE,
+  PaSayPayloadSchema,
+  WorkspaceHebi8PaSettingSchema,
   applyNotificationOnHistory,
   buildPendingUserHistoryEntry,
   deriveDeterministicPaSessionId,
   extractDelegationCardsFromToolCall,
   extractPaSaysFromHistoryItems,
   extractPaVisibleAssistantText,
+  formatPaSettingForSchemaVersion,
   getWorkspaceHebi8PaSetting,
   isEligiblePaHostMachine,
   isPaFoldTurnId,
@@ -22,9 +25,13 @@ import {
   matchPaToolCall,
   normalizeWorkspaceHebi8PaSetting,
   paFoldRolloverTurn,
+  paSayPartTargetId,
+  parsePaSayFromMeta,
   parseWorkspaceFlockKey,
   readPaFoldRolloverNotice,
   readWorkspaceFlockRowsFromFlock,
+  resolvePaSayTimelineItems,
+  stripPaSayForV1Wire,
   writeWorkspaceHebi8PaSettingToFlock,
   type AcpSessionNotification,
   type MachineId,
@@ -700,6 +707,222 @@ describe('Hebi8 PA shared contracts & cross-client backward compatibility', () =
         sessionId: 'sess-child-regression',
         title: 'devNuc · PA Regression',
         status: 'running',
+      },
+    ]);
+  });
+
+  it('keeps _meta.lody.paSay strictly v1 5-field shape with sibling paSayTimestamp and tolerates future fields', () => {
+    const history: SessionHistoryInput[] = [
+      {
+        id: 'a-v1-compat',
+        role: 'assistant',
+        timestamp: '2026-12-07T12:00:00.000Z',
+        items: [],
+        fileDiff: [],
+      },
+    ];
+    const stamped = applyHistoryAction(history, {
+      kind: 'pa-say-meta',
+      turnId: 'a-v1-compat',
+      paSay: {
+        spokeId: 'say_a1b2c3d4',
+        parts: ['兼容 0.119.0-lan.2 旧客户端'],
+        timestamp: '2026-12-07T12:00:03.000Z',
+      },
+    });
+    const toolItem = stamped.turns[0]!.items![0] as Extract<MessageContent, { type: 'tool_call' }>;
+    const lodyMeta = (toolItem._meta as { lody: Record<string, unknown> }).lody;
+    expect(Object.keys(lodyMeta.paSay as Record<string, unknown>).sort()).toEqual([
+      'parts',
+      'spokeId',
+    ]);
+    expect(lodyMeta.paSayTimestamp).toBe('2026-12-07T12:00:03.000Z');
+    expect(parsePaSayFromMeta(toolItem._meta)).toEqual({
+      spokeId: 'say_a1b2c3d4',
+      parts: ['兼容 0.119.0-lan.2 旧客户端'],
+      timestamp: '2026-12-07T12:00:03.000Z',
+    });
+
+    expect(
+      parsePaSayFromMeta({
+        lody: {
+          paSay: {
+            spokeId: 'say_11223344',
+            parts: ['旧内嵌时间戳'],
+            timestamp: '2026-12-07T12:00:04.000Z',
+            futureV3Flag: true,
+          },
+        },
+      })
+    ).toEqual({
+      spokeId: 'say_11223344',
+      parts: ['旧内嵌时间戳'],
+      timestamp: '2026-12-07T12:00:04.000Z',
+    });
+
+    expect(
+      PaSayPayloadSchema.safeParse({
+        spokeId: 'say_abcd1234',
+        parts: ['ok'],
+        futureField: 'v3',
+      }).success
+    ).toBe(true);
+    expect(
+      WorkspaceHebi8PaSettingSchema.safeParse({
+        v: 1,
+        paSessionId: 'sess-pa',
+        hostMachineId: 'mac-a',
+        legacyBoardsMode: 'readonly',
+        holdMs: 1800,
+        futureV3Option: 42,
+      }).success
+    ).toBe(true);
+
+    const full = normalizeWorkspaceHebi8PaSetting({
+      v: 1,
+      paSessionId: 'sess-pa',
+      hostMachineId: 'mac-a',
+      legacyBoardsMode: 'readonly',
+      holdMs: 1200,
+      messageStyle: 'telegram',
+      displayName: 'Hebi8',
+      avatar: '🐍',
+    })!;
+    expect(Object.keys(formatPaSettingForSchemaVersion(full)).sort()).toEqual([
+      'holdMs',
+      'hostMachineId',
+      'legacyBoardsMode',
+      'paSessionId',
+      'v',
+    ]);
+    expect(formatPaSettingForSchemaVersion(full, 2)).toEqual(full);
+    expect(stripPaSayForV1Wire({ spokeId: 'say_11112222', parts: ['a'], timestamp: 't' })).toEqual({
+      spokeId: 'say_11112222',
+      parts: ['a'],
+    });
+    expect(paSayPartTargetId('say_a1b2c3d4', 0)).toBe('say_a1b2c3d4');
+    expect(paSayPartTargetId('say_a1b2c3d4', 1)).toBe('say_a1b2c3d4:1');
+  });
+
+  it('merges synthetic pa_say_<8hex> with real provisional ACP calls 1-to-1 and ignores failed say calls', () => {
+    const items: MessageContent[] = [
+      {
+        type: 'tool_call',
+        toolCallId: 'pa_say_say_deadbeef',
+        toolName: 'lody_pa_say',
+        title: 'lody_pa_say',
+        status: 'completed',
+        _meta: {
+          lody: {
+            paSay: { spokeId: 'say_deadbeef', parts: ['重复同文确认'] },
+            paSayTimestamp: '2026-12-07T12:01:00.000Z',
+          },
+        },
+      },
+      {
+        type: 'tool_call',
+        toolCallId: 'tc-real-1',
+        toolName: 'mcp_lody_lody_pa_say',
+        title: 'lody_pa_say',
+        status: 'completed',
+        rawInput: { parts: ['重复同文确认'] },
+      },
+      {
+        type: 'tool_call',
+        toolCallId: 'tc-real-2-in-progress',
+        toolName: 'mcp_lody_lody_pa_say',
+        title: 'lody_pa_say',
+        status: 'in_progress',
+        rawInput: { parts: ['重复同文确认'] },
+      },
+      {
+        type: 'tool_call',
+        toolCallId: 'tc-failed-say',
+        toolName: 'mcp_lody_lody_pa_say',
+        title: 'lody_pa_say',
+        status: 'failed',
+        rawInput: { parts: ['这条失败了绝不能渲染'] },
+      },
+    ];
+
+    const timeline = resolvePaSayTimelineItems(items);
+    expect(timeline).toHaveLength(2);
+    expect(timeline[0]).toMatchObject({
+      itemIndex: 0,
+      say: {
+        spokeId: 'say_deadbeef',
+        parts: ['重复同文确认'],
+        timestamp: '2026-12-07T12:01:00.000Z',
+      },
+    });
+    expect(timeline[1]).toMatchObject({
+      itemIndex: 2,
+      toolCallId: 'tc-real-2-in-progress',
+      say: { parts: ['重复同文确认'] },
+    });
+    expect(extractPaSaysFromHistoryItems(items).map((s) => s.parts[0])).toEqual([
+      '重复同文确认',
+      '重复同文确认',
+    ]);
+
+    const replaced = applyHistoryAction(
+      [
+        {
+          id: 'a-merge',
+          role: 'assistant',
+          timestamp: '2026-12-07T12:01:00.000Z',
+          items: [items[0]!],
+          fileDiff: [],
+        },
+      ],
+      {
+        kind: 'assistant-items',
+        turnId: 'a-merge',
+        mode: 'replace',
+        items: [items[1]!],
+      }
+    );
+    const mergedItems = replaced.turns[0]!.items as MessageContent[];
+    expect(mergedItems).toHaveLength(1);
+    expect((mergedItems[0] as Extract<MessageContent, { type: 'tool_call' }>).toolCallId).toBe(
+      'tc-real-1'
+    );
+    expect(extractPaSaysFromHistoryItems(mergedItems)).toEqual([
+      {
+        spokeId: 'say_deadbeef',
+        parts: ['重复同文确认'],
+        timestamp: '2026-12-07T12:01:00.000Z',
+      },
+    ]);
+  });
+
+  it('extracts operationId on delegation cards from rawOutput and rawInput', () => {
+    const cards = extractDelegationCardsFromToolCall({
+      type: 'tool_call',
+      toolCallId: 'tc-chat-op',
+      toolName: 'mcp_lody_lody_session_chat',
+      title: 'Send to worker',
+      status: 'failed',
+      rawInput: {
+        operationId: 'op-chat-failed-2',
+        sessionId: 'sess-worker-1',
+        prompt: 'rerun tests',
+      },
+      rawOutput: {
+        operationId: 'op-chat-failed-2',
+        sessionId: 'sess-worker-1',
+        status: 'failed',
+        error: 'Worker machine offline',
+      },
+    });
+    expect(cards).toEqual([
+      {
+        kind: 'chat',
+        sessionId: 'sess-worker-1',
+        operationId: 'op-chat-failed-2',
+        title: 'rerun tests',
+        status: 'failed',
+        detail: 'Worker machine offline',
       },
     ]);
   });

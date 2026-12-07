@@ -13,6 +13,7 @@ import {
   listWorkspaceMcpServers,
   listWorkspacePinSections,
   listWorkspaceProjects,
+  normalizeWorkspaceHebi8PaSetting,
   readWorkspaceFlockRowsFromFlock,
   type AgentRole,
   type MemberGitIdentityPreference,
@@ -79,14 +80,37 @@ const voiceSettingKey = (setting: WorkspaceVoiceSetting) =>
     setting.voice ?? null,
   ]);
 
-const hebi8PaSettingKey = (setting: WorkspaceHebi8PaSetting) =>
-  JSON.stringify([
+const hebi8PaSettingKey = (setting: WorkspaceHebi8PaSetting): string => {
+  const resolved = normalizeWorkspaceHebi8PaSetting(setting);
+  if (resolved) {
+    return JSON.stringify([
+      resolved.v,
+      resolved.paSessionId,
+      resolved.hostMachineId,
+      resolved.legacyBoardsMode,
+      resolved.holdMs,
+      resolved.messageStyle,
+      resolved.displayName,
+      resolved.avatar,
+      resolved.quickReactions,
+      resolved.reactionWakeMode,
+      resolved.attentionPromptScope,
+    ]);
+  }
+  return JSON.stringify([
     setting.v,
     setting.paSessionId,
     setting.hostMachineId,
     setting.legacyBoardsMode,
     setting.holdMs,
+    setting.messageStyle ?? 'lody',
+    setting.displayName ?? null,
+    setting.avatar ?? '',
+    setting.quickReactions ?? null,
+    setting.reactionWakeMode ?? 'silent',
+    setting.attentionPromptScope ?? 'low_stimulus',
   ]);
+};
 
 export const EMPTY_WORKSPACE_CATALOG: WorkspaceCatalogSnapshot = Object.freeze({
   servers: Object.freeze([]) as unknown as WorkspaceMcpServerMeta[],

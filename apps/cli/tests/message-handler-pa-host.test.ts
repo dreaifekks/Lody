@@ -255,9 +255,39 @@ describe('MessageHandler PA host eligibility and switch-host boundaries', () => 
         }
       ).handlePaRpcDirect(method, params);
 
-    await callPaRpc('pa/ensure', { hostMachineId: hostA });
+    const ensureV1 = (await callPaRpc('pa/ensure', { hostMachineId: hostA })) as {
+      setting: WorkspaceHebi8PaSetting;
+      created: boolean;
+    };
+    // Old 0.119.0-lan.2 clients omit schemaVersion and receive strict 5-field v1 shape.
+    expect(Object.keys(ensureV1.setting).sort()).toEqual([
+      'holdMs',
+      'hostMachineId',
+      'legacyBoardsMode',
+      'paSessionId',
+      'v',
+    ]);
+
+    const updatedV1 = (await callPaRpc('pa/update-settings', {
+      messageStyle: 'telegram',
+      displayName: 'Hebi8 小助手',
+      avatar: '🐍',
+      quickReactions: ['👍', '🚀', '👍'],
+      reactionWakeMode: 'confirm_only',
+      attentionPromptScope: 'blockers_only',
+      holdMs: 1200,
+    })) as { ok: true; setting: WorkspaceHebi8PaSetting };
+    expect(updatedV1.ok).toBe(true);
+    expect(Object.keys(updatedV1.setting).sort()).toEqual([
+      'holdMs',
+      'hostMachineId',
+      'legacyBoardsMode',
+      'paSessionId',
+      'v',
+    ]);
 
     const updated = (await callPaRpc('pa/update-settings', {
+      schemaVersion: 2,
       messageStyle: 'telegram',
       displayName: 'Hebi8 小助手',
       avatar: '🐍',
@@ -322,5 +352,68 @@ describe('MessageHandler PA host eligibility and switch-host boundaries', () => 
         params: expect.objectContaining({ targetId: 'say_1234abcd', emoji: '👍', active: true }),
       })
     );
+  });
+
+  it('awaits an in-flight ACP flush before stamping pa-say-meta so real tool_call is not duplicated', async () => {
+    const { handler } = await setupHandler(hostA);
+    const order: string[] = [];
+    let resolveInFlight!: () => void;
+    const inFlightPromise = new Promise<void>((resolve) => {
+      resolveInFlight = resolve;
+    });
+
+    const internal = handler as unknown as {
+      store: {
+        has: (id: SessionId) => boolean;
+        get: (id: SessionId) => {
+          acpUpdateBuffer: unknown[];
+          acpFlushInFlight: Promise<void> | null;
+        };
+      };
+      flushACPUpdatesNow: (id: SessionId) => Promise<void>;
+      getSessionBackend: (doc: unknown) => Promise<{
+        applyHistoryAction: (action: unknown) => Promise<{ matched: boolean }>;
+      }>;
+      paRuntime: {
+        options: {
+          callbacks: {
+            stampPaSayMeta: (args: {
+              sessionId: SessionId;
+              assistantTurnId: string | null;
+              payload: { spokeId: string; parts: string[] };
+            }) => Promise<void>;
+          };
+        };
+      };
+    };
+
+    const transientState = internal.store.get(paSessionId);
+    transientState.acpUpdateBuffer = [];
+    transientState.acpFlushInFlight = inFlightPromise;
+
+    vi.spyOn(internal, 'flushACPUpdatesNow').mockImplementation(async () => {
+      order.push('flush-wait-start');
+      await inFlightPromise;
+      transientState.acpFlushInFlight = null;
+      order.push('flush-wait-done');
+    });
+    vi.spyOn(internal, 'getSessionBackend').mockResolvedValue({
+      applyHistoryAction: async (action) => {
+        order.push(`apply:${(action as { kind: string }).kind}`);
+        return { matched: true };
+      },
+    });
+
+    const stampPromise = internal.paRuntime.options.callbacks.stampPaSayMeta({
+      sessionId: paSessionId,
+      assistantTurnId: 'a-in-flight',
+      payload: { spokeId: 'say_a1b2c3d4', parts: ['等待 in-flight 完成'] },
+    });
+
+    await Promise.resolve();
+    expect(order).toEqual(['flush-wait-start']);
+    resolveInFlight();
+    await stampPromise;
+    expect(order).toEqual(['flush-wait-start', 'flush-wait-done', 'apply:pa-say-meta']);
   });
 });

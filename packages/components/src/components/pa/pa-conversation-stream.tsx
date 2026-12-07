@@ -11,17 +11,24 @@ import {
   SmilePlus,
   Terminal,
 } from 'lucide-react';
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react';
+import { useAtomValue } from 'jotai';
 import {
   HEBI8_PA_DEFAULT_QUICK_REACTIONS,
   HEBI8_PA_TITLE,
   extractDelegationCardsFromToolCall,
-  extractPaSayFromToolCall,
-  extractPaSaysFromHistoryItems,
   isPaNativeAssistantItem,
   isPaSayToolCall,
-  isPaSurfaceToolCall,
+  paSayPartTargetId,
   parseAskUserQuestionPermissionMeta,
+  resolvePaSayTimelineItems,
   type MessageContent,
   type PaDelegationCardDescriptor,
   type PaDeliveryState,
@@ -30,6 +37,11 @@ import {
   type PaSayPayload,
   type SessionId,
 } from '@lody/shared';
+import {
+  agentSurfaceKeyAtom,
+  isSurfaceToolCall,
+  type AgentSurfaceKey,
+} from '@/components/agent-surfaces/agent-surface-context';
 import { AgentSurfaceToolCall } from '@/components/agent-surfaces/agent-surface-tool-call';
 import { AgentTextWidgets } from '@/components/agent-surfaces/agent-text-widgets';
 import type { ConversationFontSize } from '@/atoms/settings';
@@ -120,7 +132,7 @@ const styles = stylex.create({
   timestampText: {
     fontSize: text.captionSize,
     lineHeight: text.captionLeading,
-    color: colors.tertiaryLabel,
+    color: colors.secondaryLabel,
     fontVariantNumeric: 'tabular-nums',
     whiteSpace: 'nowrap',
     userSelect: 'none',
@@ -302,16 +314,22 @@ const styles = stylex.create({
     zIndex: z.popover,
     display: 'inline-flex',
     alignItems: 'center',
+    flexWrap: 'wrap',
     gap: '2px',
+    width: 'max-content',
+    maxWidth: 'min(264px, calc(100vw - 32px))',
     paddingInline: space[1.5],
     paddingBlock: '3px',
-    borderRadius: radius.full,
+    borderRadius: radius.large,
     backgroundColor: colors.elevatedBackground,
     borderWidth: '1px',
     borderStyle: 'solid',
     borderColor: colors.separator,
     boxShadow: shadow.popover,
-    whiteSpace: 'nowrap',
+  },
+  reactionPickerAlignEnd: {
+    insetInlineStart: 'auto',
+    insetInlineEnd: 0,
   },
   reactionPickerBtn: {
     display: 'inline-flex',
@@ -344,7 +362,7 @@ const styles = stylex.create({
     flexShrink: 0,
   },
   queuedClock: {
-    color: colors.tertiaryLabel,
+    color: colors.secondaryLabel,
     flexShrink: 0,
     display: 'inline-flex',
     alignItems: 'center',
@@ -434,6 +452,7 @@ function PaAssistantActionBar({
   targetId,
   copyText,
   visible,
+  alignPickerEnd = false,
   quickReactions,
   activeReactions,
   onReply,
@@ -443,6 +462,7 @@ function PaAssistantActionBar({
   targetId: string;
   copyText: string;
   visible: boolean;
+  alignPickerEnd?: boolean;
   quickReactions: readonly string[];
   activeReactions: readonly string[];
   onReply?: () => void;
@@ -450,10 +470,18 @@ function PaAssistantActionBar({
   onPickerOpenChange?: (open: boolean) => void;
 }) {
   const [pickerOpen, setPickerOpen] = useState(false);
+  const [horizontalShiftPx, setHorizontalShiftPx] = useState(0);
+  const clusterRef = useRef<HTMLDivElement | null>(null);
+  const pickerRef = useRef<HTMLDivElement | null>(null);
+  const shiftRef = useRef(0);
   const { copied, copy } = useCopyMicroFeedback(copyText);
 
   const updatePicker = useCallback(
     (next: boolean) => {
+      if (!next) {
+        shiftRef.current = 0;
+        setHorizontalShiftPx(0);
+      }
       setPickerOpen(next);
       onPickerOpenChange?.(next);
     },
@@ -467,12 +495,51 @@ function PaAssistantActionBar({
         updatePicker(false);
       }
     };
+    const onPointerDown = (event: PointerEvent) => {
+      if (clusterRef.current && !clusterRef.current.contains(event.target as Node)) {
+        updatePicker(false);
+      }
+    };
     window.addEventListener('keydown', onKeyDown, true);
-    return () => window.removeEventListener('keydown', onKeyDown, true);
+    window.addEventListener('pointerdown', onPointerDown, true);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('pointerdown', onPointerDown, true);
+    };
   }, [pickerOpen, updatePicker]);
+
+  useLayoutEffect(() => {
+    if (!pickerOpen) return;
+    const clampToViewport = () => {
+      const pickerEl = pickerRef.current;
+      if (!pickerEl || typeof window === 'undefined' || window.innerWidth <= 0) return;
+      const rect = pickerEl.getBoundingClientRect();
+      if (rect.width <= 0) return;
+      const rawLeft = rect.left - shiftRef.current;
+      const rawRight = rect.right - shiftRef.current;
+      const minLeft = 12;
+      const maxRight = Math.max(minLeft + 80, window.innerWidth - 12);
+      let nextShift = 0;
+      if (rawRight > maxRight) {
+        nextShift = maxRight - rawRight;
+      }
+      if (rawLeft + nextShift < minLeft) {
+        nextShift = minLeft - rawLeft;
+      }
+      const rounded = Math.round(nextShift);
+      if (rounded !== shiftRef.current) {
+        shiftRef.current = rounded;
+        setHorizontalShiftPx(rounded);
+      }
+    };
+    clampToViewport();
+    window.addEventListener('resize', clampToViewport);
+    return () => window.removeEventListener('resize', clampToViewport);
+  }, [alignPickerEnd, pickerOpen, quickReactions.length]);
 
   return (
     <div
+      ref={clusterRef}
       {...stylex.props(
         styles.actionCluster,
         (visible || pickerOpen) && styles.actionClusterVisible
@@ -492,10 +559,20 @@ function PaAssistantActionBar({
           </button>
           {pickerOpen ? (
             <div
+              ref={pickerRef}
               role="toolbar"
               aria-label="快捷表情回应"
               data-testid={`pa-reaction-picker-${targetId}`}
-              {...stylex.props(styles.reactionPicker)}
+              data-picker-align={alignPickerEnd ? 'end' : 'start'}
+              style={
+                horizontalShiftPx !== 0
+                  ? { transform: `translateX(${horizontalShiftPx}px)` }
+                  : undefined
+              }
+              {...stylex.props(
+                styles.reactionPicker,
+                alignPickerEnd && styles.reactionPickerAlignEnd
+              )}
             >
               {quickReactions.map((emoji) => {
                 const isActive = activeReactions.includes(emoji);
@@ -547,6 +624,30 @@ function PaAssistantActionBar({
   );
 }
 
+export type PaSuppressedDelegations = {
+  readonly operationIds: ReadonlySet<string>;
+  readonly kindSessionKeys: ReadonlySet<string>;
+  readonly failedKindSessionKeys: ReadonlySet<string>;
+};
+
+function isPaDelegationCardSuppressed(
+  card: PaDelegationCardDescriptor,
+  suppressedDelegations?: PaSuppressedDelegations,
+  suppressedDelegationSessionIds?: ReadonlySet<string>
+): boolean {
+  if (suppressedDelegations) {
+    if (card.operationId) {
+      return suppressedDelegations.operationIds.has(card.operationId);
+    }
+    const key = `${card.kind}:${card.sessionId}`;
+    if (card.status === 'failed') {
+      return suppressedDelegations.failedKindSessionKeys.has(key);
+    }
+    return suppressedDelegations.kindSessionKeys.has(key);
+  }
+  return Boolean(suppressedDelegationSessionIds?.has(card.sessionId));
+}
+
 export interface PaAssistantTurnViewProps {
   turnId?: string;
   sessionId?: SessionId;
@@ -566,6 +667,8 @@ export interface PaAssistantTurnViewProps {
   onNavigateSession?: (target: SessionNavigationTarget) => void;
   planHeader?: ReactNode;
   subagentTasksFooter?: ReactNode;
+  surfaceKey?: AgentSurfaceKey;
+  suppressedDelegations?: PaSuppressedDelegations;
   suppressedDelegationSessionIds?: ReadonlySet<string>;
   renderNativeItem?: (item: MessageContent, itemIndex: number) => ReactNode;
   onReplyTo?: (target: PaReplyTo) => void;
@@ -778,6 +881,7 @@ function PaAssistantSegmentItem({
               targetId={replyButtonTestId}
               copyText={body}
               visible={hovered || pickerOpen}
+              alignPickerEnd
               quickReactions={quickReactions}
               activeReactions={reactions}
               onReply={handleReply}
@@ -871,6 +975,8 @@ export function PaAssistantTurnView({
   onNavigateSession,
   planHeader,
   subagentTasksFooter,
+  surfaceKey: surfaceKeyProp,
+  suppressedDelegations,
   suppressedDelegationSessionIds,
   renderNativeItem,
   onReplyTo: onReplyToProp,
@@ -878,6 +984,8 @@ export function PaAssistantTurnView({
   sessionCards,
 }: PaAssistantTurnViewProps) {
   const paContext = usePaConversationContext();
+  const atomSurfaceKey = useAtomValue(agentSurfaceKeyAtom);
+  const effectiveSurfaceKey: AgentSurfaceKey = surfaceKeyProp ?? atomSurfaceKey;
   const sessionLinkNavigate = useSessionLinkNavigator();
   const effectiveNavigateSession = onNavigateSession ?? sessionLinkNavigate ?? undefined;
   const effectiveTimestamp = messageTimestamp ?? timestamp;
@@ -892,9 +1000,10 @@ export function PaAssistantTurnView({
   const onToggleReaction = onToggleReactionProp ?? paContext?.onToggleReaction;
   const [workOpen, setWorkOpen] = useState(false);
 
-  const paSays = extractPaSaysFromHistoryItems(items);
-  const canonicalSayBySpokeId = new Map(paSays.map((say) => [say.spokeId, say]));
-  const emittedSpokeIds = new Set<string>();
+  const resolvedPaSays = resolvePaSayTimelineItems(items);
+  const canonicalSayByItemIndex = new Map<number, PaSayPayload>(
+    resolvedPaSays.map((entry) => [entry.itemIndex, entry.say])
+  );
   const foldedTraces: string[] = [];
   const timelineEntries: PaTimelineEntry[] = [];
   let fallbackIndex = 0;
@@ -928,7 +1037,7 @@ export function PaAssistantTurnView({
     if (item.type === 'text') {
       const trimmed = item.text.trim();
       if (!trimmed) continue;
-      if (paSays.length > 0) {
+      if (resolvedPaSays.length > 0) {
         foldedTraces.push(trimmed);
       } else {
         const previous = timelineEntries[timelineEntries.length - 1];
@@ -947,15 +1056,15 @@ export function PaAssistantTurnView({
       continue;
     }
     if (item.type === 'tool_call') {
-      if (isPaSayToolCall(item)) {
-        const extracted = extractPaSayFromToolCall(item);
-        if (extracted && !emittedSpokeIds.has(extracted.spokeId)) {
-          emittedSpokeIds.add(extracted.spokeId);
-          pushSaySegments(canonicalSayBySpokeId.get(extracted.spokeId) ?? extracted);
-        }
+      const canonicalSay = canonicalSayByItemIndex.get(itemIndex);
+      if (canonicalSay) {
+        pushSaySegments(canonicalSay);
         continue;
       }
-      if (isPaSurfaceToolCall(item)) {
+      if (isPaSayToolCall(item)) {
+        continue;
+      }
+      if (isSurfaceToolCall(effectiveSurfaceKey, item)) {
         const surfaceNode = renderNativeItem?.(item, itemIndex) ?? (
           <AgentSurfaceToolCall toolCall={item} />
         );
@@ -985,10 +1094,14 @@ export function PaAssistantTurnView({
       const delegationCards = extractDelegationCardsFromToolCall(item);
       if (delegationCards.length > 0) {
         for (const card of delegationCards) {
-          if (suppressedDelegationSessionIds?.has(card.sessionId)) continue;
+          if (
+            isPaDelegationCardSuppressed(card, suppressedDelegations, suppressedDelegationSessionIds)
+          ) {
+            continue;
+          }
           timelineEntries.push({
             kind: 'native_surface',
-            key: `delegation-${item.toolCallId}-${card.kind}-${card.sessionId}`,
+            key: `delegation-${item.toolCallId}-${card.operationId ?? ''}-${card.kind}-${card.sessionId}`,
             element: renderPaDelegationCard(card, effectiveNavigateSession),
           });
         }
@@ -1007,13 +1120,6 @@ export function PaAssistantTurnView({
           element: nativeNode,
         });
       }
-    }
-  }
-
-  for (const say of paSays) {
-    if (!emittedSpokeIds.has(say.spokeId)) {
-      emittedSpokeIds.add(say.spokeId);
-      pushSaySegments(say);
     }
   }
 
@@ -1123,15 +1229,14 @@ export function PaAssistantTurnView({
           );
         }
         const nextEntry = timelineEntries[idx + 1];
-        const segmentReactions = entry.isLastPartOfSay
-          ? (userReactionsByTargetId?.get(entry.say.spokeId) ?? [])
-          : [];
+        const segmentTargetId = paSayPartTargetId(entry.say.spokeId, entry.partIdx);
+        const segmentReactions = userReactionsByTargetId?.get(segmentTargetId) ?? [];
         return (
           <PaAssistantSegmentItem
             key={entry.key}
             turnId={turnId}
             sessionId={sessionId}
-            targetId={entry.say.spokeId}
+            targetId={segmentTargetId}
             replyButtonTestId={`${entry.say.spokeId}-${entry.partIdx}`}
             body={entry.part}
             timestampLabel={entry.timestampLabel}

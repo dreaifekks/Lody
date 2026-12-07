@@ -142,6 +142,33 @@ const PaUnreadQueueFileSchema = z
   })
   .strict();
 
+export const PaPendingReactionSchema = z.object({
+  targetId: z.string().min(1).max(256),
+  quote: z.string().max(1_000).optional(),
+  emoji: z.string().min(1).max(32),
+  timestamp: z.string().min(1),
+});
+export type PaPendingReaction = z.infer<typeof PaPendingReactionSchema>;
+
+export const PaPendingReactionWakeSchema = z.object({
+  targetId: z.string().min(1).max(256),
+  emoji: z.string().min(1).max(32),
+  wakeTurnId: z.string().min(1).max(256),
+  timestamp: z.string().min(1),
+});
+export type PaPendingReactionWake = z.infer<typeof PaPendingReactionWakeSchema>;
+
+const PaPendingReactionsFileSchema = z.object({
+  v: z.literal(BOARD_LINE_SCHEMA_VERSION),
+  items: z.array(PaPendingReactionSchema),
+  wakes: z.array(PaPendingReactionWakeSchema).default([]),
+});
+
+export type PaPendingReactionsState = {
+  items: PaPendingReaction[];
+  wakes: PaPendingReactionWake[];
+};
+
 const compareIsoAsc = (a: string, b: string): number => {
   const pa = Date.parse(a);
   const pb = Date.parse(b);
@@ -151,10 +178,17 @@ const compareIsoAsc = (a: string, b: string): number => {
 
 /**
  * Validate a relative path inside `<dataDir>/pa/<workspaceId>/line/` for LAN transfer.
- * Allows only `pins.json`, `state.json`, and `nodes/(seg|fld)_<hex8>.(json|md)`.
+ * Allows only `pins.json`, `state.json`, `pending-reactions.json`, and
+ * `nodes/(seg|fld)_<hex8>.(json|md)`.
  */
 export function isAllowedPaLineTransferPath(relativePath: string): boolean {
-  if (relativePath === 'pins.json' || relativePath === 'state.json') return true;
+  if (
+    relativePath === 'pins.json' ||
+    relativePath === 'state.json' ||
+    relativePath === 'pending-reactions.json'
+  ) {
+    return true;
+  }
   if (!relativePath.startsWith('nodes/')) return false;
   const fileName = relativePath.slice('nodes/'.length);
   return /^(?:seg|fld)_[0-9a-f]{8}\.(?:json|md)$/.test(fileName);
@@ -728,6 +762,54 @@ export class PaLineStore {
     });
   }
 
+  async readPendingReactions(workspaceId: string): Promise<PaPendingReactionsState> {
+    const dirs = await this.resolveSafeDirs(workspaceId, false);
+    if (!dirs) return { items: [], wakes: [] };
+    const reactionsPath = path.join(dirs.lineDir, 'pending-reactions.json');
+    try {
+      const raw = await this.readTextNoFollow(reactionsPath);
+      const parsed = PaPendingReactionsFileSchema.safeParse(JSON.parse(raw));
+      if (parsed.success) {
+        return {
+          items: parsed.data.items,
+          wakes: parsed.data.wakes,
+        };
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        this.logger?.warn(
+          `[pa-line] Ignoring unreadable pending-reactions.json: ${error instanceof Error ? error.message : String(error)}`
+        );
+      }
+    }
+    return { items: [], wakes: [] };
+  }
+
+  writePendingReactions(
+    workspaceId: string,
+    state: {
+      items: readonly PaPendingReaction[];
+      wakes?: readonly PaPendingReactionWake[];
+    }
+  ): Promise<void> {
+    return this.enqueue(workspaceId, async () => {
+      const dirs = (await this.resolveSafeDirs(workspaceId, true))!;
+      const reactionsPath = path.join(dirs.lineDir, 'pending-reactions.json');
+      await this.writeAtomicReplace(
+        reactionsPath,
+        `${JSON.stringify(
+          {
+            v: BOARD_LINE_SCHEMA_VERSION,
+            items: state.items,
+            wakes: state.wakes ?? [],
+          },
+          null,
+          2
+        )}\n`
+      );
+    });
+  }
+
   /**
    * List every transferable file under `line/` with its relative path and absolute path,
    * used to sync the PA `line/` directory over LAN `files` when switching `hostMachineId`.
@@ -738,7 +820,7 @@ export class PaLineStore {
     const dirs = await this.resolveSafeDirs(workspaceId, false);
     if (!dirs) return [];
     const out: Array<{ relativePath: string; absolutePath: string; sizeBytes: number }> = [];
-    for (const top of ['pins.json', 'state.json'] as const) {
+    for (const top of ['pins.json', 'state.json', 'pending-reactions.json'] as const) {
       const full = path.join(dirs.lineDir, top);
       const stat = await fs.promises.lstat(full).catch(() => null);
       if (stat && !stat.isSymbolicLink() && stat.isFile()) {
