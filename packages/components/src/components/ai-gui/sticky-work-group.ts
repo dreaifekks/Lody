@@ -30,6 +30,7 @@ export type StickyWorkGroupRow =
         | { kind: 'footer' }
         | { kind: 'plan' }
         | { kind: 'subagent_tasks' }
+        | { kind: 'pa_turn' }
         | { kind: 'content' };
     }
   | {

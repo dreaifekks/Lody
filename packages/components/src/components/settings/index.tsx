@@ -13,6 +13,8 @@ export type { AccountSettingsPureProps, AccountMember } from './account-setting-
 export { BillingSettingsComponent } from './billing-setting';
 export { StatsSettingsComponent } from './stats-setting';
 export { AboutSettingsComponent } from './about-setting';
+export { Hebi8Setting, Hebi8SettingsView } from './hebi8-setting';
+export type { Hebi8SettingsViewProps } from './hebi8-setting';
 export { KeyboardShortcutsSetting } from './keyboard-shortcuts-setting';
 export { SettingsHeader } from './settings-header';
 export { SettingsCategoryList, SettingsCategoryGrid } from './settings-category-list';

@@ -253,6 +253,7 @@ export function selectHistoryActionRows(
     case 'operation-batch-status':
     case 'pa-delivery':
     case 'pa-say-meta':
+    case 'pa-user-reaction':
       addWhere((row) => row.id === action.turnId);
       break;
   }

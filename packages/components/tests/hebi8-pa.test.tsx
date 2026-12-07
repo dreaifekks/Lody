@@ -4,17 +4,21 @@ import { createRoot } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   HEBI8_PA_DEFAULT_HOLD_MS,
+  HEBI8_PA_DEFAULT_QUICK_REACTIONS,
   type MachineId,
   type MachineMeta,
   type MessageContent,
   type PaLineExpandResult,
   type PaLineTreeResult,
   type SessionId,
+  type SessionMeta,
+  type SessionStatus,
   type WorkspaceHebi8PaSetting,
 } from '@lody/shared';
 import {
   Hebi8PaSidebarRow,
   PaAssistantTurnView,
+  PaAttentionPrompts,
   PaContextTreePanel,
   PaConversationContext,
   PaFoldRolloverDivider,
@@ -22,17 +26,27 @@ import {
   PaSettingsPopover,
   PaUnreadUpdatesChip,
   PaUserBubbleView,
+  selectPaAttentionPrompts,
 } from '../src/components/pa';
+import { Hebi8SettingsView } from '../src/components/settings/hebi8-setting';
+import { LoroSidebar } from '../src/components/loro-sidebar';
 import { CreatedSessionOperationCard } from '../src/components/ai-gui/created-session-operation-card';
 import { BoardSidebarSection } from '../src/components/boards/board-sidebar-section';
-import Hebi8PaStoriesMeta, { DarkConversationWithContextTree } from '../src/stories/Hebi8Pa.stories';
+import Hebi8PaStoriesMeta, {
+  DarkConversationWithContextTree,
+} from '../src/stories/Hebi8Pa.stories';
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
     i18n: { language: 'zh-CN' },
-    t: (_key: string, defaultValue?: string) => (typeof defaultValue === 'string' ? defaultValue : _key),
+    t: (_key: string, defaultValue?: string) =>
+      typeof defaultValue === 'string' ? defaultValue : _key,
   }),
 }));
+
+(
+  globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }
+).IS_REACT_ACT_ENVIRONMENT = true;
 
 const roots: Array<{ unmount: () => void; container: HTMLElement }> = [];
 
@@ -102,7 +116,9 @@ describe('Hebi8 PA native StyleX components', () => {
       />
     );
 
-    const toggle = view.container.querySelector('[data-testid="pa-work-toggle"]') as HTMLButtonElement;
+    const toggle = view.container.querySelector(
+      '[data-testid="pa-work-toggle"]'
+    ) as HTMLButtonElement;
     expect(toggle.textContent).toContain('工作了 4s');
     // Traces are hidden until clicked.
     expect(view.container.querySelector('[data-testid="pa-work-trace"]')).toBeNull();
@@ -144,9 +160,9 @@ describe('Hebi8 PA native StyleX components', () => {
         ]}
       />
     );
-    expect(fallback.container.querySelector('[data-testid="pa-assistant-fallback"]')?.textContent).toBe(
-      '普通直出回复正文'
-    );
+    expect(
+      fallback.container.querySelector('[data-testid="pa-assistant-fallback"]')?.textContent
+    ).toBe('普通直出回复正文');
   });
 
   it('renders user bubble delivery cues (holding flush button, queued clock, reply quote, reactions)', async () => {
@@ -184,10 +200,12 @@ describe('Hebi8 PA native StyleX components', () => {
     expect(onFlushHold).toHaveBeenCalledTimes(1);
 
     expect(view.container.querySelector('[data-testid="pa-queued-clock-u-queue"]')).not.toBeNull();
-    expect(view.container.querySelector('[data-testid="pa-user-bubble-u-queue"]')?.textContent).toContain(
-      'fix-pr-184'
+    expect(
+      view.container.querySelector('[data-testid="pa-user-bubble-u-queue"]')?.textContent
+    ).toContain('fix-pr-184');
+    expect(view.container.querySelector('[data-testid="pa-reactions-u-queue"]')?.textContent).toBe(
+      '👍'
     );
-    expect(view.container.querySelector('[data-testid="pa-reactions-u-queue"]')?.textContent).toBe('👍');
   });
 
   it('renders quiet clickable fold divider without raw node IDs', async () => {
@@ -246,7 +264,9 @@ describe('Hebi8 PA native StyleX components', () => {
 
     await act(async () => {
       (
-        visible.container.querySelector('[data-testid="pa-unread-updates-dismiss"]') as HTMLButtonElement
+        visible.container.querySelector(
+          '[data-testid="pa-unread-updates-dismiss"]'
+        ) as HTMLButtonElement
       ).click();
     });
     expect(onDismiss).toHaveBeenCalledTimes(1);
@@ -267,32 +287,30 @@ describe('Hebi8 PA native StyleX components', () => {
     const onTogglePin = vi.fn();
     const onClose = vi.fn();
     let failRawOnce = true;
-    const onExpandNode = vi.fn(
-      async (): Promise<PaLineExpandResult> => {
-        if (failRawOnce) {
-          failRawOnce = false;
-          throw new Error('RPC_TIMEOUT');
-        }
-        return {
-          type: 'pa/line-expand',
-          paSessionId: 'sess-pa',
-          node: { id: 'seg_child1', kind: 'segment' },
-          pinned: false,
-          offset: 0,
-          limit: 20,
-          totalTurns: 1,
-          turns: [
-            {
-              id: 'u-1',
-              role: 'user',
-              timestamp: '2026-12-07T08:00:00.000Z',
-              text: '原始对话第一条',
-            },
-          ],
-          hasMore: false,
-        };
+    const onExpandNode = vi.fn(async (): Promise<PaLineExpandResult> => {
+      if (failRawOnce) {
+        failRawOnce = false;
+        throw new Error('RPC_TIMEOUT');
       }
-    );
+      return {
+        type: 'pa/line-expand',
+        paSessionId: 'sess-pa',
+        node: { id: 'seg_child1', kind: 'segment' },
+        pinned: false,
+        offset: 0,
+        limit: 20,
+        totalTurns: 1,
+        turns: [
+          {
+            id: 'u-1',
+            role: 'user',
+            timestamp: '2026-12-07T08:00:00.000Z',
+            text: '原始对话第一条',
+          },
+        ],
+        hasMore: false,
+      };
+    });
 
     const tree: PaLineTreeResult = {
       paSessionId: 'sess-pa' as SessionId,
@@ -363,7 +381,9 @@ describe('Hebi8 PA native StyleX components', () => {
       />
     );
 
-    expect(view.container.querySelector('[data-testid="pa-tree-head-turns"]')?.textContent).toBe('3');
+    expect(view.container.querySelector('[data-testid="pa-tree-head-turns"]')?.textContent).toBe(
+      '3'
+    );
     expect(view.container.querySelector('[data-testid="pa-tree-node-seg_child1"]')).toBeNull();
     expect(view.container.querySelector('[data-testid="pa-tree-detail"]')?.textContent).toContain(
       '最近一段摘要正文'
@@ -395,7 +415,9 @@ describe('Hebi8 PA native StyleX components', () => {
     );
 
     await act(async () => {
-      (view.container.querySelector('[data-testid="pa-tree-pin-button"]') as HTMLButtonElement).click();
+      (
+        view.container.querySelector('[data-testid="pa-tree-pin-button"]') as HTMLButtonElement
+      ).click();
     });
     expect(onTogglePin).toHaveBeenCalledWith('seg_child1', true);
 
@@ -441,22 +463,28 @@ describe('Hebi8 PA native StyleX components', () => {
 
     // Switch back to seg_child1 to continue testing raw-turns load/retry on a segment node.
     await act(async () => {
-      (view.container.querySelector('[data-testid="pa-tree-node-seg_child1"]') as HTMLElement).click();
+      (
+        view.container.querySelector('[data-testid="pa-tree-node-seg_child1"]') as HTMLElement
+      ).click();
     });
     expect(view.container.querySelector('[data-testid="pa-tree-detail"]')?.textContent).toContain(
       '子段摘要内容'
     );
 
     await act(async () => {
-      (view.container.querySelector('[data-testid="pa-tree-raw-button"]') as HTMLButtonElement).click();
+      (
+        view.container.querySelector('[data-testid="pa-tree-raw-button"]') as HTMLButtonElement
+      ).click();
     });
     expect(onExpandNode).toHaveBeenCalledWith('seg_child1', { offset: 0, limit: 20 });
-    expect(view.container.querySelector('[data-testid="pa-tree-raw-error"]')?.textContent).toContain(
-      'RPC_TIMEOUT'
-    );
+    expect(
+      view.container.querySelector('[data-testid="pa-tree-raw-error"]')?.textContent
+    ).toContain('RPC_TIMEOUT');
 
     await act(async () => {
-      (view.container.querySelector('[data-testid="pa-tree-raw-retry"]') as HTMLButtonElement).click();
+      (
+        view.container.querySelector('[data-testid="pa-tree-raw-retry"]') as HTMLButtonElement
+      ).click();
     });
     expect(view.container.querySelector('[data-testid="pa-tree-raw-error"]')).toBeNull();
     expect(view.container.querySelector('[data-testid="pa-tree-detail"]')?.textContent).toContain(
@@ -464,7 +492,9 @@ describe('Hebi8 PA native StyleX components', () => {
     );
 
     await act(async () => {
-      (view.container.querySelector('[data-testid="pa-tree-fold-button"]') as HTMLButtonElement).click();
+      (
+        view.container.querySelector('[data-testid="pa-tree-fold-button"]') as HTMLButtonElement
+      ).click();
     });
     expect(onFoldNow).toHaveBeenCalledTimes(1);
 
@@ -481,7 +511,9 @@ describe('Hebi8 PA native StyleX components', () => {
 
     await act(async () => {
       (
-        view.container.querySelector('[data-testid="pa-context-tree-backdrop"]') as HTMLButtonElement
+        view.container.querySelector(
+          '[data-testid="pa-context-tree-backdrop"]'
+        ) as HTMLButtonElement
       ).click();
     });
     expect(onClose).toHaveBeenCalledTimes(2);
@@ -520,10 +552,16 @@ describe('Hebi8 PA native StyleX components', () => {
       <PaConversationContext.Provider
         value={{
           isPa: true,
+          messageStyle: 'lody',
+          displayName: 'Hebi8',
+          avatar: '',
+          quickReactions: HEBI8_PA_DEFAULT_QUICK_REACTIONS,
           reactionsByTargetId: new Map(),
+          userReactionsByTargetId: new Map(),
           quoteLookupByTargetId: new Map(),
           onFocusTreeNode: vi.fn(),
           onReplyTo,
+          onToggleReaction: vi.fn(),
           onFlushHold: vi.fn(),
         }}
       >
@@ -741,10 +779,7 @@ describe('Hebi8 PA native StyleX components', () => {
     try {
       const StoryComponent = Hebi8PaStoriesMeta.component!;
       const view = await mount(
-        <StoryComponent
-          themeMode="dark"
-          {...(DarkConversationWithContextTree.args ?? {})}
-        />
+        <StoryComponent themeMode="dark" {...(DarkConversationWithContextTree.args ?? {})} />
       );
 
       expect(view.container.textContent).not.toContain('未调用 lody_pa_say');
@@ -799,7 +834,9 @@ describe('Hebi8 PA native StyleX components', () => {
         'LAN Hub 稳定性排查与 PA 协议拍板'
       );
       await act(async () => {
-        (view.container.querySelector('[data-testid="pa-tree-node-fld_ee55ff66"]') as HTMLElement).click();
+        (
+          view.container.querySelector('[data-testid="pa-tree-node-fld_ee55ff66"]') as HTMLElement
+        ).click();
       });
       expect(view.container.querySelector('[data-testid="pa-tree-detail"]')?.textContent).toContain(
         '早期架构探讨与 Fold-Rollover 预算收敛'
@@ -817,5 +854,364 @@ describe('Hebi8 PA native StyleX components', () => {
         value: originalMatchMedia,
       });
     }
+  });
+
+  it('supports lody and telegram message styles, per-message timestamps, Markdown rendering, copy action, and bidirectional emoji reactions', async () => {
+    const onToggleReaction = vi.fn();
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    });
+
+    const items: MessageContent[] = [
+      {
+        type: 'tool_call',
+        toolCallId: 'tc-agy-say',
+        toolName: 'mcp_lody_lody_pa_say',
+        title: 'Send reply',
+        status: 'completed',
+        _meta: {
+          lody: {
+            paSay: {
+              spokeId: 'say_tg01',
+              parts: ['第一段含 **加粗** 和 `code`', '第二段紧跟气泡'],
+              timestamp: '2026-12-07T09:30:00.000Z',
+            },
+          },
+        },
+      },
+    ];
+
+    const tgView = await mount(
+      <PaConversationContext.Provider
+        value={{
+          isPa: true,
+          messageStyle: 'telegram',
+          displayName: 'Hebi8',
+          avatar: '🐍',
+          quickReactions: ['👍', '🎉'],
+          reactionsByTargetId: new Map([['u-tg-1', ['👀']]]),
+          userReactionsByTargetId: new Map([['say_tg01', ['👍']]]),
+          quoteLookupByTargetId: new Map(),
+          userProfile: { name: 'Dreaife', image: null },
+          onFocusTreeNode: vi.fn(),
+          onReplyTo: vi.fn(),
+          onToggleReaction,
+          onFlushHold: vi.fn(),
+        }}
+      >
+        <div>
+          <PaUserBubbleView
+            turnId="u-tg-1"
+            text="检查 `devNuc` 状态"
+            timestamp="2026-12-07T09:29:00.000Z"
+            paDelivery="delivered"
+            nextSameRole={true}
+          />
+          <PaUserBubbleView
+            turnId="u-tg-2"
+            text="顺便看下日志"
+            timestamp="2026-12-07T09:29:15.000Z"
+            paDelivery="delivered"
+            nextSameRole={false}
+          />
+          <PaAssistantTurnView turnId="a-tg-1" items={items} timestamp="2026-12-07T09:30:00.000Z" />
+        </div>
+      </PaConversationContext.Provider>
+    );
+
+    expect(tgView.container.querySelectorAll('[data-testid="pa-avatar-user"]')).toHaveLength(1);
+    expect(tgView.container.querySelectorAll('[data-testid="pa-avatar-pa"]')).toHaveLength(1);
+    expect(tgView.container.querySelector('[data-testid="pa-avatar-pa"]')?.textContent).toBe('🐍');
+
+    expect(tgView.container.querySelectorAll('[data-testid="pa-user-timestamp"]')).toHaveLength(2);
+    expect(tgView.container.querySelectorAll('[data-testid="pa-bubble-timestamp"]')).toHaveLength(
+      2
+    );
+
+    expect(tgView.container.querySelector('strong')?.textContent).toBe('加粗');
+    expect(tgView.container.querySelector('code')?.textContent).toBe('devNuc');
+
+    const copyBtn = tgView.container.querySelector(
+      '[data-testid="pa-copy-btn-say_tg01-0"]'
+    ) as HTMLButtonElement;
+    await act(async () => {
+      copyBtn.click();
+    });
+    expect(writeText).toHaveBeenCalledWith('第一段含 **加粗** 和 `code`');
+
+    const reactTrigger = tgView.container.querySelector(
+      '[data-testid="pa-react-trigger-say_tg01-0"]'
+    ) as HTMLButtonElement;
+    await act(async () => {
+      reactTrigger.click();
+    });
+    const partyOpt = tgView.container.querySelector(
+      '[data-testid="pa-reaction-option-say_tg01-0-🎉"]'
+    ) as HTMLButtonElement;
+    await act(async () => {
+      partyOpt.click();
+    });
+    expect(onToggleReaction).toHaveBeenCalledWith(
+      expect.objectContaining({
+        turnId: 'a-tg-1',
+        targetId: 'say_tg01',
+        emoji: '🎉',
+        active: true,
+      })
+    );
+
+    const existingPill = tgView.container.querySelector(
+      '[data-testid="pa-reaction-pill-say_tg01-👍"]'
+    ) as HTMLButtonElement;
+    await act(async () => {
+      existingPill.click();
+    });
+    expect(onToggleReaction).toHaveBeenCalledWith(
+      expect.objectContaining({
+        turnId: 'a-tg-1',
+        targetId: 'say_tg01',
+        emoji: '👍',
+        active: false,
+      })
+    );
+  });
+
+  it('filters low-stimulus attention prompts by excluding background workers/board/schedule sessions while keeping direct PA permission blockers', async () => {
+    const paSessionId = 'sess-pa' as SessionId;
+    const setting = { paSessionId, attentionPromptScope: 'low_stimulus' as const };
+    const mkSession = (id: string, extra: Partial<SessionMeta> = {}): SessionMeta =>
+      ({
+        id: id as SessionId,
+        title: id,
+        machineId: 'mac-dev' as MachineId,
+        lastMessageAt: 2_000,
+        lastReadAt: 1_000,
+        status: { type: 'idle' } as SessionStatus,
+        ...extra,
+      }) as SessionMeta;
+
+    const sessions: SessionMeta[] = [
+      mkSession(paSessionId),
+      mkSession('sess-pa-worker-idle', { openedBySessionId: paSessionId }),
+      mkSession('sess-pa-worker-err', {
+        openedBySessionId: paSessionId,
+        lastHandledUserMsgId: 'u-err',
+        lastFailedUserMsgId: 'u-err',
+      }),
+      mkSession('sess-pa-worker-perm', {
+        openedBySessionId: paSessionId,
+        status: { type: 'requestPermission' } as SessionStatus,
+      }),
+      mkSession('sess-deep-child', {
+        parentSessionId: 'sess-standalone-1' as SessionId,
+        status: { type: 'requestPermission' } as SessionStatus,
+      }),
+      mkSession('sess-board', {
+        boardId: 'bd-1' as SessionMeta['boardId'],
+        status: { type: 'requestPermission' } as SessionStatus,
+      }),
+      mkSession('sess-schedule', {
+        scheduleId: 'sched-1',
+        lastHandledUserMsgId: 'u-sched',
+        lastFailedUserMsgId: 'u-sched',
+      }),
+      mkSession('sess-archived', {
+        isArchived: true,
+        status: { type: 'requestPermission' } as SessionStatus,
+      }),
+      mkSession('sess-standalone-unread', { lastMessageAt: 3_000, lastReadAt: 1_000 }),
+      mkSession('sess-standalone-seen', { lastMessageAt: 1_500, lastReadAt: 1_000 }),
+    ];
+
+    const unreadIds = new Set(sessions.map((s) => s.id));
+    const lowStim = selectPaAttentionPrompts({
+      setting,
+      allSessions: sessions,
+      unreadSessionIds: unreadIds,
+      lowStimulusMode: true,
+      familyReadThrough: (id) => (id === 'sess-standalone-seen' ? 2_000 : 1_000),
+    });
+
+    expect(lowStim.blockerSessions.map((s) => s.id)).toEqual(['sess-pa-worker-perm']);
+    expect(lowStim.unreadStandaloneSessions.map((s) => s.id)).toEqual(['sess-standalone-unread']);
+    expect(lowStim.prompts).toHaveLength(2);
+
+    const blockersOnly = selectPaAttentionPrompts({
+      setting: { paSessionId, attentionPromptScope: 'blockers_only' },
+      allSessions: sessions,
+      unreadSessionIds: unreadIds,
+    });
+    expect(blockersOnly.prompts.map((p) => p.kind)).toEqual(['blockers']);
+
+    const off = selectPaAttentionPrompts({
+      setting: { paSessionId, attentionPromptScope: 'off' },
+      allSessions: sessions,
+      unreadSessionIds: unreadIds,
+    });
+    expect(off.prompts).toEqual([]);
+
+    const onSelect = vi.fn();
+    const onDismiss = vi.fn();
+    const promptView = await mount(
+      <PaAttentionPrompts
+        prompts={lowStim.prompts}
+        onSelectPrompt={onSelect}
+        onDismissPrompt={onDismiss}
+      />
+    );
+    await act(async () => {
+      (
+        promptView.container.querySelector(
+          '[data-testid="pa-attention-trigger-blockers"]'
+        ) as HTMLButtonElement
+      ).click();
+    });
+    expect(onSelect).toHaveBeenCalledWith(lowStim.prompts[0]);
+
+    await act(async () => {
+      (
+        promptView.container.querySelector(
+          '[data-testid="pa-attention-dismiss-unread"]'
+        ) as HTMLButtonElement
+      ).click();
+    });
+    expect(onDismiss).toHaveBeenCalledWith('unread');
+  });
+
+  it('positions Hebi8PaSidebarRow directly below New chat in LoroSidebar and supports Settings > Hebi8 + Popover jump', async () => {
+    const sidebarView = await mount(
+      <LoroSidebar
+        activeNav="home"
+        onSelectNav={vi.fn()}
+        labels={{ home: 'New chat' }}
+        workspaces={[]}
+        afterHomeNavContent={
+          <Hebi8PaSidebarRow selected={true} displayName="小蛇" avatar="🐍" onOpen={vi.fn()} />
+        }
+        sections={[]}
+      />
+    );
+    const navButtons = [...sidebarView.container.querySelectorAll('button')];
+    const newChatIndex = navButtons.findIndex((btn) => btn.textContent?.includes('New chat'));
+    const hebi8Index = navButtons.findIndex(
+      (btn) => btn.getAttribute('data-testid') === 'hebi8-pa-sidebar-row'
+    );
+    expect(newChatIndex).toBeGreaterThanOrEqual(0);
+    expect(hebi8Index).toBe(newChatIndex + 1);
+    expect(navButtons[hebi8Index]?.textContent).toContain('小蛇');
+
+    const onChangeMessageStyle = vi.fn();
+    const onOpenAllSettings = vi.fn();
+    const setting: WorkspaceHebi8PaSetting = {
+      v: 1,
+      paSessionId: 'sess-pa' as SessionId,
+      hostMachineId: 'mac-dev' as MachineId,
+      legacyBoardsMode: 'readonly',
+      holdMs: HEBI8_PA_DEFAULT_HOLD_MS,
+      messageStyle: 'lody',
+      displayName: 'Hebi8',
+      avatar: '',
+      quickReactions: [...HEBI8_PA_DEFAULT_QUICK_REACTIONS],
+      reactionWakeMode: 'silent',
+      attentionPromptScope: 'low_stimulus',
+    };
+    const machines = [
+      {
+        id: 'mac-dev' as MachineId,
+        name: 'devNuc',
+        lanHubRole: { hosting: false },
+        lanAgents: [{ id: 'agy', name: 'Antigravity', status: 'ready' }],
+      },
+      {
+        id: 'mac-hetz' as MachineId,
+        name: 'hetz',
+        lanHubRole: { hosting: true },
+        lanAgents: [],
+      },
+    ] as unknown as MachineMeta[];
+
+    const popoverView = await mount(
+      <PaSettingsPopover
+        setting={setting}
+        machines={machines}
+        onSelectHost={vi.fn()}
+        onChangeHoldMs={vi.fn()}
+        onChangeMessageStyle={onChangeMessageStyle}
+        onOpenAllSettings={onOpenAllSettings}
+      />
+    );
+    await act(async () => {
+      (
+        popoverView.container.querySelector(
+          '[data-testid="pa-style-telegram"]'
+        ) as HTMLButtonElement
+      ).click();
+      (
+        popoverView.container.querySelector(
+          '[data-testid="pa-open-all-settings"]'
+        ) as HTMLButtonElement
+      ).click();
+    });
+    expect(onChangeMessageStyle).toHaveBeenCalledWith('telegram');
+    expect(onOpenAllSettings).toHaveBeenCalledTimes(1);
+
+    const onInitialize = vi.fn();
+    const uninitView = await mount(
+      <Hebi8SettingsView
+        setting={null}
+        machines={machines}
+        onInitialize={onInitialize}
+        onUpdateSettings={vi.fn()}
+        onSwitchHost={vi.fn()}
+      />
+    );
+    await act(async () => {
+      (
+        uninitView.container.querySelector(
+          '[data-testid="hebi8-settings-initialize"]'
+        ) as HTMLButtonElement
+      ).click();
+    });
+    expect(onInitialize).toHaveBeenCalledTimes(1);
+
+    const onUpdateSettings = vi.fn();
+    const settingsView = await mount(
+      <Hebi8SettingsView
+        setting={setting}
+        machines={machines}
+        onlineMachineIds={new Set(['mac-dev' as MachineId])}
+        onUpdateSettings={onUpdateSettings}
+        onSwitchHost={vi.fn()}
+      />
+    );
+    await act(async () => {
+      (
+        settingsView.container.querySelector(
+          '[data-testid="hebi8-setting-style-telegram"]'
+        ) as HTMLButtonElement
+      ).click();
+      (
+        settingsView.container.querySelector(
+          '[data-testid="hebi8-setting-wake-confirm_only"]'
+        ) as HTMLButtonElement
+      ).click();
+      (
+        settingsView.container.querySelector(
+          '[data-testid="hebi8-setting-attention-blockers_only"]'
+        ) as HTMLButtonElement
+      ).click();
+    });
+    expect(onUpdateSettings).toHaveBeenCalledWith({ messageStyle: 'telegram' });
+    expect(onUpdateSettings).toHaveBeenCalledWith({ reactionWakeMode: 'confirm_only' });
+    expect(onUpdateSettings).toHaveBeenCalledWith({ attentionPromptScope: 'blockers_only' });
+    expect(
+      (
+        settingsView.container.querySelector(
+          '[data-testid="hebi8-setting-host-mac-hetz"]'
+        ) as HTMLButtonElement
+      ).disabled
+    ).toBe(true);
   });
 });

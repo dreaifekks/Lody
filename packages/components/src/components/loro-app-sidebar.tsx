@@ -2747,8 +2747,8 @@ export function LoroAppSidebar({
   const paSessionMeta = useMemo(
     () =>
       hebi8Pa
-        ? sessions.find((candidate) => candidate.id === hebi8Pa.paSessionId) ??
-          allActiveSessions.find((candidate) => candidate.id === hebi8Pa.paSessionId)
+        ? (sessions.find((candidate) => candidate.id === hebi8Pa.paSessionId) ??
+          allActiveSessions.find((candidate) => candidate.id === hebi8Pa.paSessionId))
         : undefined,
     [allActiveSessions, hebi8Pa, sessions]
   );
@@ -2792,37 +2792,37 @@ export function LoroAppSidebar({
     scopedWorkspaceId,
     workspaceSlug,
   ]);
-  const sidebarBoardsContent = (
-    <>
-      {scopedWorkspaceId && (hebi8Pa || Boolean(getIpcServices()?.machineRpc.send)) ? (
-        <Hebi8PaSidebarRow
-          selected={Boolean(hebi8Pa && selectedSessionId === hebi8Pa.paSessionId)}
-          isWorking={paIsWorking}
-          isWaitingPermission={paIsWaitingPermission}
-          hasUnreadMessages={paHasUnread}
-          disabled={openingPa}
-          onOpen={() => {
-            void handleOpenHebi8Pa();
-          }}
-        />
-      ) : null}
-      {boardsEnabled ? (
-        <BoardSidebar
-          boards={boardItems}
-          routeSessionId={selectedSessionId}
-          tabSessionId={boardTab.kind === 'session' ? boardTab.sessionId : undefined}
-          collapsed={boardsCollapsed}
-          isMobile={isMobile}
-          legacyMode={hebi8Pa?.legacyBoardsMode}
-          onToggleCollapsed={() => setBoardsCollapsed(!boardsCollapsed)}
-          onOpen={handleOpenBoardRow}
-          onCreate={() => setCreatingBoard(true)}
-          onCopyUrl={handleCopyBoardUrl}
-          onArchived={handleBoardArchived}
-        />
-      ) : null}
-    </>
-  );
+  const sidebarHebi8NavContent =
+    scopedWorkspaceId && (hebi8Pa || Boolean(getIpcServices()?.machineRpc.send)) ? (
+      <Hebi8PaSidebarRow
+        selected={Boolean(hebi8Pa && selectedSessionId === hebi8Pa.paSessionId)}
+        displayName={hebi8Pa?.displayName}
+        avatar={hebi8Pa?.avatar}
+        isMobile={isMobile}
+        isWorking={paIsWorking}
+        isWaitingPermission={paIsWaitingPermission}
+        hasUnreadMessages={paHasUnread}
+        disabled={openingPa}
+        onOpen={() => {
+          void handleOpenHebi8Pa();
+        }}
+      />
+    ) : null;
+  const sidebarBoardsContent = boardsEnabled ? (
+    <BoardSidebar
+      boards={boardItems}
+      routeSessionId={selectedSessionId}
+      tabSessionId={boardTab.kind === 'session' ? boardTab.sessionId : undefined}
+      collapsed={boardsCollapsed}
+      isMobile={isMobile}
+      legacyMode={hebi8Pa?.legacyBoardsMode}
+      onToggleCollapsed={() => setBoardsCollapsed(!boardsCollapsed)}
+      onOpen={handleOpenBoardRow}
+      onCreate={() => setCreatingBoard(true)}
+      onCopyUrl={handleCopyBoardUrl}
+      onArchived={handleBoardArchived}
+    />
+  ) : null;
   // `allActiveSessions` is the only view that still contains child Tabs, so it
   // is the only place an opener→sidebar-row mapping can be resolved. Shared by
   // every list plus the keyboard nav model so they agree on where a Session
@@ -5220,6 +5220,7 @@ export function LoroAppSidebar({
         // header inset so the sidebar's first row aligns with the top bar.
         isElectronMacOS={isElectronMacOS && !isElectronFullscreen}
         activeNav={activeNav}
+        afterHomeNavContent={sidebarHebi8NavContent}
         topContent={
           <>
             <E2eeDeviceRequestsButton {...stylex.props(themeStyles.glyph)} />

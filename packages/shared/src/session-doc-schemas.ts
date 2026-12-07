@@ -325,73 +325,76 @@ export const sessionExternalHistoryCursorDocSchema = schema.LoroMap(
   { required: false }
 );
 
-export const sessionHistorySchema = schema.LoroMap({
-  id: schema.String(),
-  userTurnId: schema.String({ required: false }),
-  // Provider-native assistant turn boundary emitted by the ACP adapter.
-  // Lody stores and returns this opaque value without interpreting it.
-  acpTurnId: schema.String({ required: false }),
-  items: schema.LoroList(historyMessageItemSchema, undefined, { required: false }),
-  // Plan attached to this turn, updated via notification updates during the agent's response
-  plan: schema.LoroList(sessionPlanEntrySchema, undefined, { required: false }),
-  timestamp: schema.String(),
-  startedAt: schema.Number({ required: false }),
-  endedAt: schema.Number({ required: false }),
-  // Total time in milliseconds spent waiting for permission approvals during this turn.
-  // Effective agent working time = (endedAt - Date.parse(timestamp)) - permissionWaitMs
-  permissionWaitMs: schema.Number({ required: false }),
-  role: schema.String<Role>(),
-  status: schema.String<SessionHistoryStatus>({ required: false }),
-  scheduleRun: schema.LoroMap(
-    {
-      scheduleId: schema.String(),
-      turnId: schema.String(),
-      title: schema.String(),
-      definitionFingerprint: schema.String({ required: false }),
-      manualRunKey: schema.String({ required: false }),
-    },
-    { required: false }
-  ),
-  /** Encrypted only: the shared member's active Turn this machine-authored input was
-   * derived from. Covered by the input's signature check; never display data. */
-  derivedFrom: schema.LoroMap(
-    { sessionId: schema.String(), userTurnId: schema.String() },
-    { required: false }
-  ),
-  /** Encrypted only: this machine wrote the row by promoting a queue item. The row's
-   * signer is then not its author, so the start needs the input's own evidence. */
-  queuedInput: schema.Boolean({ required: false }),
-  /** Encrypted only: the signed execution intent record, written in the same commit
-   * as the content it covers. See `e2ee-execution-intent.ts`. */
-  e2eeIntent: schema.String({ required: false }),
-  cancellationReason: schema.String<'user_stop' | 'machine_update'>({ required: false }),
-  inputConfig: acpSessionConfigSchema,
-  /**
-   * @deprecated Use `status` instead.
-   * Kept temporarily so existing persisted docs and older UI logic remain readable.
-   */
-  read: schema.Boolean({ required: false }),
-  userId: schema.String({ required: false }),
-  author: schema.Any({ required: false }),
-  modelInfo: schema.Any({ required: false }),
-  // Assistant turns: tokens and optional estimated cost this turn consumed,
-  // summed from adapter usage deltas. A primitive JSON value
-  // (`SessionTurnTokenUsage`), replaced whole on each write.
-  tokenUsage: schema.Any({ required: false }),
-  // FileDiff 此次对话有哪些文件变更，和具体变更行数
-  fileDiff: schema.Any(),
-  // Indicates whether the agent's response for this turn has finished
-  // For assistant turns: set to true when agent completes response
-  // For user turns: always true (user messages are complete when created)
-  finished: schema.Boolean({ required: false }),
-  // Send status for user messages - only set when message delivery failed (e.g., timeout)
-  // Cleared when message is successfully retried
-  sendStatus: schema.String<SessionHistorySendStatus>({ required: false }),
-  /** Hebi8 PA user-turn delivery state (holding / queued_mid_round / delivered). */
-  paDelivery: schema.String<PaDeliveryState>({ required: false }),
-  /** Hebi8 PA reply/quote target attached to a human user turn. */
-  paReplyTo: schema.Any({ defaultLoroText: false, required: false }),
-}).catchall(schema.Any({ defaultLoroText: false }));
+export const sessionHistorySchema = schema
+  .LoroMap({
+    id: schema.String(),
+    userTurnId: schema.String({ required: false }),
+    // Provider-native assistant turn boundary emitted by the ACP adapter.
+    // Lody stores and returns this opaque value without interpreting it.
+    acpTurnId: schema.String({ required: false }),
+    items: schema.LoroList(historyMessageItemSchema, undefined, { required: false }),
+    // Plan attached to this turn, updated via notification updates during the agent's response
+    plan: schema.LoroList(sessionPlanEntrySchema, undefined, { required: false }),
+    timestamp: schema.String(),
+    startedAt: schema.Number({ required: false }),
+    endedAt: schema.Number({ required: false }),
+    // Total time in milliseconds spent waiting for permission approvals during this turn.
+    // Effective agent working time = (endedAt - Date.parse(timestamp)) - permissionWaitMs
+    permissionWaitMs: schema.Number({ required: false }),
+    role: schema.String<Role>(),
+    status: schema.String<SessionHistoryStatus>({ required: false }),
+    scheduleRun: schema.LoroMap(
+      {
+        scheduleId: schema.String(),
+        turnId: schema.String(),
+        title: schema.String(),
+        definitionFingerprint: schema.String({ required: false }),
+        manualRunKey: schema.String({ required: false }),
+      },
+      { required: false }
+    ),
+    /** Encrypted only: the shared member's active Turn this machine-authored input was
+     * derived from. Covered by the input's signature check; never display data. */
+    derivedFrom: schema.LoroMap(
+      { sessionId: schema.String(), userTurnId: schema.String() },
+      { required: false }
+    ),
+    /** Encrypted only: this machine wrote the row by promoting a queue item. The row's
+     * signer is then not its author, so the start needs the input's own evidence. */
+    queuedInput: schema.Boolean({ required: false }),
+    /** Encrypted only: the signed execution intent record, written in the same commit
+     * as the content it covers. See `e2ee-execution-intent.ts`. */
+    e2eeIntent: schema.String({ required: false }),
+    cancellationReason: schema.String<'user_stop' | 'machine_update'>({ required: false }),
+    inputConfig: acpSessionConfigSchema,
+    /**
+     * @deprecated Use `status` instead.
+     * Kept temporarily so existing persisted docs and older UI logic remain readable.
+     */
+    read: schema.Boolean({ required: false }),
+    userId: schema.String({ required: false }),
+    author: schema.Any({ required: false }),
+    modelInfo: schema.Any({ required: false }),
+    // Assistant turns: tokens and optional estimated cost this turn consumed,
+    // summed from adapter usage deltas. A primitive JSON value
+    // (`SessionTurnTokenUsage`), replaced whole on each write.
+    tokenUsage: schema.Any({ required: false }),
+    // FileDiff 此次对话有哪些文件变更，和具体变更行数
+    fileDiff: schema.Any(),
+    // Indicates whether the agent's response for this turn has finished
+    // For assistant turns: set to true when agent completes response
+    // For user turns: always true (user messages are complete when created)
+    finished: schema.Boolean({ required: false }),
+    // Send status for user messages - only set when message delivery failed (e.g., timeout)
+    // Cleared when message is successfully retried
+    sendStatus: schema.String<SessionHistorySendStatus>({ required: false }),
+    /** Hebi8 PA user-turn delivery state (holding / queued_mid_round / delivered). */
+    paDelivery: schema.String<PaDeliveryState>({ required: false }),
+    /** Hebi8 PA reply/quote target attached to a human user turn. */
+    paReplyTo: schema.Any({ defaultLoroText: false, required: false }),
+    paReactions: schema.Any({ defaultLoroText: false, required: false }),
+  })
+  .catchall(schema.Any({ defaultLoroText: false }));
 
 export const sessionSchema = schema.LoroMap({
   id: schema.String<SessionId>(),

@@ -62,6 +62,8 @@ import {
   isPaFoldTurnId,
   isSessionDocRoomId,
   listWorkspaceProjects,
+  normalizePaQuickReactions,
+  normalizeWorkspaceHebi8PaSetting,
   readPaFoldRolloverNotice,
   readWorkspaceFlockRowsFromFlock,
   resolveSessionHistoryStatus,
@@ -76,10 +78,13 @@ import {
   type PaLinePinParams,
   type PaLinePinResult,
   type PaLineTreeResult,
+  type PaReactParams,
+  type PaReactResult,
   type PaSwitchHostParams,
   type PaSwitchHostResult,
   type PaUpdateSettingsParams,
   type PaUpdateSettingsResult,
+  type ResolvedWorkspaceHebi8PaSetting,
   type WorkspaceHebi8PaSetting,
 } from '@lody/shared';
 import { getSharedPaLineStore, type PaLineStore } from './pa-line-store';
@@ -3912,6 +3917,9 @@ export class MessageHandler {
           };
         },
         stampPaSayMeta: async ({ sessionId, assistantTurnId, payload }) => {
+          if (this.store.has(sessionId) && this.store.get(sessionId).acpUpdateBuffer.length > 0) {
+            await this.flushACPUpdatesNow(sessionId).catch(() => undefined);
+          }
           const doc = await this.workspaceDocument.getOrCreateSessionDoc(sessionId);
           const backend = await this.getSessionBackend(doc);
           const turnId =
@@ -4013,6 +4021,55 @@ export class MessageHandler {
             contextWindowUsage:
               usedAfter !== undefined ? { used: usedAfter, size: 200_000 } : undefined,
           } satisfies Partial<SessionMeta>);
+        },
+        applyUserReaction: async ({ sessionId, turnId, targetId, emoji, active }) => {
+          const doc = await this.workspaceDocument.getOrCreateSessionDoc(sessionId);
+          const backend = await this.getSessionBackend(doc);
+          await backend.applyHistoryAction({
+            kind: 'pa-user-reaction',
+            turnId,
+            targetId,
+            emoji,
+            active,
+          });
+        },
+        wakeFromReaction: async ({ sessionId, reactionLine }) => {
+          const row = await this.workspaceDocument.repo.getDocMeta(getSessionRoomId(sessionId));
+          const meta = row?.meta as SessionMeta | undefined;
+          const defaults =
+            meta?.cliType && meta?.agentType
+              ? { cliType: meta.cliType, agentType: meta.agentType }
+              : await this.resolveDefaultAgentConfigForMachine(this.machineId);
+          if (!defaults.cliType || !defaults.agentType) {
+            return false;
+          }
+          const doc = await this.workspaceDocument.getOrCreateSessionDoc(sessionId);
+          const backend = await this.getSessionBackend(doc);
+          const turnId = `pa-react-${uuidV4()}`;
+          const nowMs = getServerNow();
+          const timestamp = new Date(nowMs).toISOString();
+          await backend.appendHistoryTurn({
+            id: turnId,
+            role: 'user',
+            timestamp,
+            status: 'pending',
+            paDelivery: 'delivered',
+            userId: this.userId,
+            fileDiff: [],
+            items: [{ type: 'text', text: reactionLine }],
+            inputConfig: {
+              prompt: reactionLine,
+              cliType: defaults.cliType,
+              agentType: defaults.agentType,
+              _paImmediate: true,
+            },
+          });
+          await this.workspaceDocument.repo.upsertDocMeta(getSessionRoomId(sessionId), {
+            latestUserMsgId: turnId,
+            lastMessageAt: nowMs,
+          } satisfies Partial<SessionMeta>);
+          void this.sessionDispatchWatcher?.enqueueSessionCheck(sessionId);
+          return true;
         },
       },
     });
@@ -9943,7 +10000,8 @@ export class MessageHandler {
       case 'pa/line-fold':
       case 'pa/switch-host':
       case 'pa/flush-hold':
-      case 'pa/update-settings': {
+      case 'pa/update-settings':
+      case 'pa/react': {
         return await this.handlePaRpcDirect(request.method, request.params);
       }
       default: {
@@ -9955,7 +10013,7 @@ export class MessageHandler {
 
   private async readWorkspacePaSetting(options?: {
     sync?: boolean;
-  }): Promise<WorkspaceHebi8PaSetting | null> {
+  }): Promise<ResolvedWorkspaceHebi8PaSetting | null> {
     const flockDocId = getWorkspaceFlockDocId(this.workspaceId);
     if (options?.sync) {
       await this.workspaceDocument
@@ -10034,7 +10092,8 @@ export class MessageHandler {
       | 'pa/line-fold'
       | 'pa/switch-host'
       | 'pa/flush-hold'
-      | 'pa/update-settings',
+      | 'pa/update-settings'
+      | 'pa/react',
     params: unknown
   ): Promise<T> {
     const response = await this.handleRemoteMachineRpcProxy({
@@ -10058,7 +10117,8 @@ export class MessageHandler {
       | 'pa/line-fold'
       | 'pa/switch-host'
       | 'pa/flush-hold'
-      | 'pa/update-settings',
+      | 'pa/update-settings'
+      | 'pa/react',
     rawParams: unknown
   ): Promise<
     | PaEnsureResult
@@ -10069,6 +10129,7 @@ export class MessageHandler {
     | PaSwitchHostResult
     | PaFlushHoldResult
     | PaUpdateSettingsResult
+    | PaReactResult
   > {
     if (method === 'pa/ensure') {
       const params = (rawParams ?? {}) as PaEnsureParams;
@@ -10137,13 +10198,19 @@ export class MessageHandler {
         createdAt: nowIso,
       } satisfies Partial<SessionMeta>);
 
-      const nextSetting: WorkspaceHebi8PaSetting = {
+      const nextSetting = normalizeWorkspaceHebi8PaSetting({
         v: 1,
         paSessionId,
         hostMachineId: chosenHost,
         legacyBoardsMode: params.legacyBoardsMode ?? existing?.legacyBoardsMode ?? 'readonly',
         holdMs: params.holdMs ?? existing?.holdMs ?? HEBI8_PA_DEFAULT_HOLD_MS,
-      };
+        messageStyle: existing?.messageStyle,
+        displayName: existing?.displayName,
+        avatar: existing?.avatar,
+        quickReactions: existing?.quickReactions,
+        reactionWakeMode: existing?.reactionWakeMode,
+        attentionPromptScope: existing?.attentionPromptScope,
+      })!;
       await this.writeWorkspacePaSetting(nextSetting);
       return { setting: nextSetting, created: true };
     }
@@ -10159,12 +10226,30 @@ export class MessageHandler {
         params.holdMs !== undefined
           ? Math.max(0, Math.min(HEBI8_PA_MAX_HOLD_MS, Math.round(params.holdMs)))
           : setting.holdMs;
-      const nextLegacyBoardsMode = params.legacyBoardsMode ?? setting.legacyBoardsMode;
-      const updated: WorkspaceHebi8PaSetting = {
+      const nextDisplayName =
+        params.displayName !== undefined && params.displayName.trim().length > 0
+          ? params.displayName.trim().slice(0, 48)
+          : setting.displayName;
+      const nextAvatar =
+        params.avatar !== undefined ? params.avatar.trim().slice(0, 512) : setting.avatar;
+      const nextQuickReactions =
+        params.quickReactions !== undefined
+          ? normalizePaQuickReactions(params.quickReactions)
+          : setting.quickReactions;
+      const updated = normalizeWorkspaceHebi8PaSetting({
         ...setting,
         holdMs: nextHoldMs,
-        legacyBoardsMode: nextLegacyBoardsMode,
-      };
+        legacyBoardsMode: params.legacyBoardsMode ?? setting.legacyBoardsMode,
+        messageStyle: params.messageStyle ?? setting.messageStyle,
+        displayName: nextDisplayName,
+        avatar: nextAvatar,
+        quickReactions: nextQuickReactions,
+        reactionWakeMode: params.reactionWakeMode ?? setting.reactionWakeMode,
+        attentionPromptScope: params.attentionPromptScope ?? setting.attentionPromptScope,
+      });
+      if (!updated) {
+        throw new Error('PA_INVALID_SETTINGS:Failed to validate Hebi8 settings update.');
+      }
       await this.writeWorkspacePaSetting(updated);
       return { ok: true, setting: updated };
     }
@@ -10221,7 +10306,7 @@ export class MessageHandler {
           ...(targetDefaults.agentType ? { agentType: targetDefaults.agentType } : {}),
         } satisfies Partial<SessionMeta>);
 
-        const updated: WorkspaceHebi8PaSetting = {
+        const updated: ResolvedWorkspaceHebi8PaSetting = {
           ...setting,
           hostMachineId: targetHostId,
         };
@@ -10263,6 +10348,10 @@ export class MessageHandler {
     if (method === 'pa/flush-hold') {
       const flushed = await this.paRuntime.flushHold(setting.paSessionId);
       return { ok: true, flushedCount: flushed.flushedCount };
+    }
+    if (method === 'pa/react') {
+      const params = rawParams as PaReactParams;
+      return await this.paRuntime.recordUserReaction(setting.paSessionId, params, setting);
     }
     throw new Error(`Unsupported PA RPC method: ${String(method)}`);
   }

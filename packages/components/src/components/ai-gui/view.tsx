@@ -470,6 +470,23 @@ const TRANSITION_COLORS = {
 } as const;
 
 const viewStyles = stylex.create({
+  paUserRow: {
+    paddingTop: '6px',
+    paddingBottom: '8px',
+  },
+  paUserRowGroupedPrev: {
+    paddingTop: '3px',
+  },
+  paUserRowGroupedNext: {
+    paddingBottom: '3px',
+  },
+  paAssistantRow: {
+    paddingTop: '6px',
+    paddingBottom: '6px',
+  },
+  paAssistantRowEndsRound: {
+    paddingBottom: '10px',
+  },
   userActionTransition: {
     transitionProperty: 'opacity',
     transitionDuration: '150ms',
@@ -1788,7 +1805,8 @@ type AssistantVirtualContent =
       isLive: boolean;
       /** Suppresses finished timestamp/duration/fork while background wakeup work streams. */
       suppressFinishedMetadata?: boolean;
-    };
+    }
+  | { kind: 'pa_turn' };
 
 type AssistantChatVirtualRow = {
   type: 'assistant';
@@ -1810,6 +1828,8 @@ type StandardChatVirtualRow = {
   /** Absolute turn index (the `empty` item uses its list position). */
   messageIndex: number;
   item: SessionMessageItem | EmptySessionItem;
+  paPrevSameRole?: boolean;
+  paNextSameRole?: boolean;
 };
 
 type PlaceholderChatVirtualRow = {
@@ -2399,38 +2419,63 @@ const agentAvatarSessionMetaEqual = (
  * Memoized item renderer to prevent unnecessary re-renders during scrolling.
  * Virtua recommends memoizing render functions for optimal performance.
  */
+const PaRowGroupingContext = createContext<{ prevSameRole: boolean; nextSameRole: boolean }>({
+  prevSameRole: false,
+  nextSameRole: false,
+});
+
 const ChatItem = memo(function ChatItem({
   item,
   renderMessageRow,
   noMessagesLabel,
   emptyState,
+  paPrevSameRole = false,
+  paNextSameRole = false,
 }: {
   item: ChatStreamItem;
   renderMessageRow: SessionChatStreamViewProps['renderMessageRow'];
   noMessagesLabel: string;
   emptyState?: React.ReactNode;
+  paPrevSameRole?: boolean;
+  paNextSameRole?: boolean;
 }) {
+  const paContext = usePaConversationContext();
+  const paGrouping = useMemo(
+    () => ({ prevSameRole: paPrevSameRole, nextSameRole: paNextSameRole }),
+    [paNextSameRole, paPrevSameRole]
+  );
   if (item.type === 'message') {
     // Skip empty agent messages entirely so the padding wrapper doesn't cause visual jitter
     const msg = item.message;
     if (msg.role === 'assistant' && !msg.items.length && !(msg.plan && msg.plan.length > 0)) {
       return null;
     }
+    const isPaUser = Boolean(paContext && msg.role === 'user');
     return (
-      <ConversationColumn
-        {...stylex.props(
-          conversationSurface.message,
-          msg.role === 'user' && conversationSurface.userMessage,
-          msg.role === 'system' &&
-            msg.items.some(isOperationSurfaceItem) &&
-            conversationSurface.operationSurface
-        )}
-      >
-        {renderMessageRow({
-          message: item.message,
-          sessionId: item.sessionId,
-        })}
-      </ConversationColumn>
+      <PaRowGroupingContext.Provider value={paGrouping}>
+        <ConversationColumn
+          {...stylex.props(
+            isPaUser
+              ? [
+                  viewStyles.paUserRow,
+                  paPrevSameRole && viewStyles.paUserRowGroupedPrev,
+                  paNextSameRole && viewStyles.paUserRowGroupedNext,
+                ]
+              : [
+                  conversationSurface.message,
+                  msg.role === 'user' && conversationSurface.userMessage,
+                  msg.role === 'system' &&
+                    msg.items.some(isOperationSurfaceItem) &&
+                    conversationSurface.operationSurface,
+                ]
+          )}
+        >
+          {renderMessageRow({
+            message: item.message,
+            sessionId: item.sessionId,
+          })}
+        </ConversationColumn>
+      </PaRowGroupingContext.Provider>
     );
   }
   if (emptyState) {
@@ -2447,19 +2492,25 @@ function areChatItemsEqual(
     renderMessageRow: SessionChatStreamViewProps['renderMessageRow'];
     noMessagesLabel: string;
     emptyState?: React.ReactNode;
+    paPrevSameRole?: boolean;
+    paNextSameRole?: boolean;
   }>,
   next: Readonly<{
     item: ChatStreamItem;
     renderMessageRow: SessionChatStreamViewProps['renderMessageRow'];
     noMessagesLabel: string;
     emptyState?: React.ReactNode;
+    paPrevSameRole?: boolean;
+    paNextSameRole?: boolean;
   }>
 ): boolean {
   return (
     previous.item === next.item &&
     previous.renderMessageRow === next.renderMessageRow &&
     previous.noMessagesLabel === next.noMessagesLabel &&
-    previous.emptyState === next.emptyState
+    previous.emptyState === next.emptyState &&
+    previous.paPrevSameRole === next.paPrevSameRole &&
+    previous.paNextSameRole === next.paNextSameRole
   );
 }
 
@@ -2584,6 +2635,7 @@ type AssistantTurnRowsCacheEntry = {
   compactNativeEnabled: boolean;
   backgroundTaskStatusMode: SessionBackgroundTaskStatus['mode'] | null;
   prevUserCanceled: boolean;
+  paMode: boolean;
 };
 const assistantTurnRowsCache = new WeakMap<SessionMessageItem, AssistantTurnRowsCacheEntry>();
 
@@ -2670,6 +2722,7 @@ export const buildChatVirtualRows = ({
   surfaceKey = '',
   compactNativeEnabled = false,
   backgroundTaskStatusMode = null,
+  paMode = false,
 }: {
   /** Experimental tool calls rendered as their own surface; see `agent-surfaces`. */
   surfaceKey?: AgentSurfaceKey;
@@ -2685,6 +2738,7 @@ export const buildChatVirtualRows = ({
   groupCreatedSessions?: boolean;
   compactNativeEnabled?: boolean;
   backgroundTaskStatusMode?: SessionBackgroundTaskStatus['mode'] | null;
+  paMode?: boolean;
 }): ChatVirtualRow[] => {
   const rows: ChatVirtualRow[] = [];
 
@@ -2724,10 +2778,24 @@ export const buildChatVirtualRows = ({
           position += 1;
         }
       }
+      const prevItem = items[position - 1];
+      const nextItemAfterGroup = items[position + 1];
+      const paPrevSameRole =
+        paMode &&
+        item.message.role === 'user' &&
+        prevItem?.type === 'message' &&
+        prevItem.message.role === 'user';
+      const paNextSameRole =
+        paMode &&
+        item.message.role === 'user' &&
+        nextItemAfterGroup?.type === 'message' &&
+        nextItemAfterGroup.message.role === 'user';
       rows.push({
         type: 'standard',
         key: item.message.id,
         messageIndex,
+        paPrevSameRole,
+        paNextSameRole,
         groupedItems: groupedItems.length > 1 ? groupedItems : undefined,
         item:
           groupedItems.length === 1
@@ -2749,6 +2817,25 @@ export const buildChatVirtualRows = ({
       nextItem?.type === 'message'
         ? nextItem.message.role === 'user'
         : nextItem?.type === 'placeholder' && nextItem.row.role === 'user';
+    if (paMode) {
+      const hasAnyRenderablePaContent =
+        message.finished !== true ||
+        extractPaSaysFromHistoryItems(message.items).length > 0 ||
+        message.items.some((entry) => entry.type === 'text' && entry.text.trim().length > 0);
+      if (hasAnyRenderablePaContent) {
+        rows.push({
+          type: 'assistant',
+          key: `assistant:${message.id}:pa-turn`,
+          messageIndex,
+          item,
+          content: { kind: 'pa_turn' },
+          isFirstRowForMessage: true,
+          isLastRowForMessage: true,
+          endsRound: nextIsUser,
+        });
+      }
+      continue;
+    }
     const fileDiffs =
       messageFileDiffEntriesByTurn === undefined
         ? (message.fileDiff ?? EMPTY_EDITED_FILE_ENTRIES)
@@ -2785,7 +2872,8 @@ export const buildChatVirtualRows = ({
       cachedRows.expansionVersion === expansionVersion &&
       cachedRows.compactNativeEnabled === compactNativeEnabled &&
       cachedRows.backgroundTaskStatusMode === turnBackgroundMode &&
-      cachedRows.prevUserCanceled === prevUserCanceled
+      cachedRows.prevUserCanceled === prevUserCanceled &&
+      cachedRows.paMode === paMode
     ) {
       rows.push(...cachedRows.rows);
       continue;
@@ -3565,6 +3653,7 @@ export const buildChatVirtualRows = ({
       compactNativeEnabled,
       backgroundTaskStatusMode: turnBackgroundMode,
       prevUserCanceled,
+      paMode,
     });
     rows.push(...assistantRows);
   }
@@ -3677,6 +3766,8 @@ const engineRowOf = (row: ChatVirtualRow): EngineRow => {
       return { ...base, turnId, estimate: ENGINE_ROW_ESTIMATE_PX.subagentTasks };
     case 'footer':
       return { ...base, turnId, estimate: ENGINE_ROW_ESTIMATE_PX.footer };
+    case 'pa_turn':
+      return { ...base, turnId, estimate: ENGINE_ROW_ESTIMATE_PX.content };
   }
   return { ...base, turnId, estimate: ENGINE_ROW_ESTIMATE_PX.content };
 };
@@ -3957,6 +4048,8 @@ export const SessionChatStreamView = forwardRef<
     }, []);
 
     const copyContextAvailable = onCopyContext !== undefined;
+    const paContext = usePaConversationContext();
+    const paMode = paContext !== null;
     const surfaceKey = useAtomValue(agentSurfaceKeyAtom);
     const streamingThoughtPreviewEnabled = useAtomValue(streamingThoughtPreviewFeatureEnabledAtom);
     const selectionLayouts = selectionLayoutsRef.current;
@@ -3979,6 +4072,7 @@ export const SessionChatStreamView = forwardRef<
         groupCreatedSessions: messageSelection === null,
         compactNativeEnabled: streamingThoughtPreviewEnabled,
         backgroundTaskStatusMode,
+        paMode,
       });
       if (!localUserMessages?.length) return rows;
       const local = new Map(localUserMessages.map((message) => [message.id, message]));
@@ -4020,6 +4114,7 @@ export const SessionChatStreamView = forwardRef<
       messageFileDiffEntriesByTurn,
       streamingThoughtPreviewEnabled,
       backgroundTaskStatusMode,
+      paMode,
     ]);
     const queuedBehindActiveTurnKey = useMemo(() => {
       const ids = collectQueuedBehindActiveAssistantIds(items);
@@ -4927,6 +5022,8 @@ export const SessionChatStreamView = forwardRef<
                 renderMessageRow={renderMessageRow}
                 noMessagesLabel={noMessagesLabel}
                 emptyState={emptyState}
+                paPrevSameRole={row.paPrevSameRole}
+                paNextSameRole={row.paNextSameRole}
               />
             </MessageSelectionRow>
           );
@@ -5240,6 +5337,7 @@ export const MessageRowView = memo(function MessageRowView({
 }) {
   const { i18n } = useTranslation();
   const paContext = usePaConversationContext();
+  const paRowGrouping = useContext(PaRowGroupingContext);
   const timestampLabel = formatConversationTimestamp(message.timestamp, {
     locale: toIntlLocale(i18n?.resolvedLanguage ?? i18n?.language),
   });
@@ -5269,17 +5367,20 @@ export const MessageRowView = memo(function MessageRowView({
         .join('\n')
         .trim();
       return (
-        <ConversationColumn>
-          <PaUserBubbleView
-            turnId={message.id}
-            text={text}
-            paDelivery={message.paDelivery}
-            paReplyTo={message.paReplyTo ?? message.inputConfig?.paReplyTo}
-            reactions={paContext.reactionsByTargetId.get(message.id)}
-            onReplyTo={paContext.onReplyTo}
-            onFlushHold={paContext.onFlushHold}
-          />
-        </ConversationColumn>
+        <PaUserBubbleView
+          turnId={message.id}
+          text={text}
+          timestamp={message.timestamp}
+          paDelivery={message.paDelivery}
+          paReplyTo={message.paReplyTo ?? message.inputConfig?.paReplyTo}
+          reactions={paContext.reactionsByTargetId.get(message.id)}
+          messageStyle={paContext.messageStyle}
+          showAvatar={!paRowGrouping.nextSameRole}
+          userName={paContext.userProfile?.name ?? user?.name}
+          userAvatar={paContext.userProfile?.image ?? user?.image}
+          onReplyTo={paContext.onReplyTo}
+          onFlushHold={paContext.onFlushHold}
+        />
       );
     }
     const UserRow = isContinueDeliveryTurn(message) ? ContinueTurnRowView : UserMessageRowView;
@@ -8864,6 +8965,8 @@ const areAssistantVirtualContentsEqual = (
         a.isLive === b.isLive &&
         a.suppressFinishedMetadata === b.suppressFinishedMetadata
       );
+    case 'pa_turn':
+      return b.kind === 'pa_turn';
     default:
       return false;
   }
@@ -8942,31 +9045,32 @@ const AssistantChatItem = memo(function AssistantChatItem({
   const { content } = row;
   const isMobile = useIsMobile();
   const paContext = usePaConversationContext();
-  if (paContext) {
-    const paSays = extractPaSaysFromHistoryItems(message.items);
-    if (paSays.length > 0) {
-      if (row.isFirstRowForMessage) {
-        const durationMs = resolveSessionHistoryDurationMs(message);
-        return (
-          <ConversationColumn>
-            <PaAssistantTurnView
-              items={message.items}
-              isStreaming={message.finished !== true}
-              durationSeconds={durationMs !== null ? durationMs / 1000 : undefined}
-              quoteLookup={paContext.quoteLookupByTargetId}
-              onReplyTo={paContext.onReplyTo}
-            />
-          </ConversationColumn>
-        );
-      }
-      const isCreatedSessionCard =
-        content.kind === 'activity_detail' &&
-        content.entry.content.type === 'tool_call' &&
-        (content.entry.content.title?.includes('lody_session_create') ?? false);
-      if (!isCreatedSessionCard) {
-        return null;
-      }
-    }
+  if (paContext && content.kind === 'pa_turn') {
+    const durationMs = resolveSessionHistoryDurationMs(message);
+    return (
+      <ConversationColumn
+        {...stylex.props(
+          viewStyles.paAssistantRow,
+          row.endsRound && viewStyles.paAssistantRowEndsRound
+        )}
+      >
+        <PaAssistantTurnView
+          turnId={message.id}
+          items={message.items}
+          messageTimestamp={message.timestamp}
+          isStreaming={message.finished !== true}
+          durationSeconds={durationMs !== null ? durationMs / 1000 : undefined}
+          messageStyle={paContext.messageStyle}
+          displayName={paContext.displayName}
+          avatar={paContext.avatar}
+          quickReactions={paContext.quickReactions}
+          quoteLookup={paContext.quoteLookupByTargetId}
+          userReactionsByTargetId={paContext.userReactionsByTargetId}
+          onReplyTo={paContext.onReplyTo}
+          onToggleReaction={paContext.onToggleReaction}
+        />
+      </ConversationColumn>
+    );
   }
   const handleMouseLeave = (event: ReactMouseEvent<HTMLDivElement>) => {
     const nextTurn =

@@ -5,6 +5,7 @@ import { isElectronRenderer } from '../../lib/electron';
 import { useAtomValue } from 'jotai';
 import { lodyAgentFeatureEnabledAtom } from '../../atoms/settings';
 import { getIpcServices } from '../../lib/electron-ipc-client';
+import { useWorkspaceCatalog } from '../../hooks/use-workspace-catalog';
 import { useWorkspaceFeature } from '../../hooks/use-workspace-feature';
 import {
   Brain,
@@ -37,6 +38,7 @@ export type SettingsTabId =
   | 'appearance'
   | 'keyboard-shortcuts'
   | 'workspace'
+  | 'hebi8'
   | 'shares'
   | 'people'
   | 'machines'
@@ -60,6 +62,7 @@ export type SettingsPath =
   | '/$workspaceName/settings/appearance'
   | '/$workspaceName/settings/keyboard-shortcuts'
   | '/$workspaceName/settings/workspace'
+  | '/$workspaceName/settings/hebi8'
   | '/$workspaceName/settings/shares'
   | '/$workspaceName/settings/people'
   | '/$workspaceName/settings/machines'
@@ -148,6 +151,14 @@ export const SETTINGS_TAB_CONFIGS: SettingsTabConfig[] = [
     icon: Building2,
     capability: 'cloudAccount',
     path: '/$workspaceName/settings/workspace',
+  },
+  {
+    id: 'hebi8',
+    section: 'workspace',
+    labelKey: 'settings.tabs.hebi8',
+    descriptionKey: 'settings.categories.hebi8.description',
+    icon: Sparkles,
+    path: '/$workspaceName/settings/hebi8',
   },
   {
     id: 'machines',
@@ -288,6 +299,11 @@ export function useVisibleSettingsTabs(): SettingsTabConfig[] {
   const localDesktop = isLocalAppPlatform() && isElectronRenderer();
   const shortcutsAllowed = useWorkspaceFeature('shortcuts');
   const sharingAllowed = useWorkspaceFeature('sharing');
+  const workspaceCatalog = useWorkspaceCatalog();
+  const hebi8Available =
+    isLocalAppPlatform() ||
+    Boolean(getIpcServices()?.machineRpc.send) ||
+    Boolean(workspaceCatalog.hebi8Pa);
   return SETTINGS_TAB_CONFIGS.filter(
     (tab) =>
       (tab.capability === undefined ||
@@ -298,7 +314,8 @@ export function useVisibleSettingsTabs(): SettingsTabConfig[] {
       (!tab.lodyAgent || lodyAgentEnabled) &&
       (!tab.workspaceBundleHost || Boolean(getIpcServices()?.workspaceBundle)) &&
       (tab.id !== 'prompt-shortcuts' || shortcutsAllowed) &&
-      (tab.id !== 'shares' || sharingAllowed)
+      (tab.id !== 'shares' || sharingAllowed) &&
+      (tab.id !== 'hebi8' || hebi8Available)
   );
 }
 
@@ -312,6 +329,7 @@ export function getActiveSettingsTabId(pathname: string): SettingsTabId | null {
     ['/settings/keyboard-shortcuts', 'keyboard-shortcuts'],
     ['/settings/my-machines', 'machines'],
     ['/settings/workspace', 'workspace'],
+    ['/settings/hebi8', 'hebi8'],
     ['/settings/shares', 'shares'],
     ['/settings/people', 'workspace'],
     ['/settings/machines', 'machines'],

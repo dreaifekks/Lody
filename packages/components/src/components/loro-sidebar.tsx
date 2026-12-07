@@ -683,6 +683,9 @@ export interface LoroSidebarProps {
 
   activeNav?: LoroSidebarNavKey | null;
 
+  /** Optional fixed navigation item rendered directly below the "New chat" (home) NavButton. */
+  afterHomeNavContent?: ReactNode;
+
   topContent?: ReactNode;
   /**
    * The Boards section, first in the scroll viewport after Pinned and in both
@@ -1341,6 +1344,7 @@ export const LoroSidebar = memo(function LoroSidebar({
   minWidth,
   maxWidth = MAX_DESKTOP_SIDEBAR_WIDTH,
   activeNav = null,
+  afterHomeNavContent,
   topContent,
   boardsContent,
   desktopFilterAction,
@@ -2172,6 +2176,7 @@ export const LoroSidebar = memo(function LoroSidebar({
             onClick={onHomeClicked}
             shortcut={newChatBinding}
           />
+          {afterHomeNavContent}
           {onTodayClicked && !isMobile ? (
             <NavButton
               active={activeNav === 'today'}

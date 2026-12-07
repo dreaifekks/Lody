@@ -1053,4 +1053,150 @@ describe('PaRuntime deterministic full-duplex lifecycle', () => {
     await runtime.endHostTransfer(paSessionId, true);
     runtime.dispose();
   });
+
+  it('stamps ISO timestamps on multiple recordSay calls in one round and routes user reactions per reactionWakeMode', async () => {
+    const stampedSays: PaSayPayload[] = [];
+    const appliedReactions: Array<{
+      sessionId: SessionId;
+      turnId?: string;
+      targetId: string;
+      emoji: string;
+      active: boolean;
+    }> = [];
+    const wakes: string[] = [];
+
+    const runtime = new PaRuntime({
+      workspaceId,
+      hostMachineId,
+      lineStore: store,
+      callbacks: {
+        stampPaSayMeta: async ({ payload }) => {
+          stampedSays.push(payload);
+        },
+        applyUserReaction: async (args) => {
+          appliedReactions.push(args);
+        },
+        wakeFromReaction: async ({ reactionLine }) => {
+          wakes.push(reactionLine);
+          return true;
+        },
+      },
+    });
+
+    await runtime.beginRound({
+      sessionId: paSessionId,
+      userTurnId: 'u-r1',
+      assistantTurnId: 'a-r1',
+      rawPromptText: '开始检查',
+      freshAcpSession: false,
+    });
+
+    const say1 = await runtime.recordSay(paSessionId, { parts: ['第一条气泡'] });
+    await vi.advanceTimersByTimeAsync(5_000);
+    const say2 = await runtime.recordSay(paSessionId, { parts: ['第二条气泡'] });
+
+    expect(say1.paSay.timestamp).toBe('2026-12-07T10:00:00.000Z');
+    expect(say2.paSay.timestamp).toBe('2026-12-07T10:00:05.000Z');
+    expect(say1.spokeId).not.toBe(say2.spokeId);
+    expect(stampedSays.map((s) => s.spokeId)).toEqual([say1.spokeId, say2.spokeId]);
+
+    const inRoundReact = await runtime.recordUserReaction(
+      paSessionId,
+      {
+        turnId: 'a-r1',
+        targetId: say1.spokeId,
+        quote: '第一条气泡',
+        emoji: '👀',
+        active: true,
+      },
+      { reactionWakeMode: 'always' }
+    );
+    expect(inRoundReact).toEqual({ ok: true, queued: true, woke: false });
+    expect(appliedReactions).toHaveLength(1);
+    expect(runtime.consumeStepUnreadReminder(paSessionId)).toContain('lody_pa_read');
+
+    const readRes = await runtime.readUnread(paSessionId);
+    expect(readRes.text).toContain(`[Reaction] 用户对 ${say1.spokeId}`);
+    expect(readRes.text).toContain('👀');
+    expect(runtime.getPendingReactionCount(paSessionId)).toBe(0);
+
+    await runtime.finishRound({
+      sessionId: paSessionId,
+      cancelled: false,
+      stopReason: 'end_turn',
+    });
+
+    const silentRes = await runtime.recordUserReaction(
+      paSessionId,
+      {
+        turnId: 'a-r1',
+        targetId: say2.spokeId,
+        quote: '第二条气泡',
+        emoji: '👍',
+        active: true,
+      },
+      { reactionWakeMode: 'silent' }
+    );
+    expect(silentRes).toEqual({ ok: true, queued: true, woke: false });
+    expect(wakes).toEqual([]);
+
+    const nextRound = await runtime.beginRound({
+      sessionId: paSessionId,
+      userTurnId: 'u-r2',
+      assistantTurnId: 'a-r2',
+      rawPromptText: '继续下一步',
+      freshAcpSession: false,
+    });
+    expect(nextRound.promptText).toContain(`[Reaction] 用户对 ${say2.spokeId}`);
+    expect(nextRound.promptText).toContain('👍');
+    expect(runtime.getPendingReactionCount(paSessionId)).toBe(0);
+    await runtime.finishRound({
+      sessionId: paSessionId,
+      cancelled: false,
+      stopReason: 'end_turn',
+    });
+
+    const nonConfirm = await runtime.recordUserReaction(
+      paSessionId,
+      {
+        turnId: 'a-r1',
+        targetId: say1.spokeId,
+        quote: '第一条气泡',
+        emoji: '🤔',
+        active: true,
+      },
+      { reactionWakeMode: 'confirm_only' }
+    );
+    expect(nonConfirm.woke).toBe(false);
+    expect(wakes).toHaveLength(0);
+
+    const confirmWake = await runtime.recordUserReaction(
+      paSessionId,
+      {
+        turnId: 'a-r1',
+        targetId: say1.spokeId,
+        quote: '第一条气泡',
+        emoji: '👌',
+        active: true,
+      },
+      { reactionWakeMode: 'confirm_only' }
+    );
+    expect(confirmWake).toEqual({ ok: true, queued: false, woke: true });
+    expect(wakes).toHaveLength(1);
+    expect(wakes[0]).toContain('👌');
+
+    const removed = await runtime.recordUserReaction(
+      paSessionId,
+      {
+        turnId: 'a-r1',
+        targetId: say1.spokeId,
+        quote: '第一条气泡',
+        emoji: '👌',
+        active: false,
+      },
+      { reactionWakeMode: 'always' }
+    );
+    expect(removed).toEqual({ ok: true, queued: false, woke: false });
+    runtime.dispose();
+  });
 });

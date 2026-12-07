@@ -1,7 +1,5 @@
 export { Hebi8PaSidebarRow, type Hebi8PaSidebarRowProps } from './hebi8-pa-sidebar-row';
-export { PaSettingsPopover, type PaSettingsPopoverProps } from './pa-settings-popover';
-export { PaContextTreePanel, type PaContextTreePanelProps } from './pa-context-tree-panel';
-export { PaFoldRolloverDivider, type PaFoldRolloverDividerProps } from './pa-fold-rollover-divider';
+export { PaAvatar, isSafePaAvatarImageUrl, type PaAvatarProps } from './pa-avatar';
 export {
   PaAssistantTurnView,
   PaUserBubbleView,
@@ -9,14 +7,20 @@ export {
   type PaUserBubbleViewProps,
 } from './pa-conversation-stream';
 export {
-  PaUnreadUpdatesChip,
+  PaAttentionPrompts,
   PaReplyChip,
-  type PaUnreadUpdatesChipProps,
+  PaUnreadUpdatesChip,
+  type PaAttentionPromptsProps,
   type PaReplyChipProps,
+  type PaUnreadUpdatesChipProps,
 } from './pa-composer-chrome';
+export { PaContextTreePanel, type PaContextTreePanelProps } from './pa-context-tree-panel';
 export {
   PaConversationContext,
   usePaConversationContext,
   type PaConversationContextValue,
+  type PaToggleReactionInput,
 } from './pa-context';
-export { useHebi8Pa } from './use-hebi8-pa';
+export { PaFoldRolloverDivider, type PaFoldRolloverDividerProps } from './pa-fold-rollover-divider';
+export { PaSettingsPopover, type PaSettingsPopoverProps } from './pa-settings-popover';
+export { selectPaAttentionPrompts, useHebi8Pa, type PaAttentionPromptItem } from './use-hebi8-pa';

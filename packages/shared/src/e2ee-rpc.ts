@@ -52,6 +52,7 @@ type E2eeLocalOnlyMethod =
   | 'pa/switch-host'
   | 'pa/flush-hold'
   | 'pa/update-settings'
+  | 'pa/react'
   | 'session/dispatch-turn'
   | 'session/preview-endpoint-acquire'
   | 'session/preview-endpoint-release'

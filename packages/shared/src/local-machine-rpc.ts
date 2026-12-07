@@ -16,6 +16,8 @@ import {
   PaSwitchHostResultSchema,
   PaUpdateSettingsParamsSchema,
   PaUpdateSettingsResultSchema,
+  PaReactParamsSchema,
+  PaReactResultSchema,
 } from './hebi8-pa';
 import { SESSION_FILE_MAX_COUNT } from './ai';
 import {
@@ -1025,6 +1027,10 @@ export const LocalMachineRpcRequestSchema = z.discriminatedUnion('method', [
     params: PaUpdateSettingsParamsSchema,
   }).strict(),
   BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('pa/react'),
+    params: PaReactParamsSchema,
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
     method: z.literal('session/cancel'),
     params: z
       .object({
@@ -1356,6 +1362,7 @@ export const LocalMachineRpcResultSchema = z.union([
   PaSwitchHostResultSchema,
   PaFlushHoldResultSchema,
   PaUpdateSettingsResultSchema,
+  PaReactResultSchema,
   // Before the looser session responses, which would strip its fields.
   MachineVoiceResponseSchema,
   SessionHistoryReadResponseSchema,

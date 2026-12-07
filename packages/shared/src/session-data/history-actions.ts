@@ -11,7 +11,11 @@ import {
 } from './permission-request';
 import type { MessageContent } from '../ai';
 import {
-  provisionalPaSaySpokeId,
+  extractPaSayFromToolCall,
+  isPaSayToolCall,
+  isProvisionalPaSay,
+  paSayContentSignature,
+  parsePaSayFromMeta,
   type PaDeliveryState,
   type PaSayPayload,
 } from '../hebi8-pa';
@@ -103,6 +107,13 @@ export type HistoryAction =
       turnId: string;
       toolCallId?: string;
       paSay: PaSayPayload;
+    }
+  | {
+      kind: 'pa-user-reaction';
+      turnId: string;
+      targetId: string;
+      emoji: string;
+      active: boolean;
     };
 
 /** Which actions can be committed by reading exactly one body. */
@@ -114,7 +125,8 @@ export function historyActionTarget(action: HistoryAction): string | undefined {
     action.kind === 'assistant-file-diff' ||
     action.kind === 'assistant-token-usage' ||
     action.kind === 'pa-delivery' ||
-    action.kind === 'pa-say-meta'
+    action.kind === 'pa-say-meta' ||
+    action.kind === 'pa-user-reaction'
     ? action.turnId
     : undefined;
 }
@@ -307,8 +319,101 @@ export function applyHistoryAction(
     case 'assistant-items': {
       const entry = history.find((t) => t.id === action.turnId && t.role === 'assistant');
       if (!entry) return { turns: history, matched: false };
-      entry.items =
-        action.mode === 'append' ? [...(entry.items ?? []), ...action.items] : action.items;
+      if (action.mode === 'append') {
+        entry.items = [...(entry.items ?? []), ...action.items];
+      } else {
+        const prevItems = entry.items ?? [];
+        const prevAuthoritativeByToolCallId = new Map<
+          string,
+          ReturnType<typeof parsePaSayFromMeta>
+        >();
+        for (const prevItem of prevItems) {
+          if (prevItem.type !== 'tool_call') continue;
+          const prevSay = parsePaSayFromMeta(prevItem._meta);
+          if (prevSay && !isProvisionalPaSay(prevSay, prevItem.toolCallId)) {
+            prevAuthoritativeByToolCallId.set(prevItem.toolCallId, prevSay);
+          }
+        }
+
+        const mergedItems: MessageContent[] = action.items.map((item) => {
+          if (item.type !== 'tool_call') return item;
+          const prevSay = prevAuthoritativeByToolCallId.get(item.toolCallId);
+          if (!prevSay) return item;
+          const incomingSay = extractPaSayFromToolCall(item);
+          if (incomingSay && !isProvisionalPaSay(incomingSay, item.toolCallId)) {
+            return item;
+          }
+          const prevMeta =
+            item._meta && typeof item._meta === 'object'
+              ? (item._meta as Record<string, unknown>)
+              : {};
+          const prevLody =
+            prevMeta.lody && typeof prevMeta.lody === 'object'
+              ? (prevMeta.lody as Record<string, unknown>)
+              : {};
+          return {
+            ...item,
+            _meta: {
+              ...prevMeta,
+              lody: { ...prevLody, paSay: prevSay },
+            },
+          };
+        });
+
+        const presentAuthoritativeSpokeIds = new Set<string>();
+        const presentToolCallIds = new Set<string>();
+        for (const item of mergedItems) {
+          if (item.type !== 'tool_call') continue;
+          presentToolCallIds.add(item.toolCallId);
+          const parsed = extractPaSayFromToolCall(item);
+          if (parsed && !isProvisionalPaSay(parsed, item.toolCallId)) {
+            presentAuthoritativeSpokeIds.add(parsed.spokeId);
+          }
+        }
+
+        const findItemIndex = (
+          items: readonly MessageContent[],
+          candidate: MessageContent
+        ): number => {
+          if (candidate.type !== 'tool_call') return -1;
+          const candidateSpokeId = parsePaSayFromMeta(candidate._meta)?.spokeId;
+          return items.findIndex((item) => {
+            if (item.type !== 'tool_call') return false;
+            if (item.toolCallId === candidate.toolCallId) return true;
+            if (candidateSpokeId) {
+              const itemSay = extractPaSayFromToolCall(item);
+              if (itemSay?.spokeId === candidateSpokeId) return true;
+            }
+            return false;
+          });
+        };
+
+        for (let prevIdx = 0; prevIdx < prevItems.length; prevIdx += 1) {
+          const prevItem = prevItems[prevIdx]!;
+          if (prevItem.type !== 'tool_call') continue;
+          const prevSay = parsePaSayFromMeta(prevItem._meta);
+          if (!prevSay || isProvisionalPaSay(prevSay, prevItem.toolCallId)) continue;
+          if (
+            presentAuthoritativeSpokeIds.has(prevSay.spokeId) ||
+            presentToolCallIds.has(prevItem.toolCallId)
+          ) {
+            continue;
+          }
+          let insertAt = 0;
+          for (let back = prevIdx - 1; back >= 0; back -= 1) {
+            const anchorIdx = findItemIndex(mergedItems, prevItems[back]!);
+            if (anchorIdx >= 0) {
+              insertAt = anchorIdx + 1;
+              break;
+            }
+          }
+          mergedItems.splice(insertAt, 0, prevItem);
+          presentAuthoritativeSpokeIds.add(prevSay.spokeId);
+          presentToolCallIds.add(prevItem.toolCallId);
+        }
+
+        entry.items = mergedItems;
+      }
       return { turns: history, matched: true };
     }
     case 'user-status':
@@ -402,31 +507,38 @@ export function applyHistoryAction(
       const target = history.find((entry) => entry.id === action.turnId);
       if (!target) return { turns: history, matched: false };
       target.items ??= [];
-      const existing = [...target.items]
-        .reverse()
-        .find((item): item is Extract<MessageContent, { type: 'tool_call' }> => {
-          if (item.type !== 'tool_call') return false;
-          if (action.toolCallId !== undefined) return item.toolCallId === action.toolCallId;
-          const isSayCall =
-            item.toolName === 'lody_pa_say' ||
-            item.toolName?.endsWith('__lody_pa_say') === true ||
-            item.title === 'lody_pa_say';
-          if (!isSayCall) return false;
-          const existingPaSay =
-            item._meta &&
-            typeof item._meta === 'object' &&
-            'lody' in item._meta &&
-            item._meta.lody &&
-            typeof item._meta.lody === 'object' &&
-            'paSay' in (item._meta.lody as Record<string, unknown>)
-              ? ((item._meta.lody as Record<string, unknown>).paSay as
-                  | { spokeId?: unknown }
-                  | undefined)
-              : undefined;
-          if (!existingPaSay || typeof existingPaSay.spokeId !== 'string') return true;
-          if (existingPaSay.spokeId === action.paSay.spokeId) return true;
-          return existingPaSay.spokeId === provisionalPaSaySpokeId(item.toolCallId);
-        });
+      const incomingSignature = paSayContentSignature(action.paSay);
+      const bySpokeId = target.items.find(
+        (item): item is Extract<MessageContent, { type: 'tool_call' }> =>
+          item.type === 'tool_call' &&
+          parsePaSayFromMeta(item._meta)?.spokeId === action.paSay.spokeId
+      );
+      const byToolCallId =
+        !bySpokeId && action.toolCallId !== undefined
+          ? target.items.find(
+              (item): item is Extract<MessageContent, { type: 'tool_call' }> =>
+                item.type === 'tool_call' && item.toolCallId === action.toolCallId
+            )
+          : undefined;
+      const byProvisional =
+        !bySpokeId && !byToolCallId && action.toolCallId === undefined
+          ? [...target.items]
+              .reverse()
+              .find((item): item is Extract<MessageContent, { type: 'tool_call' }> => {
+                if (item.type !== 'tool_call' || item.status === 'failed') return false;
+                if (!isPaSayToolCall(item)) return false;
+                const existingMetaSay = parsePaSayFromMeta(item._meta);
+                if (existingMetaSay && !isProvisionalPaSay(existingMetaSay, item.toolCallId)) {
+                  return false;
+                }
+                const extracted = existingMetaSay ?? extractPaSayFromToolCall(item);
+                if (extracted) {
+                  return paSayContentSignature(extracted) === incomingSignature;
+                }
+                return item.status !== 'completed';
+              })
+          : undefined;
+      const existing = bySpokeId ?? byToolCallId ?? byProvisional;
       if (existing) {
         const prevMeta =
           existing._meta && typeof existing._meta === 'object'
@@ -452,6 +564,38 @@ export function applyHistoryAction(
         content: [{ type: 'content', content: { type: 'text', text: readable } }],
         _meta: { lody: { paSay: action.paSay } },
       });
+      return { turns: history, matched: true };
+    }
+    case 'pa-user-reaction': {
+      const target = history.find((entry) => entry.id === action.turnId);
+      if (!target) return { turns: history, matched: false };
+      const emoji = action.emoji.trim();
+      const targetId = action.targetId.trim();
+      if (!emoji || !targetId) return { turns: history, matched: false };
+      const currentMap =
+        target.paReactions && typeof target.paReactions === 'object'
+          ? { ...target.paReactions }
+          : {};
+      const prevList = Array.isArray(currentMap[targetId]) ? [...currentMap[targetId]] : [];
+      if (action.active) {
+        if (prevList.includes(emoji)) return { turns: history, matched: true };
+        if (prevList.length < 24) prevList.push(emoji);
+        currentMap[targetId] = prevList;
+        target.paReactions = currentMap;
+      } else {
+        const nextList = prevList.filter((item) => item !== emoji);
+        if (nextList.length === prevList.length) return { turns: history, matched: true };
+        if (nextList.length > 0) {
+          currentMap[targetId] = nextList;
+        } else {
+          delete currentMap[targetId];
+        }
+        if (Object.keys(currentMap).length > 0) {
+          target.paReactions = currentMap;
+        } else {
+          Reflect.deleteProperty(target, 'paReactions');
+        }
+      }
       return { turns: history, matched: true };
     }
   }

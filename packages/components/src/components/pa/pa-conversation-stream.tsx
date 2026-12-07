@@ -1,22 +1,41 @@
 import * as stylex from '@stylexjs/stylex';
-import { colors } from '@lody/ui/tokens/colors.stylex';
-import { radius, space, text } from '@lody/ui/tokens/scales.stylex';
-import { ArrowUp, ChevronRight, Clock3, CornerUpLeft, Terminal } from 'lucide-react';
-import { useState, type ReactNode } from 'react';
+import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
+import { radius, space, text, z } from '@lody/ui/tokens/scales.stylex';
 import {
+  ArrowUp,
+  Check,
+  ChevronRight,
+  Clock3,
+  Copy,
+  CornerUpLeft,
+  SmilePlus,
+  Terminal,
+} from 'lucide-react';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import {
+  HEBI8_PA_DEFAULT_QUICK_REACTIONS,
+  HEBI8_PA_TITLE,
   extractPaSaysFromHistoryItems,
   extractPaVisibleAssistantText,
+  isPaSayToolCall,
   type MessageContent,
   type PaDeliveryState,
+  type PaMessageStyle,
   type PaReplyTo,
   type PaSayPayload,
 } from '@lody/shared';
+import { MarkdownRenderer } from '@/components/ai-gui/markdown-renderer';
+import { conversation } from '@/components/ai-gui/conversation.tokens.stylex';
+import { writeTextToClipboard } from '@/lib/clipboard';
+import { formatConversationTimestamp } from '@/lib/format-conversation-timestamp';
+import { PaAvatar } from './pa-avatar';
+import { usePaConversationContext } from './pa-context';
 
 const styles = stylex.create({
   turnStack: {
     display: 'flex',
     flexDirection: 'column',
-    gap: space[2],
+    gap: '6px',
     width: '100%',
     minWidth: 0,
   },
@@ -46,7 +65,8 @@ const styles = stylex.create({
   workTraceBox: {
     display: 'flex',
     flexDirection: 'column',
-    gap: space[1.5],
+    gap: '6px',
+    marginTop: '6px',
     paddingInlineStart: space[3],
     borderInlineStartWidth: '1.5px',
     borderInlineStartStyle: 'solid',
@@ -57,20 +77,79 @@ const styles = stylex.create({
     whiteSpace: 'pre-wrap',
     overflowWrap: 'anywhere',
   },
-  bubbleRow: {
+  lodyAssistantItem: {
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'flex-start',
+    gap: '4px',
+    width: '100%',
+    minWidth: 0,
+  },
+  lodyAssistantBlock: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[1.5],
+    width: '100%',
+    minWidth: 0,
+    color: conversation.reading,
+    fontSize: text.bodySize,
+    lineHeight: text.bodyLeading,
+  },
+  lodyMetaRow: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: space[1.5],
+    minHeight: '22px',
+  },
+  lodyMetaRowUser: {
+    justifyContent: 'flex-end',
+  },
+  timestampText: {
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
+    color: colors.tertiaryLabel,
+    fontVariantNumeric: 'tabular-nums',
+    whiteSpace: 'nowrap',
+    userSelect: 'none',
+  },
+  tgRow: {
+    display: 'flex',
+    alignItems: 'flex-end',
+    gap: space[2],
+    width: '100%',
+    minWidth: 0,
+  },
+  tgRowUser: {
+    flexDirection: 'row-reverse',
+  },
+  tgAvatarSlot: {
+    width: '28px',
+    flexShrink: 0,
+    display: 'flex',
+    alignItems: 'flex-end',
+    justifyContent: 'center',
+  },
+  tgBubbleColumn: {
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'flex-start',
+    gap: '4px',
+    maxWidth: 'min(82%, 100%)',
+    minWidth: 0,
+  },
+  tgBubbleColumnUser: {
+    alignItems: 'flex-end',
+  },
+  bubbleActionLine: {
     position: 'relative',
     display: 'flex',
     alignItems: 'flex-end',
     gap: space[1.5],
-    maxWidth: 'min(84%, 100%)',
+    maxWidth: '100%',
     minWidth: 0,
   },
-  bubbleRowUser: {
-    alignSelf: 'flex-end',
+  bubbleActionLineUser: {
     flexDirection: 'row-reverse',
-  },
-  bubbleRowAssistant: {
-    alignSelf: 'flex-start',
   },
   userBubbleColumn: {
     display: 'flex',
@@ -78,6 +157,15 @@ const styles = stylex.create({
     alignItems: 'flex-end',
     gap: '4px',
     width: '100%',
+    minWidth: 0,
+  },
+  lodyUserRow: {
+    position: 'relative',
+    display: 'flex',
+    alignItems: 'flex-end',
+    flexDirection: 'row-reverse',
+    gap: space[1.5],
+    maxWidth: 'min(84%, 100%)',
     minWidth: 0,
   },
   assistantBubble: {
@@ -93,8 +181,6 @@ const styles = stylex.create({
     color: colors.label,
     fontSize: text.bodySize,
     lineHeight: text.bodyLeading,
-    whiteSpace: 'pre-wrap',
-    wordBreak: 'break-word',
     overflowWrap: 'anywhere',
   },
   userBubble: {
@@ -106,16 +192,17 @@ const styles = stylex.create({
     paddingInline: space[3],
     paddingBlock: space[2],
     borderRadius: radius.large,
-    backgroundColor: colors.wellBackground,
-    color: colors.label,
+    backgroundColor: conversation.bubbleFill,
+    color: conversation.reading,
     fontSize: text.bodySize,
     lineHeight: text.bodyLeading,
-    whiteSpace: 'pre-wrap',
-    wordBreak: 'break-word',
     overflowWrap: 'anywhere',
     borderWidth: '1px',
     borderStyle: 'solid',
     borderColor: 'transparent',
+  },
+  userBubbleTg: {
+    backgroundColor: colors.wellBackground,
   },
   userBubbleQueued: {
     borderStyle: 'dashed',
@@ -126,6 +213,18 @@ const styles = stylex.create({
     borderStyle: 'dashed',
     borderColor: colors.accent,
     backgroundColor: 'transparent',
+  },
+  bubbleFooterInline: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'flex-end',
+    gap: '4px',
+    marginTop: '-2px',
+  },
+  markdownBody: {
+    minWidth: 0,
+    maxWidth: '100%',
+    overflowWrap: 'anywhere',
   },
   quoteBar: {
     display: 'flex',
@@ -140,6 +239,7 @@ const styles = stylex.create({
     lineHeight: text.footnoteLeading,
     overflow: 'hidden',
     minWidth: 0,
+    maxWidth: '100%',
   },
   quoteText: {
     overflow: 'hidden',
@@ -147,26 +247,75 @@ const styles = stylex.create({
     whiteSpace: 'nowrap',
     minWidth: 0,
   },
+  actionCluster: {
+    position: 'relative',
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: '2px',
+    opacity: { default: 0, ':focus-within': 1 },
+    pointerEvents: { default: 'none', ':focus-within': 'auto' },
+    transitionProperty: 'opacity',
+    transitionDuration: '120ms',
+    flexShrink: 0,
+  },
+  actionClusterVisible: {
+    opacity: 1,
+    pointerEvents: 'auto',
+  },
   hoverAction: {
     display: 'inline-flex',
     alignItems: 'center',
     justifyContent: 'center',
-    width: '24px',
-    height: '24px',
+    width: '22px',
+    height: '22px',
+    padding: 0,
     borderWidth: 0,
     borderRadius: radius.small,
     backgroundColor: { default: 'transparent', ':hover': colors.hoverFill },
     color: { default: colors.tertiaryLabel, ':hover': colors.label },
-    opacity: { default: 0, ':focus-visible': 1 },
-    pointerEvents: { default: 'none', ':focus-visible': 'auto' },
     cursor: 'pointer',
     flexShrink: 0,
-    transitionProperty: 'opacity, background-color, color',
+    transitionProperty: 'background-color, color',
     transitionDuration: '120ms',
   },
-  hoverActionVisible: {
-    opacity: 1,
-    pointerEvents: 'auto',
+  hoverActionActive: {
+    color: colors.accent,
+    backgroundColor: colors.hoverFill,
+  },
+  reactionPicker: {
+    position: 'absolute',
+    bottom: 'calc(100% + 4px)',
+    insetInlineStart: 0,
+    zIndex: z.popover,
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: '2px',
+    paddingInline: space[1.5],
+    paddingBlock: '3px',
+    borderRadius: radius.full,
+    backgroundColor: colors.elevatedBackground,
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: colors.separator,
+    boxShadow: shadow.popover,
+    whiteSpace: 'nowrap',
+  },
+  reactionPickerBtn: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    width: '26px',
+    height: '26px',
+    padding: 0,
+    borderWidth: 0,
+    borderRadius: radius.full,
+    backgroundColor: { default: 'transparent', ':hover': colors.hoverFill },
+    fontSize: '14px',
+    lineHeight: 1,
+    cursor: 'pointer',
+  },
+  reactionPickerBtnActive: {
+    backgroundColor: colors.selectedFill,
   },
   flushButton: {
     display: 'inline-flex',
@@ -191,7 +340,6 @@ const styles = stylex.create({
     display: 'flex',
     flexWrap: 'wrap',
     gap: space[1],
-    marginTop: '-2px',
   },
   reactionRowUser: {
     justifyContent: 'flex-end',
@@ -208,15 +356,12 @@ const styles = stylex.create({
     borderColor: colors.separator,
     fontSize: text.footnoteSize,
     lineHeight: 1,
-  },
-  fallbackText: {
-    fontSize: text.bodySize,
-    lineHeight: text.bodyLeading,
     color: colors.label,
-    whiteSpace: 'pre-wrap',
-    wordBreak: 'break-word',
-    overflowWrap: 'anywhere',
-    minWidth: 0,
+  },
+  reactionPillButton: {
+    cursor: 'pointer',
+    borderColor: { default: colors.separator, ':hover': colors.accent },
+    backgroundColor: { default: colors.elevatedBackground, ':hover': colors.hoverFill },
   },
   cardSlotWrap: {
     display: 'flex',
@@ -230,12 +375,166 @@ const styles = stylex.create({
   },
 });
 
+function formatPaTimestamp(value: string | number | undefined): string {
+  if (value === undefined || value === '') return '';
+  return formatConversationTimestamp(value);
+}
+
+function useCopyMicroFeedback(textToCopy: string) {
+  const [copied, setCopied] = useState(false);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => {
+    return () => {
+      if (timerRef.current) clearTimeout(timerRef.current);
+    };
+  }, []);
+  const copy = useCallback(() => {
+    void writeTextToClipboard(textToCopy);
+    setCopied(true);
+    if (timerRef.current) clearTimeout(timerRef.current);
+    timerRef.current = setTimeout(() => setCopied(false), 1500);
+  }, [textToCopy]);
+  return { copied, copy };
+}
+
+function PaAssistantActionBar({
+  targetId,
+  copyText,
+  visible,
+  quickReactions,
+  activeReactions,
+  onReply,
+  onToggleReaction,
+  onPickerOpenChange,
+}: {
+  targetId: string;
+  copyText: string;
+  visible: boolean;
+  quickReactions: readonly string[];
+  activeReactions: readonly string[];
+  onReply?: () => void;
+  onToggleReaction?: (emoji: string, active: boolean) => void;
+  onPickerOpenChange?: (open: boolean) => void;
+}) {
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const { copied, copy } = useCopyMicroFeedback(copyText);
+
+  const updatePicker = useCallback(
+    (next: boolean) => {
+      setPickerOpen(next);
+      onPickerOpenChange?.(next);
+    },
+    [onPickerOpenChange]
+  );
+
+  useEffect(() => {
+    if (!pickerOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        updatePicker(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [pickerOpen, updatePicker]);
+
+  return (
+    <div
+      {...stylex.props(
+        styles.actionCluster,
+        (visible || pickerOpen) && styles.actionClusterVisible
+      )}
+    >
+      {onToggleReaction ? (
+        <>
+          <button
+            type="button"
+            aria-label="添加表情回应"
+            aria-expanded={pickerOpen}
+            data-testid={`pa-react-trigger-${targetId}`}
+            onClick={() => updatePicker(!pickerOpen)}
+            {...stylex.props(styles.hoverAction, pickerOpen && styles.hoverActionActive)}
+          >
+            <SmilePlus size={13} />
+          </button>
+          {pickerOpen ? (
+            <div
+              role="toolbar"
+              aria-label="快捷表情回应"
+              data-testid={`pa-reaction-picker-${targetId}`}
+              {...stylex.props(styles.reactionPicker)}
+            >
+              {quickReactions.map((emoji) => {
+                const isActive = activeReactions.includes(emoji);
+                return (
+                  <button
+                    key={emoji}
+                    type="button"
+                    aria-pressed={isActive}
+                    aria-label={`回应 ${emoji}`}
+                    data-testid={`pa-reaction-option-${targetId}-${emoji}`}
+                    onClick={() => {
+                      onToggleReaction(emoji, !isActive);
+                      updatePicker(false);
+                    }}
+                    {...stylex.props(
+                      styles.reactionPickerBtn,
+                      isActive && styles.reactionPickerBtnActive
+                    )}
+                  >
+                    {emoji}
+                  </button>
+                );
+              })}
+            </div>
+          ) : null}
+        </>
+      ) : null}
+      {onReply ? (
+        <button
+          type="button"
+          aria-label="引用回复"
+          data-testid={`pa-reply-btn-${targetId}`}
+          onClick={onReply}
+          {...stylex.props(styles.hoverAction)}
+        >
+          <CornerUpLeft size={13} />
+        </button>
+      ) : null}
+      <button
+        type="button"
+        aria-label={copied ? '已复制' : '复制正文'}
+        data-testid={`pa-copy-btn-${targetId}`}
+        onClick={copy}
+        {...stylex.props(styles.hoverAction)}
+      >
+        {copied ? <Check size={13} /> : <Copy size={13} />}
+      </button>
+    </div>
+  );
+}
+
 export interface PaAssistantTurnViewProps {
+  turnId?: string;
   items: readonly MessageContent[] | undefined;
+  messageTimestamp?: string;
+  timestamp?: string;
   isStreaming?: boolean;
   durationSeconds?: number;
+  messageStyle?: PaMessageStyle;
+  displayName?: string;
+  avatar?: string;
+  quickReactions?: readonly string[];
   quoteLookup?: ReadonlyMap<string, { from: PaReplyTo['from']; quote: string }>;
+  userReactionsByTargetId?: ReadonlyMap<string, string[]>;
   onReplyTo?: (target: PaReplyTo) => void;
+  onToggleReaction?: (input: {
+    turnId: string;
+    targetId: string;
+    quote: string;
+    emoji: string;
+    active: boolean;
+  }) => void;
   /** Optional rendered single-row `CreatedSessionOperationCard` children for cross-dir dispatches. */
   sessionCards?: readonly {
     id: string;
@@ -245,99 +544,221 @@ export interface PaAssistantTurnViewProps {
   }[];
 }
 
-function PaAssistantBubbleItem({
-  say,
-  part,
-  partIdx,
+function PaAssistantSegmentItem({
+  turnId,
+  targetId,
+  replyButtonTestId,
+  body,
+  timestampLabel,
   resolvedQuote,
+  messageStyle,
+  showAvatar,
+  displayName,
+  avatar,
+  quickReactions,
+  reactions,
+  isStreaming,
   onReplyTo,
+  onToggleReaction,
 }: {
-  say: PaSayPayload;
-  part: string;
-  partIdx: number;
+  turnId: string;
+  targetId: string;
+  replyButtonTestId: string;
+  body: string;
+  timestampLabel: string;
   resolvedQuote?: { from: PaReplyTo['from']; quote: string };
+  messageStyle: PaMessageStyle;
+  showAvatar: boolean;
+  displayName: string;
+  avatar: string;
+  quickReactions: readonly string[];
+  reactions: readonly string[];
+  isStreaming: boolean;
   onReplyTo?: (target: PaReplyTo) => void;
+  onToggleReaction?: (input: {
+    turnId: string;
+    targetId: string;
+    quote: string;
+    emoji: string;
+    active: boolean;
+  }) => void;
 }) {
   const [hovered, setHovered] = useState(false);
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const quoteText = body.slice(0, 140);
+  const handleReply = onReplyTo
+    ? () =>
+        onReplyTo({
+          targetId,
+          from: 'pa',
+          quote: quoteText,
+        })
+    : undefined;
+  const handleToggleReaction = onToggleReaction
+    ? (emoji: string, active: boolean) =>
+        onToggleReaction({
+          turnId,
+          targetId,
+          quote: quoteText,
+          emoji,
+          active,
+        })
+    : undefined;
+
+  const reactionPills =
+    reactions.length > 0 ? (
+      <div data-testid={`pa-reactions-${targetId}`} {...stylex.props(styles.reactionRow)}>
+        {reactions.map((emoji) =>
+          handleToggleReaction ? (
+            <button
+              key={emoji}
+              type="button"
+              aria-pressed="true"
+              aria-label={`取消 ${emoji}`}
+              data-testid={`pa-reaction-pill-${targetId}-${emoji}`}
+              onClick={() => handleToggleReaction(emoji, false)}
+              {...stylex.props(styles.reactionPill, styles.reactionPillButton)}
+            >
+              {emoji}
+            </button>
+          ) : (
+            <span key={emoji} {...stylex.props(styles.reactionPill)}>
+              {emoji}
+            </span>
+          )
+        )}
+      </div>
+    ) : null;
+
+  if (messageStyle === 'telegram') {
+    return (
+      <div
+        data-testid="pa-say-bubble"
+        data-pa-style="telegram"
+        onMouseEnter={() => setHovered(true)}
+        onMouseLeave={() => setHovered(false)}
+        {...stylex.props(styles.tgRow)}
+      >
+        <div {...stylex.props(styles.tgAvatarSlot)}>
+          {showAvatar ? <PaAvatar kind="pa" avatar={avatar} name={displayName} size="md" /> : null}
+        </div>
+        <div {...stylex.props(styles.tgBubbleColumn)}>
+          <div {...stylex.props(styles.bubbleActionLine)}>
+            <div {...stylex.props(styles.assistantBubble)}>
+              {resolvedQuote ? (
+                <div {...stylex.props(styles.quoteBar)}>
+                  <span {...stylex.props(styles.quoteText)}>{resolvedQuote.quote}</span>
+                </div>
+              ) : null}
+              <div {...stylex.props(styles.markdownBody)}>
+                <MarkdownRenderer text={body} compact flush isStreaming={isStreaming} />
+              </div>
+              {timestampLabel ? (
+                <div {...stylex.props(styles.bubbleFooterInline)}>
+                  <span data-testid="pa-bubble-timestamp" {...stylex.props(styles.timestampText)}>
+                    {timestampLabel}
+                  </span>
+                </div>
+              ) : null}
+            </div>
+            <PaAssistantActionBar
+              targetId={replyButtonTestId}
+              copyText={body}
+              visible={hovered || pickerOpen}
+              quickReactions={quickReactions}
+              activeReactions={reactions}
+              onReply={handleReply}
+              onToggleReaction={handleToggleReaction}
+              onPickerOpenChange={setPickerOpen}
+            />
+          </div>
+          {reactionPills}
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div
       data-testid="pa-say-bubble"
+      data-pa-style="lody"
       onMouseEnter={() => setHovered(true)}
       onMouseLeave={() => setHovered(false)}
-      {...stylex.props(styles.bubbleRow, styles.bubbleRowAssistant)}
+      {...stylex.props(styles.lodyAssistantItem)}
     >
-      <div {...stylex.props(styles.assistantBubble)}>
-        {partIdx === 0 && resolvedQuote ? (
+      <div {...stylex.props(styles.lodyAssistantBlock)}>
+        {resolvedQuote ? (
           <div {...stylex.props(styles.quoteBar)}>
             <span {...stylex.props(styles.quoteText)}>{resolvedQuote.quote}</span>
           </div>
         ) : null}
-        <span>{part}</span>
+        <div {...stylex.props(styles.markdownBody)}>
+          <MarkdownRenderer text={body} compact flush isStreaming={isStreaming} />
+        </div>
       </div>
-      {onReplyTo ? (
-        <button
-          type="button"
-          aria-label="引用回复"
-          data-testid={`pa-reply-btn-${say.spokeId}-${partIdx}`}
-          onClick={() =>
-            onReplyTo({
-              targetId: say.spokeId,
-              from: 'pa',
-              quote: part.slice(0, 140),
-            })
-          }
-          {...stylex.props(styles.hoverAction, hovered && styles.hoverActionVisible)}
-        >
-          <CornerUpLeft size={13} />
-        </button>
-      ) : null}
+      <div {...stylex.props(styles.lodyMetaRow)}>
+        {timestampLabel ? (
+          <span data-testid="pa-bubble-timestamp" {...stylex.props(styles.timestampText)}>
+            {timestampLabel}
+          </span>
+        ) : null}
+        <PaAssistantActionBar
+          targetId={replyButtonTestId}
+          copyText={body}
+          visible={hovered || pickerOpen}
+          quickReactions={quickReactions}
+          activeReactions={reactions}
+          onReply={handleReply}
+          onToggleReaction={handleToggleReaction}
+          onPickerOpenChange={setPickerOpen}
+        />
+      </div>
+      {reactionPills}
     </div>
   );
 }
 
-/**
- * Native Hebi8 PA assistant turn view:
- * - When `>= 1` `lody_pa_say` calls exist: folds thought/tool/raw text into a borderless
- *   single-line toggle (`思考中` / `工作了 Xs`) and renders `parts` as compact bubbles with
- *   optional 2px quote bars, hover-only `<CornerUpLeft />`, and emoji reaction pills.
- * - When `0` `lody_pa_say` calls exist: falls back to plain main-rail visible text.
- */
 export function PaAssistantTurnView({
+  turnId = 'pa-assistant',
   items,
+  messageTimestamp,
+  timestamp,
   isStreaming = false,
   durationSeconds,
-  quoteLookup,
-  onReplyTo,
+  messageStyle: messageStyleProp,
+  displayName: displayNameProp,
+  avatar: avatarProp,
+  quickReactions: quickReactionsProp,
+  quoteLookup: quoteLookupProp,
+  userReactionsByTargetId: userReactionsByTargetIdProp,
+  onReplyTo: onReplyToProp,
+  onToggleReaction: onToggleReactionProp,
   sessionCards,
 }: PaAssistantTurnViewProps) {
+  const paContext = usePaConversationContext();
+  const effectiveTimestamp = messageTimestamp ?? timestamp;
+  const messageStyle: PaMessageStyle = messageStyleProp ?? paContext?.messageStyle ?? 'lody';
+  const displayName = displayNameProp ?? paContext?.displayName ?? HEBI8_PA_TITLE;
+  const avatar = avatarProp ?? paContext?.avatar ?? '';
+  const quickReactions =
+    quickReactionsProp ?? paContext?.quickReactions ?? HEBI8_PA_DEFAULT_QUICK_REACTIONS;
+  const quoteLookup = quoteLookupProp ?? paContext?.quoteLookupByTargetId;
+  const userReactionsByTargetId = userReactionsByTargetIdProp ?? paContext?.userReactionsByTargetId;
+  const onReplyTo = onReplyToProp ?? paContext?.onReplyTo;
+  const onToggleReaction = onToggleReactionProp ?? paContext?.onToggleReaction;
   const [workOpen, setWorkOpen] = useState(false);
   const paSays = extractPaSaysFromHistoryItems(items);
-
-  if (paSays.length === 0) {
-    const visibleText = extractPaVisibleAssistantText(items);
-    if (!visibleText && (!sessionCards || sessionCards.length === 0)) return null;
-    return (
-      <div data-testid="pa-assistant-fallback" {...stylex.props(styles.turnStack)}>
-        {visibleText ? <div {...stylex.props(styles.fallbackText)}>{visibleText}</div> : null}
-        {sessionCards?.map((card) => (
-          <div key={card.id} {...stylex.props(styles.cardSlotWrap)}>
-            <div {...stylex.props(styles.cardSlotBody)}>{card.element}</div>
-          </div>
-        ))}
-      </div>
-    );
-  }
 
   const foldedTraces: string[] = [];
   for (const item of items ?? []) {
     if (item.type === 'thought' && item.text.trim()) {
       foldedTraces.push(item.text.trim());
     } else if (item.type === 'tool_call') {
-      const title = item.title?.trim() || item.kind || 'tool';
-      if (!title.includes('lody_pa_say')) {
+      if (!isPaSayToolCall(item)) {
+        const title = item.title?.trim() || item.toolName || item.kind || 'tool';
         foldedTraces.push(`⚙ ${title}`);
       }
-    } else if (item.type === 'text' && item.text.trim()) {
+    } else if (paSays.length > 0 && item.type === 'text' && item.text.trim()) {
       foldedTraces.push(item.text.trim());
     }
   }
@@ -348,8 +769,99 @@ export function PaAssistantTurnView({
       ? `工作了 ${Math.round(durationSeconds)}s`
       : '工作了 1s';
 
+  if (paSays.length === 0) {
+    const visibleText = extractPaVisibleAssistantText(items);
+    const hasCards = Boolean(sessionCards && sessionCards.length > 0);
+    if (!visibleText && !hasCards && !isStreaming) return null;
+    const fallbackTimestamp = formatPaTimestamp(effectiveTimestamp);
+    const fallbackReactions = userReactionsByTargetId?.get(turnId) ?? [];
+    return (
+      <div
+        data-testid="pa-assistant-turn"
+        data-pa-style={messageStyle}
+        {...stylex.props(styles.turnStack)}
+      >
+        {isStreaming || foldedTraces.length > 0 ? (
+          <div>
+            <button
+              type="button"
+              data-testid="pa-work-toggle"
+              aria-expanded={workOpen}
+              onClick={() => setWorkOpen((prev) => !prev)}
+              {...stylex.props(styles.workToggle)}
+            >
+              <span>{workLabel}</span>
+              <ChevronRight
+                size={12}
+                aria-hidden
+                {...stylex.props(styles.workChevron, workOpen && styles.workChevronOpen)}
+              />
+            </button>
+            {workOpen && foldedTraces.length > 0 ? (
+              <div data-testid="pa-work-trace" {...stylex.props(styles.workTraceBox)}>
+                {foldedTraces.map((trace, idx) => (
+                  <div key={idx}>{trace}</div>
+                ))}
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+        {visibleText ? (
+          <div data-testid="pa-assistant-fallback">
+            <PaAssistantSegmentItem
+              turnId={turnId}
+              targetId={turnId}
+              replyButtonTestId={turnId}
+              body={visibleText}
+              timestampLabel={fallbackTimestamp}
+              messageStyle={messageStyle}
+              showAvatar={true}
+              displayName={displayName}
+              avatar={avatar}
+              quickReactions={quickReactions}
+              reactions={fallbackReactions}
+              isStreaming={isStreaming}
+              onReplyTo={onReplyTo}
+              onToggleReaction={onToggleReaction}
+            />
+          </div>
+        ) : null}
+        {sessionCards?.map((card) => (
+          <div key={card.id} {...stylex.props(styles.cardSlotWrap)}>
+            <div {...stylex.props(styles.cardSlotBody)}>{card.element}</div>
+          </div>
+        ))}
+      </div>
+    );
+  }
+
+  const flattenedSegments: Array<{
+    say: PaSayPayload;
+    part: string;
+    partIdx: number;
+    resolvedQuote?: { from: PaReplyTo['from']; quote: string };
+    timestampLabel: string;
+  }> = [];
+  for (const say of paSays) {
+    const resolvedQuote = say.replyTo ? quoteLookup?.get(say.replyTo) : undefined;
+    const tsLabel = formatPaTimestamp(say.timestamp ?? effectiveTimestamp);
+    say.parts.forEach((part, partIdx) => {
+      flattenedSegments.push({
+        say,
+        part,
+        partIdx,
+        resolvedQuote: partIdx === 0 ? resolvedQuote : undefined,
+        timestampLabel: tsLabel,
+      });
+    });
+  }
+
   return (
-    <div data-testid="pa-assistant-turn" {...stylex.props(styles.turnStack)}>
+    <div
+      data-testid="pa-assistant-turn"
+      data-pa-style={messageStyle}
+      {...stylex.props(styles.turnStack)}
+    >
       {foldedTraces.length > 0 || isStreaming ? (
         <div>
           <button
@@ -376,18 +888,32 @@ export function PaAssistantTurnView({
         </div>
       ) : null}
 
-      {paSays.flatMap((say) => {
-        const resolvedQuote = say.replyTo ? quoteLookup?.get(say.replyTo) : undefined;
-        return say.parts.map((part, partIdx) => (
-          <PaAssistantBubbleItem
-            key={`${say.spokeId}-${partIdx}`}
-            say={say}
-            part={part}
-            partIdx={partIdx}
-            resolvedQuote={resolvedQuote}
+      {flattenedSegments.map((segment, index) => {
+        const isLastSegmentOfTurn = index === flattenedSegments.length - 1;
+        const isLastPartOfSay = segment.partIdx === segment.say.parts.length - 1;
+        const segmentReactions = isLastPartOfSay
+          ? (userReactionsByTargetId?.get(segment.say.spokeId) ?? [])
+          : [];
+        return (
+          <PaAssistantSegmentItem
+            key={`${segment.say.spokeId}-${segment.partIdx}`}
+            turnId={turnId}
+            targetId={segment.say.spokeId}
+            replyButtonTestId={`${segment.say.spokeId}-${segment.partIdx}`}
+            body={segment.part}
+            timestampLabel={segment.timestampLabel}
+            resolvedQuote={segment.resolvedQuote}
+            messageStyle={messageStyle}
+            showAvatar={isLastSegmentOfTurn}
+            displayName={displayName}
+            avatar={avatar}
+            quickReactions={quickReactions}
+            reactions={segmentReactions}
+            isStreaming={isStreaming && isLastSegmentOfTurn}
             onReplyTo={onReplyTo}
+            onToggleReaction={onToggleReaction}
           />
-        ));
+        );
       })}
 
       {sessionCards?.map((card) => (
@@ -402,41 +928,178 @@ export function PaAssistantTurnView({
 export interface PaUserBubbleViewProps {
   turnId: string;
   text: string;
+  timestamp?: string;
   paDelivery?: PaDeliveryState;
   paReplyTo?: PaReplyTo;
   reactions?: readonly string[];
+  messageStyle?: PaMessageStyle;
+  showAvatar?: boolean;
+  nextSameRole?: boolean;
+  userName?: string | null;
+  userAvatar?: string | null;
   onReplyTo?: (target: PaReplyTo) => void;
   onFlushHold?: () => void;
 }
 
-/**
- * Native Hebi8 PA user bubble with delivery-state micro-cues:
- * - `queued_mid_round`: dashed border + 12px `<Clock3 />`
- * - `holding`: accent dashed border + clickable `<ArrowUp />` immediate flush
- * - Hover-only `<CornerUpLeft />` reply quote trigger
- * - Quiet emoji reaction pills attached when PA reacted to this turn
- */
 export function PaUserBubbleView({
   turnId,
   text: body,
+  timestamp,
   paDelivery,
   paReplyTo,
-  reactions,
-  onReplyTo,
-  onFlushHold,
+  reactions: reactionsProp,
+  messageStyle: messageStyleProp,
+  showAvatar: showAvatarProp,
+  nextSameRole = false,
+  userName: userNameProp,
+  userAvatar: userAvatarProp,
+  onReplyTo: onReplyToProp,
+  onFlushHold: onFlushHoldProp,
 }: PaUserBubbleViewProps) {
+  const paContext = usePaConversationContext();
+  const messageStyle: PaMessageStyle = messageStyleProp ?? paContext?.messageStyle ?? 'lody';
+  const showAvatar = showAvatarProp ?? !nextSameRole;
+  const userName = userNameProp !== undefined ? userNameProp : paContext?.userProfile?.name;
+  const userAvatar = userAvatarProp !== undefined ? userAvatarProp : paContext?.userProfile?.image;
+  const reactions = reactionsProp ?? paContext?.reactionsByTargetId.get(turnId);
+  const onReplyTo = onReplyToProp ?? paContext?.onReplyTo;
+  const onFlushHold = onFlushHoldProp ?? paContext?.onFlushHold;
   const [hovered, setHovered] = useState(false);
+  const { copied, copy } = useCopyMicroFeedback(body);
   const isQueued = paDelivery === 'queued_mid_round';
   const isHolding = paDelivery === 'holding';
+  const timestampLabel = formatPaTimestamp(timestamp);
 
-  return (
-    <div {...stylex.props(styles.userBubbleColumn)}>
+  const deliveryAction =
+    isHolding && onFlushHold ? (
+      <button
+        type="button"
+        aria-label="立即发送"
+        data-testid={`pa-flush-hold-${turnId}`}
+        onClick={onFlushHold}
+        {...stylex.props(styles.flushButton)}
+      >
+        <ArrowUp size={12} />
+      </button>
+    ) : isQueued ? (
+      <span
+        aria-label="排队中"
+        data-testid={`pa-queued-clock-${turnId}`}
+        {...stylex.props(styles.queuedClock)}
+      >
+        <Clock3 size={12} />
+      </span>
+    ) : null;
+
+  const hoverActions = (
+    <div {...stylex.props(styles.actionCluster, hovered && styles.actionClusterVisible)}>
+      {onReplyTo ? (
+        <button
+          type="button"
+          aria-label="引用消息"
+          data-testid={`pa-reply-btn-${turnId}`}
+          onClick={() =>
+            onReplyTo({
+              targetId: turnId,
+              from: 'user',
+              quote: body.slice(0, 140),
+            })
+          }
+          {...stylex.props(styles.hoverAction)}
+        >
+          <CornerUpLeft size={13} />
+        </button>
+      ) : null}
+      <button
+        type="button"
+        aria-label={copied ? '已复制' : '复制正文'}
+        data-testid={`pa-copy-btn-${turnId}`}
+        onClick={copy}
+        {...stylex.props(styles.hoverAction)}
+      >
+        {copied ? <Check size={13} /> : <Copy size={13} />}
+      </button>
+    </div>
+  );
+
+  const reactionPills =
+    reactions && reactions.length > 0 ? (
+      <div
+        data-testid={`pa-reactions-${turnId}`}
+        {...stylex.props(styles.reactionRow, styles.reactionRowUser)}
+      >
+        {reactions.map((emoji, idx) => (
+          <span key={`${emoji}-${idx}`} {...stylex.props(styles.reactionPill)}>
+            {emoji}
+          </span>
+        ))}
+      </div>
+    ) : null;
+
+  if (messageStyle === 'telegram') {
+    return (
       <div
         data-testid={`pa-user-bubble-${turnId}`}
         data-pa-delivery={paDelivery ?? 'delivered'}
+        data-pa-style="telegram"
         onMouseEnter={() => setHovered(true)}
         onMouseLeave={() => setHovered(false)}
-        {...stylex.props(styles.bubbleRow, styles.bubbleRowUser)}
+        {...stylex.props(styles.tgRow, styles.tgRowUser)}
+      >
+        <div {...stylex.props(styles.tgAvatarSlot)}>
+          {showAvatar ? (
+            <PaAvatar kind="user" avatar={userAvatar} name={userName} size="md" />
+          ) : null}
+        </div>
+        <div {...stylex.props(styles.tgBubbleColumn, styles.tgBubbleColumnUser)}>
+          <div {...stylex.props(styles.bubbleActionLine, styles.bubbleActionLineUser)}>
+            <div
+              {...stylex.props(
+                styles.userBubble,
+                styles.userBubbleTg,
+                isQueued && styles.userBubbleQueued,
+                isHolding && styles.userBubbleHolding
+              )}
+            >
+              {paReplyTo ? (
+                <div {...stylex.props(styles.quoteBar)}>
+                  {paReplyTo.from === 'session_card' ? <Terminal size={11} aria-hidden /> : null}
+                  <span {...stylex.props(styles.quoteText)}>{paReplyTo.quote}</span>
+                </div>
+              ) : null}
+              <div {...stylex.props(styles.markdownBody)}>
+                <MarkdownRenderer text={body} compact flush />
+              </div>
+              {timestampLabel || deliveryAction ? (
+                <div {...stylex.props(styles.bubbleFooterInline)}>
+                  {timestampLabel ? (
+                    <span data-testid="pa-user-timestamp" {...stylex.props(styles.timestampText)}>
+                      {timestampLabel}
+                    </span>
+                  ) : null}
+                  {deliveryAction}
+                </div>
+              ) : null}
+            </div>
+            {hoverActions}
+          </div>
+          {reactionPills}
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div
+      onMouseEnter={() => setHovered(true)}
+      onMouseLeave={() => setHovered(false)}
+      {...stylex.props(styles.userBubbleColumn)}
+    >
+      <div
+        data-testid={`pa-user-bubble-${turnId}`}
+        data-pa-delivery={paDelivery ?? 'delivered'}
+        data-pa-style="lody"
+        {...stylex.props(styles.lodyUserRow)}
       >
         <div
           {...stylex.props(
@@ -451,57 +1114,25 @@ export function PaUserBubbleView({
               <span {...stylex.props(styles.quoteText)}>{paReplyTo.quote}</span>
             </div>
           ) : null}
-          <span>{body}</span>
+          <div {...stylex.props(styles.markdownBody)}>
+            <MarkdownRenderer text={body} compact flush />
+          </div>
         </div>
-
-        {isHolding && onFlushHold ? (
-          <button
-            type="button"
-            aria-label="立即发送"
-            data-testid={`pa-flush-hold-${turnId}`}
-            onClick={onFlushHold}
-            {...stylex.props(styles.flushButton)}
-          >
-            <ArrowUp size={12} />
-          </button>
-        ) : isQueued ? (
-          <span
-            aria-label="排队中"
-            data-testid={`pa-queued-clock-${turnId}`}
-            {...stylex.props(styles.queuedClock)}
-          >
-            <Clock3 size={12} />
-          </span>
-        ) : onReplyTo ? (
-          <button
-            type="button"
-            aria-label="引用消息"
-            onClick={() =>
-              onReplyTo({
-                targetId: turnId,
-                from: 'user',
-                quote: body.slice(0, 140),
-              })
-            }
-            {...stylex.props(styles.hoverAction, hovered && styles.hoverActionVisible)}
-          >
-            <CornerUpLeft size={13} />
-          </button>
-        ) : null}
+        {deliveryAction}
       </div>
 
-      {reactions && reactions.length > 0 ? (
-        <div
-          data-testid={`pa-reactions-${turnId}`}
-          {...stylex.props(styles.reactionRow, styles.reactionRowUser)}
-        >
-          {reactions.map((emoji, idx) => (
-            <span key={`${emoji}-${idx}`} {...stylex.props(styles.reactionPill)}>
-              {emoji}
+      {timestampLabel || onReplyTo ? (
+        <div {...stylex.props(styles.lodyMetaRow, styles.lodyMetaRowUser)}>
+          {hoverActions}
+          {timestampLabel ? (
+            <span data-testid="pa-user-timestamp" {...stylex.props(styles.timestampText)}>
+              {timestampLabel}
             </span>
-          ))}
+          ) : null}
         </div>
       ) : null}
+
+      {reactionPills}
     </div>
   );
 }

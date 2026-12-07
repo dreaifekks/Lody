@@ -8,6 +8,7 @@ import type {
   PaLineTreeResult,
   PaSwitchHostResult,
   PaUpdateSettingsResult,
+  PaReactResult,
   SessionHistoryPublication,
   SessionHistorySubscription,
   SessionHistorySubscriptionResponse,
@@ -752,7 +753,8 @@ type RpcServerDeps = {
       | 'pa/line-fold'
       | 'pa/switch-host'
       | 'pa/flush-hold'
-      | 'pa/update-settings',
+      | 'pa/update-settings'
+      | 'pa/react',
     params: unknown
   ) => Promise<
     | PaEnsureResult
@@ -763,6 +765,7 @@ type RpcServerDeps = {
     | PaSwitchHostResult
     | PaFlushHoldResult
     | PaUpdateSettingsResult
+    | PaReactResult
   >;
   /**
    * Invoked when the request loop hits a non-retriable auth failure
@@ -1387,9 +1390,7 @@ export class LoroStreamsMachineRpcServer {
           ? await (
               this.deps.resolveCodeNavOwnerSessionId ?? this.deps.resolveCodeCollabOwnerSessionId
             )?.(input.params.sessionId as SessionId)
-          : await this.deps.resolveCodeCollabOwnerSessionId?.(
-              input.params.sessionId as SessionId
-            ));
+          : await this.deps.resolveCodeCollabOwnerSessionId?.(input.params.sessionId as SessionId));
       if (!owner) throw new Error('e2ee_query_owner');
       params = await encryptCodeCollabV2RpcPayload(owner, params);
     }
@@ -2909,7 +2910,8 @@ export class LoroStreamsMachineRpcServer {
         case 'pa/line-fold':
         case 'pa/switch-host':
         case 'pa/flush-hold':
-        case 'pa/update-settings': {
+        case 'pa/update-settings':
+        case 'pa/react': {
           if (!this.deps.handlePaRpc) {
             await appendErrorResponse(request.replyTo, request.id, request.method, {
               code: LORO_STREAMS_RPC_ERROR_CODES.methodUnavailable,
@@ -3165,7 +3167,8 @@ export class LoroStreamsMachineRpcServer {
       | PaLineFoldResult
       | PaSwitchHostResult
       | PaFlushHoldResult
-      | PaUpdateSettingsResult,
+      | PaUpdateSettingsResult
+      | PaReactResult,
     options: {
       readonly codeCollabOwnerSessionId?: string;
       readonly beforeSend?: () => Promise<void>;

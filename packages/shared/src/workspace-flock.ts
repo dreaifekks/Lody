@@ -1,6 +1,7 @@
 import { normalizeBoardMeta, type BoardMeta } from './board';
 import {
   normalizeWorkspaceHebi8PaSetting,
+  type ResolvedWorkspaceHebi8PaSetting,
   type WorkspaceHebi8PaSetting,
 } from './hebi8-pa';
 import type { BoardId } from './ids';
@@ -516,10 +517,10 @@ export const getWorkspacePinnedProjectKeys = (rows: WorkspaceFlockRowMap): strin
 /** Singleton workspace PA setting (`['setting', 'hebi8Pa']`), or `null` when absent. */
 export const getWorkspaceHebi8PaSetting = (
   rows: WorkspaceFlockRowMap
-): WorkspaceHebi8PaSetting | null => {
+): ResolvedWorkspaceHebi8PaSetting | null => {
   const row = rows[serializeWorkspaceFlockKey(workspaceFlockKeys.hebi8PaSetting())];
   return row && row.key[0] === 'setting' && row.key[1] === 'hebi8Pa'
-    ? (row.value as WorkspaceHebi8PaSetting)
+    ? normalizeWorkspaceHebi8PaSetting(row.value)
     : null;
 };
 

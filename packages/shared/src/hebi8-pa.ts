@@ -15,6 +15,23 @@ export const PA_LEGACY_BOARDS_MODES = ['readonly', 'hidden', 'active'] as const;
 export type PaLegacyBoardsMode = (typeof PA_LEGACY_BOARDS_MODES)[number];
 export const PaLegacyBoardsModeSchema = z.enum(PA_LEGACY_BOARDS_MODES);
 
+export const PA_MESSAGE_STYLES = ['lody', 'telegram'] as const;
+export type PaMessageStyle = (typeof PA_MESSAGE_STYLES)[number];
+export const PaMessageStyleSchema = z.enum(PA_MESSAGE_STYLES);
+
+export const PA_REACTION_WAKE_MODES = ['silent', 'confirm_only', 'always'] as const;
+export type PaReactionWakeMode = (typeof PA_REACTION_WAKE_MODES)[number];
+export const PaReactionWakeModeSchema = z.enum(PA_REACTION_WAKE_MODES);
+
+export const PA_ATTENTION_PROMPT_SCOPES = ['low_stimulus', 'blockers_only', 'off'] as const;
+export type PaAttentionPromptScope = (typeof PA_ATTENTION_PROMPT_SCOPES)[number];
+export const PaAttentionPromptScopeSchema = z.enum(PA_ATTENTION_PROMPT_SCOPES);
+
+export const HEBI8_PA_DEFAULT_QUICK_REACTIONS = ['👍', '👌', '❤️', '🤔', '👀', '🎉'] as const;
+export const PA_CONFIRM_REACTION_EMOJIS: ReadonlySet<string> = new Set(['👍', '👌', '✅']);
+
+export const PaQuickReactionsSchema = z.array(z.string().trim().min(1).max(16)).min(1).max(12);
+
 /**
  * Workspace-wide singleton PA setting persisted under `WorkspaceFlock` key
  * `['setting', 'hebi8Pa']`. Clients that predate this key return `undefined`
@@ -32,6 +49,12 @@ export const WorkspaceHebi8PaSettingSchema = z
       .min(HEBI8_PA_MIN_HOLD_MS)
       .max(HEBI8_PA_MAX_HOLD_MS)
       .default(HEBI8_PA_DEFAULT_HOLD_MS),
+    messageStyle: PaMessageStyleSchema.default('lody'),
+    displayName: z.string().trim().min(1).max(48).default(HEBI8_PA_TITLE),
+    avatar: z.string().trim().max(512).default(''),
+    quickReactions: PaQuickReactionsSchema.default([...HEBI8_PA_DEFAULT_QUICK_REACTIONS]),
+    reactionWakeMode: PaReactionWakeModeSchema.default('silent'),
+    attentionPromptScope: PaAttentionPromptScopeSchema.default('low_stimulus'),
   })
   .strict();
 
@@ -41,9 +64,44 @@ export type WorkspaceHebi8PaSetting = {
   hostMachineId: MachineId;
   legacyBoardsMode: PaLegacyBoardsMode;
   holdMs: number;
+  messageStyle?: PaMessageStyle;
+  displayName?: string;
+  avatar?: string;
+  quickReactions?: string[];
+  reactionWakeMode?: PaReactionWakeMode;
+  attentionPromptScope?: PaAttentionPromptScope;
 };
 
-export function normalizeWorkspaceHebi8PaSetting(value: unknown): WorkspaceHebi8PaSetting | null {
+export type ResolvedWorkspaceHebi8PaSetting = {
+  v: 1;
+  paSessionId: SessionId;
+  hostMachineId: MachineId;
+  legacyBoardsMode: PaLegacyBoardsMode;
+  holdMs: number;
+  messageStyle: PaMessageStyle;
+  displayName: string;
+  avatar: string;
+  quickReactions: string[];
+  reactionWakeMode: PaReactionWakeMode;
+  attentionPromptScope: PaAttentionPromptScope;
+};
+
+export function normalizePaQuickReactions(value: unknown): string[] {
+  if (!Array.isArray(value)) return [...HEBI8_PA_DEFAULT_QUICK_REACTIONS];
+  const deduped: string[] = [];
+  for (const item of value) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim();
+    if (!trimmed || trimmed.length > 16 || deduped.includes(trimmed)) continue;
+    deduped.push(trimmed);
+    if (deduped.length >= 12) break;
+  }
+  return deduped.length > 0 ? deduped : [...HEBI8_PA_DEFAULT_QUICK_REACTIONS];
+}
+
+export function normalizeWorkspaceHebi8PaSetting(
+  value: unknown
+): ResolvedWorkspaceHebi8PaSetting | null {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return null;
   const record = value as Record<string, unknown>;
   const rawHoldMs = record['holdMs'];
@@ -51,12 +109,31 @@ export function normalizeWorkspaceHebi8PaSetting(value: unknown): WorkspaceHebi8
     typeof rawHoldMs === 'number' && Number.isFinite(rawHoldMs)
       ? Math.max(HEBI8_PA_MIN_HOLD_MS, Math.min(HEBI8_PA_MAX_HOLD_MS, Math.round(rawHoldMs)))
       : HEBI8_PA_DEFAULT_HOLD_MS;
+  const rawDisplayName =
+    typeof record['displayName'] === 'string' && record['displayName'].trim().length > 0
+      ? record['displayName'].trim().slice(0, 48)
+      : HEBI8_PA_TITLE;
+  const rawAvatar =
+    typeof record['avatar'] === 'string' ? record['avatar'].trim().slice(0, 512) : '';
+  const parsedMessageStyle = PaMessageStyleSchema.safeParse(record['messageStyle']);
+  const parsedReactionWakeMode = PaReactionWakeModeSchema.safeParse(record['reactionWakeMode']);
+  const parsedAttentionPromptScope = PaAttentionPromptScopeSchema.safeParse(
+    record['attentionPromptScope']
+  );
   const parsed = WorkspaceHebi8PaSettingSchema.safeParse({
     v: record['v'],
     paSessionId: record['paSessionId'],
     hostMachineId: record['hostMachineId'],
     legacyBoardsMode: record['legacyBoardsMode'] ?? 'readonly',
     holdMs,
+    messageStyle: parsedMessageStyle.success ? parsedMessageStyle.data : 'lody',
+    displayName: rawDisplayName,
+    avatar: rawAvatar,
+    quickReactions: normalizePaQuickReactions(record['quickReactions']),
+    reactionWakeMode: parsedReactionWakeMode.success ? parsedReactionWakeMode.data : 'silent',
+    attentionPromptScope: parsedAttentionPromptScope.success
+      ? parsedAttentionPromptScope.data
+      : 'low_stimulus',
   });
   if (!parsed.success) return null;
   return {
@@ -65,6 +142,12 @@ export function normalizeWorkspaceHebi8PaSetting(value: unknown): WorkspaceHebi8
     hostMachineId: parsed.data.hostMachineId as MachineId,
     legacyBoardsMode: parsed.data.legacyBoardsMode,
     holdMs: parsed.data.holdMs,
+    messageStyle: parsed.data.messageStyle,
+    displayName: parsed.data.displayName,
+    avatar: parsed.data.avatar,
+    quickReactions: parsed.data.quickReactions,
+    reactionWakeMode: parsed.data.reactionWakeMode,
+    attentionPromptScope: parsed.data.attentionPromptScope,
   };
 }
 
@@ -188,7 +271,9 @@ export function deriveDeterministicPaSessionId(workspaceId: string): SessionId {
 
 /** Excludes `--no-agent` hub-only machines (hosting without active `lanAgents`) and zero-config non-hub machines. */
 export function isEligiblePaHostMachine(
-  machine: Pick<MachineMeta, 'id' | 'lanHubRole' | 'lanAgents' | 'protocolCapabilities'> | undefined,
+  machine:
+    | Pick<MachineMeta, 'id' | 'lanHubRole' | 'lanAgents' | 'protocolCapabilities'>
+    | undefined,
   agentConfigCount?: number
 ): boolean {
   if (!machine) return false;
@@ -226,9 +311,16 @@ export const PaSayPayloadSchema = z
     replyTo: z.string().trim().min(1).max(256).optional(),
     react: z.string().trim().min(1).max(32).optional(),
     end: z.boolean().optional(),
+    timestamp: z.string().min(1).max(64).optional(),
   })
   .strict();
 export type PaSayPayload = z.infer<typeof PaSayPayloadSchema>;
+
+export const PaReactionsMapSchema = z.record(
+  z.string().trim().min(1).max(256),
+  z.array(z.string().trim().min(1).max(32)).max(24)
+);
+export type PaReactionsMap = z.infer<typeof PaReactionsMapSchema>;
 
 /** MCP tool names exclusively advertised to the workspace PA session. */
 export const LODY_PA_TOOL_NAMES = {
@@ -246,16 +338,25 @@ export const LODY_PA_TOOL_NAME_LIST = [
 ] as const;
 
 const PA_TOOL_SEPARATORS = /__|[./:]\s*|\s+/;
+const AGY_SINGLE_UNDERSCORE_PA_TOOL_RE = /^mcp_([a-z0-9_-]+)_(lody_pa_[a-z0-9_]+)$/i;
 
 function splitPaToolName(name: string): { server: string | null; tool: string } | null {
-  const parts = name
-    .trim()
-    .split(PA_TOOL_SEPARATORS)
-    .filter((part) => part.length > 0);
+  const trimmed = name.trim();
+  if (!trimmed) return null;
+  if (!trimmed.includes('__')) {
+    const agyMatch = trimmed.match(AGY_SINGLE_UNDERSCORE_PA_TOOL_RE);
+    if (agyMatch && agyMatch[1] && agyMatch[2]) {
+      return {
+        server: agyMatch[1].toLowerCase(),
+        tool: agyMatch[2].toLowerCase(),
+      };
+    }
+  }
+  const parts = trimmed.split(PA_TOOL_SEPARATORS).filter((part) => part.length > 0);
   const tool = parts.at(-1);
   if (!tool || parts.length > 4) return null;
   const server = parts.length >= 2 ? (parts.at(-2) ?? null) : null;
-  return { server, tool };
+  return { server: server?.toLowerCase() ?? null, tool: tool.toLowerCase() };
 }
 
 function paToolNameCandidates(
@@ -351,7 +452,8 @@ export function extractPaSayFromToolCall(
   const parts = Array.isArray(args.parts)
     ? args.parts.filter((p): p is string => typeof p === 'string' && p.trim().length > 0)
     : [];
-  const replyTo = typeof args.replyTo === 'string' && args.replyTo.trim() ? args.replyTo.trim() : undefined;
+  const replyTo =
+    typeof args.replyTo === 'string' && args.replyTo.trim() ? args.replyTo.trim() : undefined;
   const react = typeof args.react === 'string' && args.react.trim() ? args.react.trim() : undefined;
   const end = args.end === true ? true : undefined;
   if (parts.length === 0 && !react && !end) return null;
@@ -369,7 +471,12 @@ export function provisionalPaSaySpokeId(toolCallId: string): string {
   return `say_${toolCallId.slice(-8) || 'fallback'}`;
 }
 
-function paSayContentSignature(payload: PaSayPayload): string {
+export function isProvisionalPaSay(payload: PaSayPayload, toolCallId: string): boolean {
+  if (toolCallId === `pa_say_${payload.spokeId}`) return false;
+  return payload.spokeId === provisionalPaSaySpokeId(toolCallId);
+}
+
+export function paSayContentSignature(payload: PaSayPayload): string {
   return JSON.stringify([
     payload.parts.map((part) => part.trim()),
     payload.replyTo ?? '',
@@ -479,9 +586,8 @@ export function paFoldStepOfTurnId(id: string | undefined): PaFoldStep | undefin
   return step === 'seal' || step === 'fold' || step === 'renew' ? step : undefined;
 }
 
-export const isPaFoldEntry = (
-  entry: Pick<SessionHistoryInput, 'role' | 'userTurnId'>
-): boolean => entry.role === 'assistant' && isPaFoldTurnId(entry.userTurnId);
+export const isPaFoldEntry = (entry: Pick<SessionHistoryInput, 'role' | 'userTurnId'>): boolean =>
+  entry.role === 'assistant' && isPaFoldTurnId(entry.userTurnId);
 
 export const isPaFoldRenewEntry = (
   entry: Pick<SessionHistoryInput, 'role' | 'userTurnId'>
@@ -577,12 +683,7 @@ export const PaEnsureParamsSchema = z
     modelId: z.string().trim().min(1).max(256).optional(),
     modeId: z.string().trim().min(1).max(128).optional(),
     legacyBoardsMode: PaLegacyBoardsModeSchema.optional(),
-    holdMs: z
-      .number()
-      .int()
-      .min(HEBI8_PA_MIN_HOLD_MS)
-      .max(HEBI8_PA_MAX_HOLD_MS)
-      .optional(),
+    holdMs: z.number().int().min(HEBI8_PA_MIN_HOLD_MS).max(HEBI8_PA_MAX_HOLD_MS).optional(),
   })
   .strict();
 export type PaEnsureParams = z.infer<typeof PaEnsureParamsSchema>;
@@ -594,7 +695,7 @@ export const PaEnsureResultSchema = z
   })
   .strict();
 export type PaEnsureResult = {
-  setting: WorkspaceHebi8PaSetting;
+  setting: ResolvedWorkspaceHebi8PaSetting;
   created: boolean;
 };
 
@@ -736,7 +837,7 @@ export const PaSwitchHostResultSchema = z
   .strict();
 export type PaSwitchHostResult = {
   ok: true;
-  setting: WorkspaceHebi8PaSetting;
+  setting: ResolvedWorkspaceHebi8PaSetting;
   syncedFiles: number;
 };
 
@@ -753,12 +854,13 @@ export const PaUpdateSettingsParamsSchema = z
   .object({
     hostMachineId: z.string().trim().min(1).max(256).optional(),
     legacyBoardsMode: PaLegacyBoardsModeSchema.optional(),
-    holdMs: z
-      .number()
-      .int()
-      .min(HEBI8_PA_MIN_HOLD_MS)
-      .max(HEBI8_PA_MAX_HOLD_MS)
-      .optional(),
+    holdMs: z.number().int().min(HEBI8_PA_MIN_HOLD_MS).max(HEBI8_PA_MAX_HOLD_MS).optional(),
+    messageStyle: PaMessageStyleSchema.optional(),
+    displayName: z.string().trim().min(1).max(48).optional(),
+    avatar: z.string().trim().max(512).optional(),
+    quickReactions: PaQuickReactionsSchema.optional(),
+    reactionWakeMode: PaReactionWakeModeSchema.optional(),
+    attentionPromptScope: PaAttentionPromptScopeSchema.optional(),
   })
   .strict();
 export type PaUpdateSettingsParams = z.infer<typeof PaUpdateSettingsParamsSchema>;
@@ -771,7 +873,27 @@ export const PaUpdateSettingsResultSchema = z
   .strict();
 export type PaUpdateSettingsResult = {
   ok: true;
-  setting: WorkspaceHebi8PaSetting;
+  setting: ResolvedWorkspaceHebi8PaSetting;
 };
+
+export const PaReactParamsSchema = z
+  .object({
+    turnId: z.string().trim().min(1).max(256).optional(),
+    targetId: z.string().trim().min(1).max(256),
+    quote: z.string().max(1_000).optional(),
+    emoji: z.string().trim().min(1).max(32),
+    active: z.boolean(),
+  })
+  .strict();
+export type PaReactParams = z.infer<typeof PaReactParamsSchema>;
+
+export const PaReactResultSchema = z
+  .object({
+    ok: z.literal(true),
+    queued: z.boolean(),
+    woke: z.boolean(),
+  })
+  .strict();
+export type PaReactResult = z.infer<typeof PaReactResultSchema>;
 
 export type PaEnsureAgentConfigId = AgentConfigId;

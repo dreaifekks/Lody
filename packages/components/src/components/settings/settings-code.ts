@@ -80,8 +80,13 @@ export const loadLanSetting = settingsCodeLoader(() =>
   import('./lan-setting').then((module) => ({ default: module.LanSetting }))
 );
 
+export const loadHebi8Setting = settingsCodeLoader(() =>
+  import('./hebi8-setting').then((module) => ({ default: module.Hebi8Setting }))
+);
+
 const panels = {
   lan: loadLanSetting,
+  hebi8: loadHebi8Setting,
   preferences: loadGeneralSettingsComponent,
   appearance: loadAppearanceSettingsComponent,
   account: loadAccountSettingsComponent,

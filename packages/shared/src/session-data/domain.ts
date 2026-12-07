@@ -2,7 +2,7 @@ import type { MessageAuthor } from '../message-author';
 import type { MessageContent, ModelInfo, SessionTurnInputConfig } from '../ai';
 import type { PlanEntry } from '@agentclientprotocol/sdk';
 import type { SessionTurnTokenUsage } from './token-usage';
-import type { PaDeliveryState, PaReplyTo } from '../hebi8-pa';
+import type { PaDeliveryState, PaReactionsMap, PaReplyTo } from '../hebi8-pa';
 
 // # Session domain DTOs
 //
@@ -62,6 +62,7 @@ export type SessionTurn = {
   readonly sendStatus?: 'timeout';
   readonly paDelivery?: PaDeliveryState;
   readonly paReplyTo?: PaReplyTo;
+  readonly paReactions?: PaReactionsMap;
 };
 
 /**
@@ -91,6 +92,7 @@ export interface SessionTurnWritableValues {
   sendStatus: 'timeout' | undefined;
   paDelivery: PaDeliveryState | undefined;
   paReplyTo: PaReplyTo | undefined;
+  paReactions: PaReactionsMap | undefined;
 }
 
 export type SessionWritableField = keyof SessionTurnWritableValues;

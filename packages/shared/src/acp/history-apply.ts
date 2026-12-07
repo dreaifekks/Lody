@@ -10,7 +10,12 @@ import type { SessionHistoryInput, SessionPlanEntry } from '../schema';
 import type { AgentHistoryTargets } from '../history-agent-window';
 import { sanitizeLodyInternalInstructions } from '../goal';
 import { agentSurfaceStoredInput } from '../lody-agent-tools';
-import { extractPaSayFromToolCall, isPaSayToolCall } from '../hebi8-pa';
+import {
+  extractPaSayFromToolCall,
+  isPaSayToolCall,
+  isProvisionalPaSay,
+  parsePaSayFromMeta,
+} from '../hebi8-pa';
 import { Immer, enablePatches, type Patch } from 'immer';
 import {
   mergeHistoryStreamText as mergeStreamText,
@@ -1041,6 +1046,39 @@ const mergeToolCallMessage = (
   const nextStatus =
     statusRank[incoming.status] < statusRank[prev.status] ? prev.status : incoming.status;
 
+  const prevPaSay = parsePaSayFromMeta(prev._meta);
+  const incomingPaSay = parsePaSayFromMeta(incoming._meta);
+  const prevPaSayAuthoritative =
+    prevPaSay !== null && !isProvisionalPaSay(prevPaSay, prev.toolCallId);
+  const incomingPaSayAuthoritative =
+    incomingPaSay !== null && !isProvisionalPaSay(incomingPaSay, incoming.toolCallId);
+  const mergedMeta =
+    incoming._meta !== undefined || prev._meta !== undefined
+      ? prevPaSayAuthoritative && !incomingPaSayAuthoritative
+        ? {
+            ...(incoming._meta && typeof incoming._meta === 'object' ? incoming._meta : {}),
+            ...(prev._meta && typeof prev._meta === 'object' ? prev._meta : {}),
+            lody: {
+              ...(incoming._meta &&
+              typeof incoming._meta === 'object' &&
+              'lody' in incoming._meta &&
+              incoming._meta.lody &&
+              typeof incoming._meta.lody === 'object'
+                ? (incoming._meta.lody as Record<string, unknown>)
+                : {}),
+              ...(prev._meta &&
+              typeof prev._meta === 'object' &&
+              'lody' in prev._meta &&
+              prev._meta.lody &&
+              typeof prev._meta.lody === 'object'
+                ? (prev._meta.lody as Record<string, unknown>)
+                : {}),
+              paSay: prevPaSay,
+            },
+          }
+        : (incoming._meta ?? prev._meta)
+      : undefined;
+
   return {
     ...prev,
     toolCallId: incoming.toolCallId,
@@ -1067,9 +1105,7 @@ const mergeToolCallMessage = (
     ...(prev.backgroundTaskId !== undefined || incoming.backgroundTaskId !== undefined
       ? { backgroundTaskId: prev.backgroundTaskId ?? incoming.backgroundTaskId }
       : {}),
-    ...(incoming._meta !== undefined || prev._meta !== undefined
-      ? { _meta: incoming._meta ?? prev._meta }
-      : {}),
+    ...(mergedMeta !== undefined ? { _meta: mergedMeta } : {}),
     activityKind: incoming.activityKind !== undefined ? incoming.activityKind : prev.activityKind,
   };
 };
@@ -1363,33 +1399,67 @@ const buildToolCallMessageForHistory = (
     explicitLocations ??
     deriveLocationsFromToolCallContent(update.content) ??
     deriveLocationsFromRawInput(update.rawInput);
+  const rawDirectToolName = (update as { toolName?: unknown }).toolName;
+  const directToolName =
+    typeof rawDirectToolName === 'string' && rawDirectToolName.length > 0
+      ? rawDirectToolName
+      : undefined;
   const toolName =
-    resolveAcpToolName((update as ToolCallUpdateWithMeta)._meta) ?? previousTool?.toolName;
+    resolveAcpToolName((update as ToolCallUpdateWithMeta)._meta) ??
+    directToolName ??
+    previousTool?.toolName;
   const backgroundTaskId =
     resolveAcpBackgroundTaskId((update as ToolCallUpdateWithMeta)._meta) ??
     previousTool?.backgroundTaskId;
   const activityKind = getToolCallActivityKind((update as ToolCallUpdateWithMeta)._meta);
   const isSchedulingTool = toolName !== undefined && SCHEDULING_TOOL_NAMES.has(toolName);
   const input = asRecordOrUndefined(update.rawInput);
+  const effectiveRawInput = input ?? asRecordOrUndefined(previousTool?.rawInput);
   const effectiveTitle = update.title ?? previousTool?.title;
   const isPaSay = isPaSayToolCall({
     title: effectiveTitle,
     toolName,
-    rawInput: input ?? asRecordOrUndefined(previousTool?.rawInput),
+    rawInput: effectiveRawInput,
   });
   const resolvedPaSay = isPaSay
     ? extractPaSayFromToolCall({
         toolCallId: update.toolCallId,
         title: effectiveTitle,
         toolName,
-        rawInput: input,
+        rawInput: effectiveRawInput,
         rawOutput: asRecordOrUndefined(update.rawOutput),
         content,
         _meta: (update as ToolCallUpdateWithMeta)._meta,
         status: update.status ?? previousTool?.status ?? 'pending',
       })
     : null;
-  const paSayMeta = resolvedPaSay ? { lody: { paSay: resolvedPaSay } } : previousTool?._meta;
+  const prevPaSay = parsePaSayFromMeta(previousTool?._meta);
+  const prevPaSayAuthoritative =
+    prevPaSay !== null && !isProvisionalPaSay(prevPaSay, update.toolCallId);
+  const resolvedPaSayAuthoritative =
+    resolvedPaSay !== null && !isProvisionalPaSay(resolvedPaSay, update.toolCallId);
+  const chosenPaSay = resolvedPaSayAuthoritative
+    ? resolvedPaSay
+    : prevPaSayAuthoritative
+      ? prevPaSay
+      : (resolvedPaSay ?? prevPaSay);
+  const paSayMeta = chosenPaSay
+    ? {
+        ...(previousTool?._meta && typeof previousTool._meta === 'object'
+          ? previousTool._meta
+          : {}),
+        lody: {
+          ...(previousTool?._meta &&
+          typeof previousTool._meta === 'object' &&
+          'lody' in previousTool._meta &&
+          previousTool._meta.lody &&
+          typeof previousTool._meta.lody === 'object'
+            ? (previousTool._meta.lody as Record<string, unknown>)
+            : {}),
+          paSay: chosenPaSay,
+        },
+      }
+    : previousTool?._meta;
   return {
     type: 'tool_call',
     toolCallId: update.toolCallId,

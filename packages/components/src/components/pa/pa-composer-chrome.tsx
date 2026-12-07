@@ -1,10 +1,94 @@
 import * as stylex from '@stylexjs/stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { radius, space, text } from '@lody/ui/tokens/scales.stylex';
-import { CornerUpLeft, Terminal, X } from 'lucide-react';
+import { AlertCircle, CornerUpLeft, MessageSquareDot, Terminal, X } from 'lucide-react';
 import type { PaReplyTo } from '@lody/shared';
+import { ConversationColumn } from '@/components/shared/conversation-column';
+import { themeColors } from '../../style/theme-colors.stylex';
+import {
+  themeDuration,
+  themeEasing,
+  themeFontSize,
+  themeLineHeight,
+  themeRadius,
+  themeSpace,
+} from '../../style/theme-scale.stylex';
+import type { PaAttentionPromptItem } from './use-hebi8-pa';
 
 const styles = stylex.create({
+  attentionRoot: {
+    display: 'flex',
+    flexDirection: 'column',
+    justifyContent: 'flex-end',
+    paddingInline: themeSpace[3],
+    paddingBottom: themeSpace[2],
+    pointerEvents: 'none',
+    width: '100%',
+    minWidth: 0,
+  },
+  attentionList: {
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'flex-end',
+    gap: themeSpace[1],
+  },
+  attentionPill: {
+    pointerEvents: 'auto',
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: themeSpace[1.5],
+    maxWidth: '100%',
+    minWidth: 0,
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: 'hsl(var(--border) / 0.4)',
+    borderRadius: themeRadius.lg,
+    backgroundColor: colors.elevatedBackground,
+    paddingInlineStart: themeSpace[3],
+    paddingInlineEnd: themeSpace[1.5],
+    paddingBlock: themeSpace[1.5],
+    fontSize: themeFontSize.xs,
+    lineHeight: themeLineHeight.xs,
+    color: themeColors.mutedForeground,
+    transitionProperty:
+      'color, background-color, border-color, outline-color, text-decoration-color, fill, stroke',
+    transitionDuration: themeDuration[150],
+    transitionTimingFunction: themeEasing['in-out'],
+    '@media (hover: hover)': {
+      ':hover': {
+        borderColor: themeColors.border,
+        backgroundColor: themeColors.hover,
+        color: themeColors.foreground,
+      },
+    },
+  },
+  attentionTrigger: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: themeSpace[2],
+    borderWidth: 0,
+    backgroundColor: 'transparent',
+    color: 'inherit',
+    fontSize: 'inherit',
+    lineHeight: 'inherit',
+    padding: 0,
+    cursor: 'pointer',
+    minWidth: 0,
+    maxWidth: '100%',
+    whiteSpace: 'nowrap',
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+  },
+  attentionIcon: {
+    width: themeSpace[3.5],
+    height: themeSpace[3.5],
+    flexShrink: 0,
+    opacity: 0.7,
+  },
+  attentionIconWarning: {
+    color: colors.warning,
+    opacity: 1,
+  },
   unreadWrap: {
     display: 'flex',
     justifyContent: 'center',
@@ -95,16 +179,69 @@ const styles = stylex.create({
   },
 });
 
+export interface PaAttentionPromptsProps {
+  prompts: readonly PaAttentionPromptItem[];
+  onSelectPrompt: (prompt: PaAttentionPromptItem) => void;
+  onDismissPrompt: (kind: PaAttentionPromptItem['kind']) => void;
+}
+
+export function PaAttentionPrompts({
+  prompts,
+  onSelectPrompt,
+  onDismissPrompt,
+}: PaAttentionPromptsProps) {
+  if (prompts.length === 0) return null;
+  return (
+    <div data-testid="pa-attention-prompts" {...stylex.props(styles.attentionRoot)}>
+      <ConversationColumn>
+        <div {...stylex.props(styles.attentionList)}>
+          {prompts.slice(0, 2).map((prompt) => {
+            const Icon = prompt.kind === 'blockers' ? AlertCircle : MessageSquareDot;
+            return (
+              <div
+                key={prompt.id}
+                data-testid={`pa-attention-pill-${prompt.kind}`}
+                {...stylex.props(styles.attentionPill)}
+              >
+                <button
+                  type="button"
+                  data-testid={`pa-attention-trigger-${prompt.kind}`}
+                  onClick={() => onSelectPrompt(prompt)}
+                  {...stylex.props(styles.attentionTrigger)}
+                >
+                  <Icon
+                    aria-hidden="true"
+                    {...stylex.props(
+                      styles.attentionIcon,
+                      prompt.kind === 'blockers' && styles.attentionIconWarning
+                    )}
+                  />
+                  <span {...stylex.props(styles.unreadText)}>{prompt.label}</span>
+                </button>
+                <button
+                  type="button"
+                  aria-label="关闭提示"
+                  data-testid={`pa-attention-dismiss-${prompt.kind}`}
+                  onClick={() => onDismissPrompt(prompt.kind)}
+                  {...stylex.props(styles.closeIconBtn)}
+                >
+                  <X size={12} />
+                </button>
+              </div>
+            );
+          })}
+        </div>
+      </ConversationColumn>
+    </div>
+  );
+}
+
 export interface PaUnreadUpdatesChipProps {
   unreadCount: number;
   onInspectUpdates: () => void;
   onDismiss: () => void;
 }
 
-/**
- * Quiet floating chip above the PA composer (`[● N 个会话有更新] ×`).
- * Hidden completely when `unreadCount <= 0`.
- */
 export function PaUnreadUpdatesChip({
   unreadCount,
   onInspectUpdates,
@@ -114,11 +251,7 @@ export function PaUnreadUpdatesChip({
   return (
     <div {...stylex.props(styles.unreadWrap)}>
       <div data-testid="pa-unread-updates-chip" {...stylex.props(styles.unreadPill)}>
-        <button
-          type="button"
-          onClick={onInspectUpdates}
-          {...stylex.props(styles.unreadButton)}
-        >
+        <button type="button" onClick={onInspectUpdates} {...stylex.props(styles.unreadButton)}>
           <span aria-hidden {...stylex.props(styles.unreadDot)} />
           <span {...stylex.props(styles.unreadText)}>{unreadCount} 个会话有更新</span>
         </button>

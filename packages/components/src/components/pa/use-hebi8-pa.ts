@@ -1,22 +1,146 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  hasFailedLatestTurn,
   isPaSession,
   type MachineId,
+  type PaAttentionPromptScope,
   type PaEnsureParams,
   type PaEnsureResult,
   type PaFlushHoldResult,
-  type PaLegacyBoardsMode,
   type PaLineExpandResult,
   type PaLineFoldResult,
   type PaLinePinResult,
   type PaLineTreeResult,
+  type PaReactParams,
+  type PaReactResult,
   type PaSwitchHostResult,
+  type PaUpdateSettingsParams,
   type PaUpdateSettingsResult,
   type SessionMeta,
+  type SessionStatus,
   type WorkspaceHebi8PaSetting,
   type WorkspaceId,
 } from '@lody/shared';
 import { getIpcServices } from '@/lib/electron-ipc-client';
+
+export interface PaAttentionPromptItem {
+  readonly id: 'blockers' | 'unread';
+  readonly kind: 'blockers' | 'unread';
+  readonly count: number;
+  readonly label: string;
+  readonly sessions: readonly SessionMeta[];
+}
+
+export function selectPaAttentionPrompts({
+  setting,
+  allSessions,
+  unreadSessionIds,
+  liveSessionStatuses,
+  lowStimulusMode = true,
+  familyReadThrough,
+}: {
+  setting: Pick<WorkspaceHebi8PaSetting, 'paSessionId' | 'attentionPromptScope'> | null | undefined;
+  allSessions?: readonly SessionMeta[];
+  unreadSessionIds?: ReadonlySet<string>;
+  liveSessionStatuses?: ReadonlyMap<string, SessionStatus>;
+  lowStimulusMode?: boolean;
+  familyReadThrough?: (sessionId: string, lastReadAt: number | undefined) => number;
+}): {
+  blockerSessions: SessionMeta[];
+  unreadStandaloneSessions: SessionMeta[];
+  prompts: PaAttentionPromptItem[];
+} {
+  const scope: PaAttentionPromptScope = setting?.attentionPromptScope ?? 'low_stimulus';
+  if (scope === 'off' || !allSessions || allSessions.length === 0) {
+    return { blockerSessions: [], unreadStandaloneSessions: [], prompts: [] };
+  }
+
+  const isStandaloneTopLevel = (session: SessionMeta): boolean =>
+    !session.isArchived &&
+    !isPaSession(session, setting) &&
+    !session.parentSessionId &&
+    !session.openedBySessionId &&
+    !session.boardId &&
+    !session.scheduleId;
+
+  const isDirectPaChild = (session: SessionMeta): boolean =>
+    !session.isArchived &&
+    !isPaSession(session, setting) &&
+    Boolean(setting?.paSessionId && session.openedBySessionId === setting.paSessionId) &&
+    !session.parentSessionId &&
+    !session.boardId &&
+    !session.scheduleId;
+
+  const effectiveStatusOf = (session: SessionMeta): SessionStatus | undefined =>
+    liveSessionStatuses?.get(session.id) ?? session.status;
+
+  const blockerSessions: SessionMeta[] = [];
+  const blockerIdSet = new Set<string>();
+  let permissionBlockerCount = 0;
+  let errorBlockerCount = 0;
+
+  for (const session of allSessions) {
+    const status = effectiveStatusOf(session);
+    const isPermissionWait = status?.type === 'requestPermission';
+    const isError = hasFailedLatestTurn(session);
+    if (isStandaloneTopLevel(session) && (isPermissionWait || isError)) {
+      blockerSessions.push(session);
+      blockerIdSet.add(session.id);
+      if (isPermissionWait) permissionBlockerCount += 1;
+      if (isError) errorBlockerCount += 1;
+    } else if (isDirectPaChild(session) && isPermissionWait) {
+      blockerSessions.push(session);
+      blockerIdSet.add(session.id);
+      permissionBlockerCount += 1;
+    }
+  }
+
+  const unreadStandaloneSessions: SessionMeta[] = [];
+  if (scope === 'low_stimulus' && unreadSessionIds && unreadSessionIds.size > 0) {
+    for (const session of allSessions) {
+      if (blockerIdSet.has(session.id)) continue;
+      if (!isStandaloneTopLevel(session)) continue;
+      if (!unreadSessionIds.has(session.id)) continue;
+      if (
+        lowStimulusMode &&
+        familyReadThrough &&
+        typeof session.lastMessageAt === 'number' &&
+        session.lastMessageAt <= familyReadThrough(session.id, session.lastReadAt)
+      ) {
+        continue;
+      }
+      unreadStandaloneSessions.push(session);
+    }
+  }
+
+  const prompts: PaAttentionPromptItem[] = [];
+  if (blockerSessions.length > 0) {
+    const label =
+      errorBlockerCount === 0
+        ? `${blockerSessions.length} 个会话待确认权限`
+        : permissionBlockerCount === 0
+          ? `${blockerSessions.length} 个会话执行报错`
+          : `${blockerSessions.length} 个会话需人工介入`;
+    prompts.push({
+      id: 'blockers',
+      kind: 'blockers',
+      count: blockerSessions.length,
+      label,
+      sessions: blockerSessions,
+    });
+  }
+  if (unreadStandaloneSessions.length > 0) {
+    prompts.push({
+      id: 'unread',
+      kind: 'unread',
+      count: unreadStandaloneSessions.length,
+      label: `${unreadStandaloneSessions.length} 个独立对话有新回复`,
+      sessions: unreadStandaloneSessions,
+    });
+  }
+
+  return { blockerSessions, unreadStandaloneSessions, prompts };
+}
 
 async function sendPaRpc<T>(
   workspaceId: WorkspaceId,
@@ -29,7 +153,8 @@ async function sendPaRpc<T>(
     | 'pa/line-fold'
     | 'pa/switch-host'
     | 'pa/flush-hold'
-    | 'pa/update-settings',
+    | 'pa/update-settings'
+    | 'pa/react',
   params: Record<string, unknown>
 ): Promise<T> {
   const send = getIpcServices()?.machineRpc.send;
@@ -54,6 +179,9 @@ export function useHebi8Pa({
   setting,
   allSessions,
   unreadSessionIds,
+  liveSessionStatuses,
+  lowStimulusMode = true,
+  familyReadThrough,
   treeOpen,
 }: {
   workspaceId: WorkspaceId | null;
@@ -61,6 +189,9 @@ export function useHebi8Pa({
   setting: WorkspaceHebi8PaSetting | null;
   allSessions?: readonly SessionMeta[];
   unreadSessionIds?: ReadonlySet<string>;
+  liveSessionStatuses?: ReadonlyMap<string, SessionStatus>;
+  lowStimulusMode?: boolean;
+  familyReadThrough?: (sessionId: string, lastReadAt: number | undefined) => number;
   treeOpen?: boolean;
 }) {
   const [tree, setTree] = useState<PaLineTreeResult | null>(null);
@@ -68,7 +199,9 @@ export function useHebi8Pa({
   const [folding, setFolding] = useState(false);
   const [switchingHost, setSwitchingHost] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [dismissedUnreadCount, setDismissedUnreadCount] = useState<number | null>(null);
+  const [dismissedPromptCounts, setDismissedPromptCounts] = useState<
+    Partial<Record<'blockers' | 'unread', number>>
+  >({});
 
   const targetMachineId = localMachineId ?? setting?.hostMachineId ?? null;
 
@@ -132,12 +265,10 @@ export function useHebi8Pa({
   const setNodePinned = useCallback(
     async (nodeId: string, pinned: boolean): Promise<PaLinePinResult | null> => {
       if (!workspaceId || !targetMachineId) return null;
-      const result = await sendPaRpc<PaLinePinResult>(
-        workspaceId,
-        targetMachineId,
-        'pa/line-pin',
-        { nodeId, pinned }
-      );
+      const result = await sendPaRpc<PaLinePinResult>(workspaceId, targetMachineId, 'pa/line-pin', {
+        nodeId,
+        pinned,
+      });
       await refreshTree();
       return result;
     },
@@ -195,47 +326,96 @@ export function useHebi8Pa({
   }, [targetMachineId, workspaceId]);
 
   const updateSettings = useCallback(
-    async (patch: {
-      holdMs?: number;
-      legacyBoardsMode?: PaLegacyBoardsMode;
-    }): Promise<PaUpdateSettingsResult | null> => {
+    async (patch: PaUpdateSettingsParams): Promise<PaUpdateSettingsResult | null> => {
       if (!workspaceId || !targetMachineId) return null;
       return await sendPaRpc<PaUpdateSettingsResult>(
         workspaceId,
         targetMachineId,
         'pa/update-settings',
-        patch
+        patch as Record<string, unknown>
       );
     },
     [targetMachineId, workspaceId]
   );
 
-  const unreadTopLevelSessions = useMemo(() => {
-    if (!allSessions || !unreadSessionIds || unreadSessionIds.size === 0) return [];
-    return allSessions.filter(
-      (session) =>
-        !session.isArchived &&
-        !session.parentSessionId &&
-        !isPaSession(session, setting) &&
-        unreadSessionIds.has(session.id)
-    );
-  }, [allSessions, setting, unreadSessionIds]);
+  const sendReaction = useCallback(
+    async (params: PaReactParams): Promise<PaReactResult | null> => {
+      if (!workspaceId || !targetMachineId) return null;
+      return await sendPaRpc<PaReactResult>(
+        workspaceId,
+        targetMachineId,
+        'pa/react',
+        params as Record<string, unknown>
+      );
+    },
+    [targetMachineId, workspaceId]
+  );
 
-  const unreadCount = unreadTopLevelSessions.length;
+  const attention = useMemo(
+    () =>
+      selectPaAttentionPrompts({
+        setting,
+        allSessions,
+        unreadSessionIds,
+        liveSessionStatuses,
+        lowStimulusMode,
+        familyReadThrough,
+      }),
+    [
+      allSessions,
+      familyReadThrough,
+      liveSessionStatuses,
+      lowStimulusMode,
+      setting,
+      unreadSessionIds,
+    ]
+  );
+
   useEffect(() => {
-    if (unreadCount === 0) {
-      setDismissedUnreadCount(null);
-    } else if (dismissedUnreadCount !== null && unreadCount > dismissedUnreadCount) {
-      setDismissedUnreadCount(null);
-    }
-  }, [dismissedUnreadCount, unreadCount]);
+    setDismissedPromptCounts((prev) => {
+      let changed = false;
+      const next: Partial<Record<'blockers' | 'unread', number>> = { ...prev };
+      const currentCounts: Record<'blockers' | 'unread', number> = {
+        blockers: attention.blockerSessions.length,
+        unread: attention.unreadStandaloneSessions.length,
+      };
+      for (const kind of ['blockers', 'unread'] as const) {
+        const dismissed = prev[kind];
+        const current = currentCounts[kind];
+        if (dismissed !== undefined && (current === 0 || current > dismissed)) {
+          delete next[kind];
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [attention.blockerSessions.length, attention.unreadStandaloneSessions.length]);
+
+  const visibleAttentionPrompts = useMemo(
+    () => attention.prompts.filter((prompt) => dismissedPromptCounts[prompt.kind] !== prompt.count),
+    [attention.prompts, dismissedPromptCounts]
+  );
+
+  const dismissAttentionPrompt = useCallback(
+    (kind: 'blockers' | 'unread') => {
+      const count =
+        kind === 'blockers'
+          ? attention.blockerSessions.length
+          : attention.unreadStandaloneSessions.length;
+      setDismissedPromptCounts((prev) => ({ ...prev, [kind]: count }));
+    },
+    [attention.blockerSessions.length, attention.unreadStandaloneSessions.length]
+  );
 
   const visibleUnreadCount =
-    unreadCount > 0 && dismissedUnreadCount !== unreadCount ? unreadCount : 0;
+    attention.unreadStandaloneSessions.length > 0 &&
+    dismissedPromptCounts.unread !== attention.unreadStandaloneSessions.length
+      ? attention.unreadStandaloneSessions.length
+      : 0;
 
   const dismissUnreadChip = useCallback(() => {
-    setDismissedUnreadCount(unreadCount);
-  }, [unreadCount]);
+    dismissAttentionPrompt('unread');
+  }, [dismissAttentionPrompt]);
 
   return {
     tree,
@@ -251,7 +431,11 @@ export function useHebi8Pa({
     switchHost,
     flushHold,
     updateSettings,
-    unreadTopLevelSessions,
+    sendReaction,
+    blockerSessions: attention.blockerSessions,
+    unreadTopLevelSessions: attention.unreadStandaloneSessions,
+    attentionPrompts: visibleAttentionPrompts,
+    dismissAttentionPrompt,
     visibleUnreadCount,
     dismissUnreadChip,
   };

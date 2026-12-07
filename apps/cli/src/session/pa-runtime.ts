@@ -3,6 +3,7 @@ import {
   HEBI8_PA_DEFAULT_HOLD_MS,
   HEBI8_PA_MAX_HOLD_MS,
   HEBI8_PA_TITLE,
+  PA_CONFIRM_REACTION_EMOJIS,
   estimateTokenCount,
   paFoldRolloverTurn,
   type MachineId,
@@ -10,6 +11,8 @@ import {
   type PaLineExpandResult,
   type PaLineFoldResult,
   type PaLineTreeResult,
+  type PaReactParams,
+  type PaReactResult,
   type PaReplyTo,
   type PaSayPayload,
   type SessionHistoryInput,
@@ -146,6 +149,37 @@ export interface PaRuntimeCallbacks {
   }) => Promise<void>;
   /** Optional model-assisted segment summarizer; falls back mechanically if omitted/fails. */
   summarizeSegment?: (input: PaSegmentSummaryInput) => Promise<PaSegmentSummaryResult | null>;
+  applyUserReaction?: (args: {
+    sessionId: SessionId;
+    turnId: string;
+    targetId: string;
+    emoji: string;
+    active: boolean;
+  }) => Promise<void>;
+  wakeFromReaction?: (args: {
+    sessionId: SessionId;
+    targetId: string;
+    quote?: string;
+    emoji: string;
+    reactionLine: string;
+  }) => Promise<boolean>;
+}
+
+type PaPendingReaction = {
+  targetId: string;
+  quote?: string;
+  emoji: string;
+  timestamp: string;
+};
+
+const PA_MAX_PENDING_REACTIONS = 50;
+
+function formatPaReactionLine(
+  reaction: Pick<PaPendingReaction, 'targetId' | 'quote' | 'emoji'>
+): string {
+  const quote = reaction.quote?.replace(/\s+/g, ' ').trim();
+  const quotePart = quote ? ` ("${quote.slice(0, 120)}")` : '';
+  return `[Reaction] 用户对 ${reaction.targetId}${quotePart} 回应了 ${reaction.emoji}`;
 }
 
 type PaHeldMessage = {
@@ -175,6 +209,7 @@ type PaSessionState = {
   seenOrConsumedTurnIds: Set<string>;
   /** Durable released batches keyed by their queue-head `representativeTurnId`. */
   releasedBatches: Map<string, PaReleasedBatch>;
+  pendingReactions: PaPendingReaction[];
   /** Prepared 6-section opening text to inject at the start of the next fresh ACP round. */
   pendingOpeningText: string | null;
   /** Serialized async lock chain per session (prevents HoldMS expiry / ingress races). */
@@ -204,6 +239,7 @@ function createEmptySessionState(): PaSessionState {
     remindedCount: 0,
     seenOrConsumedTurnIds: new Set(),
     releasedBatches: new Map(),
+    pendingReactions: [],
     pendingOpeningText: null,
     serialChain: Promise.resolve(),
   };
@@ -396,6 +432,83 @@ export class PaRuntime {
 
   getHoldingCount(sessionId: SessionId): number {
     return this.states.get(sessionId)?.holdingBatch.length ?? 0;
+  }
+
+  getPendingReactionCount(sessionId: SessionId): number {
+    return this.states.get(sessionId)?.pendingReactions.length ?? 0;
+  }
+
+  async recordUserReaction(
+    sessionId: SessionId,
+    input: PaReactParams,
+    setting: Pick<WorkspaceHebi8PaSetting, 'reactionWakeMode'>
+  ): Promise<PaReactResult> {
+    return await this.runSerialized(sessionId, async (state) => {
+      await this.ensureUnreadHydrated(state);
+      const targetId = input.targetId.trim();
+      const emoji = input.emoji.trim();
+      const quote = input.quote?.replace(/\s+/g, ' ').trim() || undefined;
+      if (input.turnId) {
+        await this.options.callbacks?.applyUserReaction?.({
+          sessionId,
+          turnId: input.turnId,
+          targetId,
+          emoji,
+          active: input.active,
+        });
+      }
+      if (!input.active) {
+        state.pendingReactions = state.pendingReactions.filter(
+          (item) => !(item.targetId === targetId && item.emoji === emoji)
+        );
+        return { ok: true, queued: false, woke: false };
+      }
+      const entry: PaPendingReaction = {
+        targetId,
+        ...(quote ? { quote } : {}),
+        emoji,
+        timestamp: new Date(this.clock.now()).toISOString(),
+      };
+      const existingIdx = state.pendingReactions.findIndex(
+        (item) => item.targetId === targetId && item.emoji === emoji
+      );
+      if (existingIdx >= 0) {
+        state.pendingReactions[existingIdx] = entry;
+      } else {
+        if (state.pendingReactions.length >= PA_MAX_PENDING_REACTIONS) {
+          state.pendingReactions.shift();
+        }
+        state.pendingReactions.push(entry);
+      }
+
+      const wakeMode = setting.reactionWakeMode ?? 'silent';
+      const canWakeNow =
+        !state.inRound &&
+        !state.transferringHost &&
+        state.holdingBatch.length === 0 &&
+        state.releasedBatches.size === 0;
+      const shouldWake =
+        canWakeNow &&
+        (wakeMode === 'always' ||
+          (wakeMode === 'confirm_only' && PA_CONFIRM_REACTION_EMOJIS.has(emoji)));
+      if (shouldWake && this.options.callbacks?.wakeFromReaction) {
+        const reactionLine = formatPaReactionLine(entry);
+        const woke = await this.options.callbacks.wakeFromReaction({
+          sessionId,
+          targetId,
+          ...(quote ? { quote } : {}),
+          emoji,
+          reactionLine,
+        });
+        if (woke) {
+          state.pendingReactions = state.pendingReactions.filter(
+            (item) => !(item.targetId === targetId && item.emoji === emoji)
+          );
+          return { ok: true, queued: false, woke: true };
+        }
+      }
+      return { ok: true, queued: true, woke: false };
+    });
   }
 
   hasSeenOrConsumedInRound(sessionId: SessionId, userTurnId: string): boolean {
@@ -1064,6 +1177,11 @@ export class PaRuntime {
       const effectiveReplyTo = args.paReplyTo ?? batch?.replyTo;
       const replyLine = formatReplyContext(effectiveReplyTo);
 
+      const pendingReactionsSnapshot = [...state.pendingReactions];
+      const reactionLines = pendingReactionsSnapshot.map((reaction) =>
+        formatPaReactionLine(reaction)
+      );
+
       const prefixSections: string[] = [];
       let injectedOpening = false;
       let injectedNetworkDelta = false;
@@ -1074,6 +1192,9 @@ export class PaRuntime {
       if (deltaXml) {
         prefixSections.push(deltaXml);
         injectedNetworkDelta = true;
+      }
+      if (reactionLines.length > 0) {
+        prefixSections.push(reactionLines.join('\n'));
       }
       if (replyLine) {
         prefixSections.push(replyLine);
@@ -1113,6 +1234,7 @@ export class PaRuntime {
       const prevHoldExpectedNewestId = state.holdExpectedNewestId;
       const prevUnreadQueue = [...state.unreadQueue];
       const prevSeenIds = new Set(state.seenOrConsumedTurnIds);
+      const prevPendingReactions = [...state.pendingReactions];
 
       try {
         this.clearHoldTimer(state);
@@ -1139,6 +1261,7 @@ export class PaRuntime {
         state.pendingWatermark = pendingWatermark;
         state.roundSayCount = 0;
         state.remindedCount = 0;
+        state.pendingReactions = [];
         state.seenOrConsumedTurnIds = new Set(activeMembers);
         for (const msg of promotedMessages) {
           state.seenOrConsumedTurnIds.add(msg.userTurnId);
@@ -1159,6 +1282,7 @@ export class PaRuntime {
         state.holdExpectedNewestId = prevHoldExpectedNewestId;
         state.unreadQueue = prevUnreadQueue;
         state.seenOrConsumedTurnIds = prevSeenIds;
+        state.pendingReactions = prevPendingReactions;
         if (state.holdingBatch.length > 0 && state.lastHoldMs > 0) {
           this.armHoldTimer(args.sessionId, state, state.lastHoldMs);
         }
@@ -1261,6 +1385,7 @@ export class PaRuntime {
     const paSay: PaSayPayload = {
       spokeId,
       parts: normalizedParts,
+      timestamp: new Date(this.clock.now()).toISOString(),
       ...(replyTo ? { replyTo } : {}),
       ...(react ? { react } : {}),
       ...(end ? { end: true } : {}),
@@ -1291,7 +1416,8 @@ export class PaRuntime {
     return await this.runSerialized(sessionId, async (state) => {
       await this.ensureUnreadHydrated(state);
 
-      const actionableCount = state.unreadQueue.filter((item) => !item.readNotified).length;
+      const actionableMessages = state.unreadQueue.filter((item) => !item.readNotified).length;
+      const actionableCount = actionableMessages + state.pendingReactions.length;
       if (actionableCount === 0) {
         state.remindedCount = 0;
         return {
@@ -1306,10 +1432,26 @@ export class PaRuntime {
       const chunks: string[] = [];
       const deliveredTurnIds: string[] = [];
       let notifiedAttachmentCount = 0;
+      let consumedReactionCount = 0;
       let usedBytes = 0;
       let truncated = false;
       let displayedIndex = 0;
       let queueIdx = 0;
+
+      while (state.pendingReactions.length > 0) {
+        const reaction = state.pendingReactions[0]!;
+        const separator = chunks.length > 0 ? '\n\n' : '';
+        const candidate = `${separator}${formatPaReactionLine(reaction)}`;
+        const candidateBytes = Buffer.byteLength(candidate, 'utf8');
+        if (chunks.length > 0 && usedBytes + candidateBytes > PA_READ_MAX_BYTES) {
+          truncated = true;
+          break;
+        }
+        chunks.push(candidate);
+        usedBytes += candidateBytes;
+        state.pendingReactions.shift();
+        consumedReactionCount += 1;
+      }
 
       while (queueIdx < state.unreadQueue.length) {
         const entry = state.unreadQueue[queueIdx]!;
@@ -1431,7 +1573,9 @@ export class PaRuntime {
         displayedIndex += 1;
       }
 
-      const remainingActionable = state.unreadQueue.filter((item) => !item.readNotified).length;
+      const remainingActionable =
+        state.unreadQueue.filter((item) => !item.readNotified).length +
+        state.pendingReactions.length;
       if (remainingActionable > 0) {
         const tailNote = `\n\n(${remainingActionable} more unread message${remainingActionable === 1 ? '' : 's'} remaining; call lody_pa_read again.)`;
         if (usedBytes + Buffer.byteLength(tailNote, 'utf8') <= PA_READ_MAX_BYTES) {
@@ -1460,6 +1604,7 @@ export class PaRuntime {
         unreadCount:
           deliveredTurnIds.length +
           notifiedAttachmentCount +
+          consumedReactionCount +
           (truncated && partialReadHead ? 1 : 0),
         remainingCount: remainingActionable,
         truncated,
@@ -1476,7 +1621,8 @@ export class PaRuntime {
   consumeStepUnreadReminder(sessionId: SessionId): string | null {
     const state = this.states.get(sessionId);
     if (!state || !state.inRound) return null;
-    const actionable = state.unreadQueue.filter((item) => !item.readNotified).length;
+    const actionable =
+      state.unreadQueue.filter((item) => !item.readNotified).length + state.pendingReactions.length;
     if (actionable <= state.remindedCount) return null;
     state.remindedCount = actionable;
     return `[Unread user messages waiting: ${actionable} (readable via lody_pa_read)]`;

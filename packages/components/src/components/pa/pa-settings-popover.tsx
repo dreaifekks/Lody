@@ -1,7 +1,7 @@
 import * as stylex from '@stylexjs/stylex';
 import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
 import { control, radius, space, text, z } from '@lody/ui/tokens/scales.stylex';
-import { Check, Laptop, Server } from 'lucide-react';
+import { Check, ChevronRight, Laptop, Server, Settings } from 'lucide-react';
 import { useEffect } from 'react';
 import {
   HEBI8_PA_DEFAULT_HOLD_MS,
@@ -9,6 +9,7 @@ import {
   type MachineId,
   type MachineMeta,
   type PaLegacyBoardsMode,
+  type PaMessageStyle,
   type WorkspaceHebi8PaSetting,
 } from '@lody/shared';
 
@@ -18,7 +19,7 @@ const styles = stylex.create({
     top: 'calc(100% + 6px)',
     insetInlineEnd: 0,
     zIndex: z.popover,
-    width: '256px',
+    width: '264px',
     padding: space[3],
     borderRadius: radius.medium,
     backgroundColor: colors.elevatedBackground,
@@ -123,6 +124,30 @@ const styles = stylex.create({
     fontWeight: 500,
     boxShadow: shadow.raised,
   },
+  footerDivider: {
+    height: '1px',
+    backgroundColor: colors.separator,
+    marginBlock: '-2px',
+  },
+  allSettingsButton: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: space[2],
+    height: control.small,
+    width: '100%',
+    paddingInline: space[2],
+    borderWidth: 0,
+    borderRadius: radius.small,
+    backgroundColor: { default: 'transparent', ':hover': colors.hoverFill },
+    color: { default: colors.secondaryLabel, ':hover': colors.label },
+    fontSize: text.subheadlineSize,
+    textAlign: 'start',
+    cursor: 'pointer',
+  },
+  allSettingsLabel: {
+    flex: '1 1 0',
+    minWidth: 0,
+  },
 });
 
 export interface PaSettingsPopoverProps {
@@ -133,7 +158,9 @@ export interface PaSettingsPopoverProps {
   onClose?: () => void;
   onSelectHost: (machineId: MachineId) => void;
   onChangeHoldMs: (holdMs: number) => void;
-  onChangeLegacyBoardsMode: (mode: PaLegacyBoardsMode) => void;
+  onChangeMessageStyle?: (style: PaMessageStyle) => void;
+  onChangeLegacyBoardsMode?: (mode: PaLegacyBoardsMode) => void;
+  onOpenAllSettings?: () => void;
 }
 
 function formatMachineDisplayName(machine: MachineMeta): string {
@@ -145,9 +172,10 @@ function formatMachineDisplayName(machine: MachineMeta): string {
 }
 
 /**
- * Compact header settings popover anchored to `<SlidersHorizontal />`:
- * host machine selector (Hub-only `--no-agent` machines disabled), burst hold toggle (`关 / 1.8s`),
- * and legacy Boards 3-state selector (`只读 / 隐藏 / 完整`). Closes on Escape. Zero explanatory copy.
+ * Compact header quick-settings popover anchored to `<SlidersHorizontal />`:
+ * message style (`原生 / TG`), burst hold (`关 / 1.8s`), host machine selector
+ * (Hub-only `--no-agent` machines disabled), optional legacy Boards mode, and
+ * a one-click jump to `Settings > Hebi8`. Closes on Escape.
  */
 export function PaSettingsPopover({
   setting,
@@ -157,9 +185,12 @@ export function PaSettingsPopover({
   onClose,
   onSelectHost,
   onChangeHoldMs,
+  onChangeMessageStyle,
   onChangeLegacyBoardsMode,
+  onOpenAllSettings,
 }: PaSettingsPopoverProps) {
   const holdEnabled = setting.holdMs > 0;
+  const messageStyle: PaMessageStyle = setting.messageStyle ?? 'lody';
   const legacyMode = setting.legacyBoardsMode;
 
   useEffect(() => {
@@ -182,6 +213,60 @@ export function PaSettingsPopover({
       data-testid="pa-settings-popover"
       {...stylex.props(styles.popover)}
     >
+      {onChangeMessageStyle ? (
+        <div {...stylex.props(styles.inlineRow)}>
+          <span {...stylex.props(styles.sectionLabel)}>对话样式</span>
+          <div role="group" aria-label="对话样式" {...stylex.props(styles.segmented)}>
+            <button
+              type="button"
+              aria-pressed={messageStyle === 'lody'}
+              data-testid="pa-style-lody"
+              onClick={() => onChangeMessageStyle('lody')}
+              {...stylex.props(
+                styles.segmentButton,
+                messageStyle === 'lody' && styles.segmentButtonActive
+              )}
+            >
+              原生
+            </button>
+            <button
+              type="button"
+              aria-pressed={messageStyle === 'telegram'}
+              data-testid="pa-style-telegram"
+              onClick={() => onChangeMessageStyle('telegram')}
+              {...stylex.props(
+                styles.segmentButton,
+                messageStyle === 'telegram' && styles.segmentButtonActive
+              )}
+            >
+              TG
+            </button>
+          </div>
+        </div>
+      ) : null}
+
+      <div {...stylex.props(styles.inlineRow)}>
+        <span {...stylex.props(styles.sectionLabel)}>连打合并</span>
+        <div role="group" aria-label="连打合并" {...stylex.props(styles.segmented)}>
+          <button
+            type="button"
+            aria-pressed={!holdEnabled}
+            onClick={() => onChangeHoldMs(0)}
+            {...stylex.props(styles.segmentButton, !holdEnabled && styles.segmentButtonActive)}
+          >
+            关
+          </button>
+          <button
+            type="button"
+            aria-pressed={holdEnabled}
+            onClick={() => onChangeHoldMs(HEBI8_PA_DEFAULT_HOLD_MS)}
+            {...stylex.props(styles.segmentButton, holdEnabled && styles.segmentButtonActive)}
+          >
+            1.8s
+          </button>
+        </div>
+      </div>
+
       <div {...stylex.props(styles.section)}>
         <div {...stylex.props(styles.sectionLabel)}>常驻宿主</div>
         <div {...stylex.props(styles.machineList)}>
@@ -212,73 +297,74 @@ export function PaSettingsPopover({
                 {!eligible && machine.lanHubRole?.hosting ? (
                   <span {...stylex.props(styles.hubTag)}>Hub</span>
                 ) : null}
-                {active ? <Check size={13} aria-hidden {...stylex.props(styles.checkIcon)} /> : null}
+                {active ? (
+                  <Check size={13} aria-hidden {...stylex.props(styles.checkIcon)} />
+                ) : null}
               </button>
             );
           })}
         </div>
       </div>
 
-      <div {...stylex.props(styles.inlineRow)}>
-        <span {...stylex.props(styles.sectionLabel)}>连打合并</span>
-        <div role="group" aria-label="连打合并" {...stylex.props(styles.segmented)}>
-          <button
-            type="button"
-            aria-pressed={!holdEnabled}
-            onClick={() => onChangeHoldMs(0)}
-            {...stylex.props(styles.segmentButton, !holdEnabled && styles.segmentButtonActive)}
-          >
-            关
-          </button>
-          <button
-            type="button"
-            aria-pressed={holdEnabled}
-            onClick={() => onChangeHoldMs(HEBI8_PA_DEFAULT_HOLD_MS)}
-            {...stylex.props(styles.segmentButton, holdEnabled && styles.segmentButtonActive)}
-          >
-            1.8s
-          </button>
+      {onChangeLegacyBoardsMode ? (
+        <div {...stylex.props(styles.inlineRow)}>
+          <span {...stylex.props(styles.sectionLabel)}>旧看板</span>
+          <div role="group" aria-label="旧看板" {...stylex.props(styles.segmented)}>
+            <button
+              type="button"
+              aria-pressed={legacyMode === 'readonly'}
+              onClick={() => onChangeLegacyBoardsMode('readonly')}
+              {...stylex.props(
+                styles.segmentButton,
+                legacyMode === 'readonly' && styles.segmentButtonActive
+              )}
+            >
+              只读
+            </button>
+            <button
+              type="button"
+              aria-pressed={legacyMode === 'hidden'}
+              onClick={() => onChangeLegacyBoardsMode('hidden')}
+              {...stylex.props(
+                styles.segmentButton,
+                legacyMode === 'hidden' && styles.segmentButtonActive
+              )}
+            >
+              隐藏
+            </button>
+            <button
+              type="button"
+              aria-pressed={legacyMode === 'active'}
+              onClick={() => onChangeLegacyBoardsMode('active')}
+              {...stylex.props(
+                styles.segmentButton,
+                legacyMode === 'active' && styles.segmentButtonActive
+              )}
+            >
+              完整
+            </button>
+          </div>
         </div>
-      </div>
+      ) : null}
 
-      <div {...stylex.props(styles.inlineRow)}>
-        <span {...stylex.props(styles.sectionLabel)}>旧看板</span>
-        <div role="group" aria-label="旧看板" {...stylex.props(styles.segmented)}>
+      {onOpenAllSettings ? (
+        <>
+          <div {...stylex.props(styles.footerDivider)} />
           <button
             type="button"
-            aria-pressed={legacyMode === 'readonly'}
-            onClick={() => onChangeLegacyBoardsMode('readonly')}
-            {...stylex.props(
-              styles.segmentButton,
-              legacyMode === 'readonly' && styles.segmentButtonActive
-            )}
+            data-testid="pa-open-all-settings"
+            onClick={() => {
+              onClose?.();
+              onOpenAllSettings();
+            }}
+            {...stylex.props(styles.allSettingsButton)}
           >
-            只读
+            <Settings size={13} aria-hidden />
+            <span {...stylex.props(styles.allSettingsLabel)}>全部设置…</span>
+            <ChevronRight size={13} aria-hidden />
           </button>
-          <button
-            type="button"
-            aria-pressed={legacyMode === 'hidden'}
-            onClick={() => onChangeLegacyBoardsMode('hidden')}
-            {...stylex.props(
-              styles.segmentButton,
-              legacyMode === 'hidden' && styles.segmentButtonActive
-            )}
-          >
-            隐藏
-          </button>
-          <button
-            type="button"
-            aria-pressed={legacyMode === 'active'}
-            onClick={() => onChangeLegacyBoardsMode('active')}
-            {...stylex.props(
-              styles.segmentButton,
-              legacyMode === 'active' && styles.segmentButtonActive
-            )}
-          >
-            完整
-          </button>
-        </div>
-      </div>
+        </>
+      ) : null}
     </div>
   );
 }

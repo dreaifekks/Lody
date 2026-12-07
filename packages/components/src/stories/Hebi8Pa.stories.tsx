@@ -3,10 +3,11 @@ import * as stylex from '@stylexjs/stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { Button } from '@lody/ui/button';
-import { ArrowDown, ArrowUp, GitBranch, SlidersHorizontal } from 'lucide-react';
+import { ArrowDown, ArrowUp, GitBranch, MessageSquarePlus, SlidersHorizontal } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import {
   HEBI8_PA_DEFAULT_HOLD_MS,
+  HEBI8_PA_DEFAULT_QUICK_REACTIONS,
   HEBI8_PA_TITLE,
   type MachineId,
   type MachineMeta,
@@ -14,31 +15,31 @@ import {
   type PaDeliveryState,
   type PaLineExpandResult,
   type PaLineTreeResult,
+  type PaMessageStyle,
   type PaReplyTo,
   type SessionId,
+  type SessionMeta,
   type WorkspaceHebi8PaSetting,
 } from '@lody/shared';
 import {
   Hebi8PaSidebarRow,
   PaAssistantTurnView,
+  PaAttentionPrompts,
   PaContextTreePanel,
   PaConversationContext,
   PaFoldRolloverDivider,
   PaReplyChip,
   PaSettingsPopover,
-  PaUnreadUpdatesChip,
   PaUserBubbleView,
+  type PaAttentionPromptItem,
+  type PaToggleReactionInput,
 } from '@/components/pa';
+import { Hebi8SettingsView } from '@/components/settings/hebi8-setting';
+import { settingsFlat } from '@/components/settings/material.stylex';
 import { CreatedSessionOperationCard } from '@/components/ai-gui/created-session-operation-card';
 import { SessionConversationPageHeader } from '@/components/sessions/session-conversation-page';
-import {
-  createThemeCssVariables,
-  getBundledVSCodeThemeByIdSync,
-} from '@/lib/vscode-theme';
-import {
-  productDarkPalette,
-  productLightPalette,
-} from '@/lib/vscode-theme/lody-ui-palette.stylex';
+import { createThemeCssVariables, getBundledVSCodeThemeByIdSync } from '@/lib/vscode-theme';
+import { productDarkPalette, productLightPalette } from '@/lib/vscode-theme/lody-ui-palette.stylex';
 
 const MOBILE_MEDIA = '@media (max-width: 767px)';
 
@@ -63,7 +64,73 @@ const storyStyles = stylex.create({
     borderInlineEndColor: colors.separator,
     display: { default: 'flex', [MOBILE_MEDIA]: 'none' },
     flexDirection: 'column',
+    gap: '2px',
+  },
+  sidebarNewChatBtn: {
+    display: 'flex',
+    alignItems: 'center',
     gap: space[2],
+    height: '32px',
+    width: '100%',
+    paddingInline: space[2],
+    borderWidth: 0,
+    borderRadius: radius.small,
+    backgroundColor: { default: 'transparent', ':hover': colors.hoverFill },
+    color: colors.label,
+    fontSize: text.subheadlineSize,
+    fontWeight: 500,
+    cursor: 'pointer',
+    textAlign: 'start',
+  },
+  sidebarSectionHeading: {
+    paddingInline: space[2],
+    paddingTop: space[3],
+    paddingBottom: space[1],
+    fontSize: text.captionSize,
+    color: colors.tertiaryLabel,
+  },
+  streamAreaWrap: {
+    position: 'relative',
+    flex: '1 1 0',
+    minHeight: 0,
+    minWidth: 0,
+    display: 'flex',
+    flexDirection: 'column',
+  },
+  attentionOverlay: {
+    position: 'absolute',
+    insetInline: 0,
+    bottom: 0,
+    zIndex: 5,
+    pointerEvents: 'none',
+  },
+  infoBarMock: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: space[2],
+    paddingInline: space[3],
+    paddingBlock: space[1.5],
+    borderTopLeftRadius: radius.medium,
+    borderTopRightRadius: radius.medium,
+    borderWidth: '1px',
+    borderBottomWidth: 0,
+    borderStyle: 'solid',
+    borderColor: colors.separator,
+    backgroundColor: colors.trayBackground,
+    fontSize: text.footnoteSize,
+    color: colors.secondaryLabel,
+  },
+  composerBoxGlued: {
+    borderTopLeftRadius: 0,
+    borderTopRightRadius: 0,
+  },
+  settingsPageShell: {
+    minHeight: '100vh',
+    padding: space[6],
+    backgroundColor: colors.background,
+    color: colors.label,
+    fontFamily: 'system-ui, -apple-system, sans-serif',
   },
   mainCol: {
     flex: '1 1 0',
@@ -299,11 +366,12 @@ const SYNTHETIC_PA_SAY_ITEMS: MessageContent[] = [
         paSay: {
           spokeId: 'say_a1b2c3d4',
           parts: [
-            'hetz 纯 Hub 这边心跳和流式同步都正常，Mac mini 上那个 PR 审查会话刚出结果。',
-            '我顺手在 devNuc 开了个顶层会话去跑回归验证，跑完会在列表里标绿。',
+            '**hetz** 纯 Hub 心跳与同步正常，`Mac mini` 上的 PR 审查刚完成。',
+            '已在 `devNuc` 发起回归测试，完成后会在列表里标绿。',
           ],
           replyTo: 'turn-u-1',
           react: '👍',
+          timestamp: '2026-12-07T09:42:12.000Z',
         },
       },
     },
@@ -327,16 +395,24 @@ type StoryUserMessage = {
 
 function Hebi8PaShowcase({
   themeMode,
+  initialMessageStyle = 'lody',
+  initialDisplayName = HEBI8_PA_TITLE,
+  initialAvatar = '',
   initialTreeOpen = false,
   initialSettingsOpen = false,
   initialUnreadCount = 2,
+  showBlockerPrompt = false,
   showDeliveryCues = false,
   showFallbackTurn = false,
 }: {
   themeMode: 'light' | 'dark';
+  initialMessageStyle?: PaMessageStyle;
+  initialDisplayName?: string;
+  initialAvatar?: string;
   initialTreeOpen?: boolean;
   initialSettingsOpen?: boolean;
   initialUnreadCount?: number;
+  showBlockerPrompt?: boolean;
   showDeliveryCues?: boolean;
   showFallbackTurn?: boolean;
 }) {
@@ -352,16 +428,26 @@ function Hebi8PaShowcase({
   );
   const [replyTo, setReplyTo] = useState<PaReplyTo | null>(null);
   const [unreadCount, setUnreadCount] = useState(initialUnreadCount);
+  const [blockerVisible, setBlockerVisible] = useState(showBlockerPrompt);
   const [draft, setDraft] = useState('');
   const [busy, setBusy] = useState(showDeliveryCues);
   const [openedSessionTitle, setOpenedSessionTitle] = useState<string | null>(null);
   const [tree, setTree] = useState<PaLineTreeResult>(SYNTHETIC_TREE);
+  const [userReactions, setUserReactions] = useState<Record<string, string[]>>({
+    say_a1b2c3d4: ['👌'],
+  });
   const [setting, setSetting] = useState<WorkspaceHebi8PaSetting>({
     v: 1,
     paSessionId: SYNTHETIC_PA_SESSION,
     hostMachineId: SYNTHETIC_DEV_MACHINE,
     legacyBoardsMode: 'readonly',
     holdMs: HEBI8_PA_DEFAULT_HOLD_MS,
+    messageStyle: initialMessageStyle,
+    displayName: initialDisplayName,
+    avatar: initialAvatar,
+    quickReactions: [...HEBI8_PA_DEFAULT_QUICK_REACTIONS],
+    reactionWakeMode: 'silent',
+    attentionPromptScope: 'low_stimulus',
   });
   const [extraMessages, setExtraMessages] = useState<StoryUserMessage[]>(() =>
     showDeliveryCues
@@ -505,34 +591,104 @@ function Hebi8PaShowcase({
     );
   };
 
+  const handleToggleReaction = useCallback(({ targetId, emoji, active }: PaToggleReactionInput) => {
+    setUserReactions((prev) => {
+      const current = prev[targetId] ?? [];
+      const nextList = active
+        ? current.includes(emoji)
+          ? current
+          : [...current, emoji]
+        : current.filter((item) => item !== emoji);
+      const next = { ...prev };
+      if (nextList.length > 0) next[targetId] = nextList;
+      else delete next[targetId];
+      return next;
+    });
+  }, []);
+
+  const attentionPrompts = useMemo<PaAttentionPromptItem[]>(() => {
+    const prompts: PaAttentionPromptItem[] = [];
+    if (blockerVisible) {
+      prompts.push({
+        id: 'blockers',
+        kind: 'blockers',
+        count: 1,
+        label: '1 个会话待确认权限',
+        sessions: [
+          {
+            id: 'sess-blocker-1' as SessionId,
+            title: 'devNuc · 数据库迁移审批',
+          } as SessionMeta,
+        ],
+      });
+    }
+    if (unreadCount > 0) {
+      prompts.push({
+        id: 'unread',
+        kind: 'unread',
+        count: unreadCount,
+        label: `${unreadCount} 个独立对话有新回复`,
+        sessions: [],
+      });
+    }
+    return prompts;
+  }, [blockerVisible, unreadCount]);
+
   const paContextValue = useMemo(
     () => ({
       isPa: true as const,
+      messageStyle: setting.messageStyle ?? 'lody',
+      displayName: setting.displayName?.trim() || HEBI8_PA_TITLE,
+      avatar: setting.avatar?.trim() ?? '',
+      quickReactions: setting.quickReactions ?? HEBI8_PA_DEFAULT_QUICK_REACTIONS,
       reactionsByTargetId: new Map<string, string[]>([['turn-u-1', ['👍']]]),
+      userReactionsByTargetId: new Map<string, string[]>(Object.entries(userReactions)),
       quoteLookupByTargetId: quoteLookup,
+      userProfile: { name: 'Dreaife', image: null },
       onFocusTreeNode: handleFocusTreeNode,
       onReplyTo: (target: PaReplyTo) => setReplyTo(target),
+      onToggleReaction: handleToggleReaction,
       onFlushHold: () => handleFlushHold(),
     }),
-    [handleFocusTreeNode, quoteLookup]
+    [
+      handleFocusTreeNode,
+      handleToggleReaction,
+      quoteLookup,
+      setting.avatar,
+      setting.displayName,
+      setting.messageStyle,
+      setting.quickReactions,
+      userReactions,
+    ]
   );
 
   return (
     <PaConversationContext.Provider value={paContextValue}>
       <div style={themeVars} {...stylex.props(palette, storyStyles.shell)}>
         <div {...stylex.props(storyStyles.sidebar)}>
+          <button type="button" {...stylex.props(storyStyles.sidebarNewChatBtn)}>
+            <MessageSquarePlus size={15} />
+            <span>New chat</span>
+          </button>
           <Hebi8PaSidebarRow
             selected={true}
+            displayName={setting.displayName}
+            avatar={setting.avatar}
             isWorking={busy}
             hasUnreadMessages={false}
             onOpen={() => {}}
           />
+          <span {...stylex.props(storyStyles.sidebarSectionHeading)}>Pinned</span>
         </div>
 
         <div {...stylex.props(storyStyles.mainCol)}>
           <SessionConversationPageHeader
             sidePanel
-            titleSlot={<span {...stylex.props(storyStyles.headerTitle)}>{HEBI8_PA_TITLE}</span>}
+            titleSlot={
+              <span {...stylex.props(storyStyles.headerTitle)}>
+                {setting.displayName?.trim() || HEBI8_PA_TITLE}
+              </span>
+            }
             endSlot={
               <div {...stylex.props(storyStyles.headerActions)}>
                 <Button
@@ -589,9 +745,16 @@ function Hebi8PaShowcase({
                       setSetting((prev) => ({ ...prev, hostMachineId }))
                     }
                     onChangeHoldMs={(holdMs) => setSetting((prev) => ({ ...prev, holdMs }))}
+                    onChangeMessageStyle={(messageStyle) =>
+                      setSetting((prev) => ({ ...prev, messageStyle }))
+                    }
                     onChangeLegacyBoardsMode={(legacyBoardsMode) =>
                       setSetting((prev) => ({ ...prev, legacyBoardsMode }))
                     }
+                    onOpenAllSettings={() => {
+                      setSettingsOpen(false);
+                      setOpenedSessionTitle('Settings > Hebi8');
+                    }}
                   />
                 ) : null}
               </div>
@@ -604,141 +767,176 @@ function Hebi8PaShowcase({
               aria-hidden={isTreeOverlayOpen || undefined}
               {...stylex.props(storyStyles.streamCol)}
             >
-              <div {...stylex.props(storyStyles.streamScroll)}>
-                <PaFoldRolloverDivider
-                  meta={{
-                    kind: 'pa_fold_rollover',
-                    trigger: 'auto',
-                    status: 'done',
-                    nodeId: 'seg_cc33dd44',
-                    usedBefore: 146_000,
-                    usedAfter: 11_000,
-                  }}
-                  onFocusNode={handleFocusTreeNode}
-                />
+              <div {...stylex.props(storyStyles.streamAreaWrap)}>
+                <div {...stylex.props(storyStyles.streamScroll)}>
+                  <PaFoldRolloverDivider
+                    meta={{
+                      kind: 'pa_fold_rollover',
+                      trigger: 'auto',
+                      status: 'done',
+                      nodeId: 'seg_cc33dd44',
+                      usedBefore: 146_000,
+                      usedAfter: 11_000,
+                    }}
+                    onFocusNode={handleFocusTreeNode}
+                  />
 
-                <PaUserBubbleView
-                  turnId="turn-u-1"
-                  text="帮我看看 devNuc 和 Mac mini 今天跑得怎么样"
-                  paDelivery="delivered"
-                  reactions={['👍']}
-                  onReplyTo={setReplyTo}
-                />
+                  <PaUserBubbleView
+                    turnId="turn-u-1"
+                    text="帮我看看 `devNuc` 和 **Mac mini** 今天跑得怎么样"
+                    timestamp="2026-12-07T09:42:00.000Z"
+                    paDelivery="delivered"
+                    reactions={['👍']}
+                    onReplyTo={setReplyTo}
+                  />
 
-                <PaAssistantTurnView
-                  items={SYNTHETIC_PA_SAY_ITEMS}
-                  durationSeconds={4}
-                  quoteLookup={quoteLookup}
-                  onReplyTo={setReplyTo}
-                  sessionCards={[
-                    {
-                      id: 'op-1',
-                      sessionId: 'sess-dev-regression',
-                      title: 'devNuc · Lody 回归测试',
-                      element: (
-                        <CreatedSessionOperationCard
-                          sessionId={'sess-dev-regression' as SessionId}
-                          fallbackTitle="devNuc · Lody 回归测试"
-                          status="running"
-                          onNavigateSession={() => setOpenedSessionTitle('devNuc · Lody 回归测试')}
-                        />
-                      ),
-                    },
-                  ]}
-                />
+                  <PaAssistantTurnView
+                    turnId="turn-a-1"
+                    timestamp="2026-12-07T09:42:12.000Z"
+                    items={SYNTHETIC_PA_SAY_ITEMS}
+                    durationSeconds={4}
+                    quoteLookup={quoteLookup}
+                    onReplyTo={setReplyTo}
+                    sessionCards={[
+                      {
+                        id: 'op-1',
+                        sessionId: 'sess-dev-regression',
+                        title: 'devNuc · Lody 回归测试',
+                        element: (
+                          <CreatedSessionOperationCard
+                            sessionId={'sess-dev-regression' as SessionId}
+                            fallbackTitle="devNuc · Lody 回归测试"
+                            status="running"
+                            onNavigateSession={() =>
+                              setOpenedSessionTitle('devNuc · Lody 回归测试')
+                            }
+                          />
+                        ),
+                      },
+                    ]}
+                  />
 
-                {openedSessionTitle ? (
-                  <div data-testid="story-opened-session" {...stylex.props(storyStyles.navNotice)}>
-                    {openedSessionTitle}
+                  {openedSessionTitle ? (
+                    <div
+                      data-testid="story-opened-session"
+                      {...stylex.props(storyStyles.navNotice)}
+                    >
+                      {openedSessionTitle}
+                    </div>
+                  ) : null}
+
+                  {showFallbackTurn ? (
+                    <PaAssistantTurnView
+                      turnId="turn-a-fallback"
+                      timestamp="2026-12-07T09:43:00.000Z"
+                      items={SYNTHETIC_FALLBACK_ITEMS}
+                    />
+                  ) : null}
+
+                  {extraMessages.map((msg, idx) => (
+                    <PaUserBubbleView
+                      key={msg.id}
+                      turnId={msg.id}
+                      text={msg.text}
+                      timestamp="2026-12-07T09:44:00.000Z"
+                      paDelivery={msg.delivery}
+                      paReplyTo={msg.replyTo}
+                      reactions={msg.reactions}
+                      nextSameRole={idx < extraMessages.length - 1}
+                      onReplyTo={setReplyTo}
+                      onFlushHold={
+                        msg.delivery === 'holding' ? () => handleFlushHold(msg.id) : undefined
+                      }
+                    />
+                  ))}
+                </div>
+
+                {attentionPrompts.length > 0 ? (
+                  <div {...stylex.props(storyStyles.attentionOverlay)}>
+                    <PaAttentionPrompts
+                      prompts={attentionPrompts}
+                      onSelectPrompt={(prompt) => {
+                        if (prompt.kind === 'blockers') {
+                          setBlockerVisible(false);
+                          setOpenedSessionTitle('devNuc · 数据库迁移审批');
+                          return;
+                        }
+                        setUnreadCount(0);
+                        handleSendText('帮我汇总刚才更新的独立对话进展', true);
+                      }}
+                      onDismissPrompt={(kind) => {
+                        if (kind === 'blockers') setBlockerVisible(false);
+                        else setUnreadCount(0);
+                      }}
+                    />
                   </div>
                 ) : null}
-
-                {showFallbackTurn ? (
-                  <PaAssistantTurnView items={SYNTHETIC_FALLBACK_ITEMS} />
-                ) : null}
-
-                {extraMessages.map((msg) => (
-                  <PaUserBubbleView
-                    key={msg.id}
-                    turnId={msg.id}
-                    text={msg.text}
-                    paDelivery={msg.delivery}
-                    paReplyTo={msg.replyTo}
-                    reactions={msg.reactions}
-                    onReplyTo={setReplyTo}
-                    onFlushHold={
-                      msg.delivery === 'holding' ? () => handleFlushHold(msg.id) : undefined
-                    }
-                  />
-                ))}
               </div>
 
               <div {...stylex.props(storyStyles.composerShell)}>
-                <PaUnreadUpdatesChip
-                  unreadCount={unreadCount}
-                  onInspectUpdates={() => {
-                    setUnreadCount(0);
-                    handleSendText('帮我汇总刚才更新的会话进展', true);
-                  }}
-                  onDismiss={() => setUnreadCount(0)}
-                />
-                <div {...stylex.props(storyStyles.composerBox)}>
-                  <PaReplyChip replyTo={replyTo} onClear={() => setReplyTo(null)} />
-                  <div {...stylex.props(storyStyles.composerRow)}>
-                    <textarea
-                      aria-label="发消息"
-                      data-testid="story-pa-composer-input"
-                      rows={1}
-                      placeholder="发消息…"
-                      value={draft}
-                      onChange={(event) => setDraft(event.target.value)}
-                      onKeyDown={(event) => {
-                        if (event.key === 'Enter' && !event.shiftKey) {
-                          event.preventDefault();
-                          handleSendText(draft, event.metaKey || event.ctrlKey);
-                        }
-                      }}
-                      {...stylex.props(storyStyles.composerTextarea)}
-                    />
-                    <div {...stylex.props(storyStyles.composerActions)}>
-                      {busy ? (
-                        <>
-                          {draft.trim() ? (
+                <div>
+                  <div {...stylex.props(storyStyles.infoBarMock)}>
+                    <span>devNuc · Online</span>
+                    <span>{setting.messageStyle === 'telegram' ? 'Telegram' : 'Lody'}</span>
+                  </div>
+                  <div {...stylex.props(storyStyles.composerBox, storyStyles.composerBoxGlued)}>
+                    <PaReplyChip replyTo={replyTo} onClear={() => setReplyTo(null)} />
+                    <div {...stylex.props(storyStyles.composerRow)}>
+                      <textarea
+                        aria-label="发消息"
+                        data-testid="story-pa-composer-input"
+                        rows={1}
+                        placeholder="发消息…"
+                        value={draft}
+                        onChange={(event) => setDraft(event.target.value)}
+                        onKeyDown={(event) => {
+                          if (event.key === 'Enter' && !event.shiftKey) {
+                            event.preventDefault();
+                            handleSendText(draft, event.metaKey || event.ctrlKey);
+                          }
+                        }}
+                        {...stylex.props(storyStyles.composerTextarea)}
+                      />
+                      <div {...stylex.props(storyStyles.composerActions)}>
+                        {busy ? (
+                          <>
+                            {draft.trim() ? (
+                              <Button
+                                variant="secondary"
+                                size="small"
+                                shape="pill"
+                                icon
+                                aria-label="排队发送"
+                                onClick={() => handleSendText(draft)}
+                              >
+                                <ArrowDown size={14} />
+                              </Button>
+                            ) : null}
                             <Button
-                              variant="secondary"
+                              variant="solid"
                               size="small"
                               shape="pill"
                               icon
-                              aria-label="排队发送"
-                              onClick={() => handleSendText(draft)}
+                              aria-label="停止"
+                              onClick={() => setBusy(false)}
                             >
-                              <ArrowDown size={14} />
+                              <span {...stylex.props(storyStyles.stopGlyph)} aria-hidden />
                             </Button>
-                          ) : null}
+                          </>
+                        ) : (
                           <Button
                             variant="solid"
                             size="small"
                             shape="pill"
                             icon
-                            aria-label="停止"
-                            onClick={() => setBusy(false)}
+                            disabled={!draft.trim()}
+                            aria-label="发送"
+                            onClick={() => handleSendText(draft)}
                           >
-                            <span {...stylex.props(storyStyles.stopGlyph)} aria-hidden />
+                            <ArrowUp size={14} />
                           </Button>
-                        </>
-                      ) : (
-                        <Button
-                          variant="solid"
-                          size="small"
-                          shape="pill"
-                          icon
-                          disabled={!draft.trim()}
-                          aria-label="发送"
-                          onClick={() => handleSendText(draft)}
-                        >
-                          <ArrowUp size={14} />
-                        </Button>
-                      )}
+                        )}
+                      </div>
                     </div>
                   </div>
                 </div>
@@ -809,4 +1007,62 @@ export const LightSettingsPopover: Story = {
     showDeliveryCues: false,
     showFallbackTurn: false,
   },
+};
+
+export const TelegramStyleDark: Story = {
+  args: {
+    themeMode: 'dark',
+    initialMessageStyle: 'telegram',
+    initialDisplayName: 'Hebi8',
+    initialAvatar: '🐍',
+    initialTreeOpen: false,
+    initialSettingsOpen: false,
+    initialUnreadCount: 2,
+    showBlockerPrompt: true,
+    showDeliveryCues: true,
+    showFallbackTurn: false,
+  },
+};
+
+function Hebi8SettingsPageShowcase({ themeMode }: { themeMode: 'light' | 'dark' }) {
+  const [setting, setSetting] = useState<WorkspaceHebi8PaSetting>({
+    v: 1,
+    paSessionId: SYNTHETIC_PA_SESSION,
+    hostMachineId: SYNTHETIC_DEV_MACHINE,
+    legacyBoardsMode: 'readonly',
+    holdMs: HEBI8_PA_DEFAULT_HOLD_MS,
+    messageStyle: 'lody',
+    displayName: HEBI8_PA_TITLE,
+    avatar: '🐍',
+    quickReactions: [...HEBI8_PA_DEFAULT_QUICK_REACTIONS],
+    reactionWakeMode: 'silent',
+    attentionPromptScope: 'low_stimulus',
+  });
+  const themeVars = useMemo(() => {
+    const bundled = getBundledVSCodeThemeByIdSync(themeMode === 'dark' ? 'vesper' : 'lody-light');
+    return bundled ? (createThemeCssVariables(bundled) as CSSProperties) : undefined;
+  }, [themeMode]);
+  const palette = themeMode === 'dark' ? productDarkPalette : productLightPalette;
+
+  return (
+    <div style={themeVars} {...stylex.props(palette, settingsFlat, storyStyles.settingsPageShell)}>
+      <Hebi8SettingsView
+        setting={setting}
+        machines={SYNTHETIC_MACHINES}
+        onlineMachineIds={new Set([SYNTHETIC_DEV_MACHINE, SYNTHETIC_MINI_MACHINE])}
+        onUpdateSettings={(patch) =>
+          setSetting((prev) => ({
+            ...prev,
+            ...patch,
+            hostMachineId: (patch.hostMachineId ?? prev.hostMachineId) as MachineId,
+          }))
+        }
+        onSwitchHost={(hostMachineId) => setSetting((prev) => ({ ...prev, hostMachineId }))}
+      />
+    </div>
+  );
+}
+
+export const SettingsHebi8Page: StoryObj<typeof Hebi8SettingsPageShowcase> = {
+  render: () => <Hebi8SettingsPageShowcase themeMode="light" />,
 };

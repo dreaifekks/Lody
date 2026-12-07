@@ -84,6 +84,9 @@ const WorkspaceNameAuthSettingsGeneralLazyRouteImport = createFileRoute(
 const WorkspaceNameAuthSettingsGithubLazyRouteImport = createFileRoute(
   '/$workspaceName/_auth/settings/github'
 )();
+const WorkspaceNameAuthSettingsHebi8LazyRouteImport = createFileRoute(
+  '/$workspaceName/_auth/settings/hebi8'
+)();
 const WorkspaceNameAuthSettingsKeyboardShortcutsLazyRouteImport = createFileRoute(
   '/$workspaceName/_auth/settings/keyboard-shortcuts'
 )();
@@ -378,6 +381,14 @@ const WorkspaceNameAuthSettingsGithubLazyRoute =
   } as any).lazy(() =>
     import('./routes/$workspaceName/_auth/settings/github.lazy').then((d) => d.Route)
   );
+const WorkspaceNameAuthSettingsHebi8LazyRoute =
+  WorkspaceNameAuthSettingsHebi8LazyRouteImport.update({
+    id: '/hebi8',
+    path: '/hebi8',
+    getParentRoute: () => WorkspaceNameAuthSettingsRoute,
+  } as any).lazy(() =>
+    import('./routes/$workspaceName/_auth/settings/hebi8.lazy').then((d) => d.Route)
+  );
 const WorkspaceNameAuthSettingsKeyboardShortcutsLazyRoute =
   WorkspaceNameAuthSettingsKeyboardShortcutsLazyRouteImport.update({
     id: '/keyboard-shortcuts',
@@ -533,6 +544,7 @@ export interface FileRoutesByFullPath {
   '/$workspaceName/settings/data': typeof WorkspaceNameAuthSettingsDataLazyRoute;
   '/$workspaceName/settings/general': typeof WorkspaceNameAuthSettingsGeneralLazyRoute;
   '/$workspaceName/settings/github': typeof WorkspaceNameAuthSettingsGithubLazyRoute;
+  '/$workspaceName/settings/hebi8': typeof WorkspaceNameAuthSettingsHebi8LazyRoute;
   '/$workspaceName/settings/keyboard-shortcuts': typeof WorkspaceNameAuthSettingsKeyboardShortcutsLazyRoute;
   '/$workspaceName/settings/lody-agent': typeof WorkspaceNameAuthSettingsLodyAgentLazyRoute;
   '/$workspaceName/settings/mcp': typeof WorkspaceNameAuthSettingsMcpLazyRoute;
@@ -592,6 +604,7 @@ export interface FileRoutesByTo {
   '/$workspaceName/settings/data': typeof WorkspaceNameAuthSettingsDataLazyRoute;
   '/$workspaceName/settings/general': typeof WorkspaceNameAuthSettingsGeneralLazyRoute;
   '/$workspaceName/settings/github': typeof WorkspaceNameAuthSettingsGithubLazyRoute;
+  '/$workspaceName/settings/hebi8': typeof WorkspaceNameAuthSettingsHebi8LazyRoute;
   '/$workspaceName/settings/keyboard-shortcuts': typeof WorkspaceNameAuthSettingsKeyboardShortcutsLazyRoute;
   '/$workspaceName/settings/lody-agent': typeof WorkspaceNameAuthSettingsLodyAgentLazyRoute;
   '/$workspaceName/settings/mcp': typeof WorkspaceNameAuthSettingsMcpLazyRoute;
@@ -657,6 +670,7 @@ export interface FileRoutesById {
   '/$workspaceName/_auth/settings/data': typeof WorkspaceNameAuthSettingsDataLazyRoute;
   '/$workspaceName/_auth/settings/general': typeof WorkspaceNameAuthSettingsGeneralLazyRoute;
   '/$workspaceName/_auth/settings/github': typeof WorkspaceNameAuthSettingsGithubLazyRoute;
+  '/$workspaceName/_auth/settings/hebi8': typeof WorkspaceNameAuthSettingsHebi8LazyRoute;
   '/$workspaceName/_auth/settings/keyboard-shortcuts': typeof WorkspaceNameAuthSettingsKeyboardShortcutsLazyRoute;
   '/$workspaceName/_auth/settings/lody-agent': typeof WorkspaceNameAuthSettingsLodyAgentLazyRoute;
   '/$workspaceName/_auth/settings/mcp': typeof WorkspaceNameAuthSettingsMcpLazyRoute;
@@ -722,6 +736,7 @@ export interface FileRouteTypes {
     | '/$workspaceName/settings/data'
     | '/$workspaceName/settings/general'
     | '/$workspaceName/settings/github'
+    | '/$workspaceName/settings/hebi8'
     | '/$workspaceName/settings/keyboard-shortcuts'
     | '/$workspaceName/settings/lody-agent'
     | '/$workspaceName/settings/mcp'
@@ -781,6 +796,7 @@ export interface FileRouteTypes {
     | '/$workspaceName/settings/data'
     | '/$workspaceName/settings/general'
     | '/$workspaceName/settings/github'
+    | '/$workspaceName/settings/hebi8'
     | '/$workspaceName/settings/keyboard-shortcuts'
     | '/$workspaceName/settings/lody-agent'
     | '/$workspaceName/settings/mcp'
@@ -845,6 +861,7 @@ export interface FileRouteTypes {
     | '/$workspaceName/_auth/settings/data'
     | '/$workspaceName/_auth/settings/general'
     | '/$workspaceName/_auth/settings/github'
+    | '/$workspaceName/_auth/settings/hebi8'
     | '/$workspaceName/_auth/settings/keyboard-shortcuts'
     | '/$workspaceName/_auth/settings/lody-agent'
     | '/$workspaceName/_auth/settings/mcp'
@@ -1214,6 +1231,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof WorkspaceNameAuthSettingsGithubLazyRouteImport;
       parentRoute: typeof WorkspaceNameAuthSettingsRoute;
     };
+    '/$workspaceName/_auth/settings/hebi8': {
+      id: '/$workspaceName/_auth/settings/hebi8';
+      path: '/hebi8';
+      fullPath: '/$workspaceName/settings/hebi8';
+      preLoaderRoute: typeof WorkspaceNameAuthSettingsHebi8LazyRouteImport;
+      parentRoute: typeof WorkspaceNameAuthSettingsRoute;
+    };
     '/$workspaceName/_auth/settings/keyboard-shortcuts': {
       id: '/$workspaceName/_auth/settings/keyboard-shortcuts';
       path: '/keyboard-shortcuts';
@@ -1365,6 +1389,7 @@ interface WorkspaceNameAuthSettingsRouteChildren {
   WorkspaceNameAuthSettingsDataLazyRoute: typeof WorkspaceNameAuthSettingsDataLazyRoute;
   WorkspaceNameAuthSettingsGeneralLazyRoute: typeof WorkspaceNameAuthSettingsGeneralLazyRoute;
   WorkspaceNameAuthSettingsGithubLazyRoute: typeof WorkspaceNameAuthSettingsGithubLazyRoute;
+  WorkspaceNameAuthSettingsHebi8LazyRoute: typeof WorkspaceNameAuthSettingsHebi8LazyRoute;
   WorkspaceNameAuthSettingsKeyboardShortcutsLazyRoute: typeof WorkspaceNameAuthSettingsKeyboardShortcutsLazyRoute;
   WorkspaceNameAuthSettingsLodyAgentLazyRoute: typeof WorkspaceNameAuthSettingsLodyAgentLazyRoute;
   WorkspaceNameAuthSettingsMcpLazyRoute: typeof WorkspaceNameAuthSettingsMcpLazyRoute;
@@ -1395,6 +1420,7 @@ const WorkspaceNameAuthSettingsRouteChildren: WorkspaceNameAuthSettingsRouteChil
   WorkspaceNameAuthSettingsDataLazyRoute: WorkspaceNameAuthSettingsDataLazyRoute,
   WorkspaceNameAuthSettingsGeneralLazyRoute: WorkspaceNameAuthSettingsGeneralLazyRoute,
   WorkspaceNameAuthSettingsGithubLazyRoute: WorkspaceNameAuthSettingsGithubLazyRoute,
+  WorkspaceNameAuthSettingsHebi8LazyRoute: WorkspaceNameAuthSettingsHebi8LazyRoute,
   WorkspaceNameAuthSettingsKeyboardShortcutsLazyRoute:
     WorkspaceNameAuthSettingsKeyboardShortcutsLazyRoute,
   WorkspaceNameAuthSettingsLodyAgentLazyRoute: WorkspaceNameAuthSettingsLodyAgentLazyRoute,

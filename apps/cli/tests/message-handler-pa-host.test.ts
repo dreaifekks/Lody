@@ -245,4 +245,82 @@ describe('MessageHandler PA host eligibility and switch-host boundaries', () => 
     ).readWorkspacePaSetting();
     expect(readAfter?.hostMachineId).toBe(hostA);
   });
+
+  it('persists full Hebi8 appearance/reaction/attention settings via pa/update-settings and forwards pa/react from non-host to host', async () => {
+    const { handler } = await setupHandler(hostA);
+    const callPaRpc = (method: string, params: unknown) =>
+      (
+        handler as unknown as {
+          handlePaRpcDirect: (m: string, p: unknown) => Promise<unknown>;
+        }
+      ).handlePaRpcDirect(method, params);
+
+    await callPaRpc('pa/ensure', { hostMachineId: hostA });
+
+    const updated = (await callPaRpc('pa/update-settings', {
+      messageStyle: 'telegram',
+      displayName: 'Hebi8 小助手',
+      avatar: '🐍',
+      quickReactions: ['👍', '🚀', '👍'],
+      reactionWakeMode: 'confirm_only',
+      attentionPromptScope: 'blockers_only',
+      holdMs: 1200,
+    })) as { ok: true; setting: WorkspaceHebi8PaSetting };
+
+    expect(updated.ok).toBe(true);
+    expect(updated.setting).toMatchObject({
+      hostMachineId: hostA,
+      messageStyle: 'telegram',
+      displayName: 'Hebi8 小助手',
+      avatar: '🐍',
+      quickReactions: ['👍', '🚀'],
+      reactionWakeMode: 'confirm_only',
+      attentionPromptScope: 'blockers_only',
+      holdMs: 1200,
+    });
+
+    // Non-host calling pa/react forwards cleanly to the PA host machine.
+    const nonHost = await setupHandler(hostB);
+    const wsFlock = nonHost.getOrCreateFlock(getWorkspaceFlockDocId(workspaceId));
+    writeWorkspaceHebi8PaSettingToFlock(
+      wsFlock as unknown as Parameters<typeof writeWorkspaceHebi8PaSettingToFlock>[0],
+      updated.setting
+    );
+    const proxySpy = vi
+      .spyOn(
+        nonHost.handler as unknown as {
+          handleRemoteMachineRpcProxy: (
+            targetMachineId: string,
+            method: string,
+            params: unknown
+          ) => Promise<{ ok: boolean; result?: unknown; error?: string }>;
+        },
+        'handleRemoteMachineRpcProxy'
+      )
+      .mockResolvedValue({ ok: true, result: { ok: true, queued: true, woke: false } });
+
+    const nonHostCall = (method: string, params: unknown) =>
+      (
+        nonHost.handler as unknown as {
+          handlePaRpcDirect: (m: string, p: unknown) => Promise<unknown>;
+        }
+      ).handlePaRpcDirect(method, params);
+
+    const reactResult = await nonHostCall('pa/react', {
+      turnId: 'a-1',
+      targetId: 'say_1234abcd',
+      quote: '第一句',
+      emoji: '👍',
+      active: true,
+    });
+    expect(reactResult).toEqual({ ok: true, queued: true, woke: false });
+    expect(proxySpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        workspaceId,
+        machineId: hostA,
+        method: 'pa/react',
+        params: expect.objectContaining({ targetId: 'say_1234abcd', emoji: '👍', active: true }),
+      })
+    );
+  });
 });

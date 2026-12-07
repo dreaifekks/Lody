@@ -3,6 +3,7 @@ import { Loro } from 'loro-crdt';
 import { Mirror, schema } from 'loro-mirror';
 import {
   HEBI8_PA_DEFAULT_HOLD_MS,
+  HEBI8_PA_DEFAULT_QUICK_REACTIONS,
   HEBI8_PA_MAX_HOLD_MS,
   HEBI8_PA_TITLE,
   applyNotificationOnHistory,
@@ -13,7 +14,9 @@ import {
   getWorkspaceHebi8PaSetting,
   isEligiblePaHostMachine,
   isPaFoldTurnId,
+  isPaSayToolCall,
   isPaSession,
+  matchPaToolCall,
   normalizeWorkspaceHebi8PaSetting,
   paFoldRolloverTurn,
   parseWorkspaceFlockKey,
@@ -70,7 +73,15 @@ describe('Hebi8 PA shared contracts & cross-client backward compatibility', () =
 
     writeWorkspaceHebi8PaSettingToFlock(flock, setting);
     const rows = readWorkspaceFlockRowsFromFlock(flock);
-    expect(getWorkspaceHebi8PaSetting(rows)).toEqual(setting);
+    expect(getWorkspaceHebi8PaSetting(rows)).toEqual({
+      ...setting,
+      messageStyle: 'lody',
+      displayName: HEBI8_PA_TITLE,
+      avatar: '',
+      quickReactions: [...HEBI8_PA_DEFAULT_QUICK_REACTIONS],
+      reactionWakeMode: 'silent',
+      attentionPromptScope: 'low_stimulus',
+    });
 
     expect(
       normalizeWorkspaceHebi8PaSetting({
@@ -78,6 +89,12 @@ describe('Hebi8 PA shared contracts & cross-client backward compatibility', () =
         paSessionId: 'sess-pa-1',
         hostMachineId: 'mac-dev',
         holdMs: 99_999,
+        messageStyle: 'telegram',
+        displayName: '  小蛇助手  ',
+        avatar: ' 🐍 ',
+        quickReactions: ['🔥', '🔥', '  ', '✅'],
+        reactionWakeMode: 'confirm_only',
+        attentionPromptScope: 'blockers_only',
       })
     ).toEqual({
       v: 1,
@@ -85,6 +102,12 @@ describe('Hebi8 PA shared contracts & cross-client backward compatibility', () =
       hostMachineId: 'mac-dev',
       legacyBoardsMode: 'readonly',
       holdMs: HEBI8_PA_MAX_HOLD_MS,
+      messageStyle: 'telegram',
+      displayName: '小蛇助手',
+      avatar: '🐍',
+      quickReactions: ['🔥', '✅'],
+      reactionWakeMode: 'confirm_only',
+      attentionPromptScope: 'blockers_only',
     });
 
     expect(parseWorkspaceFlockKey('setting:futureFeatureX')).toBeUndefined();
@@ -351,10 +374,7 @@ describe('Hebi8 PA shared contracts & cross-client backward compatibility', () =
     writerMirror.setState((state) => ({
       ...state,
       session: { id: paSessionId },
-      history: [
-        { id: 'u-1', ...userEntry! },
-        dividerEntry,
-      ] as typeof state.history,
+      history: [{ id: 'u-1', ...userEntry! }, dividerEntry] as typeof state.history,
     }));
     const snapshot = writerDoc.export({ mode: 'snapshot' });
     writerMirror.dispose();
@@ -401,5 +421,195 @@ describe('Hebi8 PA shared contracts & cross-client backward compatibility', () =
     const state = legacyMirror.getState();
     expect(state.history.map((e) => e.id)).toEqual(['u-1', dividerEntry.id, 'u-legacy']);
     legacyMirror.dispose();
+  });
+
+  it('recognizes Antigravity single-underscore MCP PA tools and never overwrites earlier bubbles across same-turn multi-say streaming flushes', () => {
+    expect(isPaSayToolCall({ toolName: 'mcp_lody_lody_pa_say', title: 'Send reply' })).toBe(true);
+    expect(matchPaToolCall({ toolName: 'mcp_lody_lody_pa_read', title: 'Read unread' })).toBe(
+      'read'
+    );
+    expect(
+      matchPaToolCall({ toolName: 'mcp_lody_lody_pa_line_expand', title: 'Expand fold' })
+    ).toBe('lineExpand');
+    expect(matchPaToolCall({ toolName: 'mcp_lody_lody_pa_line_pin', title: 'Pin node' })).toBe(
+      'linePin'
+    );
+    expect(isPaSayToolCall({ toolName: 'mcp__lody__lody_pa_say', title: 'Send reply' })).toBe(true);
+    expect(isPaSayToolCall({ toolName: 'lody:lody_pa_say', title: 'Send reply' })).toBe(true);
+    expect(isPaSayToolCall({ toolName: 'lody/lody_pa_say', title: 'Send reply' })).toBe(true);
+    expect(isPaSayToolCall({ toolName: 'lody_pa_say', title: 'Send reply' })).toBe(true);
+    expect(isPaSayToolCall({ toolName: 'mcp_other_lody_pa_say', title: 'Send reply' })).toBe(false);
+
+    const initial: SessionHistoryInput[] = [
+      {
+        id: 'u-1',
+        role: 'user',
+        timestamp: '2026-12-07T10:00:00.000Z',
+        items: [{ type: 'text', text: '先回复我一句，再查下进度后回第二句' }],
+        fileDiff: [],
+      },
+    ];
+    const say1Payload = {
+      spokeId: 'say_1111aaaa',
+      parts: ['第一条气泡，先告诉你收到'],
+      timestamp: '2026-12-07T10:00:02.000Z',
+    };
+    const afterSay1 = applyNotificationOnHistory(initial, [
+      {
+        sessionId: 'sess-pa-1',
+        update: {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'tc-agy-say-1',
+          title: 'Send reply',
+          status: 'in_progress',
+          rawInput: { parts: ['第一条气泡，先告诉你收到'] },
+          _meta: { lody: { toolName: 'mcp_lody_lody_pa_say' } },
+        },
+      },
+      {
+        sessionId: 'sess-pa-1',
+        update: {
+          sessionUpdate: 'tool_call_update',
+          toolCallId: 'tc-agy-say-1',
+          status: 'completed',
+          content: [
+            {
+              type: 'content',
+              content: {
+                type: 'text',
+                text: JSON.stringify({ ok: true, spokeId: 'say_1111aaaa', paSay: say1Payload }),
+              },
+            },
+          ],
+        },
+      },
+    ] as unknown as AcpSessionNotification[]);
+
+    const assistantTurn = afterSay1.find((e) => e.role === 'assistant')!;
+    const beforeStamp2Items = structuredClone(assistantTurn.items as MessageContent[]);
+    const afterSay1Says = extractPaSaysFromHistoryItems(beforeStamp2Items);
+    expect(afterSay1Says).toHaveLength(1);
+    expect(afterSay1Says[0]).toEqual(say1Payload);
+
+    const say2Payload = {
+      spokeId: 'say_2222bbbb',
+      parts: ['第二条气泡，进度核对完了'],
+      timestamp: '2026-12-07T10:00:08.000Z',
+    };
+    const afterStamped2 = applyHistoryAction(afterSay1, {
+      kind: 'pa-say-meta',
+      turnId: assistantTurn.id,
+      paSay: say2Payload,
+    });
+    expect(afterStamped2.matched).toBe(true);
+
+    const staleStreamItems: MessageContent[] = [
+      ...beforeStamp2Items,
+      {
+        type: 'tool_call',
+        toolCallId: 'tc-agy-read-1',
+        toolName: 'mcp_lody_lody_pa_read',
+        title: 'Read unread',
+        status: 'completed',
+      },
+    ];
+    const afterReplaceFlush = applyHistoryAction(afterStamped2.turns, {
+      kind: 'assistant-items',
+      turnId: assistantTurn.id,
+      mode: 'replace',
+      items: staleStreamItems,
+    });
+    expect(afterReplaceFlush.matched).toBe(true);
+
+    const survivingAssistant = afterReplaceFlush.turns.find((e) => e.id === assistantTurn.id)!;
+    const survivingSays = extractPaSaysFromHistoryItems(
+      survivingAssistant.items as MessageContent[]
+    );
+    expect(survivingSays.map((s) => s.spokeId)).toEqual(['say_1111aaaa', 'say_2222bbbb']);
+    expect(survivingSays.map((s) => s.parts[0])).toEqual([
+      '第一条气泡，先告诉你收到',
+      '第二条气泡，进度核对完了',
+    ]);
+    expect(survivingSays.map((s) => s.timestamp)).toEqual([
+      '2026-12-07T10:00:02.000Z',
+      '2026-12-07T10:00:08.000Z',
+    ]);
+
+    const downgradedFlush = applyHistoryAction(afterReplaceFlush.turns, {
+      kind: 'assistant-items',
+      turnId: assistantTurn.id,
+      mode: 'replace',
+      items: [
+        {
+          type: 'tool_call',
+          toolCallId: 'tc-agy-say-1',
+          toolName: 'mcp_lody_lody_pa_say',
+          title: 'Send reply',
+          status: 'in_progress',
+          rawInput: { parts: ['第一条气泡，先告诉你收到'] },
+        },
+      ],
+    });
+    const downgradedSays = extractPaSaysFromHistoryItems(
+      downgradedFlush.turns.find((e) => e.id === assistantTurn.id)!.items as MessageContent[]
+    );
+    expect(downgradedSays.map((s) => s.spokeId)).toEqual(['say_1111aaaa', 'say_2222bbbb']);
+  });
+
+  it('persists and toggles user emoji reactions via pa-user-reaction history action', () => {
+    const history: SessionHistoryInput[] = [
+      {
+        id: 'a-1',
+        role: 'assistant',
+        timestamp: '2026-12-07T10:00:05.000Z',
+        items: [],
+        fileDiff: [],
+      },
+    ];
+    const added = applyHistoryAction(history, {
+      kind: 'pa-user-reaction',
+      turnId: 'a-1',
+      targetId: 'say_1111aaaa',
+      emoji: '👍',
+      active: true,
+    });
+    expect(added.matched).toBe(true);
+    expect(added.turns[0]?.paReactions).toEqual({ say_1111aaaa: ['👍'] });
+
+    const dup = applyHistoryAction(added.turns, {
+      kind: 'pa-user-reaction',
+      turnId: 'a-1',
+      targetId: 'say_1111aaaa',
+      emoji: '👍',
+      active: true,
+    });
+    expect(dup.turns[0]?.paReactions).toEqual({ say_1111aaaa: ['👍'] });
+
+    const addedSecond = applyHistoryAction(dup.turns, {
+      kind: 'pa-user-reaction',
+      turnId: 'a-1',
+      targetId: 'say_1111aaaa',
+      emoji: '🎉',
+      active: true,
+    });
+    expect(addedSecond.turns[0]?.paReactions).toEqual({ say_1111aaaa: ['👍', '🎉'] });
+
+    const removedOne = applyHistoryAction(addedSecond.turns, {
+      kind: 'pa-user-reaction',
+      turnId: 'a-1',
+      targetId: 'say_1111aaaa',
+      emoji: '👍',
+      active: false,
+    });
+    expect(removedOne.turns[0]?.paReactions).toEqual({ say_1111aaaa: ['🎉'] });
+
+    const removedLast = applyHistoryAction(removedOne.turns, {
+      kind: 'pa-user-reaction',
+      turnId: 'a-1',
+      targetId: 'say_1111aaaa',
+      emoji: '🎉',
+      active: false,
+    });
+    expect(removedLast.turns[0]?.paReactions).toBeUndefined();
   });
 });

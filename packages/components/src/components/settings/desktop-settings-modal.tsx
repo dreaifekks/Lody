@@ -2,6 +2,7 @@ import {
   loadWorkspaceSettings,
   loadMemorySetting,
   loadLanSetting,
+  loadHebi8Setting,
   loadGeneralSettingsComponent,
   loadAppearanceSettingsComponent,
   loadAccountSettingsComponent,
@@ -61,6 +62,7 @@ import {
 } from './settings-tabs';
 import { SettingsAccountEntry } from './settings-account-entry';
 const LanSetting = lazy(loadLanSetting);
+const Hebi8Setting = lazy(loadHebi8Setting);
 const WorkspaceSettings = lazy(loadWorkspaceSettings);
 const MemorySetting = lazy(loadMemorySetting);
 const GeneralSettingsComponent = lazy(loadGeneralSettingsComponent);
@@ -675,6 +677,8 @@ function SettingsTabContent({ tabId }: { tabId: SettingsTabId }) {
       return <McpSetting />;
     case 'lan':
       return <LanSetting />;
+    case 'hebi8':
+      return <Hebi8Setting />;
     case 'shares':
       return <ShareManagementSetting />;
     case 'data':

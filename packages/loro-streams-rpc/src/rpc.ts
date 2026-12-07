@@ -16,6 +16,8 @@ import {
   PaSwitchHostResultSchema,
   PaUpdateSettingsParamsSchema,
   PaUpdateSettingsResultSchema,
+  PaReactParamsSchema,
+  PaReactResultSchema,
   type LoroStreamsWebSocketOptions,
   type ManagedDaemonUpgradeOptions,
   type PaEnsureResult,
@@ -26,6 +28,7 @@ import {
   type PaLineTreeResult,
   type PaSwitchHostResult,
   type PaUpdateSettingsResult,
+  type PaReactResult,
 } from '@lody/shared';
 import {
   SessionBtwProgressSchema,
@@ -415,6 +418,7 @@ export const LoroStreamsRpcMethodSchema = z.enum([
   'pa/switch-host',
   'pa/flush-hold',
   'pa/update-settings',
+  'pa/react',
 ]);
 
 export type LoroStreamsRpcMethod = z.infer<typeof LoroStreamsRpcMethodSchema>;
@@ -1045,6 +1049,11 @@ export const LoroPaUpdateSettingsRpcRequestSchema = BaseRpcRequestSchema.extend(
   params: PaUpdateSettingsParamsSchema,
 }).strict();
 
+export const LoroPaReactRpcRequestSchema = BaseRpcRequestSchema.extend({
+  method: z.literal('pa/react'),
+  params: PaReactParamsSchema,
+}).strict();
+
 export const LoroStreamsRpcRequestSchema = z.discriminatedUnion('method', [
   LoroMachineStatusRpcRequestSchema,
   LoroMachinePreviewControlRpcRequestSchema,
@@ -1109,6 +1118,7 @@ export const LoroStreamsRpcRequestSchema = z.discriminatedUnion('method', [
   LoroPaSwitchHostRpcRequestSchema,
   LoroPaFlushHoldRpcRequestSchema,
   LoroPaUpdateSettingsRpcRequestSchema,
+  LoroPaReactRpcRequestSchema,
 ]);
 
 export {
@@ -2018,7 +2028,8 @@ export type LoroMachineRpcResult =
   | PaLineFoldResult
   | PaSwitchHostResult
   | PaFlushHoldResult
-  | PaUpdateSettingsResult;
+  | PaUpdateSettingsResult
+  | PaReactResult;
 
 const historyRpcFailureResponse = (
   method: 'session/history-read' | 'session/history-write',
@@ -2678,6 +2689,10 @@ const parseRpcSuccessResult = async (
     const parsed = PaUpdateSettingsResultSchema.safeParse(response.result);
     return parsed.success ? (parsed.data as PaUpdateSettingsResult) : null;
   }
+  if (response.method === 'pa/react') {
+    const parsed = PaReactResultSchema.safeParse(response.result);
+    return parsed.success ? (parsed.data as PaReactResult) : null;
+  }
   const parsed = SessionPreviewRevokeResponseSchema.safeParse(response.result);
   return parsed.success ? (parsed.data as SessionPreviewRevokeResponse) : null;
 };
@@ -2787,6 +2802,7 @@ const DIRECT_RPC_METHODS: ReadonlySet<string> = new Set([
   'pa/switch-host',
   'pa/flush-hold',
   'pa/update-settings',
+  'pa/react',
 ]);
 
 export function isDirectRpcMethod(method: string): boolean {
