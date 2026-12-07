@@ -874,6 +874,19 @@ export class PaLineStore {
     if (!isAllowedPaLineTransferPath(relativePath)) {
       throw outside(`disallowed PA line transfer path: ${relativePath}`);
     }
+    if (relativePath === 'pending-reactions.json') {
+      let isEmpty = false;
+      try {
+        const parsed = PaPendingReactionsFileSchema.safeParse(JSON.parse(content));
+        isEmpty =
+          parsed.success && parsed.data.items.length === 0 && parsed.data.wakes.length === 0;
+      } catch {
+        isEmpty = false;
+      }
+      if (isEmpty) {
+        return this.writePendingReactions(workspaceId, { items: [], wakes: [] });
+      }
+    }
     return this.enqueue(workspaceId, async () => {
       const dirs = (await this.resolveSafeDirs(workspaceId, true))!;
       const targetPath = relativePath.startsWith('nodes/')

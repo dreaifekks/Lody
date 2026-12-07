@@ -170,7 +170,10 @@ describe('PaLineStore', () => {
         oldTargetMachine
       );
       expect(cleanSwitch).toEqual({ transferredFiles: 1 });
-      expect(putSpy.mock.calls.map((call) => call[0].path)).toEqual(['state.json']);
+      expect(putSpy.mock.calls.map((call) => call[0].path)).toEqual([
+        'state.json',
+        'pending-reactions.json',
+      ]);
 
       const staleEmptyPath = path.join(
         tmpDir,
@@ -218,6 +221,79 @@ describe('PaLineStore', () => {
       await expect(
         handoff.transferPaLineDirectory(lanWorkspaceId, sourceMachine, oldTargetMachine)
       ).rejects.toThrow(/invalid_path:Disallowed PA line path "state\.json"/);
+    } finally {
+      putSpy.mockRestore();
+    }
+  });
+
+  it('clears remote pending-reactions.json on retry after interrupted LAN transfer and local cancellation', async () => {
+    const lanId = 'lan_retry_empty';
+    const lanWorkspaceId = getLanHubWorkspaceId(lanId);
+    const sourceMachine = 'mac-source' as MachineId;
+    const targetMachine = 'mac-target-v2' as MachineId;
+    const targetTmpDir = path.join(tmpDir, 'remote-target-v2');
+    const targetStore = new PaLineStore(() => targetTmpDir);
+
+    await store.writeState(lanWorkspaceId, { lastDeliveredWatermarkMs: 9_000 });
+    await store.writePendingReactions(lanWorkspaceId, {
+      items: [
+        {
+          targetId: 'say_interrupted',
+          emoji: '👍',
+          timestamp: '2026-12-07T12:10:00.000Z',
+        },
+      ],
+      wakes: [],
+    });
+
+    const handoff = new LanFileHandoff({
+      machineId: sourceMachine,
+      logger: { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} } as never,
+      hubs: () => [{ id: lanId, token: 'test-token-5678' } as never],
+      workspace: () =>
+        ({
+          readMachine: async () =>
+            ({
+              id: targetMachine,
+              name: 'New Host B',
+              lanTerminal: { version: 1, host: '127.0.0.1', port: 9998 },
+              protocolCapabilities: { lanFiles: 1 },
+            }) as unknown as MachineMeta,
+        }) as never,
+      localSessions: () => null,
+      paLineStore: store,
+    });
+
+    const putSpy = vi.spyOn(lanPaLineFileClient, 'put');
+    try {
+      let failStateJsonOnce = true;
+      putSpy.mockImplementation(async ({ path: relativePath, sourcePath }) => {
+        if (relativePath === 'state.json' && failStateJsonOnce) {
+          failStateJsonOnce = false;
+          throw new Error('network_error:connection reset during state.json');
+        }
+        const content = await fs.promises.readFile(sourcePath, 'utf8');
+        await targetStore.importLineFile(lanWorkspaceId, relativePath, content);
+        return { ok: true, sizeBytes: Buffer.byteLength(content, 'utf8') } as never;
+      });
+
+      await expect(
+        handoff.transferPaLineDirectory(lanWorkspaceId, sourceMachine, targetMachine)
+      ).rejects.toThrow(/connection reset during state\.json/);
+      expect((await targetStore.readPendingReactions(lanWorkspaceId)).items).toHaveLength(1);
+
+      await store.writePendingReactions(lanWorkspaceId, { items: [], wakes: [] });
+
+      const retryRes = await handoff.transferPaLineDirectory(
+        lanWorkspaceId,
+        sourceMachine,
+        targetMachine
+      );
+      expect(retryRes).toEqual({ transferredFiles: 1 });
+      expect(await targetStore.readPendingReactions(lanWorkspaceId)).toEqual({
+        items: [],
+        wakes: [],
+      });
     } finally {
       putSpy.mockRestore();
     }

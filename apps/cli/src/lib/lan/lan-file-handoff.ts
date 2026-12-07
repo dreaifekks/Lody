@@ -275,14 +275,34 @@ export class LanFileHandoff {
         }
       } else {
         const targetRemote = await resolveMember(targetMachineId);
-        for (const file of localFiles) {
+        const filesToPush: Array<{
+          relativePath: string;
+          sourcePath: string;
+          syntheticEmpty?: boolean;
+        }> = [...localFiles];
+        if (!localFiles.some((file) => file.relativePath === 'pending-reactions.json')) {
+          const emptyReactionsPath = path.join(tempDir, '__empty_pending_reactions.json');
+          await fs.promises.writeFile(
+            emptyReactionsPath,
+            `${JSON.stringify({ v: 1, items: [], wakes: [] })}\n`,
+            { encoding: 'utf8', mode: 0o600 }
+          );
+          filesToPush.push({
+            relativePath: 'pending-reactions.json',
+            sourcePath: emptyReactionsPath,
+            syntheticEmpty: true,
+          });
+        }
+        for (const file of filesToPush) {
           try {
             await lanPaLineFileClient.put({
               ...targetRemote,
               path: file.relativePath,
               sourcePath: file.sourcePath,
             });
-            transferredFiles += 1;
+            if (!file.syntheticEmpty) {
+              transferredFiles += 1;
+            }
           } catch (error) {
             const message = error instanceof Error ? error.message : String(error);
             if (

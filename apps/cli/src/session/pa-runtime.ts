@@ -206,6 +206,7 @@ type PaSessionState = {
   unreadHydrated: boolean;
   remindedCount: number;
   seenOrConsumedTurnIds: Set<string>;
+  activeRoundTurnIds: Set<string>;
   /** Durable released batches keyed by their queue-head `representativeTurnId`. */
   releasedBatches: Map<string, PaReleasedBatch>;
   pendingReactions: PaPendingReaction[];
@@ -239,6 +240,7 @@ function createEmptySessionState(): PaSessionState {
     unreadHydrated: false,
     remindedCount: 0,
     seenOrConsumedTurnIds: new Set(),
+    activeRoundTurnIds: new Set(),
     releasedBatches: new Map(),
     pendingReactions: [],
     pendingReactionWakes: [],
@@ -578,9 +580,10 @@ export class PaRuntime {
             const wakeRunningInActiveRound =
               state.inRound &&
               (state.activeUserTurnId === wake.wakeTurnId ||
-                state.seenOrConsumedTurnIds.has(wake.wakeTurnId));
+                state.activeRoundTurnIds.has(wake.wakeTurnId));
             if (!wakeRunningInActiveRound) {
               state.canceledReactionWakeTurnIds.add(wake.wakeTurnId);
+              state.seenOrConsumedTurnIds.delete(wake.wakeTurnId);
               await this.stripCanceledWakeFromPendingBatchesLocked(
                 sessionId,
                 state,
@@ -596,6 +599,10 @@ export class PaRuntime {
           }
         }
         state.pendingReactionWakes = remainingWakes;
+        const remainingActionable =
+          state.unreadQueue.filter((item) => !item.readNotified).length +
+          state.pendingReactions.length;
+        state.remindedCount = Math.min(state.remindedCount, remainingActionable);
         await this.persistPendingReactions(state);
         return { ok: true, queued: false, woke: false };
       }
@@ -710,6 +717,7 @@ export class PaRuntime {
         state.pendingReactionWakes = [];
         state.canceledReactionWakeTurnIds.clear();
         state.seenOrConsumedTurnIds.clear();
+        state.activeRoundTurnIds.clear();
         state.unreadHydrated = false;
         await this.persistPendingReactions(state);
         return;
@@ -1439,6 +1447,7 @@ export class PaRuntime {
       const prevHoldExpectedNewestId = state.holdExpectedNewestId;
       const prevUnreadQueue = [...state.unreadQueue];
       const prevSeenIds = new Set(state.seenOrConsumedTurnIds);
+      const prevActiveRoundIds = new Set(state.activeRoundTurnIds);
       const prevPendingReactions = [...state.pendingReactions];
       const prevPendingReactionWakes = [...state.pendingReactionWakes];
 
@@ -1478,6 +1487,7 @@ export class PaRuntime {
           await this.persistPendingReactions(state);
         }
         state.seenOrConsumedTurnIds = new Set(activeMembers);
+        state.activeRoundTurnIds = new Set(activeMembers);
         for (const msg of promotedMessages) {
           state.seenOrConsumedTurnIds.add(msg.userTurnId);
         }
@@ -1497,6 +1507,7 @@ export class PaRuntime {
         state.holdExpectedNewestId = prevHoldExpectedNewestId;
         state.unreadQueue = prevUnreadQueue;
         state.seenOrConsumedTurnIds = prevSeenIds;
+        state.activeRoundTurnIds = prevActiveRoundIds;
         state.pendingReactions = prevPendingReactions;
         state.pendingReactionWakes = prevPendingReactionWakes;
         await this.persistPendingReactions(state);
@@ -1703,6 +1714,7 @@ export class PaRuntime {
           usedBytes += Buffer.byteLength(chunks.at(-1)!, 'utf8');
           entry.readNotified = true;
           state.seenOrConsumedTurnIds.add(entry.userTurnId);
+          state.activeRoundTurnIds.add(entry.userTurnId);
           notifiedAttachmentCount += 1;
           displayedIndex += 1;
           queueIdx += 1;
@@ -1737,6 +1749,7 @@ export class PaRuntime {
           if (fitted.truncated && fitted.consumedChars > 0) {
             chunks.push(minimalPrefix + fitted.slice + continuationFooter);
             entry.offset = startOffset + fitted.consumedChars;
+            state.activeRoundTurnIds.add(entry.userTurnId);
             truncated = true;
           } else {
             chunks.push(minimalPrefix + fitted.slice);
@@ -1773,6 +1786,7 @@ export class PaRuntime {
           chunks.push(finalChunk);
           usedBytes += Buffer.byteLength(finalChunk, 'utf8');
           entry.offset = startOffset + consumed;
+          state.activeRoundTurnIds.add(entry.userTurnId);
           if (entry.offset >= bodyChars.length) {
             state.unreadQueue.splice(queueIdx, 1);
             deliveredTurnIds.push(entry.userTurnId);
@@ -1803,12 +1817,20 @@ export class PaRuntime {
 
       state.remindedCount = remainingActionable;
       await this.persistUnreadQueue(state);
-      if (consumedReactionCount > 0) {
+      const deliveredSet = new Set(deliveredTurnIds);
+      const beforeWakesCount = state.pendingReactionWakes.length;
+      if (deliveredSet.size > 0 && beforeWakesCount > 0) {
+        state.pendingReactionWakes = state.pendingReactionWakes.filter(
+          (wake) => !deliveredSet.has(wake.wakeTurnId)
+        );
+      }
+      if (consumedReactionCount > 0 || state.pendingReactionWakes.length !== beforeWakesCount) {
         await this.persistPendingReactions(state);
       }
 
       for (const userTurnId of deliveredTurnIds) {
         state.seenOrConsumedTurnIds.add(userTurnId);
+        state.activeRoundTurnIds.add(userTurnId);
         await this.options.callbacks?.markUserTurnDelivery?.({
           sessionId,
           userTurnId,
@@ -1883,6 +1905,7 @@ export class PaRuntime {
       state.roundSayCount = 0;
       state.remindedCount = 0;
       state.seenOrConsumedTurnIds.clear();
+      state.activeRoundTurnIds.clear();
 
       if (!args.cancelled && !args.promptFailed && state.unreadQueue.length > 0) {
         const batchItems: PaUnreadQueueItem[] = [state.unreadQueue[0]!];

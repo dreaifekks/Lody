@@ -1526,4 +1526,102 @@ describe('PaRuntime deterministic full-duplex lifecycle', () => {
     runtimeA.dispose();
     runtimeB.dispose();
   });
+
+  it('cancels a pending reaction wake scanned mid-round that has not entered the active round', async () => {
+    const canceledWakeIds: string[] = [];
+    const turnStates = new Map<string, { status: 'pending' | 'handled' | 'canceled' }>();
+
+    const runtime = new PaRuntime({
+      workspaceId,
+      hostMachineId,
+      lineStore: store,
+      callbacks: {
+        wakeFromReaction: async () => {
+          const wakeId = 'pa-react-midscan-1';
+          turnStates.set(wakeId, { status: 'pending' });
+          return wakeId;
+        },
+        cancelPendingReactionWake: async ({ userTurnId }) => {
+          canceledWakeIds.push(userTurnId);
+          turnStates.set(userTurnId, { status: 'canceled' });
+          return true;
+        },
+        readUserTurnState: async ({ userTurnId }) => {
+          const st = turnStates.get(userTurnId);
+          return st ? { status: st.status } : { status: 'pending' };
+        },
+      },
+    });
+
+    await runtime.recordUserReaction(
+      paSessionId,
+      {
+        turnId: 'a-prev',
+        targetId: 'say_midscan',
+        quote: '先贴表情',
+        emoji: '👍',
+        active: true,
+      },
+      { reactionWakeMode: 'always' }
+    );
+    expect(turnStates.get('pa-react-midscan-1')?.status).toBe('pending');
+
+    await runtime.beginRound({
+      sessionId: paSessionId,
+      userTurnId: 'u-ordinary-1',
+      assistantTurnId: 'a-ordinary-1',
+      rawPromptText: '普通消息先进入当前回合',
+      freshAcpSession: false,
+    });
+
+    const scanRes = await runtime.ingestPendingBatch(
+      paSessionId,
+      [
+        {
+          userTurnId: 'pa-react-midscan-1',
+          text: '[Reaction] 用户对 say_midscan 回应了 👍',
+          timestamp: '2026-12-07T12:20:00.000Z',
+        },
+      ],
+      { holdMs: 0 },
+      { midRoundOnly: true }
+    );
+    expect(scanRes).toEqual({ action: 'queued_mid_round' });
+
+    await runtime.recordUserReaction(
+      paSessionId,
+      {
+        turnId: 'a-prev',
+        targetId: 'say_midscan',
+        quote: '先贴表情',
+        emoji: '👍',
+        active: false,
+      },
+      { reactionWakeMode: 'always' }
+    );
+    expect(canceledWakeIds).toEqual(['pa-react-midscan-1']);
+
+    const finishRes = await runtime.finishRound({
+      sessionId: paSessionId,
+      cancelled: false,
+      stopReason: 'end_turn',
+    });
+    expect(finishRes.flushedUnreadCount).toBe(0);
+    expect(finishRes.representativeTurnId).toBeUndefined();
+
+    const afterFinish = await runtime.ingestPendingBatch(
+      paSessionId,
+      [
+        {
+          userTurnId: 'pa-react-midscan-1',
+          text: '[Reaction] 用户对 say_midscan 回应了 👍',
+          timestamp: '2026-12-07T12:20:00.000Z',
+        },
+      ],
+      { holdMs: 0 }
+    );
+    expect(afterFinish).toEqual({ action: 'ignored' });
+
+    runtime.dispose();
+  });
 });
