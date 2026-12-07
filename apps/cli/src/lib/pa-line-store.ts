@@ -103,10 +103,23 @@ export type PaUnreadQueueItem = {
   offset: number;
 };
 
+export const PaReleasedBatchMemberSchema = z
+  .object({
+    userTurnId: z.string().min(1).max(256),
+    text: z.string(),
+    timestamp: z.string().min(1),
+    paReplyTo: PaReplyToSchema.optional(),
+    hasAttachments: z.boolean().optional(),
+    overridePrimaryText: z.string().optional(),
+  })
+  .strict();
+export type PaReleasedBatchMember = z.infer<typeof PaReleasedBatchMemberSchema>;
+
 export const PaReleasedBatchSchema = z
   .object({
     representativeTurnId: z.string().min(1).max(256),
     memberTurnIds: z.array(z.string().min(1).max(256)).min(1),
+    members: z.array(PaReleasedBatchMemberSchema).optional(),
     extraText: z.string().optional(),
     primaryOverrideText: z.string().optional(),
     replyTo: PaReplyToSchema.optional(),

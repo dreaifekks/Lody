@@ -2922,9 +2922,12 @@ export const SessionChatInterface = memo(
       [workspaceMachineMap]
     );
     const [paTreeOpen, setPaTreeOpen] = useState(false);
+    const paTreeTriggerRef = useRef<HTMLButtonElement | null>(null);
     const [paSettingsOpen, setPaSettingsOpen] = useState(false);
     const paSettingsTriggerRef = useRef<HTMLButtonElement | null>(null);
-    const [paFocusedNodeId, setPaFocusedNodeId] = useState<string | null>(null);
+    const [paFocusRequest, setPaFocusRequest] = useState<{ nodeId: string; seq: number } | null>(
+      null
+    );
     const [paReplyTo, setPaReplyTo] = useState<PaReplyTo | null>(null);
     const unreadWorkspaceSessionIds = useMemo(() => {
       const set = new Set<string>();
@@ -8147,8 +8150,12 @@ export const SessionChatInterface = memo(
     const btwOverlayFocusedRef = useRef(false);
     const btwContainerWidth = useBtwContainerWidth(
       btwLayoutRoot,
-      allowBtwSidePanel && !isMobile && isVisible && !hideMessageArea
+      (allowBtwSidePanel || isPaConversation) && !isMobile && isVisible && !hideMessageArea
     );
+    const isPaTreeOverlay =
+      isMobile ||
+      (btwContainerWidth !== null && btwContainerWidth > 0 && btwContainerWidth < 860);
+    const isPaTreeOverlayOpen = isPaConversation && paTreeOpen && isPaTreeOverlay;
     const btwPresentationMode = resolveBtwPresentationMode({
       allowSidePanel: allowBtwSidePanel,
       isMobile,
@@ -8715,7 +8722,7 @@ export const SessionChatInterface = memo(
         },
         onFocusTreeNode: (nodeId) => {
           setPaTreeOpen(true);
-          setPaFocusedNodeId(nodeId);
+          setPaFocusRequest((prev) => ({ nodeId, seq: (prev?.seq ?? 0) + 1 }));
         },
       };
     }, [hebi8Pa, isPaConversation, sessionHistory]);
@@ -8785,6 +8792,7 @@ export const SessionChatInterface = memo(
                     endSlot={
                       <div {...stylex.props(styles.paHeaderActions)}>
                         <Button
+                          ref={paTreeTriggerRef}
                           variant="ghost"
                           size="small"
                           icon
@@ -8809,7 +8817,15 @@ export const SessionChatInterface = memo(
                           aria-label="Hebi8 设置"
                           aria-pressed={paSettingsOpen}
                           data-testid="pa-header-settings-toggle"
-                          onClick={() => setPaSettingsOpen((prev) => !prev)}
+                          onClick={() => {
+                            setPaSettingsOpen((prev) => {
+                              const next = !prev;
+                              if (next && isPaTreeOverlay) {
+                                setPaTreeOpen(false);
+                              }
+                              return next;
+                            });
+                          }}
                         >
                           <SlidersHorizontal
                             size={16}
@@ -8923,7 +8939,11 @@ export const SessionChatInterface = memo(
                   data-btw-layout-mode={btwPresentationMode}
                   {...stylex.props(styles.btwLayoutRow)}
                 >
-                  <div {...stylex.props(styles.btwMainColumn)}>
+                  <div
+                    inert={isPaTreeOverlayOpen}
+                    aria-hidden={isPaTreeOverlayOpen || undefined}
+                    {...stylex.props(styles.btwMainColumn)}
+                  >
                     {/* The outline must centre in the whole conversation column, not only
                     the flex area left after the composer takes its height. */}
                     <div ref={setOutlineOverlayRoot} {...stylex.props(styles.pageOutlineOverlay)} />
@@ -9641,12 +9661,13 @@ export const SessionChatInterface = memo(
                       tree={hebi8Pa.tree}
                       loading={hebi8Pa.treeLoading}
                       folding={hebi8Pa.folding}
-                      focusedNodeId={paFocusedNodeId}
-                      overlay={
-                        isMobile ||
-                        (btwContainerWidth !== null && btwContainerWidth > 0 && btwContainerWidth < 860)
-                      }
-                      onClose={() => setPaTreeOpen(false)}
+                      focusedNodeId={paFocusRequest?.nodeId ?? null}
+                      focusSeq={paFocusRequest?.seq ?? 0}
+                      overlay={isPaTreeOverlay}
+                      onClose={() => {
+                        setPaTreeOpen(false);
+                        paTreeTriggerRef.current?.focus();
+                      }}
                       onFoldNow={() => {
                         void hebi8Pa.foldCurrentSegment();
                       }}

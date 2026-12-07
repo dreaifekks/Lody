@@ -66,6 +66,7 @@ const MACHINE_META_VISIBLE_KEYS: readonly (keyof MachineViewMeta)[] = [
   'ownName',
   'lanColor',
   'lanHubRole',
+  'lanAgents',
   'ownerUserId',
   'localProjects',
   'workspacePaths',

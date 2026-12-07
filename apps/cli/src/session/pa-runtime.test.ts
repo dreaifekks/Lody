@@ -799,4 +799,258 @@ describe('PaRuntime deterministic full-duplex lifecycle', () => {
     expect(runtime.isTransferringHost(paSessionId)).toBe(false);
     runtime.dispose();
   });
+
+  it('deduplicates stale mid-round scans/RPCs after lody_pa_read consumed a turn and ignores late midRoundOnly calls after finishRound', async () => {
+    const turnStatuses = new Map<string, { status: string; paDelivery?: string }>([
+      ['u_mid_b', { status: 'pending', paDelivery: 'queued_mid_round' }],
+    ]);
+    const deliveryWrites: Array<{ userTurnId: string; delivery: string; markHandled?: boolean }> =
+      [];
+    const runtime = new PaRuntime({
+      workspaceId,
+      hostMachineId,
+      lineStore: store,
+      callbacks: {
+        readUserTurnState: async ({ userTurnId }) =>
+          turnStatuses.get(userTurnId) as
+            | { status?: string; paDelivery?: 'holding' | 'queued_mid_round' | 'delivered' }
+            | undefined,
+        markUserTurnDelivery: async ({ userTurnId, delivery, markHandled }) => {
+          deliveryWrites.push({ userTurnId, delivery, markHandled });
+          if (markHandled) {
+            turnStatuses.set(userTurnId, { status: 'handled', paDelivery: delivery });
+          } else {
+            const current = turnStatuses.get(userTurnId);
+            turnStatuses.set(userTurnId, {
+              status: current?.status ?? 'pending',
+              paDelivery: delivery,
+            });
+          }
+        },
+      },
+    });
+
+    await runtime.beginRound({
+      sessionId: paSessionId,
+      userTurnId: 'u_main_a',
+      assistantTurnId: 'a_main_a',
+      rawPromptText: '主回合',
+      freshAcpSession: false,
+    });
+
+    await runtime.ingestUserTurn(
+      paSessionId,
+      { userTurnId: 'u_mid_b', text: '中途补充 B', timestamp: '2026-12-07T10:10:00.000Z' },
+      { holdMs: 1800 },
+      { midRoundOnly: true }
+    );
+    expect(runtime.getUnreadCount(paSessionId)).toBe(1);
+
+    const readRes = await runtime.readUnread(paSessionId);
+    expect(readRes.deliveredTurnIds).toEqual(['u_mid_b']);
+    expect(runtime.getUnreadCount(paSessionId)).toBe(0);
+    expect(runtime.hasSeenOrConsumedInRound(paSessionId, 'u_mid_b')).toBe(true);
+
+    const writesBeforeStaleScan = deliveryWrites.length;
+    await runtime.ingestUserTurn(
+      paSessionId,
+      { userTurnId: 'u_mid_b', text: '中途补充 B', timestamp: '2026-12-07T10:10:00.000Z' },
+      { holdMs: 1800 },
+      { midRoundOnly: true }
+    );
+    expect(runtime.getUnreadCount(paSessionId)).toBe(0);
+    expect(deliveryWrites.length).toBe(writesBeforeStaleScan);
+
+    turnStatuses.set('u_already_handled', { status: 'handled', paDelivery: 'delivered' });
+    await runtime.ingestUserTurn(
+      paSessionId,
+      {
+        userTurnId: 'u_already_handled',
+        text: '已读旧消息',
+        timestamp: '2026-12-07T10:10:05.000Z',
+      },
+      { holdMs: 1800 },
+      { midRoundOnly: true }
+    );
+    expect(runtime.getUnreadCount(paSessionId)).toBe(0);
+
+    await runtime.finishRound({ sessionId: paSessionId, cancelled: false, stopReason: 'end_turn' });
+
+    const lateDecision = await runtime.ingestUserTurn(
+      paSessionId,
+      { userTurnId: 'u_mid_b', text: '中途补充 B', timestamp: '2026-12-07T10:10:00.000Z' },
+      { holdMs: 1800 },
+      { midRoundOnly: true }
+    );
+    expect(lateDecision).toEqual({ action: 'ignored' });
+    expect(runtime.getHoldingCount(paSessionId)).toBe(0);
+    runtime.dispose();
+  });
+
+  it('remaps released-batches to next pending member when representative fails before confirmRoundDispatched', async () => {
+    const turnStatuses = new Map<string, { status: string }>([
+      ['u_rep_a', { status: 'pending' }],
+      ['u_sib_b', { status: 'pending' }],
+      ['u_sib_c', { status: 'pending' }],
+    ]);
+    const deliveryMarks: Array<{
+      userTurnId: string;
+      delivery: string;
+      restoreDispatchable?: boolean;
+    }> = [];
+    const runtime = new PaRuntime({
+      workspaceId,
+      hostMachineId,
+      lineStore: store,
+      callbacks: {
+        readUserTurnState: async ({ userTurnId }) => turnStatuses.get(userTurnId),
+        markUserTurnDelivery: async ({ userTurnId, delivery, restoreDispatchable }) => {
+          deliveryMarks.push({ userTurnId, delivery, restoreDispatchable });
+        },
+      },
+    });
+
+    const released = await runtime.ingestPendingBatch(
+      paSessionId,
+      [
+        { userTurnId: 'u_rep_a', text: '第一句 A', timestamp: '2026-12-07T10:20:00.000Z' },
+        { userTurnId: 'u_sib_b', text: '第二句 B', timestamp: '2026-12-07T10:20:01.000Z' },
+        { userTurnId: 'u_sib_c', text: '第三句 C', timestamp: '2026-12-07T10:20:02.000Z' },
+      ],
+      { holdMs: 0 }
+    );
+    expect(released).toEqual({ action: 'dispatch_now', representativeTurnId: 'u_rep_a' });
+
+    await runtime.beginRound({
+      sessionId: paSessionId,
+      userTurnId: 'u_rep_a',
+      assistantTurnId: 'a_rep_a',
+      rawPromptText: '第一句 A',
+      freshAcpSession: false,
+    });
+    turnStatuses.set('u_rep_a', { status: 'failed' });
+    await runtime.finishRound({
+      sessionId: paSessionId,
+      cancelled: false,
+      promptFailed: true,
+    });
+
+    const persistedAfterFail = await store.readReleasedBatches(workspaceId);
+    expect(persistedAfterFail).toHaveLength(1);
+    expect(persistedAfterFail[0]?.representativeTurnId).toBe('u_sib_b');
+    expect(persistedAfterFail[0]?.memberTurnIds).toEqual(['u_sib_b', 'u_sib_c']);
+    expect(persistedAfterFail[0]?.extraText).toContain('第三句 C');
+    expect(
+      deliveryMarks.some(
+        (m) => m.userTurnId === 'u_sib_b' && m.delivery === 'delivered' && m.restoreDispatchable
+      )
+    ).toBe(true);
+
+    // Next dispatch check sees B at the head and is NOT deadlocked on failed A.
+    const nextDecision = await runtime.ingestPendingBatch(
+      paSessionId,
+      [
+        { userTurnId: 'u_sib_b', text: '第二句 B', timestamp: '2026-12-07T10:20:01.000Z' },
+        { userTurnId: 'u_sib_c', text: '第三句 C', timestamp: '2026-12-07T10:20:02.000Z' },
+      ],
+      { holdMs: 1800 }
+    );
+    expect(nextDecision).toEqual({ action: 'dispatch_now', representativeTurnId: 'u_sib_b' });
+
+    turnStatuses.set('u_sib_b', { status: 'canceled' });
+    const remapOnIngest = await runtime.ingestPendingBatch(
+      paSessionId,
+      [{ userTurnId: 'u_sib_c', text: '第三句 C', timestamp: '2026-12-07T10:20:02.000Z' }],
+      { holdMs: 1800 }
+    );
+    expect(remapOnIngest).toEqual({ action: 'dispatch_now', representativeTurnId: 'u_sib_c' });
+    runtime.dispose();
+  });
+
+  it('rolls back inRound and restores holdingBatch when markUserTurnDelivery throws inside beginRound', async () => {
+    let failOnQueuedMidRound = true;
+    const runtime = new PaRuntime({
+      workspaceId,
+      hostMachineId,
+      lineStore: store,
+      callbacks: {
+        markUserTurnDelivery: async ({ delivery }) => {
+          if (delivery === 'queued_mid_round' && failOnQueuedMidRound) {
+            throw new Error('LORO_WRITE_TRANSIENT_FAILURE');
+          }
+        },
+      },
+    });
+
+    await runtime.ingestUserTurn(
+      paSessionId,
+      { userTurnId: 'u_hold_1', text: '暂存消息', timestamp: '2026-12-07T10:30:00.000Z' },
+      { holdMs: 1800 }
+    );
+    expect(runtime.getHoldingCount(paSessionId)).toBe(1);
+
+    await expect(
+      runtime.beginRound({
+        sessionId: paSessionId,
+        userTurnId: 'u_other_rep',
+        assistantTurnId: 'a_other',
+        rawPromptText: '主消息',
+        freshAcpSession: false,
+      })
+    ).rejects.toThrow(/LORO_WRITE_TRANSIENT_FAILURE/);
+
+    expect(runtime.isInRound(paSessionId)).toBe(false);
+    expect(runtime.getHoldingCount(paSessionId)).toBe(1);
+    expect(runtime.getUnreadCount(paSessionId)).toBe(0);
+
+    failOnQueuedMidRound = false;
+    await runtime.beginRound({
+      sessionId: paSessionId,
+      userTurnId: 'u_other_rep',
+      assistantTurnId: 'a_other',
+      rawPromptText: '主消息',
+      freshAcpSession: false,
+    });
+    expect(runtime.isInRound(paSessionId)).toBe(true);
+    expect(runtime.getUnreadCount(paSessionId)).toBe(1);
+    runtime.dispose();
+  });
+
+  it('blocks beginHostTransfer while released batches await beginRound and blocks beginRound during host transfer', async () => {
+    const runtime = new PaRuntime({
+      workspaceId,
+      hostMachineId,
+      lineStore: store,
+    });
+
+    await runtime.ingestUserTurn(
+      paSessionId,
+      {
+        userTurnId: 'u_released_pending',
+        text: '刚放行消息',
+        timestamp: '2026-12-07T10:40:00.000Z',
+      },
+      { holdMs: 0 }
+    );
+    expect(runtime.isTurnReleased(paSessionId, 'u_released_pending')).toBe(true);
+    await expect(runtime.beginHostTransfer(paSessionId)).rejects.toThrow(/PA_BUSY/);
+
+    await runtime.confirmRoundDispatched(paSessionId, 'u_released_pending');
+    expect(runtime.isTurnReleased(paSessionId, 'u_released_pending')).toBe(false);
+
+    await runtime.beginHostTransfer(paSessionId);
+    await expect(
+      runtime.beginRound({
+        sessionId: paSessionId,
+        userTurnId: 'u_blocked_by_transfer',
+        assistantTurnId: 'a_blocked',
+        rawPromptText: '迁移期间',
+        freshAcpSession: false,
+      })
+    ).rejects.toThrow(/PA_HOST_TRANSFERRING/);
+    await expect(runtime.foldCurrentSegment(paSessionId)).rejects.toThrow(/PA_BUSY/);
+
+    await runtime.endHostTransfer(paSessionId, true);
+    runtime.dispose();
+  });
 });

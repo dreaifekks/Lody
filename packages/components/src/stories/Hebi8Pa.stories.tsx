@@ -4,7 +4,7 @@ import { colors } from '@lody/ui/tokens/colors.stylex';
 import { radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { Button } from '@lody/ui/button';
 import { ArrowDown, ArrowUp, GitBranch, SlidersHorizontal } from 'lucide-react';
-import { useMemo, useRef, useState, type CSSProperties } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import {
   HEBI8_PA_DEFAULT_HOLD_MS,
   HEBI8_PA_TITLE,
@@ -313,7 +313,7 @@ const SYNTHETIC_PA_SAY_ITEMS: MessageContent[] = [
 const SYNTHETIC_FALLBACK_ITEMS: MessageContent[] = [
   {
     type: 'text',
-    text: '未调用 lody_pa_say 时，普通可见文本直接平铺显示在主轨上，避免丢失回复。',
+    text: '已完成 devNuc 与 Mac mini 的回归状态核对，当前无阻塞项。',
   },
 ];
 
@@ -342,14 +342,19 @@ function Hebi8PaShowcase({
 }) {
   const [treeOpen, setTreeOpen] = useState(initialTreeOpen);
   const [settingsOpen, setSettingsOpen] = useState(initialSettingsOpen);
-  const [focusedNodeId, setFocusedNodeId] = useState<string | null>(
-    initialTreeOpen ? 'seg_cc33dd44' : null
+  const [focusRequest, setFocusRequest] = useState<{ nodeId: string; seq: number } | null>(
+    initialTreeOpen ? { nodeId: 'seg_cc33dd44', seq: 1 } : null
+  );
+  const [isNarrowViewport, setIsNarrowViewport] = useState<boolean>(() =>
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(max-width: 859px)').matches
+      : false
   );
   const [replyTo, setReplyTo] = useState<PaReplyTo | null>(null);
   const [unreadCount, setUnreadCount] = useState(initialUnreadCount);
   const [draft, setDraft] = useState('');
   const [busy, setBusy] = useState(showDeliveryCues);
-  const [openedSessionId, setOpenedSessionId] = useState<string | null>(null);
+  const [openedSessionTitle, setOpenedSessionTitle] = useState<string | null>(null);
   const [tree, setTree] = useState<PaLineTreeResult>(SYNTHETIC_TREE);
   const [setting, setSetting] = useState<WorkspaceHebi8PaSetting>({
     v: 1,
@@ -374,7 +379,24 @@ function Hebi8PaShowcase({
         ]
       : []
   );
+  const treeBtnRef = useRef<HTMLButtonElement | null>(null);
   const settingsBtnRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mql = window.matchMedia('(max-width: 859px)');
+    const handleChange = () => setIsNarrowViewport(mql.matches);
+    handleChange();
+    mql.addEventListener?.('change', handleChange);
+    return () => mql.removeEventListener?.('change', handleChange);
+  }, []);
+
+  const isTreeOverlayOpen = treeOpen && isNarrowViewport;
+
+  const handleFocusTreeNode = useCallback((nodeId: string) => {
+    setFocusRequest((prev) => ({ nodeId, seq: (prev?.seq ?? 0) + 1 }));
+    setTreeOpen(true);
+  }, []);
 
   const themeVars = useMemo(() => {
     const bundled = getBundledVSCodeThemeByIdSync(themeMode === 'dark' ? 'vesper' : 'lody-light');
@@ -488,14 +510,11 @@ function Hebi8PaShowcase({
       isPa: true as const,
       reactionsByTargetId: new Map<string, string[]>([['turn-u-1', ['👍']]]),
       quoteLookupByTargetId: quoteLookup,
-      onFocusTreeNode: (nodeId: string) => {
-        setFocusedNodeId(nodeId);
-        setTreeOpen(true);
-      },
+      onFocusTreeNode: handleFocusTreeNode,
       onReplyTo: (target: PaReplyTo) => setReplyTo(target),
       onFlushHold: () => handleFlushHold(),
     }),
-    [quoteLookup]
+    [handleFocusTreeNode, quoteLookup]
   );
 
   return (
@@ -517,6 +536,7 @@ function Hebi8PaShowcase({
             endSlot={
               <div {...stylex.props(storyStyles.headerActions)}>
                 <Button
+                  ref={treeBtnRef}
                   variant="ghost"
                   size="small"
                   icon
@@ -541,7 +561,15 @@ function Hebi8PaShowcase({
                   aria-label="Hebi8 设置"
                   aria-pressed={settingsOpen}
                   data-testid="pa-header-settings-toggle"
-                  onClick={() => setSettingsOpen((prev) => !prev)}
+                  onClick={() => {
+                    setSettingsOpen((prev) => {
+                      const next = !prev;
+                      if (next && isNarrowViewport) {
+                        setTreeOpen(false);
+                      }
+                      return next;
+                    });
+                  }}
                 >
                   <SlidersHorizontal
                     size={16}
@@ -571,7 +599,11 @@ function Hebi8PaShowcase({
           />
 
           <div {...stylex.props(storyStyles.bodyRow)}>
-            <div {...stylex.props(storyStyles.streamCol)}>
+            <div
+              inert={isTreeOverlayOpen}
+              aria-hidden={isTreeOverlayOpen || undefined}
+              {...stylex.props(storyStyles.streamCol)}
+            >
               <div {...stylex.props(storyStyles.streamScroll)}>
                 <PaFoldRolloverDivider
                   meta={{
@@ -582,10 +614,7 @@ function Hebi8PaShowcase({
                     usedBefore: 146_000,
                     usedAfter: 11_000,
                   }}
-                  onFocusNode={(nodeId) => {
-                    setFocusedNodeId(nodeId);
-                    setTreeOpen(true);
-                  }}
+                  onFocusNode={handleFocusTreeNode}
                 />
 
                 <PaUserBubbleView
@@ -611,16 +640,16 @@ function Hebi8PaShowcase({
                           sessionId={'sess-dev-regression' as SessionId}
                           fallbackTitle="devNuc · Lody 回归测试"
                           status="running"
-                          onNavigateSession={({ sessionId }) => setOpenedSessionId(sessionId)}
+                          onNavigateSession={() => setOpenedSessionTitle('devNuc · Lody 回归测试')}
                         />
                       ),
                     },
                   ]}
                 />
 
-                {openedSessionId ? (
+                {openedSessionTitle ? (
                   <div data-testid="story-opened-session" {...stylex.props(storyStyles.navNotice)}>
-                    已打开关联会话 · {openedSessionId}
+                    {openedSessionTitle}
                   </div>
                 ) : null}
 
@@ -719,8 +748,13 @@ function Hebi8PaShowcase({
             {treeOpen ? (
               <PaContextTreePanel
                 tree={tree}
-                focusedNodeId={focusedNodeId}
-                onClose={() => setTreeOpen(false)}
+                focusedNodeId={focusRequest?.nodeId ?? null}
+                focusSeq={focusRequest?.seq ?? 0}
+                overlay={isNarrowViewport}
+                onClose={() => {
+                  setTreeOpen(false);
+                  treeBtnRef.current?.focus();
+                }}
                 onFoldNow={handleFoldNow}
                 onTogglePin={handleTogglePin}
                 onExpandNode={handleExpandNode}

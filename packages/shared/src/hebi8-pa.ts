@@ -186,20 +186,14 @@ export function deriveDeterministicPaSessionId(workspaceId: string): SessionId {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}` as SessionId;
 }
 
-/**
- * Whether a machine can host the workspace PA.
- * Excludes `--no-agent` hub-only machines (a machine hosting the LAN hub
- * with neither live LAN agents nor configured agent configs) and any machine
- * explicitly known to have zero agent configs and zero LAN agents.
- */
+/** Excludes `--no-agent` hub-only machines (hosting without active `lanAgents`) and zero-config non-hub machines. */
 export function isEligiblePaHostMachine(
   machine: Pick<MachineMeta, 'id' | 'lanHubRole' | 'lanAgents' | 'protocolCapabilities'> | undefined,
   agentConfigCount?: number
 ): boolean {
   if (!machine) return false;
-  const hasExplicitAgentConfigs = agentConfigCount !== undefined && agentConfigCount > 0;
   const hasLanAgents = Array.isArray(machine.lanAgents) && machine.lanAgents.length > 0;
-  if (machine.lanHubRole?.hosting && !hasLanAgents && !hasExplicitAgentConfigs) {
+  if (machine.lanHubRole?.hosting && !hasLanAgents) {
     return false;
   }
   if (agentConfigCount === 0 && !hasLanAgents) {

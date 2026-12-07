@@ -1,0 +1,248 @@
+import {
+  getMachineFlockDocId,
+  getMachineRoomId,
+  getWorkspaceFlockDocId,
+  HEBI8_PA_DEFAULT_HOLD_MS,
+  machineFlockKeys,
+  writeWorkspaceHebi8PaSettingToFlock,
+  type AgentConfigId,
+  type MachineId,
+  type SessionId,
+  type WorkspaceHebi8PaSetting,
+  type WorkspaceId,
+} from '@lody/shared';
+import { describe, expect, it, vi } from 'vitest';
+import type { LoroDocumentManager } from '../src/lib/loro/doc';
+import { MessageHandler } from '../src/lib/message-handler';
+import type { SessionManager } from '../src/session/session-manager';
+import type { Logger } from '../src/utils/logger';
+import { createTestCloudPort } from './test-cloud-port';
+
+const createSilentLogger = (): Logger => ({
+  info: () => {},
+  warn: () => {},
+  error: () => {},
+  success: () => {},
+  debug: () => {},
+  trace: () => {},
+  setDebug: () => {},
+  setLevel: () => {},
+  child: () => createSilentLogger(),
+  close: async () => {},
+});
+
+class MemoryFlock {
+  private readonly rows = new Map<string, { key: readonly unknown[]; value: unknown }>();
+
+  scan(options?: { prefix?: readonly unknown[] }) {
+    return [...this.rows.values()].filter(
+      ({ key }) => options?.prefix?.every((part, idx) => key[idx] === part) ?? true
+    );
+  }
+
+  get(key: readonly unknown[]) {
+    return this.rows.get(JSON.stringify(key))?.value;
+  }
+
+  set(key: readonly unknown[], value: unknown) {
+    this.rows.set(JSON.stringify(key), { key, value });
+  }
+
+  delete(key: readonly unknown[]) {
+    this.rows.delete(JSON.stringify(key));
+  }
+
+  commit() {
+    return undefined;
+  }
+}
+
+describe('MessageHandler PA host eligibility and switch-host boundaries', () => {
+  const workspaceId = 'ws-pa-host-test' as WorkspaceId;
+  const hostA = 'mac-host-a' as MachineId;
+  const hostB = 'mac-host-b' as MachineId;
+  const hubOnly = 'mac-hub-only' as MachineId;
+  const paSessionId = 'sess-pa-host-test' as SessionId;
+
+  async function setupHandler(localMachineId: MachineId) {
+    const docs = new Map<string, { docId: string; meta: Record<string, unknown> }>();
+    const flocks = new Map<string, MemoryFlock>();
+    const getOrCreateFlock = (docId: string) => {
+      let flock = flocks.get(docId);
+      if (!flock) {
+        flock = new MemoryFlock();
+        flocks.set(docId, flock);
+      }
+      return flock;
+    };
+
+    const repo = {
+      watch: vi.fn(() => ({ unsubscribe: vi.fn() })),
+      listDoc: vi.fn(async () => [...docs.values()]),
+      getDocMeta: vi.fn(async (docId: string) => docs.get(docId)),
+      upsertDocMeta: vi.fn(async (docId: string, patch: Record<string, unknown>) => {
+        const existing = docs.get(docId);
+        docs.set(docId, {
+          docId,
+          meta: { ...(existing?.meta ?? {}), ...patch },
+        });
+      }),
+      openFlockDoc: vi.fn(async (docId: string) => ({ flock: getOrCreateFlock(docId) })),
+    };
+
+    await repo.upsertDocMeta(getMachineRoomId(hostA), {
+      id: hostA,
+      name: 'devNuc',
+      ownerUserId: 'user-1',
+      cliVersion: '0.119.0',
+      os: 'linux',
+      sessions: [],
+      createdAt: '2026-12-01T00:00:00Z',
+      lanHubRole: { hosting: false },
+      lanAgents: [{ id: 'agy', name: 'Antigravity', status: 'ready' }],
+    } as unknown as Record<string, unknown>);
+    await repo.upsertDocMeta(getMachineRoomId(hostB), {
+      id: hostB,
+      name: 'Mac mini',
+      ownerUserId: 'user-1',
+      cliVersion: '0.119.0',
+      os: 'darwin',
+      sessions: [],
+      createdAt: '2026-12-01T00:00:00Z',
+      lanHubRole: { hosting: false },
+      lanAgents: [{ id: 'codex', name: 'Codex', status: 'ready' }],
+    } as unknown as Record<string, unknown>);
+    await repo.upsertDocMeta(getMachineRoomId(hubOnly), {
+      id: hubOnly,
+      name: 'hetz',
+      ownerUserId: 'user-1',
+      cliVersion: '0.119.0',
+      os: 'linux',
+      sessions: [],
+      createdAt: '2026-12-01T00:00:00Z',
+      lanHubRole: { hosting: true },
+      lanAgents: [],
+    } as unknown as Record<string, unknown>);
+
+    const hubFlock = getOrCreateFlock(getMachineFlockDocId(workspaceId, hubOnly));
+    hubFlock.set(machineFlockKeys.agentConfig('cfg-stale-hub' as AgentConfigId), {
+      id: 'cfg-stale-hub' as AgentConfigId,
+      machineId: hubOnly,
+      name: 'Stale Codex',
+      cliType: 'builtin',
+      agentType: 'codex',
+      env: {},
+    });
+
+    const transferPaLineDirectory = vi.fn(async () => ({ transferredFiles: 4 }));
+    const workspaceDocument = {
+      isTransportConnected: vi.fn(() => true),
+      markMachineFlockDocDirty: vi.fn(),
+      registerMachine: vi.fn(),
+      syncFlockDocOrThrow: vi.fn(async () => undefined),
+      repo,
+      getOrCreateSessionDoc: vi.fn(async () => ({})),
+    };
+    const sessionManager = {
+      on: vi.fn(),
+      setRequestPermissionHandler: vi.fn(),
+      getSession: vi.fn(),
+      finishSession: vi.fn(),
+      cleanUp: vi.fn(),
+      setSessionError: vi.fn(),
+      terminateSession: vi.fn(),
+      requestSessionTerminate: vi.fn(async () => 'not-found'),
+      hasSession: vi.fn(),
+      initialize: vi.fn(),
+      createSession: vi.fn(),
+      isReplacementAcpSession: vi.fn(() => false),
+    };
+
+    const handler = new MessageHandler(
+      sessionManager as unknown as SessionManager,
+      workspaceDocument as unknown as LoroDocumentManager,
+      createSilentLogger(),
+      {
+        token: 't',
+        workspaceId,
+        userId: 'user-1',
+        machineId: localMachineId,
+        machineName: 'machine',
+        cliVersion: '0.119.0',
+        cloudPort: createTestCloudPort(),
+        transferPaLineDirectory,
+      }
+    );
+
+    return { handler, repo, getOrCreateFlock, transferPaLineDirectory };
+  }
+
+  it('rejects --no-agent pure Hub in pa/ensure and pa/switch-host even when MachineFlock has stale agentConfigs', async () => {
+    const { handler } = await setupHandler(hostA);
+    const callPaRpc = (method: string, params: unknown) =>
+      (
+        handler as unknown as {
+          handlePaRpcDirect: (m: string, p: unknown) => Promise<unknown>;
+        }
+      ).handlePaRpcDirect(method, params);
+
+    await expect(callPaRpc('pa/ensure', { hostMachineId: hubOnly })).rejects.toThrow(
+      /PA_HOST_HUB_ONLY/
+    );
+
+    const ensured = (await callPaRpc('pa/ensure', { hostMachineId: hostA })) as {
+      setting: WorkspaceHebi8PaSetting;
+      created: boolean;
+    };
+    expect(ensured.created).toBe(true);
+    expect(ensured.setting.hostMachineId).toBe(hostA);
+
+    await expect(callPaRpc('pa/switch-host', { targetMachineId: hubOnly })).rejects.toThrow(
+      /PA_HOST_HUB_ONLY/
+    );
+  });
+
+  it('fails closed and preserves old host ownership when forwarding pa/switch-host from a non-host machine fails', async () => {
+    const { handler, getOrCreateFlock, transferPaLineDirectory } = await setupHandler(hostB);
+    const wsFlock = getOrCreateFlock(getWorkspaceFlockDocId(workspaceId));
+    const initialSetting: WorkspaceHebi8PaSetting = {
+      v: 1,
+      paSessionId,
+      hostMachineId: hostA,
+      legacyBoardsMode: 'readonly',
+      holdMs: HEBI8_PA_DEFAULT_HOLD_MS,
+    };
+    writeWorkspaceHebi8PaSettingToFlock(
+      wsFlock as unknown as Parameters<typeof writeWorkspaceHebi8PaSettingToFlock>[0],
+      initialSetting
+    );
+
+    vi.spyOn(
+      handler as unknown as {
+        handleRemoteMachineRpcProxy: () => Promise<{ ok: boolean; error?: string }>;
+      },
+      'handleRemoteMachineRpcProxy'
+    ).mockResolvedValue({ ok: false, error: 'REMOTE_HOST_OFFLINE' });
+
+    const callPaRpc = (method: string, params: unknown) =>
+      (
+        handler as unknown as {
+          handlePaRpcDirect: (m: string, p: unknown) => Promise<unknown>;
+        }
+      ).handlePaRpcDirect(method, params);
+
+    await expect(callPaRpc('pa/switch-host', { targetMachineId: hostB })).rejects.toThrow(
+      /REMOTE_HOST_OFFLINE/
+    );
+    expect(transferPaLineDirectory).not.toHaveBeenCalled();
+
+    const readAfter = await (
+      handler as unknown as {
+        readWorkspacePaSetting: (opts?: {
+          sync?: boolean;
+        }) => Promise<WorkspaceHebi8PaSetting | null>;
+      }
+    ).readWorkspacePaSetting();
+    expect(readAfter?.hostMachineId).toBe(hostA);
+  });
+});

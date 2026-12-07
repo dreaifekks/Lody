@@ -54,6 +54,7 @@ const styles = stylex.create({
     borderInlineStartColor: colors.separator,
     backgroundColor: colors.secondaryBackground,
     boxShadow: { default: 'none', [NARROW_MEDIA]: shadow.popover },
+    outline: 'none',
   },
   panelOverlay: {
     position: 'absolute',
@@ -399,6 +400,8 @@ export interface PaContextTreePanelProps {
   loading?: boolean;
   folding?: boolean;
   focusedNodeId?: string | null;
+  /** Incrementing request counter so re-clicking the same folded divider re-focuses its node while tree refreshes (e.g. Pin) keep manual selection intact. */
+  focusSeq?: number;
   /** Force overlay drawer mode (auto-enabled on narrow viewports `< 860px`). */
   overlay?: boolean;
   onClose: () => void;
@@ -416,13 +419,14 @@ export interface PaContextTreePanelProps {
  * - Pinned `● 当前对话` row with turn count (resets to 0 after fold)
  * - Newest-to-oldest timeline; fold chevron is a sibling native `<button>` (supports Enter/Space)
  * - Bottom detail drawer preserves selection across tree updates (e.g. Pin), shows full title,
- *   and renders loading/error/retry states when expanding raw turns.
+ *   renders loading/error/retry states when expanding raw turns, and closes on `Escape`.
  */
 export function PaContextTreePanel({
   tree,
   loading = false,
   folding = false,
   focusedNodeId = null,
+  focusSeq = 0,
   overlay = false,
   onClose,
   onFoldNow,
@@ -437,7 +441,9 @@ export function PaContextTreePanel({
   const [rawTurns, setRawTurns] = useState<PaExpandedSegmentTurn[]>([]);
   const [rawNextOffset, setRawNextOffset] = useState<number | undefined>(undefined);
   const [rawHasMore, setRawHasMore] = useState(false);
-  const lastFocusedNodeIdRef = useRef<string | null>(focusedNodeId);
+  const lastFocusRef = useRef<{ nodeId: string | null; seq: number } | null>(null);
+  const pendingExpandNodeIdRef = useRef<string | null>(null);
+  const panelRef = useRef<HTMLElement | null>(null);
   const rawRequestSeqRef = useRef(0);
 
   const byId = useMemo(() => {
@@ -451,18 +457,13 @@ export function PaContextTreePanel({
   const byIdRef = useRef(byId);
   byIdRef.current = byId;
 
-  useEffect(() => {
-    if (!focusedNodeId || focusedNodeId === lastFocusedNodeIdRef.current) return;
-    lastFocusedNodeIdRef.current = focusedNodeId;
-    setSelectedNodeId(focusedNodeId);
-    setRawOpen(false);
-    setRawError(null);
-    setRawTurns([]);
+  const expandAncestorsForNode = useCallback((nodeId: string, lookup: Map<string, PaLineTreeNode>) => {
     const ancestors: string[] = [];
-    let cursor = byIdRef.current.get(focusedNodeId);
+    let cursor = lookup.get(nodeId);
+    if (!cursor) return false;
     while (cursor?.parentFoldId) {
       ancestors.push(cursor.parentFoldId);
-      cursor = byIdRef.current.get(cursor.parentFoldId);
+      cursor = lookup.get(cursor.parentFoldId);
     }
     if (ancestors.length > 0) {
       setExpandedFoldIds((prev) => {
@@ -471,7 +472,61 @@ export function PaContextTreePanel({
         return next;
       });
     }
-  }, [focusedNodeId]);
+    return true;
+  }, []);
+
+  useEffect(() => {
+    if (!focusedNodeId) {
+      lastFocusRef.current = { nodeId: null, seq: focusSeq };
+      pendingExpandNodeIdRef.current = null;
+      return;
+    }
+    const prev = lastFocusRef.current;
+    if (prev && prev.nodeId === focusedNodeId && prev.seq === focusSeq) return;
+    lastFocusRef.current = { nodeId: focusedNodeId, seq: focusSeq };
+    rawRequestSeqRef.current += 1;
+    setSelectedNodeId(focusedNodeId);
+    setRawOpen(false);
+    setRawLoading(false);
+    setRawError(null);
+    setRawTurns([]);
+    setRawHasMore(false);
+    setRawNextOffset(undefined);
+    const expanded = expandAncestorsForNode(focusedNodeId, byIdRef.current);
+    pendingExpandNodeIdRef.current = expanded ? null : focusedNodeId;
+  }, [expandAncestorsForNode, focusedNodeId, focusSeq]);
+
+  useEffect(() => {
+    const pendingId = pendingExpandNodeIdRef.current;
+    if (!pendingId) return;
+    if (expandAncestorsForNode(pendingId, byId)) {
+      pendingExpandNodeIdRef.current = null;
+    }
+  }, [byId, expandAncestorsForNode]);
+
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        if (!overlay && document.querySelector('[data-testid="pa-settings-popover"]')) {
+          return;
+        }
+        event.preventDefault();
+        event.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown, true);
+    return () => window.removeEventListener('keydown', handleKeyDown, true);
+  }, [onClose, overlay]);
+
+  useEffect(() => {
+    if (!overlay) return;
+    const panel = panelRef.current;
+    if (!panel) return;
+    if (!panel.contains(document.activeElement)) {
+      panel.focus({ preventScroll: true });
+    }
+  }, [overlay]);
 
   const topLevelNodes = useMemo(
     () => (tree?.nodes ?? []).filter((node) => !node.parentFoldId),
@@ -613,6 +668,10 @@ export function PaContextTreePanel({
         {...stylex.props(styles.backdrop, overlay && styles.backdropOverlay)}
       />
       <aside
+        ref={panelRef}
+        tabIndex={-1}
+        role={overlay ? 'dialog' : undefined}
+        aria-modal={overlay ? true : undefined}
         aria-label="上下文"
         data-testid="pa-context-tree-panel"
         data-pa-tree-overlay={overlay ? 'true' : undefined}

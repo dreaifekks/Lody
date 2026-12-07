@@ -34,7 +34,7 @@ import {
   type SessionRolloverColdSummarizer,
   type SessionRolloverWorkspaceProber,
 } from './session-rollover-service';
-import { isMissingHistoryUserTurn } from '@lody/shared';
+import { isMissingHistoryUserTurn, resolveSessionHistoryStatus } from '@lody/shared';
 import { verifyAutomationWorktreeHeads } from './automation-worktree';
 import { classifyCapacityFailure } from './acp-error-classification';
 import {
@@ -3160,41 +3160,51 @@ export class SessionExecutionService {
         Boolean(
           options.inputConfig.issuePRMentions && options.inputConfig.issuePRMentions.length > 0
         );
-      if (!existing || existing.state !== 'ready') {
-        const entry = {
-          id: options.userTurnId,
-          role: 'user' as const,
-          timestamp: options.timestamp,
-          userId: options.userId,
-          status: 'pending' as const,
-          paDelivery: 'queued_mid_round' as const,
-          ...(options.inputConfig.paReplyTo ? { paReplyTo: options.inputConfig.paReplyTo } : {}),
-          inputConfig: options.inputConfig,
-          fileDiff: [],
-          items: text ? [{ type: 'text' as const, text }] : [],
-        };
-        await backend.appendHistoryTurn(entry);
-      } else {
-        await backend.applyHistoryAction({
-          kind: 'user-status',
-          turnId: options.userTurnId,
-          status: 'pending',
-          requeueUndelivered: true,
-          clearDeliveredSteer: true,
-        });
+      const existingTurn =
+        existing?.state === 'ready' ? (existing.turn as SessionHistoryInput) : undefined;
+      const existingStatus = existingTurn ? resolveSessionHistoryStatus(existingTurn) : undefined;
+      const alreadyConsumed =
+        existingStatus === 'handled' ||
+        existingStatus === 'failed' ||
+        existingStatus === 'canceled' ||
+        existingTurn?.paDelivery === 'delivered';
+      if (!alreadyConsumed) {
+        if (!existingTurn) {
+          const entry = {
+            id: options.userTurnId,
+            role: 'user' as const,
+            timestamp: options.timestamp,
+            userId: options.userId,
+            status: 'pending' as const,
+            paDelivery: 'queued_mid_round' as const,
+            ...(options.inputConfig.paReplyTo ? { paReplyTo: options.inputConfig.paReplyTo } : {}),
+            inputConfig: options.inputConfig,
+            fileDiff: [],
+            items: text ? [{ type: 'text' as const, text }] : [],
+          };
+          await backend.appendHistoryTurn(entry);
+        } else {
+          await backend.applyHistoryAction({
+            kind: 'user-status',
+            turnId: options.userTurnId,
+            status: 'pending',
+            requeueUndelivered: true,
+            clearDeliveredSteer: true,
+          });
+        }
+        await this.deps.paRuntime.ingestUserTurn(
+          options.sessionId,
+          {
+            userTurnId: options.userTurnId,
+            text,
+            timestamp: options.timestamp,
+            paReplyTo: options.inputConfig.paReplyTo,
+            immediate: options.inputConfig._paImmediate === true,
+            hasAttachments,
+          },
+          paSetting
+        );
       }
-      await this.deps.paRuntime.ingestUserTurn(
-        options.sessionId,
-        {
-          userTurnId: options.userTurnId,
-          text,
-          timestamp: options.timestamp,
-          paReplyTo: options.inputConfig.paReplyTo,
-          immediate: options.inputConfig._paImmediate === true,
-          hasAttachments,
-        },
-        paSetting
-      );
       return {
         type: 'session/steer_response',
         sessionId: options.sessionId,
@@ -9268,6 +9278,8 @@ export class SessionExecutionService {
         return replacement;
       });
 
+      let preparedPaRound: Awaited<ReturnType<PaRuntime['beginRound']>> | null = null;
+
       // Inbox has already crossed its durable start fence before prompt submission.
       // A disconnected transport with no observed output cannot prove non-consumption.
       // Encrypted turns also retain their start evidence instead of retrying an
@@ -9331,6 +9343,12 @@ export class SessionExecutionService {
                 retryPromptBlocks = yield* self.tryPromise(() =>
                   buildPromptBlocksForCurrentResumeState()
                 );
+                if (preparedPaRound) {
+                  retryPromptBlocks = self.augmentPromptBlocksForPa(
+                    retryPromptBlocks,
+                    preparedPaRound
+                  );
+                }
               }
 
               runtime.promptFailed = false;
@@ -9461,6 +9479,7 @@ export class SessionExecutionService {
             freshAcpSession: freshAgentSession || justRolledOverInThisTurn,
           })
         );
+        preparedPaRound = prepared;
         promptBlocks = self.augmentPromptBlocksForPa(promptBlocks, prepared);
         runtime.afterRelease.push(async () => {
           const outcome = await self.deps.paRuntime!.finishRound({
@@ -9911,9 +9930,10 @@ export class SessionExecutionService {
           const incomingText = extractTurnPromptText(incomingBlocks, acpSessionConfig.prompt);
           const incomingHasNonText = hasNonTextInputBlocks(incomingBlocks);
 
-          // Phase 1: intercept pure-text `/rollover [hint]` on ordinary sessions
-          // (excluding Board coordinators and messages with non-text attachments).
-          // Consumed locally to run `:seal` and arm `pendingSwitch` — never sent to ACP.
+          // Phase 1: intercept pure-text `/rollover [hint]` (PA routes to foldCurrentSegment; ordinary sessions run `:seal`).
+          const isPaContinueSessionForRollover = yield* self.tryPromise(() =>
+            self.isPaSessionId(sessionId)
+          );
           const rolloverCommand =
             isOrdinaryUserContinueTurn &&
             preTurnMeta &&
@@ -9922,6 +9942,60 @@ export class SessionExecutionService {
             !incomingHasNonText
               ? parseSessionRolloverCommand(incomingText)
               : ({ matched: false } as const);
+
+          if (rolloverCommand.matched && preTurnMeta && isPaContinueSessionForRollover) {
+            ctx.runtime.maintenance = true;
+            self.deps.setSessionActivePresencePhase(sessionId, 'thinking');
+            yield* self.tryPromise(() => sessionDoc.setStatus(SessionStatusFactory.running()));
+            let paFoldFailed = false;
+            if (self.deps.paRuntime) {
+              const foldError = yield* self
+                .tryPromise(() =>
+                  self.deps.paRuntime!.foldCurrentSegment(sessionId, {
+                    trigger: 'manual',
+                    excludeTurnId: executionUserTurnId,
+                  })
+                )
+                .pipe(
+                  Effect.as<unknown>(null),
+                  Effect.catch((error) => Effect.succeed(error))
+                );
+              if (foldError) {
+                const msg = formatErrorMessage(foldError);
+                if (!msg.includes('PA_NOTHING_TO_FOLD')) {
+                  paFoldFailed = true;
+                }
+              }
+            }
+            yield* self.tryPromise(() =>
+              self.markPromptWorkingEnded(sessionId, sessionDoc, userId, 'prompt_completed')
+            );
+            yield* self.tryPromise(() => sessionDoc.setStatus(SessionStatusFactory.idle()));
+            ctx.runtime.finalizeCompleted = true;
+            if (executionUserTurnId) {
+              if (paFoldFailed) {
+                yield* self.tryPromise(() =>
+                  self.markTurnFailed(sessionId, sessionDoc, executionUserTurnId)
+                );
+              } else {
+                yield* self.tryPromise(() =>
+                  self.setDispatchHandled(sessionId, sessionDoc, executionUserTurnId)
+                );
+              }
+              if (self.deps.paRuntime) {
+                yield* self.tryPromise(() =>
+                  self.deps.paRuntime!.confirmRoundDispatched(sessionId, executionUserTurnId)
+                );
+              }
+            }
+            if (!paFoldFailed) {
+              self.clearTurnCancellation(sessionId, ctx.runtime.turnId);
+              yield* self
+                .tryPromise(() => self.deps.processMessageQueue(sessionId))
+                .pipe(Effect.catch(() => Effect.void));
+            }
+            return undefined;
+          }
 
           if (rolloverCommand.matched && preTurnMeta) {
             ctx.runtime.maintenance = true;
@@ -10089,9 +10163,8 @@ export class SessionExecutionService {
           // the freshly warmed ACP node. Skips when the turn is pinned to a native
           // automation session ID or the live ACP session still owns unsettled
           // native background work (deferring retirement safely).
-          const isPaLazyRenewExcluded = yield* self.tryPromise(() => self.isPaSessionId(sessionId));
           const isNormalNonSlashUserTurn =
-            !isPaLazyRenewExcluded &&
+            !isPaContinueSessionForRollover &&
             isOrdinaryUserContinueTurn &&
             Boolean(preTurnMeta) &&
             !preTurnMeta!.isArchived &&

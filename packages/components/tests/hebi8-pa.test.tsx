@@ -25,6 +25,7 @@ import {
 } from '../src/components/pa';
 import { CreatedSessionOperationCard } from '../src/components/ai-gui/created-session-operation-card';
 import { BoardSidebarSection } from '../src/components/boards/board-sidebar-section';
+import Hebi8PaStoriesMeta, { DarkConversationWithContextTree } from '../src/stories/Hebi8Pa.stories';
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
@@ -353,6 +354,7 @@ describe('Hebi8 PA native StyleX components', () => {
       <PaContextTreePanel
         tree={tree}
         focusedNodeId="seg_top1"
+        focusSeq={1}
         overlay={true}
         onClose={onClose}
         onFoldNow={onFoldNow}
@@ -408,6 +410,7 @@ describe('Hebi8 PA native StyleX components', () => {
       <PaContextTreePanel
         tree={updatedTree}
         focusedNodeId="seg_top1"
+        focusSeq={1}
         overlay={true}
         onClose={onClose}
         onFoldNow={onFoldNow}
@@ -415,6 +418,31 @@ describe('Hebi8 PA native StyleX components', () => {
         onExpandNode={onExpandNode}
       />
     );
+    expect(view.container.querySelector('[data-testid="pa-tree-detail"]')?.textContent).toContain(
+      '子段摘要内容'
+    );
+
+    // Re-clicking the same folded divider increments focusSeq and re-selects seg_top1.
+    await view.rerender(
+      <PaContextTreePanel
+        tree={updatedTree}
+        focusedNodeId="seg_top1"
+        focusSeq={2}
+        overlay={true}
+        onClose={onClose}
+        onFoldNow={onFoldNow}
+        onTogglePin={onTogglePin}
+        onExpandNode={onExpandNode}
+      />
+    );
+    expect(view.container.querySelector('[data-testid="pa-tree-detail"]')?.textContent).toContain(
+      '最近一段摘要正文'
+    );
+
+    // Switch back to seg_child1 to continue testing raw-turns load/retry on a segment node.
+    await act(async () => {
+      (view.container.querySelector('[data-testid="pa-tree-node-seg_child1"]') as HTMLElement).click();
+    });
     expect(view.container.querySelector('[data-testid="pa-tree-detail"]')?.textContent).toContain(
       '子段摘要内容'
     );
@@ -440,12 +468,23 @@ describe('Hebi8 PA native StyleX components', () => {
     });
     expect(onFoldNow).toHaveBeenCalledTimes(1);
 
+    const panelEl = view.container.querySelector(
+      '[data-testid="pa-context-tree-panel"]'
+    ) as HTMLElement;
+    expect(panelEl.getAttribute('role')).toBe('dialog');
+    expect(panelEl.getAttribute('aria-modal')).toBe('true');
+
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
+
     await act(async () => {
       (
         view.container.querySelector('[data-testid="pa-context-tree-backdrop"]') as HTMLButtonElement
       ).click();
     });
-    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(onClose).toHaveBeenCalledTimes(2);
   });
 
   it('renders exactly one reply action on CreatedSessionOperationCard inside PA assistant turn', async () => {
@@ -680,5 +719,103 @@ describe('Hebi8 PA native StyleX components', () => {
       boardRow.click();
     });
     expect(onOpenBoard).toHaveBeenCalledWith(sampleBoard);
+  });
+
+  it('keeps Hebi8Pa story free of explanatory copy/raw session IDs and isolates focus under narrow overlay drawer with Escape restore', async () => {
+    const originalMatchMedia = window.matchMedia;
+    Object.defineProperty(window, 'matchMedia', {
+      configurable: true,
+      writable: true,
+      value: (query: string) => ({
+        matches: query === '(max-width: 859px)',
+        media: query,
+        onchange: null,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        dispatchEvent: vi.fn(),
+      }),
+    });
+
+    try {
+      const StoryComponent = Hebi8PaStoriesMeta.component!;
+      const view = await mount(
+        <StoryComponent
+          themeMode="dark"
+          {...(DarkConversationWithContextTree.args ?? {})}
+        />
+      );
+
+      expect(view.container.textContent).not.toContain('未调用 lody_pa_say');
+      expect(view.container.textContent).toContain(
+        '已完成 devNuc 与 Mac mini 的回归状态核对，当前无阻塞项。'
+      );
+
+      // Narrow overlay drawer marks the underlying stream/composer column inert.
+      const composer = view.container.querySelector(
+        '[data-testid="story-pa-composer-input"]'
+      ) as HTMLElement;
+      expect(composer.closest('[inert]')).not.toBeNull();
+      const drawer = view.container.querySelector(
+        '[data-testid="pa-context-tree-panel"]'
+      ) as HTMLElement;
+      expect(drawer.getAttribute('data-pa-tree-overlay')).toBe('true');
+
+      // Pressing Escape closes the overlay drawer, clears inert, and returns focus to header tree button.
+      await act(async () => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      });
+      expect(view.container.querySelector('[data-testid="pa-context-tree-panel"]')).toBeNull();
+      expect(composer.closest('[inert]')).toBeNull();
+      const treeToggleBtn = view.container.querySelector(
+        '[data-testid="pa-header-tree-toggle"]'
+      ) as HTMLButtonElement;
+      expect(document.activeElement).toBe(treeToggleBtn);
+
+      // Clicking the created session card shows human-readable title only (no raw sessionId).
+      const cardButton = [...view.container.querySelectorAll('button')].find((btn) =>
+        btn.textContent?.includes('devNuc · Lody 回归测试')
+      ) as HTMLButtonElement;
+      expect(cardButton).toBeDefined();
+      await act(async () => {
+        cardButton.click();
+      });
+      const openedNotice = view.container.querySelector(
+        '[data-testid="story-opened-session"]'
+      ) as HTMLElement;
+      expect(openedNotice.textContent).toBe('devNuc · Lody 回归测试');
+      expect(openedNotice.textContent).not.toContain('sess-dev-regression');
+
+      // Clicking the folded divider opens the tree, selecting another node works, and re-clicking the same divider re-focuses it.
+      const dividerButton = view.container.querySelector(
+        '[data-testid="pa-fold-rollover-divider"] button'
+      ) as HTMLButtonElement;
+      expect(dividerButton).not.toBeNull();
+      await act(async () => {
+        dividerButton.click();
+      });
+      expect(view.container.querySelector('[data-testid="pa-tree-detail"]')?.textContent).toContain(
+        'LAN Hub 稳定性排查与 PA 协议拍板'
+      );
+      await act(async () => {
+        (view.container.querySelector('[data-testid="pa-tree-node-fld_ee55ff66"]') as HTMLElement).click();
+      });
+      expect(view.container.querySelector('[data-testid="pa-tree-detail"]')?.textContent).toContain(
+        '早期架构探讨与 Fold-Rollover 预算收敛'
+      );
+      await act(async () => {
+        dividerButton.click();
+      });
+      expect(view.container.querySelector('[data-testid="pa-tree-detail"]')?.textContent).toContain(
+        'LAN Hub 稳定性排查与 PA 协议拍板'
+      );
+    } finally {
+      Object.defineProperty(window, 'matchMedia', {
+        configurable: true,
+        writable: true,
+        value: originalMatchMedia,
+      });
+    }
   });
 });

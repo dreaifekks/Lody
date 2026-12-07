@@ -209,7 +209,9 @@ export function PaSettingsPopover({
                 <span {...stylex.props(styles.machineName)}>
                   {formatMachineDisplayName(machine)}
                 </span>
-                {!eligible ? <span {...stylex.props(styles.hubTag)}>Hub</span> : null}
+                {!eligible && machine.lanHubRole?.hosting ? (
+                  <span {...stylex.props(styles.hubTag)}>Hub</span>
+                ) : null}
                 {active ? <Check size={13} aria-hidden {...stylex.props(styles.checkIcon)} /> : null}
               </button>
             );

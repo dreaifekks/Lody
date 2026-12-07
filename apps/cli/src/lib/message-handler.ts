@@ -64,6 +64,7 @@ import {
   listWorkspaceProjects,
   readPaFoldRolloverNotice,
   readWorkspaceFlockRowsFromFlock,
+  resolveSessionHistoryStatus,
   writeWorkspaceHebi8PaSettingToFlock,
   type PaEnsureParams,
   type PaEnsureResult,
@@ -3898,6 +3899,17 @@ export class MessageHandler {
         },
         scheduleDispatch: (sessionId) => {
           void this.sessionDispatchWatcher?.enqueueSessionCheck(sessionId);
+        },
+        readUserTurnState: async ({ sessionId, userTurnId }) => {
+          const doc = await this.workspaceDocument.getOrCreateSessionDoc(sessionId);
+          const backend = await this.getSessionBackend(doc);
+          const read = await backend.readTurn(userTurnId).catch(() => undefined);
+          if (read?.state !== 'ready') return undefined;
+          const turn = read.turn as SessionHistoryInput;
+          return {
+            status: resolveSessionHistoryStatus(turn),
+            paDelivery: turn.paDelivery,
+          };
         },
         stampPaSayMeta: async ({ sessionId, assistantTurnId, payload }) => {
           const doc = await this.workspaceDocument.getOrCreateSessionDoc(sessionId);
@@ -10179,54 +10191,11 @@ export class MessageHandler {
       }
 
       if (setting.hostMachineId !== this.machineId) {
-        try {
-          return await this.forwardPaRpcToHost<PaSwitchHostResult>(
-            setting.hostMachineId,
-            'pa/switch-host',
-            params
-          );
-        } catch (error) {
-          const msg = error instanceof Error ? error.message : String(error);
-          if (msg.includes('PA_BUSY') || msg.includes('PA_HOST_')) {
-            throw error;
-          }
-          const metaRow = await this.workspaceDocument.repo.getDocMeta(
-            getSessionRoomId(setting.paSessionId)
-          );
-          const statusType = (metaRow?.meta as SessionMeta | undefined)?.status?.type;
-          if (
-            statusType === 'running' ||
-            statusType === 'initializing' ||
-            statusType === 'requestPermission'
-          ) {
-            throw new Error('PA_BUSY:Cannot switch Hebi8 host while a response is in progress.');
-          }
-          let syncedFiles = 0;
-          if (this.transferPaLineDirectory) {
-            const transfer = await this.transferPaLineDirectory(
-              setting.hostMachineId,
-              targetHostId
-            );
-            syncedFiles = transfer.transferredFiles;
-          }
-          const targetDefaults = await this.resolveDefaultAgentConfigForMachine(targetHostId);
-          await this.workspaceDocument.repo.upsertDocMeta(getSessionRoomId(setting.paSessionId), {
-            machineId: targetHostId,
-            acpSessionId: undefined,
-            acpSessionReplaced: true,
-            title: HEBI8_PA_TITLE,
-            titleSource: 'user',
-            ...(targetDefaults.id ? { agentConfigId: targetDefaults.id } : {}),
-            ...(targetDefaults.cliType ? { cliType: targetDefaults.cliType } : {}),
-            ...(targetDefaults.agentType ? { agentType: targetDefaults.agentType } : {}),
-          } satisfies Partial<SessionMeta>);
-          const updated: WorkspaceHebi8PaSetting = {
-            ...setting,
-            hostMachineId: targetHostId,
-          };
-          await this.writeWorkspacePaSetting(updated);
-          return { ok: true, setting: updated, syncedFiles };
-        }
+        return await this.forwardPaRpcToHost<PaSwitchHostResult>(
+          setting.hostMachineId,
+          'pa/switch-host',
+          params
+        );
       }
 
       await this.paRuntime.beginHostTransfer(setting.paSessionId);

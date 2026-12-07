@@ -101,6 +101,14 @@ describe('Hebi8 PA shared contracts & cross-client backward compatibility', () =
     } as unknown as MachineMeta;
     expect(isEligiblePaHostMachine(pureHub, 0)).toBe(false);
     expect(isEligiblePaHostMachine(pureHub)).toBe(false);
+    expect(isEligiblePaHostMachine(pureHub, 3)).toBe(false);
+
+    const pureHubNoLanAgentsField = {
+      id: 'mac-hetz-legacy' as MachineId,
+      lanHubRole: { hosting: true },
+    } as unknown as MachineMeta;
+    expect(isEligiblePaHostMachine(pureHubNoLanAgentsField, 2)).toBe(false);
+    expect(isEligiblePaHostMachine(pureHubNoLanAgentsField)).toBe(false);
 
     const zeroConfigNonHub = {
       id: 'mac-empty' as MachineId,

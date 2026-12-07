@@ -303,6 +303,80 @@ export function resolveSessionCancelAction(
  *
  * Returns the first matching entry (chronological scan), or null.
  */
+function isDispatchableUserTurnWithFence<T extends SessionDispatchEntry>(
+  entry: T,
+  meta: SessionMeta,
+  fenced: readonly string[]
+): boolean {
+  if (entry.role !== 'user') {
+    return false;
+  }
+  if (isImportedAcpReplayUserTurn(entry, meta)) {
+    return false;
+  }
+  // Input carried by a workspace bundle into this workspace is history, not work.
+  if (fenced.includes(entry.id)) return false;
+  // Applied guidance is already consumed, including across a daemon restart.
+  if (entry.inputConfig?._lodyDeliveryKind === 'steer') return false;
+  // Recovery already surfaced a delivery failure for this exact activation.
+  // A history payload that arrives after the bounded wait must not resurrect
+  // the failed turn when an unrelated signal opens the room later.
+  // `settledActivationUserMsgId` needs no twin exclusion here: a settled turn
+  // is terminal in history by construction, so no path below can return it.
+  if (isMissingHistoryUserTurn(meta, entry.id)) {
+    return false;
+  }
+
+  // Path 1: New status field — explicit lifecycle state
+  if (typeof entry.status === 'string') {
+    // Prepared input is inert until the producer commits its dispatch
+    // pointer. History sync or stale status repair is not authorization.
+    if (entry.status === 'prepared') {
+      return entry.id === getPendingUserTurnActivationId(meta);
+    }
+    if (entry.status === 'pending' || entry.status === 'seen' || entry.status === 'processing') {
+      return true;
+    }
+    // The activation can arrive before the history status change. Only a
+    // proven refusal (or a legacy producer promotion) authorizes that guide
+    // to run as an ordinary turn.
+    if (
+      entry.status === 'pending_apply' &&
+      (meta.steerTurnStatuses?.[entry.id] === 'pending' ||
+        (entry.id === meta.latestUserMsgId && entry.id !== meta.lastHandledUserMsgId))
+    ) {
+      return true;
+    }
+    return false; // 'handled', 'error', etc. — skip
+  }
+
+  // Path 2: Legacy read field
+  if (entry.read === false) {
+    return true;
+  }
+
+  // Path 3: Interrupted processing (CRA crash recovery)
+  if (entry.id === meta.processingUserMsgId) {
+    return true;
+  }
+
+  // Path 4: Legacy meta pointer dispatch
+  if (entry.id === meta.latestUserMsgId && entry.id !== meta.lastHandledUserMsgId) {
+    return true;
+  }
+
+  return false;
+}
+
+export function isDispatchableUserTurn<T extends SessionDispatchEntry>(
+  entry: T,
+  meta: SessionMeta,
+  workspaceId?: string
+): boolean {
+  const fenced = getImportFence(meta, workspaceId).turnIds;
+  return isDispatchableUserTurnWithFence(entry, meta, fenced);
+}
+
 export function findNextDispatchableUserTurn<T extends SessionDispatchEntry>(
   history: readonly T[],
   meta: SessionMeta,
@@ -314,66 +388,40 @@ export function findNextDispatchableUserTurn<T extends SessionDispatchEntry>(
   const lastPositions = new Map(history.map((entry, index) => [entry.id, index]));
   for (const [index, entry] of history.entries()) {
     if (lastPositions.get(entry.id) !== index) continue;
-    if (entry.role !== 'user') {
-      continue;
-    }
-    if (isImportedAcpReplayUserTurn(entry, meta)) {
-      continue;
-    }
-    // Input carried by a workspace bundle into this workspace is history, not work.
-    if (fenced.includes(entry.id)) continue;
-    // Applied guidance is already consumed, including across a daemon restart.
-    if (entry.inputConfig?._lodyDeliveryKind === 'steer') continue;
-    // Recovery already surfaced a delivery failure for this exact activation.
-    // A history payload that arrives after the bounded wait must not resurrect
-    // the failed turn when an unrelated signal opens the room later.
-    // `settledActivationUserMsgId` needs no twin exclusion here: a settled turn
-    // is terminal in history by construction, so no path below can return it.
-    if (isMissingHistoryUserTurn(meta, entry.id)) {
-      continue;
-    }
-
-    // Path 1: New status field — explicit lifecycle state
-    if (typeof entry.status === 'string') {
-      // Prepared input is inert until the producer commits its dispatch
-      // pointer. History sync or stale status repair is not authorization.
-      if (entry.status === 'prepared') {
-        if (entry.id === getPendingUserTurnActivationId(meta)) return entry;
-        continue;
-      }
-      if (entry.status === 'pending' || entry.status === 'seen' || entry.status === 'processing') {
-        return entry;
-      }
-      // The activation can arrive before the history status change. Only a
-      // proven refusal (or a legacy producer promotion) authorizes that guide
-      // to run as an ordinary turn.
-      if (
-        entry.status === 'pending_apply' &&
-        (meta.steerTurnStatuses?.[entry.id] === 'pending' ||
-          (entry.id === meta.latestUserMsgId && entry.id !== meta.lastHandledUserMsgId))
-      ) {
-        return entry;
-      }
-      continue; // 'handled', 'error', etc. — skip
-    }
-
-    // Path 2: Legacy read field
-    if (entry.read === false) {
-      return entry;
-    }
-
-    // Path 3: Interrupted processing (CRA crash recovery)
-    if (entry.id === meta.processingUserMsgId) {
-      return entry;
-    }
-
-    // Path 4: Legacy meta pointer dispatch
-    if (entry.id === meta.latestUserMsgId && entry.id !== meta.lastHandledUserMsgId) {
+    if (isDispatchableUserTurnWithFence(entry, meta, fenced)) {
       return entry;
     }
   }
 
   return null;
+}
+
+export function collectDispatchableUserTurnBatch<T extends SessionDispatchEntry>(
+  history: readonly T[],
+  meta: SessionMeta,
+  headTurnId: string,
+  workspaceId?: string
+): T[] {
+  const fenced = getImportFence(meta, workspaceId).turnIds;
+  const lastPositions = new Map(history.map((entry, index) => [entry.id, index]));
+  const headIndex = lastPositions.get(headTurnId);
+  if (headIndex === undefined) return [];
+
+  const batch: T[] = [];
+  for (let index = headIndex; index < history.length; index += 1) {
+    const entry = history[index]!;
+    if (lastPositions.get(entry.id) !== index) continue;
+    if (entry.role !== 'user') continue;
+    if (isDispatchableUserTurnWithFence(entry, meta, fenced)) {
+      batch.push(entry);
+      continue;
+    }
+    const status = resolveSessionHistoryStatus(entry);
+    if (status === 'prepared' || status === 'pending_apply' || status === 'delivery_unknown') {
+      break;
+    }
+  }
+  return batch;
 }
 
 /**

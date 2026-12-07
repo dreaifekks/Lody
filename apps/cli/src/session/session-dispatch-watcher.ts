@@ -47,9 +47,11 @@ import {
 } from './session-execution-helpers';
 import type { SessionUserResolver, SessionUserProfile } from './session-user-resolver';
 import {
+  collectDispatchableUserTurnBatch,
   findNextDispatchableUserTurn,
   findLastHistoryEntry,
   isActivationAwaitingHistory,
+  isDispatchableUserTurn,
   resolveDispatchTurnInput,
   resolveDispatchAcpSessionId,
   resolveResumableAcpSessionId,
@@ -1630,16 +1632,16 @@ export class SessionDispatchWatcher {
       ) {
         const backend = await createSessionBackend(sessionDoc, freshMeta);
         const pendingHistory = await backend.readDispatchHistory([]);
-        const startIdx = pendingHistory.findIndex((entry) => entry.id === nextUserTurn.id);
-        const sliceFromHead = startIdx >= 0 ? pendingHistory.slice(startIdx) : [];
-        const pendingUserIds = sliceFromHead
-          .filter((entry) => {
-            if (entry.role !== 'user') return false;
-            const status = resolveSessionHistoryStatus(entry);
-            return status !== 'handled' && status !== 'failed' && status !== 'canceled';
-          })
-          .map((entry) => entry.id);
-        const turnIdsToIngest = pendingUserIds.length > 0 ? pendingUserIds : [nextUserTurn.id];
+        const dispatchableBatch = collectDispatchableUserTurnBatch(
+          pendingHistory,
+          freshMeta,
+          nextUserTurn.id,
+          this.deps.workspaceId
+        );
+        const turnIdsToIngest =
+          dispatchableBatch.length > 0
+            ? dispatchableBatch.map((entry) => entry.id)
+            : [nextUserTurn.id];
         const incomingBatch: Array<{
           userTurnId: string;
           text: string;
@@ -1665,8 +1667,7 @@ export class SessionDispatchWatcher {
           paSettingForDispatch
         );
         if (
-          decision.action === 'holding' ||
-          decision.action === 'queued_mid_round' ||
+          decision.action !== 'dispatch_now' ||
           decision.representativeTurnId !== nextUserTurn.id
         ) {
           outcome = 'pa-hold-or-queued';
@@ -3832,7 +3833,9 @@ export class SessionDispatchWatcher {
           ...(inputConfig.paReplyTo ? { paReplyTo: inputConfig.paReplyTo } : {}),
         });
       }
-      await this.deps.paRuntime.ingestUserTurn(sessionId, incoming, paSetting);
+      await this.deps.paRuntime.ingestUserTurn(sessionId, incoming, paSetting, {
+        midRoundOnly: true,
+      });
     } catch {
       return;
     }
@@ -3874,21 +3877,25 @@ export class SessionDispatchWatcher {
       this.deps.executionService.getActiveUserTurnId?.(sessionId) ?? meta.processingUserMsgId;
     const backend = await createSessionBackend(sessionDoc, meta);
     const entries = await backend.readDispatchHistory([]);
-    for (const entry of entries) {
-      if (entry.role !== 'user') continue;
-      if (entry.inputConfig?._lodyDeliveryKind === 'steer') continue;
-      if (entry.status === 'prepared' && entry.id !== getPendingUserTurnActivationId(meta)) {
+    const lastPositions = new Map(entries.map((entry, index) => [entry.id, index]));
+    for (const [index, entry] of entries.entries()) {
+      if (lastPositions.get(entry.id) !== index) continue;
+      if (!isDispatchableUserTurn(entry, meta, this.deps.workspaceId)) continue;
+      if (entry.id === activeTurnId || entry.id === meta.processingUserMsgId) continue;
+      if (
+        (entry as { paDelivery?: string }).paDelivery === 'delivered' ||
+        this.deps.paRuntime.hasSeenOrConsumedInRound(sessionId, entry.id)
+      ) {
         continue;
       }
-      const status = resolveSessionHistoryStatus(entry);
-      if (status === 'handled' || status === 'failed' || status === 'canceled') continue;
-      if (entry.id === activeTurnId || entry.id === meta.processingUserMsgId) continue;
       const read = await backend.readTurn(entry.id).catch(() => undefined);
       const fullTurn = read?.state === 'ready' ? (read.turn as SessionHistoryInput) : undefined;
       if (!fullTurn) continue;
       const incoming = this.extractPaIncomingTurn(fullTurn);
       if (incoming.text.trim().startsWith('/')) continue;
-      await this.deps.paRuntime.ingestUserTurn(sessionId, incoming, paSetting);
+      await this.deps.paRuntime.ingestUserTurn(sessionId, incoming, paSetting, {
+        midRoundOnly: true,
+      });
     }
   }
 }

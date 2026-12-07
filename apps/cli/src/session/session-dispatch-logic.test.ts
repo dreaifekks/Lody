@@ -9,6 +9,7 @@ import {
   type SessionMeta,
 } from '@lody/shared';
 import {
+  collectDispatchableUserTurnBatch,
   findNextDispatchableUserTurn,
   resolveSessionDispatchAction,
   isImportFencedQueueItem,
@@ -555,5 +556,73 @@ describe('isImportFencedQueueItem', () => {
     );
     expect(isImportFencedQueueItem(meta, 'ws_b', { $cid: 'new' })).toBe(false);
     expect(isImportFencedQueueItem(meta, 'ws_a', { $cid: 'cid:1@2:Map' })).toBe(false);
+  });
+});
+
+describe('collectDispatchableUserTurnBatch', () => {
+  const baseMeta: SessionMeta = {
+    id: 'session-pa' as SessionId,
+    machineId: 'machine-1' as MachineId,
+    createdAt: '2026-12-07T00:00:00.000Z',
+    userId: 'user-1',
+    cliType: 'builtin',
+    agentType: 'codex',
+    status: SessionStatusFactory.idle(),
+  };
+
+  it('stops coalescing at an unactivated prepared turn so uncommitted drafts are not pulled into the batch', () => {
+    const history = [
+      { id: 'u-1', role: 'user' as const, status: 'pending' as const, timestamp: 't1' },
+      { id: 'u-2', role: 'user' as const, status: 'pending' as const, timestamp: 't2' },
+      { id: 'u-3-prepared', role: 'user' as const, status: 'prepared' as const, timestamp: 't3' },
+      { id: 'u-4-later', role: 'user' as const, status: 'pending' as const, timestamp: 't4' },
+    ];
+
+    const batch = collectDispatchableUserTurnBatch(history, baseMeta, 'u-1');
+    expect(batch.map((e) => e.id)).toEqual(['u-1', 'u-2']);
+  });
+
+  it('includes a prepared turn only when it matches the committed pending activation pointer', () => {
+    const metaWithActivation: SessionMeta = {
+      ...baseMeta,
+      latestUserMsgId: 'u-2-prepared',
+    };
+    const history = [
+      { id: 'u-1', role: 'user' as const, status: 'pending' as const, timestamp: 't1' },
+      { id: 'u-2-prepared', role: 'user' as const, status: 'prepared' as const, timestamp: 't2' },
+      {
+        id: 'u-3-unactivated',
+        role: 'user' as const,
+        status: 'prepared' as const,
+        timestamp: 't3',
+      },
+    ];
+
+    const batch = collectDispatchableUserTurnBatch(history, metaWithActivation, 'u-1');
+    expect(batch.map((e) => e.id)).toEqual(['u-1', 'u-2-prepared']);
+  });
+
+  it('skips applied steer turns and stops at unrefused pending_apply turns', () => {
+    const history = [
+      { id: 'u-1', role: 'user' as const, status: 'pending' as const, timestamp: 't1' },
+      {
+        id: 'u-steer',
+        role: 'user' as const,
+        status: 'pending' as const,
+        inputConfig: { _lodyDeliveryKind: 'steer' as const },
+        timestamp: 't2',
+      },
+      { id: 'u-2', role: 'user' as const, status: 'pending' as const, timestamp: 't3' },
+      {
+        id: 'u-pending-apply',
+        role: 'user' as const,
+        status: 'pending_apply' as const,
+        timestamp: 't4',
+      },
+      { id: 'u-3', role: 'user' as const, status: 'pending' as const, timestamp: 't5' },
+    ];
+
+    const batch = collectDispatchableUserTurnBatch(history, baseMeta, 'u-1');
+    expect(batch.map((e) => e.id)).toEqual(['u-1', 'u-2']);
   });
 });

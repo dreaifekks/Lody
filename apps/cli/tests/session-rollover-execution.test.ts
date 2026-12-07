@@ -1,5 +1,9 @@
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import type { ContentBlock } from '@agentclientprotocol/sdk';
 import {
+  HEBI8_PA_DEFAULT_HOLD_MS,
   getSessionRoomId,
   isSilentSessionRollover,
   normalizeBoardMeta,
@@ -16,10 +20,13 @@ import {
   type SessionHistoryInput,
   type SessionId,
   type SessionMeta,
+  type WorkspaceHebi8PaSetting,
   type WorkspaceId,
 } from '@lody/shared';
 import { describe, expect, it, vi } from 'vitest';
 import type { LoroDocumentManager, SessionDocument } from '../src/lib/loro/doc';
+import { PaLineStore } from '../src/lib/pa-line-store';
+import { PaRuntime } from '../src/session/pa-runtime';
 import {
   BARE_COMPACT_DEFAULT_INSTRUCTIONS,
   EXPLICIT_COMPACT_VISIBLE_FALLBACK_TEXT,
@@ -77,6 +84,8 @@ function createRolloverExecutionHarness(
     resumeError?: Error;
     observePromptContentForTurn?: (sessionId: SessionId, turnId: string) => boolean;
     hasPromptEventsForTurn?: (sessionId: SessionId, turnId: string) => boolean;
+    paRuntime?: PaRuntime;
+    readWorkspacePaSetting?: () => Promise<WorkspaceHebi8PaSetting | null>;
     nowMs?: () => number;
     initialLastActivityMs?: number;
     configOptions?: AcpConfigOptionSummary[];
@@ -348,6 +357,10 @@ function createRolloverExecutionHarness(
       : {}),
     ...(options.hasPromptEventsForTurn
       ? { hasPromptEventsForTurn: options.hasPromptEventsForTurn }
+      : {}),
+    ...(options.paRuntime ? { paRuntime: options.paRuntime } : {}),
+    ...(options.readWorkspacePaSetting
+      ? { readWorkspacePaSetting: options.readWorkspacePaSetting }
       : {}),
     beginConversationTurn: vi.fn((_sid, userTurnId) => {
       const id = userTurnId ? `assistant:${userTurnId}` : `assistant:${++turnCounter}`;
@@ -2460,5 +2473,144 @@ describe('Session linear rollover end-to-end execution (Form B & hard-trap regre
     });
     await mismatchHarness.sendContinue('Continue with unhonored resume');
     expect(mismatchObservations).toEqual([true]);
+  });
+
+  it('routes explicit /rollover on PA sessions to deterministic PaRuntime fold without creating linear rollover seals', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lody-pa-rollover-cmd-'));
+    try {
+      const paLineStore = new PaLineStore(() => tmpDir);
+      const resetSpy = vi.fn(async () => undefined);
+      const paSetting: WorkspaceHebi8PaSetting = {
+        v: 1,
+        paSessionId: SESSION_ID,
+        hostMachineId: MACHINE_ID,
+        legacyBoardsMode: 'readonly',
+        holdMs: HEBI8_PA_DEFAULT_HOLD_MS,
+      };
+      let harnessRef!: ReturnType<typeof createRolloverExecutionHarness>;
+      const paRuntime = new PaRuntime({
+        workspaceId: WORKSPACE_ID,
+        hostMachineId: MACHINE_ID,
+        lineStore: paLineStore,
+        callbacks: {
+          readSessionHistory: async () => [...harnessRef.history],
+          readSessionMeta: async () => await harnessRef.sessionDoc.getMetaState(),
+          resetUnderlyingAcpSession: resetSpy,
+        },
+      });
+      harnessRef = createRolloverExecutionHarness({
+        board: null,
+        paRuntime,
+        readWorkspacePaSetting: async () => paSetting,
+      });
+
+      await paRuntime.ingestUserTurn(
+        SESSION_ID,
+        {
+          userTurnId: 'u-pa-rollover-cmd',
+          text: '/rollover',
+          timestamp: '2026-12-07T11:00:00.000Z',
+        },
+        paSetting
+      );
+      await harnessRef.sendContinue('/rollover', { userTurnId: 'u-pa-rollover-cmd' });
+
+      expect(resetSpy).toHaveBeenCalledTimes(1);
+      expect(harnessRef.prompts).toHaveLength(0);
+      expect(await harnessRef.rolloverStore.get(SESSION_ID)).toBeUndefined();
+      expect(harnessRef.history.some((e) => readSessionRolloverNotice(e) !== undefined)).toBe(
+        false
+      );
+      expect(paRuntime.isTurnReleased(SESSION_ID, 'u-pa-rollover-cmd')).toBe(false);
+      expect((await paLineStore.readTree(WORKSPACE_ID)).nodes).toHaveLength(1);
+      expect((await paRuntime.readLineTree(SESSION_ID)).headTurns).toBe(0);
+      paRuntime.dispose();
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('preserves PA network_delta and coalesced batch blocks across stale ACP connection history-replay retry', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lody-pa-stale-retry-'));
+    try {
+      const paLineStore = new PaLineStore(() => tmpDir);
+      const handledSiblings: string[] = [];
+      const paSetting: WorkspaceHebi8PaSetting = {
+        v: 1,
+        paSessionId: SESSION_ID,
+        hostMachineId: MACHINE_ID,
+        legacyBoardsMode: 'readonly',
+        holdMs: 0,
+      };
+      const paRuntime = new PaRuntime({
+        workspaceId: WORKSPACE_ID,
+        hostMachineId: MACHINE_ID,
+        lineStore: paLineStore,
+        callbacks: {
+          listWorkspaceSessions: async () => [
+            {
+              id: 'sess-peer-1' as SessionId,
+              title: 'Peer Regression Run',
+              statusType: 'idle',
+              updatedAtMs: 9_000,
+            },
+          ],
+          markUserTurnDelivery: async ({ userTurnId, markHandled }) => {
+            if (markHandled) handledSiblings.push(userTurnId);
+          },
+        },
+      });
+
+      await paRuntime.ingestPendingBatch(
+        SESSION_ID,
+        [
+          {
+            userTurnId: 'u-pa-batch-1',
+            text: '第一条主消息',
+            timestamp: '2026-12-07T11:10:00.000Z',
+          },
+          {
+            userTurnId: 'u-pa-batch-2',
+            text: 'COALESCED_SIBLING_SENTINEL',
+            timestamp: '2026-12-07T11:10:01.000Z',
+          },
+        ],
+        paSetting
+      );
+
+      let promptAttempt = 0;
+      const harness = createRolloverExecutionHarness({
+        board: null,
+        paRuntime,
+        readWorkspacePaSetting: async () => paSetting,
+        resumeError: new Error('[ACP_RESUME_FAILED] session not found'),
+        hasPromptEventsForTurn: () => false,
+        onPrompt: ({ writeActiveAssistantText }) => {
+          promptAttempt += 1;
+          if (promptAttempt === 1) {
+            throw {
+              code: -32603,
+              message: 'Internal error',
+              data: { details: 'Session not found' },
+            };
+          }
+          writeActiveAssistantText('重试成功回复');
+        },
+      });
+
+      await harness.sendContinue('第一条主消息', { userTurnId: 'u-pa-batch-1' });
+
+      expect(harness.prompts).toHaveLength(2);
+      const retriedPromptText = harness.prompts[1]!.text;
+      expect(retriedPromptText).toContain('<network_delta');
+      expect(retriedPromptText).toContain('Peer Regression Run');
+      expect(retriedPromptText).toContain('COALESCED_SIBLING_SENTINEL');
+      expect(retriedPromptText).toContain('=== Current Request ===');
+      expect((await paLineStore.readState(WORKSPACE_ID)).lastDeliveredWatermarkMs).toBe(9_000);
+      expect(handledSiblings).toContain('u-pa-batch-2');
+      paRuntime.dispose();
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
   });
 });
