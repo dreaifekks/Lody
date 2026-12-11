@@ -730,7 +730,7 @@ describe('PaRuntime deterministic full-duplex lifecycle', () => {
     runtime.dispose();
   });
 
-  it('triggers idle auto-fold at min(150_000, 40% of context budget)', async () => {
+  it('triggers idle auto-fold at min(250_000, 40% of context budget) with 1M default budget', async () => {
     let usage = { used: 79_999, size: 200_000 };
     const runtime = new PaRuntime({
       workspaceId,
@@ -760,8 +760,11 @@ describe('PaRuntime deterministic full-duplex lifecycle', () => {
 
     expect((await runCheck(79_999, 200_000)).shouldAutoFold).toBe(false);
     expect((await runCheck(80_000, 200_000)).shouldAutoFold).toBe(true);
-    expect((await runCheck(149_999, 1_000_000)).shouldAutoFold).toBe(false);
-    expect((await runCheck(150_000, 1_000_000)).shouldAutoFold).toBe(true);
+    expect((await runCheck(150_000, 1_000_000)).shouldAutoFold).toBe(false);
+    expect((await runCheck(249_999, 1_000_000)).shouldAutoFold).toBe(false);
+    expect((await runCheck(250_000, 1_000_000)).shouldAutoFold).toBe(true);
+    expect((await runCheck(80_000, 0)).shouldAutoFold).toBe(false);
+    expect((await runCheck(250_000, 0)).shouldAutoFold).toBe(true);
     runtime.dispose();
   });
 
@@ -1621,6 +1624,150 @@ describe('PaRuntime deterministic full-duplex lifecycle', () => {
       { holdMs: 0 }
     );
     expect(afterFinish).toEqual({ action: 'ignored' });
+
+    runtime.dispose();
+  });
+
+  it('isolates non-human wakes from HoldMS and prevents coalescing with human bursts (idle & mid-round)', async () => {
+    vi.setSystemTime(new Date('2026-12-07T14:00:00.000Z'));
+    const deliveries: Array<{ userTurnId: string; delivery: string }> = [];
+    const runtime = new PaRuntime({
+      workspaceId,
+      hostMachineId,
+      lineStore: store,
+      callbacks: {
+        markUserTurnDelivery: async ({ userTurnId, delivery }) => {
+          deliveries.push({ userTurnId, delivery });
+        },
+      },
+    });
+
+    const soloWake = await runtime.ingestPendingBatch(
+      paSessionId,
+      [
+        {
+          userTurnId: 'wake-auto-1',
+          text: 'Automation external check',
+          timestamp: '2026-12-07T14:00:00.000Z',
+          isNonHumanWake: true,
+        },
+        {
+          userTurnId: 'human-after-wake',
+          text: '人类紧随其后的消息',
+          timestamp: '2026-12-07T14:00:01.000Z',
+        },
+      ],
+      { holdMs: 1800 }
+    );
+    expect(soloWake).toEqual({ action: 'dispatch_now', representativeTurnId: 'wake-auto-1' });
+    expect(runtime.getHoldingCount(paSessionId)).toBe(0);
+    const batch1 = await runtime.beginRound({
+      sessionId: paSessionId,
+      userTurnId: 'wake-auto-1',
+      assistantTurnId: 'a-wake-1',
+      rawPromptText: 'Automation external check',
+      freshAcpSession: false,
+    });
+    expect(batch1.coalescedExtraText).toBeNull();
+    await runtime.finishRound({ sessionId: paSessionId, cancelled: false, stopReason: 'end_turn' });
+
+    const heldHuman = await runtime.ingestPendingBatch(
+      paSessionId,
+      [
+        {
+          userTurnId: 'human-held-1',
+          text: '第一句人类消息',
+          timestamp: '2026-12-07T14:01:00.000Z',
+        },
+        {
+          userTurnId: 'wake-auto-2',
+          text: 'Results returned by delegated work',
+          timestamp: '2026-12-07T14:01:00.500Z',
+          isNonHumanWake: true,
+        },
+      ],
+      { holdMs: 1800 }
+    );
+    expect(heldHuman).toEqual({ action: 'holding', holdMs: 1800 });
+    expect(runtime.getHoldingCount(paSessionId)).toBe(1);
+
+    const flushHumanFirst = await runtime.ingestPendingBatch(
+      paSessionId,
+      [
+        {
+          userTurnId: 'wake-auto-2',
+          text: 'Results returned by delegated work',
+          timestamp: '2026-12-07T14:01:00.500Z',
+          isNonHumanWake: true,
+        },
+      ],
+      { holdMs: 1800 }
+    );
+    expect(flushHumanFirst).toEqual({
+      action: 'dispatch_now',
+      representativeTurnId: 'human-held-1',
+    });
+    const humanRound = await runtime.beginRound({
+      sessionId: paSessionId,
+      userTurnId: 'human-held-1',
+      assistantTurnId: 'a-human-1',
+      rawPromptText: '第一句人类消息',
+      freshAcpSession: false,
+    });
+    expect(humanRound.coalescedExtraText).toBeNull();
+
+    await runtime.ingestPendingBatch(
+      paSessionId,
+      [
+        {
+          userTurnId: 'mid-human',
+          text: '中途人类补一句',
+          timestamp: '2026-12-07T14:01:05.000Z',
+        },
+        {
+          userTurnId: 'mid-wake',
+          text: 'Scheduled task: 巡检',
+          timestamp: '2026-12-07T14:01:06.000Z',
+          isNonHumanWake: true,
+        },
+      ],
+      { holdMs: 1800 }
+    );
+    const finished = await runtime.finishRound({
+      sessionId: paSessionId,
+      cancelled: false,
+      stopReason: 'end_turn',
+    });
+    expect(finished.flushedUnreadCount).toBe(1);
+    expect(finished.representativeTurnId).toBe('mid-human');
+    expect(runtime.getUnreadCount(paSessionId)).toBe(1);
+
+    runtime.dispose();
+  });
+
+  it('recordSay enforces strictly monotonic timestamps and splits oversized parts consistently before stamping', async () => {
+    const fixedNow = Date.parse('2026-12-07T15:00:00.000Z');
+    vi.setSystemTime(new Date(fixedNow));
+    const stampedPayloads: Array<{ spokeId: string; parts: string[]; timestamp?: string }> = [];
+    const runtime = new PaRuntime({
+      workspaceId,
+      hostMachineId,
+      lineStore: store,
+      callbacks: {
+        stampPaSayMeta: async ({ payload }) => {
+          stampedPayloads.push(payload);
+        },
+      },
+    });
+
+    const longPart = `${'第一段较长说明文字用于触发自动气泡拆段。'.repeat(12)}\n\n${'第二段较长说明文字用于验证落盘分段边界一致。'.repeat(12)}`;
+    const first = await runtime.recordSay(paSessionId, { parts: [longPart] });
+    const second = await runtime.recordSay(paSessionId, { parts: ['紧接着第二条 say'] });
+
+    expect(first.paSay.parts.length).toBeGreaterThan(1);
+    expect(stampedPayloads[0]?.parts).toEqual(first.paSay.parts);
+    expect(Date.parse(first.paSay.timestamp!)).toBe(fixedNow);
+    expect(Date.parse(second.paSay.timestamp!)).toBe(fixedNow + 1);
 
     runtime.dispose();
   });

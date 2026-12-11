@@ -7,11 +7,14 @@ import {
   HEBI8_PA_DEFAULT_QUICK_REACTIONS,
   HEBI8_PA_MAX_HOLD_MS,
   HEBI8_PA_TITLE,
+  PA_SAY_MAX_SPLIT_PARTS,
   PaSayPayloadSchema,
   WorkspaceHebi8PaSettingSchema,
   applyNotificationOnHistory,
   buildPendingUserHistoryEntry,
+  classifyPaUserTurn,
   deriveDeterministicPaSessionId,
+  doesProvisionalPaSayMatchAuthoritative,
   extractDelegationCardsFromToolCall,
   extractPaSaysFromHistoryItems,
   extractPaVisibleAssistantText,
@@ -28,10 +31,12 @@ import {
   paFoldRolloverTurn,
   paSayPartTargetId,
   parsePaSayFromMeta,
+  parseStreamingPaSayInput,
   parseWorkspaceFlockKey,
   readPaFoldRolloverNotice,
   readWorkspaceFlockRowsFromFlock,
   resolvePaSayTimelineItems,
+  splitOversizedPaSayParts,
   stripPaSayForV1Wire,
   writeWorkspaceHebi8PaSettingToFlock,
   type AcpSessionNotification,
@@ -303,7 +308,21 @@ describe('Hebi8 PA shared contracts & cross-client backward compatibility', () =
     expect(assistant).toBeDefined();
     const items = (assistant?.items ?? []) as MessageContent[];
     const toolItem = items.find((i) => i.type === 'tool_call');
-    expect(toolItem && toolItem.type === 'tool_call' ? toolItem._meta : undefined).toEqual(sayMeta);
+    expect(toolItem && toolItem.type === 'tool_call' ? toolItem._meta : undefined).toMatchObject(
+      sayMeta
+    );
+    expect(
+      toolItem && toolItem.type === 'tool_call'
+        ? (toolItem._meta as { lody?: { paSay?: unknown; paSayTimestamp?: unknown } } | undefined)
+            ?.lody?.paSay
+        : undefined
+    ).toEqual(sayPayload);
+    expect(
+      typeof (toolItem && toolItem.type === 'tool_call'
+        ? (toolItem._meta as { lody?: { paSayTimestamp?: unknown } } | undefined)?.lody
+            ?.paSayTimestamp
+        : undefined)
+    ).toBe('string');
 
     const extracted = extractPaSaysFromHistoryItems(items);
     expect(extracted).toHaveLength(1);
@@ -1017,5 +1036,285 @@ describe('Hebi8 PA shared contracts & cross-client backward compatibility', () =
       parts: ['hello'],
       timestamp: '2026-12-07T12:00:02.000Z',
     });
+  });
+
+  it('incrementally parses incomplete streaming lody_pa_say JSON across escapes, envelopes, and objects', () => {
+    expect(
+      parseStreamingPaSayInput('{"toolSummary":"say","parts":["第一句\\n换行","正在查\\u4e2d')
+    ).toEqual({
+      parts: ['第一句\n换行', '正在查中'],
+    });
+    expect(parseStreamingPaSayInput('{"parts":["截断裸反斜杠\\')).toEqual({
+      parts: ['截断裸反斜杠'],
+    });
+    expect(parseStreamingPaSayInput('{"parts":["截断半个unicode\\u4e')).toEqual({
+      parts: ['截断半个unicode'],
+    });
+    expect(parseStreamingPaSayInput('{"parts":["截断代理对高半部\\uD83D')).toEqual({
+      parts: ['截断代理对高半部'],
+    });
+    expect(parseStreamingPaSayInput('{"parts":["截断代理对低半部\\uD83D\\uDC')).toEqual({
+      parts: ['截断代理对低半部'],
+    });
+    expect(parseStreamingPaSayInput('{"parts":["完整代理对\\uD83D\\uDC4D","再加一句')).toEqual({
+      parts: ['完整代理对👍', '再加一句'],
+    });
+    expect(parseStreamingPaSayInput('{"parts":["hello"],"replyTo":"turn-u-1')).toEqual({
+      parts: ['hello'],
+    });
+    expect(parseStreamingPaSayInput('{"parts":["hello"],"replyTo":"turn-u-1","react":"👍')).toEqual(
+      {
+        parts: ['hello'],
+        replyTo: 'turn-u-1',
+      }
+    );
+    expect(
+      parseStreamingPaSayInput({
+        server: 'lody',
+        tool: 'lody_pa_say',
+        arguments: '{"parts":["Codex 流式输出中',
+      })
+    ).toEqual({ parts: ['Codex 流式输出中'] });
+    expect(
+      parseStreamingPaSayInput({
+        argumentsJson: '{"parts":["JSON 包装流式输出',
+      })
+    ).toEqual({ parts: ['JSON 包装流式输出'] });
+    expect(
+      parseStreamingPaSayInput({
+        parts: ['对象输入'],
+        toolSummary: 'ignored',
+        end: true,
+      })
+    ).toEqual({ parts: ['对象输入'], end: true });
+  });
+
+  it('safely splits oversized lody_pa_say parts without breaking fences, lists, tables, blockquotes, or 16-part cap', () => {
+    const shortPart = '一句简短回复。\n\n第二段依然很短。';
+    expect(splitOversizedPaSayParts([shortPart])).toEqual([shortPart]);
+
+    const longSingleParagraph = '没有双换行的长段内容'.repeat(40);
+    expect(splitOversizedPaSayParts([longSingleParagraph])).toEqual([longSingleParagraph]);
+
+    const fencedWithBlankLines = [
+      '先给你看排查背景说明。'.repeat(16),
+      '```ts\nfunction alpha() {\n\n  return 42;\n}\n```',
+      '~~~bash\necho hi\n\necho bye\n~~~',
+      '1. 宽松列表第一项说明。'.repeat(6),
+      '   第一项的缩进补充段落。',
+      '2. 宽松列表第二项说明。'.repeat(6),
+      '> 第一段引用内容。\n>\n> 第二段引用延续。',
+      '| 节点 | 状态 |\n| --- | --- |\n| devNuc | online |',
+      '收尾结论段落。'.repeat(18),
+    ].join('\n\n');
+
+    const split = splitOversizedPaSayParts([fencedWithBlankLines]);
+    expect(split.length).toBeGreaterThan(2);
+    expect(split.some((p) => p.includes('```ts\nfunction alpha() {\n\n  return 42;\n}\n```'))).toBe(
+      true
+    );
+    expect(split.some((p) => p.includes('~~~bash\necho hi\n\necho bye\n~~~'))).toBe(true);
+    const listBubble = split.find((p) => p.includes('1. 宽松列表第一项说明'));
+    expect(listBubble).toContain('第一项的缩进补充段落');
+    expect(listBubble).toContain('2. 宽松列表第二项说明');
+    const quoteBubble = split.find((p) => p.includes('> 第一段引用内容'));
+    expect(quoteBubble).toContain('> 第二段引用延续');
+
+    const manyParagraphs = Array.from(
+      { length: 25 },
+      (_, idx) => `第 ${idx + 1} 段超长说明文本：${'甲乙丙丁戊己庚辛'.repeat(24)}`
+    ).join('\n\n');
+    const capped = splitOversizedPaSayParts([manyParagraphs]);
+    expect(capped.length).toBeLessThanOrEqual(PA_SAY_MAX_SPLIT_PARTS);
+    expect(capped.join('\n\n')).toContain('第 25 段');
+  });
+
+  it('classifies PA user turns across reaction_wake, continue, system_wake sources, and human input', () => {
+    expect(classifyPaUserTurn({ id: 'pa-react-abc', role: 'user' })).toEqual({
+      kind: 'reaction_wake',
+    });
+    expect(
+      classifyPaUserTurn({
+        id: 'u-cont',
+        role: 'user',
+        inputConfig: { _lodyDeliveryKind: 'continue' },
+      })
+    ).toEqual({ kind: 'continue' });
+    expect(
+      classifyPaUserTurn({
+        id: 'u-auto',
+        role: 'user',
+        inputConfig: {
+          _lodyAutomation: { ruleId: 'external-check-1', eventRef: 'evt-1' },
+        },
+      })
+    ).toEqual({ kind: 'system_wake', label: '外部检查' });
+    expect(
+      classifyPaUserTurn({
+        id: 'u-sched',
+        role: 'user',
+        inputConfig: { _lodyScheduleId: 'sched-1' },
+        scheduleRun: { title: '每日巡检' },
+      })
+    ).toEqual({ kind: 'system_wake', label: '定时任务 · 每日巡检' });
+    expect(
+      classifyPaUserTurn({
+        id: 'inbox:completion:12',
+        role: 'user',
+        items: [{ type: 'text', text: 'Results returned by delegated work' }],
+      })
+    ).toEqual({ kind: 'system_wake', label: '子任务回执' });
+    expect(
+      classifyPaUserTurn({
+        id: 'u-agent',
+        role: 'user',
+        items: [
+          {
+            type: 'text',
+            text: '[Lody] This message was sent by another agent, not by a human.\nSource Session: "LAN Hub 排查" (sess-1), Codex\n\n已修复',
+          },
+        ],
+      })
+    ).toEqual({ kind: 'system_wake', label: 'LAN Hub 排查' });
+    expect(
+      classifyPaUserTurn({
+        id: 'u-human',
+        role: 'user',
+        author: { v: 1, kind: 'human', userId: 'u-1' },
+        items: [{ type: 'text', text: '帮我查一下日志' }],
+      })
+    ).toEqual({ kind: 'human' });
+  });
+
+  it('streams rawInput strings, preserves first-seen paSayTimestamp across pa-say-meta without duplicate bubbles, and leaves historical authoritative parts intact', () => {
+    const tTurn = '2026-12-07T13:00:00.000Z';
+    const tFirstSeen = '2026-12-07T13:00:02.000Z';
+    const tSecondChunk = '2026-12-07T13:00:05.000Z';
+    const tCommit = '2026-12-07T13:00:08.000Z';
+
+    const baseHistory: SessionHistoryInput[] = [
+      {
+        id: 'a-stream',
+        role: 'assistant',
+        timestamp: tTurn,
+        fileDiff: [],
+        items: [],
+      },
+    ];
+
+    const chunk1 = applyNotificationOnHistory(
+      baseHistory,
+      [
+        {
+          sessionId: 'sess-pa',
+          update: {
+            sessionUpdate: 'tool_call',
+            toolCallId: 'tc-stream-1',
+            toolName: 'mcp_lody_lody_pa_say',
+            title: 'lody_pa_say',
+            status: 'in_progress',
+            rawInput: '{"parts":["正在排查 devNuc\\u4e',
+          },
+        },
+      ] as unknown as AcpSessionNotification[],
+      undefined,
+      { targetAssistantEntryId: 'a-stream', now: () => tFirstSeen }
+    );
+
+    const streamingTimeline1 = resolvePaSayTimelineItems(chunk1[0]?.items);
+    expect(streamingTimeline1).toHaveLength(1);
+    expect(streamingTimeline1[0]?.authoritative).toBe(false);
+    expect(streamingTimeline1[0]?.say.parts).toEqual(['正在排查 devNuc']);
+    expect(streamingTimeline1[0]?.say.timestamp).toBe(tFirstSeen);
+
+    const chunk2 = applyNotificationOnHistory(
+      chunk1,
+      [
+        {
+          sessionId: 'sess-pa',
+          update: {
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'tc-stream-1',
+            toolName: 'mcp_lody_lody_pa_say',
+            title: 'lody_pa_say',
+            status: 'in_progress',
+            rawInput: '{"parts":["正在排查 devNuc 节点日志',
+          },
+        },
+      ] as unknown as AcpSessionNotification[],
+      undefined,
+      { targetAssistantEntryId: 'a-stream', now: () => tSecondChunk }
+    );
+    const streamingTimeline2 = resolvePaSayTimelineItems(chunk2[0]?.items);
+    expect(streamingTimeline2[0]?.say.parts).toEqual(['正在排查 devNuc 节点日志']);
+    expect(streamingTimeline2[0]?.say.timestamp).toBe(tFirstSeen);
+
+    const committed = applyHistoryAction(chunk2 as never, {
+      kind: 'pa-say-meta',
+      turnId: 'a-stream',
+      paSay: {
+        spokeId: 'say_a1b2c3d4',
+        parts: ['正在排查 devNuc 节点日志，稍后同步结果。'],
+        timestamp: tCommit,
+      },
+    });
+    const finalTimeline = resolvePaSayTimelineItems(committed.turns[0]?.items);
+    expect(finalTimeline).toHaveLength(1);
+    expect(finalTimeline[0]?.toolCallId).toBe('tc-stream-1');
+    expect(finalTimeline[0]?.authoritative).toBe(true);
+    expect(finalTimeline[0]?.say.spokeId).toBe('say_a1b2c3d4');
+    expect(finalTimeline[0]?.say.timestamp).toBe(tFirstSeen);
+
+    const outOfOrderItems: MessageContent[] = [
+      {
+        type: 'tool_call',
+        toolCallId: 'tc-race-1',
+        toolName: 'mcp_lody_lody_pa_say',
+        title: 'lody_pa_say',
+        status: 'in_progress',
+        rawInput: { parts: ['先发前半句'] },
+      },
+      {
+        type: 'tool_call',
+        toolCallId: 'pa_say_say_race9999',
+        toolName: 'lody_pa_say',
+        title: 'lody_pa_say',
+        status: 'completed',
+        _meta: {
+          lody: {
+            paSay: { spokeId: 'say_race9999', parts: ['先发前半句，再补后半句。'] },
+            paSayTimestamp: tCommit,
+          },
+        },
+      },
+    ];
+    expect(
+      doesProvisionalPaSayMatchAuthoritative(
+        { spokeId: 'say_tc-race-1', parts: ['先发前半句'] },
+        { spokeId: 'say_race9999', parts: ['先发前半句，再补后半句。'] }
+      )
+    ).toBe(true);
+    const dedupedRace = resolvePaSayTimelineItems(outOfOrderItems);
+    expect(dedupedRace).toHaveLength(1);
+    expect(dedupedRace[0]?.toolCallId).toBe('tc-race-1');
+    expect(dedupedRace[0]?.authoritative).toBe(true);
+    expect(dedupedRace[0]?.say.spokeId).toBe('say_race9999');
+
+    const oversizedHistorical = `${'第一段历史长文本内容。'.repeat(20)}\n\n${'第二段历史长文本内容。'.repeat(20)}`;
+    const historicalResolved = resolvePaSayTimelineItems([
+      {
+        type: 'tool_call',
+        toolCallId: 'tc-legacy-1',
+        toolName: 'lody_pa_say',
+        title: 'lody_pa_say',
+        status: 'completed',
+        _meta: {
+          lody: {
+            paSay: { spokeId: 'say_legacy11', parts: [oversizedHistorical] },
+          },
+        },
+      },
+    ]);
+    expect(historicalResolved[0]?.say.parts).toEqual([oversizedHistorical]);
   });
 });

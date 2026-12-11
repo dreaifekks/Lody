@@ -2,7 +2,9 @@ import * as stylex from '@stylexjs/stylex';
 import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
 import { control, radius, space, text, z } from '@lody/ui/tokens/scales.stylex';
 import { Check, ChevronRight, Laptop, Server, Settings } from 'lucide-react';
-import { useEffect } from 'react';
+import { useEffect, useLayoutEffect, useRef, type RefObject } from 'react';
+import { createPortal } from 'react-dom';
+import { usePopupContainer } from '@lody/ui/popup-container';
 import {
   HEBI8_PA_DEFAULT_HOLD_MS,
   isEligiblePaHostMachine,
@@ -20,6 +22,7 @@ const styles = stylex.create({
     insetInlineEnd: 0,
     zIndex: z.popover,
     width: '264px',
+    maxWidth: 'calc(100vw - 16px)',
     padding: space[3],
     borderRadius: radius.medium,
     backgroundColor: colors.elevatedBackground,
@@ -30,6 +33,18 @@ const styles = stylex.create({
     display: 'flex',
     flexDirection: 'column',
     gap: space[3],
+  },
+  popoverFixed: {
+    position: 'fixed',
+    top: 0,
+    insetInlineStart: 0,
+    insetInlineEnd: 'auto',
+  },
+  popoverContained: {
+    position: 'absolute',
+    top: 0,
+    insetInlineStart: 0,
+    insetInlineEnd: 'auto',
   },
   section: {
     display: 'flex',
@@ -150,12 +165,15 @@ const styles = stylex.create({
   },
 });
 
+export type PaSettingsPopoverCloseReason = 'escape' | 'outside' | 'action';
+
 export interface PaSettingsPopoverProps {
   setting: WorkspaceHebi8PaSetting;
   machines: readonly MachineMeta[];
+  anchorRef?: RefObject<HTMLElement | null>;
   inRound?: boolean;
   switchingHost?: boolean;
-  onClose?: () => void;
+  onClose?: (reason?: PaSettingsPopoverCloseReason) => void;
   onSelectHost: (machineId: MachineId) => void;
   onChangeHoldMs: (holdMs: number) => void;
   onChangeMessageStyle?: (style: PaMessageStyle) => void;
@@ -177,9 +195,31 @@ function formatMachineDisplayName(machine: MachineMeta): string {
  * (Hub-only `--no-agent` machines disabled), optional legacy Boards mode, and
  * a one-click jump to `Settings > Hebi8`. Closes on Escape.
  */
+const POPOVER_DEFAULT_WIDTH = 264;
+const POPOVER_DEFAULT_HEIGHT = 260;
+const POPOVER_VIEWPORT_MARGIN = 8;
+const POPOVER_ANCHOR_GAP = 6;
+
+function resolvePortalContainer(
+  popupContainer: ReturnType<typeof usePopupContainer>
+): HTMLElement | null {
+  if (typeof document === 'undefined') return null;
+  if (popupContainer instanceof HTMLElement) return popupContainer;
+  if (
+    popupContainer &&
+    typeof popupContainer === 'object' &&
+    'current' in popupContainer &&
+    popupContainer.current instanceof HTMLElement
+  ) {
+    return popupContainer.current;
+  }
+  return document.body;
+}
+
 export function PaSettingsPopover({
   setting,
   machines,
+  anchorRef,
   inRound = false,
   switchingHost = false,
   onClose,
@@ -192,26 +232,127 @@ export function PaSettingsPopover({
   const holdEnabled = setting.holdMs > 0;
   const messageStyle: PaMessageStyle = setting.messageStyle ?? 'lody';
   const legacyMode = setting.legacyBoardsMode;
+  const popoverRef = useRef<HTMLDivElement | null>(null);
+  const popupContainer = usePopupContainer();
+  const portalTarget = anchorRef ? resolvePortalContainer(popupContainer) : null;
+  const isContained =
+    portalTarget !== null &&
+    typeof document !== 'undefined' &&
+    portalTarget !== document.body &&
+    portalTarget !== document.documentElement;
+  const useContainedPosition =
+    isContained &&
+    typeof window !== 'undefined' &&
+    typeof window.getComputedStyle === 'function' &&
+    window.getComputedStyle(portalTarget).position !== 'static';
+
+  useLayoutEffect(() => {
+    if (!anchorRef || !portalTarget || typeof window === 'undefined') return undefined;
+
+    const reposition = () => {
+      const popoverEl = popoverRef.current;
+      const anchorEl = anchorRef.current;
+      if (!popoverEl || !anchorEl) return;
+
+      const anchorRect = anchorEl.getBoundingClientRect();
+      const viewportW = window.innerWidth > 0 ? window.innerWidth : 1280;
+      const viewportH = window.innerHeight > 0 ? window.innerHeight : 800;
+      const measuredW = popoverEl.offsetWidth || POPOVER_DEFAULT_WIDTH;
+      const measuredH = popoverEl.offsetHeight || POPOVER_DEFAULT_HEIGHT;
+      const effectiveW = Math.min(
+        measuredW,
+        Math.max(120, viewportW - POPOVER_VIEWPORT_MARGIN * 2)
+      );
+
+      const bounds = useContainedPosition
+        ? (() => {
+            const rect = portalTarget.getBoundingClientRect();
+            return {
+              left: rect.left,
+              top: rect.top,
+              width: rect.width > 0 ? rect.width : viewportW,
+              height: rect.height > 0 ? rect.height : viewportH,
+            };
+          })()
+        : { left: 0, top: 0, width: viewportW, height: viewportH };
+
+      const desiredViewportLeft = anchorRect.right - effectiveW;
+      const minViewportLeft = bounds.left + POPOVER_VIEWPORT_MARGIN;
+      const maxViewportLeft = Math.max(
+        minViewportLeft,
+        bounds.left + bounds.width - effectiveW - POPOVER_VIEWPORT_MARGIN
+      );
+      const clampedViewportLeft = Math.min(
+        Math.max(minViewportLeft, desiredViewportLeft),
+        maxViewportLeft
+      );
+
+      const belowTop = anchorRect.bottom + POPOVER_ANCHOR_GAP;
+      const aboveTop = anchorRect.top - measuredH - POPOVER_ANCHOR_GAP;
+      const minViewportTop = bounds.top + POPOVER_VIEWPORT_MARGIN;
+      const maxViewportTop = Math.max(
+        minViewportTop,
+        bounds.top + bounds.height - measuredH - POPOVER_VIEWPORT_MARGIN
+      );
+      const desiredViewportTop =
+        belowTop + measuredH <= bounds.top + bounds.height - POPOVER_VIEWPORT_MARGIN ||
+        aboveTop < minViewportTop
+          ? belowTop
+          : aboveTop;
+      const clampedViewportTop = Math.min(
+        Math.max(minViewportTop, desiredViewportTop),
+        maxViewportTop
+      );
+
+      const left = useContainedPosition ? clampedViewportLeft - bounds.left : clampedViewportLeft;
+      const top = useContainedPosition ? clampedViewportTop - bounds.top : clampedViewportTop;
+      popoverEl.style.left = `${Math.round(left)}px`;
+      popoverEl.style.top = `${Math.round(top)}px`;
+    };
+
+    reposition();
+    window.addEventListener('resize', reposition);
+    window.addEventListener('scroll', reposition, true);
+    return () => {
+      window.removeEventListener('resize', reposition);
+      window.removeEventListener('scroll', reposition, true);
+    };
+  }, [anchorRef, machines.length, portalTarget, useContainedPosition]);
 
   useEffect(() => {
-    if (!onClose) return;
+    if (!onClose) return undefined;
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         event.preventDefault();
         event.stopPropagation();
-        onClose();
+        onClose('escape');
       }
     };
+    const handlePointerDown = (event: PointerEvent) => {
+      const target = event.target;
+      if (!(target instanceof Node)) return;
+      if (popoverRef.current?.contains(target)) return;
+      if (anchorRef?.current?.contains(target)) return;
+      onClose('outside');
+    };
     window.addEventListener('keydown', handleKeyDown, true);
-    return () => window.removeEventListener('keydown', handleKeyDown, true);
-  }, [onClose]);
+    window.addEventListener('pointerdown', handlePointerDown, true);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown, true);
+      window.removeEventListener('pointerdown', handlePointerDown, true);
+    };
+  }, [anchorRef, onClose]);
 
-  return (
+  const popoverNode = (
     <div
+      ref={popoverRef}
       role="dialog"
       aria-label="Hebi8 设置"
       data-testid="pa-settings-popover"
-      {...stylex.props(styles.popover)}
+      {...stylex.props(
+        styles.popover,
+        portalTarget && (useContainedPosition ? styles.popoverContained : styles.popoverFixed)
+      )}
     >
       {onChangeMessageStyle ? (
         <div {...stylex.props(styles.inlineRow)}>
@@ -354,7 +495,7 @@ export function PaSettingsPopover({
             type="button"
             data-testid="pa-open-all-settings"
             onClick={() => {
-              onClose?.();
+              onClose?.('action');
               onOpenAllSettings();
             }}
             {...stylex.props(styles.allSettingsButton)}
@@ -367,4 +508,6 @@ export function PaSettingsPopover({
       ) : null}
     </div>
   );
+
+  return portalTarget ? createPortal(popoverNode, portalTarget) : popoverNode;
 }

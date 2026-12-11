@@ -1,4 +1,4 @@
-import { isMissingHistoryUserTurn } from '@lody/shared';
+import { classifyPaUserTurn, isMissingHistoryUserTurn } from '@lody/shared';
 import { createDaemonLossTasks } from '@/lib/e2ee/client-loss-observer';
 import { turnNotificationAudience } from '@/lib/notifications/turn-notification-audience';
 import { MemoryBindingSchema } from '@lody/shared';
@@ -1649,6 +1649,7 @@ export class SessionDispatchWatcher {
           paReplyTo?: SessionTurnInputConfig['paReplyTo'];
           immediate: boolean;
           hasAttachments: boolean;
+          isNonHumanWake: boolean;
         }> = [];
         for (const pendingTurnId of turnIdsToIngest) {
           const fullTurn =
@@ -3784,6 +3785,7 @@ export class SessionDispatchWatcher {
     paReplyTo?: SessionTurnInputConfig['paReplyTo'];
     immediate: boolean;
     hasAttachments: boolean;
+    isNonHumanWake: boolean;
   } {
     const cfg = fullTurn.inputConfig as SessionTurnInputConfig | undefined;
     const text =
@@ -3797,6 +3799,7 @@ export class SessionDispatchWatcher {
       Boolean(cfg?.inputBlocks?.some((block) => block.type !== 'text')) ||
       Boolean(cfg?.issuePRMentions && cfg.issuePRMentions.length > 0);
     const hasItemAttachments = Boolean(fullTurn.items?.some((item) => item.type !== 'text'));
+    const turnClass = classifyPaUserTurn(fullTurn);
     return {
       userTurnId: fullTurn.id,
       text,
@@ -3804,6 +3807,7 @@ export class SessionDispatchWatcher {
       paReplyTo: fullTurn.paReplyTo ?? cfg?.paReplyTo,
       immediate: cfg?._paImmediate === true,
       hasAttachments: hasConfigAttachments || hasItemAttachments,
+      isNonHumanWake: turnClass.kind === 'system_wake' || turnClass.kind === 'continue',
     };
   }
 

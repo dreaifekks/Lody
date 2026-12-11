@@ -4,8 +4,10 @@ import {
   HEBI8_PA_MAX_HOLD_MS,
   HEBI8_PA_TITLE,
   PA_CONFIRM_REACTION_EMOJIS,
+  classifyPaUserTurn,
   estimateTokenCount,
   paFoldRolloverTurn,
+  splitOversizedPaSayParts,
   type MachineId,
   type PaDeliveryState,
   type PaLineExpandResult,
@@ -67,6 +69,8 @@ export interface PaIncomingUserTurn {
   immediate?: boolean;
   /** True when the turn carries non-text structured blocks (images, files, code/visual refs). */
   hasAttachments?: boolean;
+  /** True when the turn is an automation, schedule, completion receipt, or cross-agent wake. */
+  isNonHumanWake?: boolean;
 }
 
 /** Whether raw user input begins with a slash control command (never coalesced with normal text). */
@@ -198,6 +202,7 @@ type PaSessionState = {
   activeBatchRepresentativeId: string | null;
   pendingWatermark: { ms: number; sessionId?: string } | null;
   roundSayCount: number;
+  lastSayTimestampMs: number;
   holdingBatch: PaHeldMessage[];
   holdTimer: ReturnType<typeof setTimeout> | null;
   holdExpectedNewestId: string | null;
@@ -207,6 +212,7 @@ type PaSessionState = {
   remindedCount: number;
   seenOrConsumedTurnIds: Set<string>;
   activeRoundTurnIds: Set<string>;
+  nonHumanWakeTurnIds: Set<string>;
   /** Durable released batches keyed by their queue-head `representativeTurnId`. */
   releasedBatches: Map<string, PaReleasedBatch>;
   pendingReactions: PaPendingReaction[];
@@ -219,9 +225,9 @@ type PaSessionState = {
 };
 
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
-const DEFAULT_CONTEXT_BUDGET = 200_000;
-const PA_AUTO_FOLD_MAX_TOKENS = 150_000;
-const PA_AUTO_FOLD_WINDOW_RATIO = 0.4;
+export const PA_DEFAULT_CONTEXT_BUDGET = 1_000_000;
+export const PA_AUTO_FOLD_MAX_TOKENS = 250_000;
+export const PA_AUTO_FOLD_WINDOW_RATIO = 0.4;
 
 function createEmptySessionState(): PaSessionState {
   return {
@@ -232,6 +238,7 @@ function createEmptySessionState(): PaSessionState {
     activeBatchRepresentativeId: null,
     pendingWatermark: null,
     roundSayCount: 0,
+    lastSayTimestampMs: 0,
     holdingBatch: [],
     holdTimer: null,
     holdExpectedNewestId: null,
@@ -241,6 +248,7 @@ function createEmptySessionState(): PaSessionState {
     remindedCount: 0,
     seenOrConsumedTurnIds: new Set(),
     activeRoundTurnIds: new Set(),
+    nonHumanWakeTurnIds: new Set(),
     releasedBatches: new Map(),
     pendingReactions: [],
     pendingReactionWakes: [],
@@ -718,6 +726,7 @@ export class PaRuntime {
         state.canceledReactionWakeTurnIds.clear();
         state.seenOrConsumedTurnIds.clear();
         state.activeRoundTurnIds.clear();
+        state.nonHumanWakeTurnIds.clear();
         state.unreadHydrated = false;
         await this.persistPendingReactions(state);
         return;
@@ -877,6 +886,9 @@ export class PaRuntime {
             ...(turn.hasAttachments ? { hasAttachments: true } : {}),
             offset: 0,
           });
+          if (turn.isNonHumanWake) {
+            state.nonHumanWakeTurnIds.add(turn.userTurnId);
+          }
           state.seenOrConsumedTurnIds.add(turn.userTurnId);
           added = true;
           await this.options.callbacks?.markUserTurnDelivery?.({
@@ -891,7 +903,7 @@ export class PaRuntime {
         return { action: 'queued_mid_round' };
       }
 
-      if (isPaControlCommand(first.text)) {
+      if (isPaControlCommand(first.text) || first.isNonHumanWake) {
         if (state.holdingBatch.length > 0) {
           this.clearHoldTimer(state);
           const flushed = state.holdingBatch.splice(0, state.holdingBatch.length);
@@ -925,7 +937,11 @@ export class PaRuntime {
 
       const burst: PaIncomingUserTurn[] = [first];
       for (const candidate of turns.slice(1)) {
-        if (isPaControlCommand(candidate.text) || candidate.hasAttachments) {
+        if (
+          isPaControlCommand(candidate.text) ||
+          candidate.hasAttachments ||
+          candidate.isNonHumanWake
+        ) {
           break;
         }
         burst.push(candidate);
@@ -1609,17 +1625,20 @@ export class PaRuntime {
       );
     }
 
+    const splitParts = splitOversizedPaSayParts(normalizedParts);
     const spokeId = `say_${crypto.randomBytes(4).toString('hex')}`;
+    const state = this.getState(sessionId);
+    const timestampMs = Math.max(this.clock.now(), state.lastSayTimestampMs + 1);
+    state.lastSayTimestampMs = timestampMs;
     const paSay: PaSayPayload = {
       spokeId,
-      parts: normalizedParts,
-      timestamp: new Date(this.clock.now()).toISOString(),
+      parts: splitParts,
+      timestamp: new Date(timestampMs).toISOString(),
       ...(replyTo ? { replyTo } : {}),
       ...(react ? { react } : {}),
       ...(end ? { end: true } : {}),
     };
 
-    const state = this.getState(sessionId);
     state.roundSayCount += 1;
     await this.options.callbacks?.stampPaSayMeta?.({
       sessionId,
@@ -1829,6 +1848,7 @@ export class PaRuntime {
       }
 
       for (const userTurnId of deliveredTurnIds) {
+        state.nonHumanWakeTurnIds.delete(userTurnId);
         state.seenOrConsumedTurnIds.add(userTurnId);
         state.activeRoundTurnIds.add(userTurnId);
         await this.options.callbacks?.markUserTurnDelivery?.({
@@ -1908,11 +1928,23 @@ export class PaRuntime {
       state.activeRoundTurnIds.clear();
 
       if (!args.cancelled && !args.promptFailed && state.unreadQueue.length > 0) {
+        const isUnreadNonHuman = (item: PaUnreadQueueItem): boolean =>
+          state.nonHumanWakeTurnIds.has(item.userTurnId) ||
+          classifyPaUserTurn({
+            id: item.userTurnId,
+            role: 'user',
+            items: [{ type: 'text', text: item.text }],
+          }).kind === 'system_wake';
+        const firstIsNonHuman = isUnreadNonHuman(state.unreadQueue[0]!);
         const batchItems: PaUnreadQueueItem[] = [state.unreadQueue[0]!];
         for (const candidate of state.unreadQueue.slice(1)) {
+          if (firstIsNonHuman || isUnreadNonHuman(candidate)) break;
           if (batchItems[0]!.hasAttachments || candidate.hasAttachments) break;
           if (isPaControlCommand(candidate.text)) break;
           batchItems.push(candidate);
+        }
+        for (const item of batchItems) {
+          state.nonHumanWakeTurnIds.delete(item.userTurnId);
         }
         const heldBatch: PaHeldMessage[] = batchItems.map((item) => {
           const remainingText =
@@ -1951,7 +1983,7 @@ export class PaRuntime {
         const meta = await this.options.callbacks?.readSessionMeta?.(args.sessionId);
         const usage = meta?.contextWindowUsage;
         if (usage && usage.used > 0) {
-          const budget = usage.size > 0 ? usage.size : DEFAULT_CONTEXT_BUDGET;
+          const budget = usage.size > 0 ? usage.size : PA_DEFAULT_CONTEXT_BUDGET;
           const threshold = Math.min(
             PA_AUTO_FOLD_MAX_TOKENS,
             Math.floor(budget * PA_AUTO_FOLD_WINDOW_RATIO)

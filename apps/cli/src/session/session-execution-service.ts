@@ -34,7 +34,11 @@ import {
   type SessionRolloverColdSummarizer,
   type SessionRolloverWorkspaceProber,
 } from './session-rollover-service';
-import { isMissingHistoryUserTurn, resolveSessionHistoryStatus } from '@lody/shared';
+import {
+  classifyPaUserTurn,
+  isMissingHistoryUserTurn,
+  resolveSessionHistoryStatus,
+} from '@lody/shared';
 import { verifyAutomationWorktreeHeads } from './automation-worktree';
 import { classifyCapacityFailure } from './acp-error-classification';
 import {
@@ -3192,6 +3196,14 @@ export class SessionExecutionService {
             clearDeliveredSteer: true,
           });
         }
+        const paTurnClass = classifyPaUserTurn(
+          existingTurn ?? {
+            id: options.userTurnId,
+            role: 'user',
+            inputConfig: options.inputConfig,
+            items: text ? [{ type: 'text' as const, text }] : [],
+          }
+        );
         await this.deps.paRuntime.ingestUserTurn(
           options.sessionId,
           {
@@ -3201,6 +3213,7 @@ export class SessionExecutionService {
             paReplyTo: options.inputConfig.paReplyTo,
             immediate: options.inputConfig._paImmediate === true,
             hasAttachments,
+            isNonHumanWake: paTurnClass.kind === 'system_wake' || paTurnClass.kind === 'continue',
           },
           paSetting
         );

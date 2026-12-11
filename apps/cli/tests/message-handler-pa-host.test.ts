@@ -416,4 +416,82 @@ describe('MessageHandler PA host eligibility and switch-host boundaries', () => 
     await stampPromise;
     expect(order).toEqual(['flush-wait-start', 'flush-wait-done', 'apply:pa-say-meta']);
   });
+
+  it('preserves existing contextWindowUsage.size (or falls back to 1M) on resetUnderlyingAcpSession', async () => {
+    const { handler } = await setupHandler(hostA);
+    const upserts: Array<Record<string, unknown>> = [];
+    let currentWindowSize: number | undefined = 1_000_000;
+
+    const internal = handler as unknown as {
+      sessionManager: {
+        requestSessionTerminate: (id: SessionId, force: boolean) => Promise<void>;
+      };
+      workspaceDocument: {
+        repo: {
+          getDocMeta: (docId: string) => Promise<{ meta?: Record<string, unknown> } | null>;
+          upsertDocMeta: (docId: string, meta: Record<string, unknown>) => Promise<void>;
+        };
+      };
+      getSessionBackend: (doc: unknown) => Promise<{
+        appendHistoryTurn: (turn: unknown) => Promise<void>;
+      }>;
+      paRuntime: {
+        options: {
+          callbacks: {
+            resetUnderlyingAcpSession: (args: {
+              sessionId: SessionId;
+              runId: string;
+              nodeId: string;
+              trigger: 'manual' | 'auto';
+              openingText: string;
+              usedBefore?: number;
+              usedAfter?: number;
+              title: string;
+            }) => Promise<void>;
+          };
+        };
+      };
+    };
+
+    vi.spyOn(internal.sessionManager, 'requestSessionTerminate').mockResolvedValue(undefined);
+    vi.spyOn(internal, 'getSessionBackend').mockResolvedValue({
+      appendHistoryTurn: async () => undefined,
+    });
+    vi.spyOn(internal.workspaceDocument.repo, 'getDocMeta').mockImplementation(async () => ({
+      meta:
+        currentWindowSize !== undefined
+          ? { contextWindowUsage: { used: 260_000, size: currentWindowSize } }
+          : {},
+    }));
+    vi.spyOn(internal.workspaceDocument.repo, 'upsertDocMeta').mockImplementation(
+      async (_docId, patch) => {
+        upserts.push(patch);
+      }
+    );
+
+    await internal.paRuntime.options.callbacks.resetUnderlyingAcpSession({
+      sessionId: paSessionId,
+      runId: 'pa-fold-1',
+      nodeId: 'seg_11112222',
+      trigger: 'auto',
+      openingText: 'opening',
+      usedBefore: 260_000,
+      usedAfter: 12_000,
+      title: 'Hebi8',
+    });
+    expect(upserts[0]?.contextWindowUsage).toEqual({ used: 12_000, size: 1_000_000 });
+
+    currentWindowSize = undefined;
+    await internal.paRuntime.options.callbacks.resetUnderlyingAcpSession({
+      sessionId: paSessionId,
+      runId: 'pa-fold-2',
+      nodeId: 'seg_33334444',
+      trigger: 'manual',
+      openingText: 'opening',
+      usedBefore: 100_000,
+      usedAfter: 11_000,
+      title: 'Hebi8',
+    });
+    expect(upserts[1]?.contextWindowUsage).toEqual({ used: 11_000, size: 1_000_000 });
+  });
 });

@@ -101,6 +101,8 @@ describe('PA fold opening, network_delta watermark, and <=32KiB node expand', ()
     });
     expect(estimateTokenCount(opening)).toBeLessThanOrEqual(PA_FOLD_OPENING_MAX_TOKENS);
     expect(opening).toContain('lody_pa_say');
+    expect(opening).toContain('1–3 sentence');
+    expect(opening).toContain('mid-round');
     expect(opening).toContain('lody_pa_read');
     expect(opening).toContain('lody_pa_line_expand');
     expect(opening).toContain('devNuc 一切正常，测试已通过。');

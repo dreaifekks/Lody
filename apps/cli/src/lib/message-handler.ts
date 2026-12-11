@@ -89,7 +89,7 @@ import {
   type WorkspaceHebi8PaSetting,
 } from '@lody/shared';
 import { getSharedPaLineStore, type PaLineStore } from './pa-line-store';
-import { PaRuntime } from '@/session/pa-runtime';
+import { PA_DEFAULT_CONTEXT_BUDGET, PaRuntime } from '@/session/pa-runtime';
 import { encodeSessionFilePath, resolveSessionPullRequests } from '@lody/shared';
 import { SessionAutomationAuthority } from '@/session/session-automation-authority';
 import { createFileBoardCompactReinjectStore } from '@/session/board-compact-reinject';
@@ -4017,13 +4017,24 @@ export class MessageHandler {
             usedAfter,
           });
           await backend.appendHistoryTurn(divider);
+          const existingMetaRow = await this.workspaceDocument.repo.getDocMeta(
+            getSessionRoomId(sessionId)
+          );
+          const existingWindowSize = (existingMetaRow?.meta as SessionMeta | undefined)
+            ?.contextWindowUsage?.size;
+          const nextContextSize =
+            typeof existingWindowSize === 'number' &&
+            Number.isFinite(existingWindowSize) &&
+            existingWindowSize > 0
+              ? existingWindowSize
+              : PA_DEFAULT_CONTEXT_BUDGET;
           await this.workspaceDocument.repo.upsertDocMeta(getSessionRoomId(sessionId), {
             acpSessionId: undefined,
             acpSessionReplaced: true,
             title: HEBI8_PA_TITLE,
             titleSource: 'user',
             contextWindowUsage:
-              usedAfter !== undefined ? { used: usedAfter, size: 200_000 } : undefined,
+              usedAfter !== undefined ? { used: usedAfter, size: nextContextSize } : undefined,
           } satisfies Partial<SessionMeta>);
         },
         applyUserReaction: async ({ sessionId, turnId, targetId, emoji, active }) => {

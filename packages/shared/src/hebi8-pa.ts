@@ -10,6 +10,7 @@ import {
 } from './lody-agent-tool-names';
 import { matchAgentSurfaceToolCall } from './lody-agent-tools';
 import { parseAskUserQuestionPermissionMeta } from './acp/ask-user-question';
+import { readMessageAuthor } from './message-author';
 
 /** Fixed display title for the workspace's singleton Hebi8 PA session. */
 export const HEBI8_PA_TITLE = 'Hebi8' as const;
@@ -375,6 +376,652 @@ export function paSayPartTargetId(spokeId: string, partIndex: number): string {
   return partIndex === 0 ? spokeId : `${spokeId}:${partIndex}`;
 }
 
+export type PaUserTurnKind = 'reaction_wake' | 'continue' | 'system_wake' | 'human';
+
+export type PaUserTurnClassification =
+  | { readonly kind: 'reaction_wake' }
+  | { readonly kind: 'continue' }
+  | { readonly kind: 'system_wake'; readonly label: string }
+  | { readonly kind: 'human' };
+
+export type PaUserTurnLike = {
+  readonly id?: string;
+  readonly role?: string;
+  readonly author?: unknown;
+  readonly items?: readonly MessageContent[];
+  readonly inputConfig?: {
+    readonly _lodyDeliveryKind?: string;
+    readonly _lodyAutomation?: {
+      readonly ruleId?: string;
+      readonly eventRef?: string;
+      readonly maintenance?: { readonly kind?: string };
+    };
+    readonly _lodyScheduleId?: string;
+    readonly prompt?: string;
+  };
+  readonly scheduleRun?: unknown;
+};
+
+const PA_AGENT_SENDER_PREFIX = '[Lody] This message was sent by another agent';
+const PA_SOURCE_SESSION_TITLE_RE = /^Source Session:\s*"([^"\r\n]+)"/m;
+const PA_SCHEDULED_TEXT_PREFIX_RE =
+  /^(?:Scheduled task:|\[Lody\]\s*Scheduled\b|\[Scheduled\s+task\])/i;
+const PA_SCHEDULED_TITLE_LINE_RE = /^Scheduled task:\s*([^\r\n]+)/i;
+
+function extractPaUserTurnPlainText(entry: PaUserTurnLike): string {
+  const fromItems = (entry.items ?? [])
+    .filter((item): item is Extract<MessageContent, { type: 'text' }> => item.type === 'text')
+    .map((item) => item.text)
+    .join('\n')
+    .trim();
+  if (fromItems) return fromItems;
+  return typeof entry.inputConfig?.prompt === 'string' ? entry.inputConfig.prompt.trim() : '';
+}
+
+function extractSourceSessionTitle(text: string): string | undefined {
+  const match = text.match(PA_SOURCE_SESSION_TITLE_RE);
+  const title = match?.[1]?.trim();
+  return title ? title.slice(0, 48) : undefined;
+}
+
+/**
+ * Classify a user-role history entry in a PA conversation into:
+ * - `'reaction_wake'`: internal `pa-react-*` reaction wake turn (hidden from stream)
+ * - `'continue'`: explicit continue delivery marker
+ * - `'system_wake'`: non-human automation / schedule / completion receipt / cross-agent message
+ * - `'human'`: real human utterance
+ */
+export function classifyPaUserTurn(entry: PaUserTurnLike): PaUserTurnClassification {
+  if (typeof entry.id === 'string' && entry.id.startsWith('pa-react-')) {
+    return { kind: 'reaction_wake' };
+  }
+  if (entry.inputConfig?._lodyDeliveryKind === 'continue') {
+    return { kind: 'continue' };
+  }
+
+  const text = extractPaUserTurnPlainText(entry);
+
+  const hasCompletionId =
+    typeof entry.id === 'string' &&
+    (entry.id.startsWith('inbox:completion') || entry.id.includes(':inbox:completion'));
+  const hasCompletionItem = Boolean(
+    entry.items?.some(
+      (item) => item.type === 'operation_completion' || item.type === 'operation_completion_batch'
+    )
+  );
+  if (
+    hasCompletionId ||
+    hasCompletionItem ||
+    text.startsWith('Results returned by delegated work')
+  ) {
+    return { kind: 'system_wake', label: '子任务回执' };
+  }
+
+  if (entry.inputConfig?._lodyScheduleId || entry.scheduleRun) {
+    const rawScheduleRun =
+      entry.scheduleRun && typeof entry.scheduleRun === 'object'
+        ? (entry.scheduleRun as { readonly title?: unknown })
+        : undefined;
+    const title = typeof rawScheduleRun?.title === 'string' ? rawScheduleRun.title.trim() : '';
+    return {
+      kind: 'system_wake',
+      label: title ? `定时任务 · ${title.slice(0, 36)}` : '定时任务',
+    };
+  }
+
+  if (entry.inputConfig?._lodyAutomation) {
+    const auto = entry.inputConfig._lodyAutomation;
+    if (auto.maintenance?.kind === 'compact') {
+      return { kind: 'system_wake', label: '上下文整理' };
+    }
+    const hint = `${auto.ruleId ?? ''} ${auto.eventRef ?? ''}`.toLowerCase();
+    if (hint.includes('schedule') || hint.includes('cron') || hint.includes('timer')) {
+      return { kind: 'system_wake', label: '定时任务' };
+    }
+    return { kind: 'system_wake', label: '外部检查' };
+  }
+
+  if (entry.author !== undefined) {
+    const parsedAuthor = readMessageAuthor(entry.author);
+    if (parsedAuthor?.kind !== 'human') {
+      const sourceTitle = extractSourceSessionTitle(text);
+      if (sourceTitle) {
+        return { kind: 'system_wake', label: sourceTitle };
+      }
+      if (parsedAuthor?.kind === 'agent') {
+        const agentLabel = parsedAuthor.role?.name?.trim() || parsedAuthor.name?.trim();
+        return {
+          kind: 'system_wake',
+          label: agentLabel ? agentLabel.slice(0, 48) : 'Agent 消息',
+        };
+      }
+      if (parsedAuthor?.kind === 'system') {
+        if (PA_SCHEDULED_TEXT_PREFIX_RE.test(text)) {
+          const schedTitle = text.match(PA_SCHEDULED_TITLE_LINE_RE)?.[1]?.trim();
+          return {
+            kind: 'system_wake',
+            label: schedTitle ? `定时任务 · ${schedTitle.slice(0, 36)}` : '定时任务',
+          };
+        }
+        return { kind: 'system_wake', label: '外部检查' };
+      }
+      return { kind: 'system_wake', label: 'Agent 消息' };
+    }
+  }
+
+  if (text.startsWith(PA_AGENT_SENDER_PREFIX)) {
+    return { kind: 'system_wake', label: extractSourceSessionTitle(text) ?? 'Agent 消息' };
+  }
+
+  if (PA_SCHEDULED_TEXT_PREFIX_RE.test(text)) {
+    const schedTitle = text.match(PA_SCHEDULED_TITLE_LINE_RE)?.[1]?.trim();
+    return {
+      kind: 'system_wake',
+      label: schedTitle ? `定时任务 · ${schedTitle.slice(0, 36)}` : '定时任务',
+    };
+  }
+
+  return { kind: 'human' };
+}
+
+export const PA_SAY_SPLIT_THRESHOLD_CHARS = 280;
+export const PA_SAY_MAX_SPLIT_PARTS = 16;
+
+const MD_FENCE_OPEN_RE = /^[ \t]*(`{3,}|~{3,})(.*)$/;
+const MD_LIST_ITEM_RE = /^[ \t]*(?:[-*+]|\d+[.)])\s+/;
+const MD_INDENTED_CONT_RE = /^(?: {2,}|\t)\S/;
+const MD_BLOCKQUOTE_RE = /^[ \t]*>/;
+const MD_HEADING_RE = /^ {0,3}#{1,6}(?:\s|$)/;
+const MD_TABLE_SEP_RE = /^\|?[\s:-]+\|[\s|:-]*$/;
+
+function isMarkdownTableLine(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed.includes('|')) return false;
+  return trimmed.startsWith('|') || trimmed.endsWith('|') || MD_TABLE_SEP_RE.test(trimmed);
+}
+
+function splitPartIntoAtomicMarkdownBlocks(text: string): string[] {
+  const lines = text.split('\n');
+  const rawBlocks: string[] = [];
+  let currentLines: string[] = [];
+  let fenceChar: '`' | '~' | null = null;
+  let fenceLen = 0;
+
+  const flushRaw = () => {
+    const joined = currentLines.join('\n').trim();
+    if (joined) rawBlocks.push(joined);
+    currentLines = [];
+  };
+
+  for (const line of lines) {
+    if (fenceChar !== null) {
+      currentLines.push(line);
+      const trimmed = line.trim();
+      if (
+        trimmed.length >= fenceLen &&
+        trimmed.startsWith(fenceChar.repeat(fenceLen)) &&
+        Array.from(trimmed).every((ch) => ch === fenceChar)
+      ) {
+        fenceChar = null;
+        fenceLen = 0;
+      }
+      continue;
+    }
+
+    if (line.trim().length === 0) {
+      flushRaw();
+      continue;
+    }
+
+    const fenceMatch = line.match(MD_FENCE_OPEN_RE);
+    if (fenceMatch && fenceMatch[1]) {
+      const marker = fenceMatch[1];
+      const info = fenceMatch[2] ?? '';
+      if (marker[0] === '~' || !info.includes('`')) {
+        fenceChar = marker[0] as '`' | '~';
+        fenceLen = marker.length;
+      }
+    }
+    currentLines.push(line);
+  }
+  flushRaw();
+
+  if (rawBlocks.length <= 1) return rawBlocks;
+
+  type AtomicBlock = {
+    text: string;
+    isList: boolean;
+    endsWithHeading: boolean;
+    endsWithBlockquote: boolean;
+    endsWithTable: boolean;
+  };
+
+  const describeBlock = (blockText: string): AtomicBlock => {
+    const blockLines = blockText.split('\n');
+    const first = blockLines[0] ?? '';
+    const last = blockLines[blockLines.length - 1] ?? '';
+    return {
+      text: blockText,
+      isList: MD_LIST_ITEM_RE.test(first) || MD_LIST_ITEM_RE.test(last),
+      endsWithHeading: blockLines.length === 1 && MD_HEADING_RE.test(last),
+      endsWithBlockquote: MD_BLOCKQUOTE_RE.test(last),
+      endsWithTable: isMarkdownTableLine(last),
+    };
+  };
+
+  const atomic: AtomicBlock[] = [describeBlock(rawBlocks[0]!)];
+  for (let i = 1; i < rawBlocks.length; i += 1) {
+    const nextText = rawBlocks[i]!;
+    const nextLines = nextText.split('\n');
+    const nextFirst = nextLines[0] ?? '';
+    const nextLast = nextLines[nextLines.length - 1] ?? '';
+    const prev = atomic[atomic.length - 1]!;
+
+    const mergeWithPrev =
+      prev.endsWithHeading ||
+      (prev.isList && (MD_LIST_ITEM_RE.test(nextFirst) || MD_INDENTED_CONT_RE.test(nextFirst))) ||
+      (prev.endsWithBlockquote && MD_BLOCKQUOTE_RE.test(nextFirst)) ||
+      (prev.endsWithTable && isMarkdownTableLine(nextFirst));
+
+    if (mergeWithPrev) {
+      const mergedText = `${prev.text}\n\n${nextText}`;
+      atomic[atomic.length - 1] = {
+        text: mergedText,
+        isList: prev.isList || MD_LIST_ITEM_RE.test(nextLast),
+        endsWithHeading: false,
+        endsWithBlockquote: MD_BLOCKQUOTE_RE.test(nextLast),
+        endsWithTable: isMarkdownTableLine(nextLast),
+      };
+    } else {
+      atomic.push(describeBlock(nextText));
+    }
+  }
+
+  return atomic.map((entry) => entry.text);
+}
+
+/**
+ * Deterministically split oversized `lody_pa_say` parts (> 280 chars with blank-line paragraph
+ * breaks) into conversational bubbles without breaking fenced code blocks, tight/loose lists,
+ * tables, blockquotes, or headings. Caps total output at `PA_SAY_MAX_SPLIT_PARTS` (16).
+ */
+export function splitOversizedPaSayParts(parts: readonly string[]): string[] {
+  const normalized = parts
+    .map((part) => part.replace(/\r\n/g, '\n').trim())
+    .filter((part) => part.length > 0);
+  if (normalized.length === 0 || normalized.length >= PA_SAY_MAX_SPLIT_PARTS) {
+    return normalized;
+  }
+
+  let extraSlots = PA_SAY_MAX_SPLIT_PARTS - normalized.length;
+  const out: string[] = [];
+
+  for (const part of normalized) {
+    if (extraSlots <= 0 || part.length <= PA_SAY_SPLIT_THRESHOLD_CHARS || !part.includes('\n\n')) {
+      out.push(part);
+      continue;
+    }
+
+    const atomicBlocks = splitPartIntoAtomicMarkdownBlocks(part);
+    if (atomicBlocks.length <= 1) {
+      out.push(part);
+      continue;
+    }
+
+    const maxBubbles = 1 + extraSlots;
+    const bubbles: string[] = [];
+    let current = atomicBlocks[0]!;
+    for (let i = 1; i < atomicBlocks.length; i += 1) {
+      const block = atomicBlocks[i]!;
+      const mustMergeForCap = bubbles.length + 1 >= maxBubbles;
+      if (mustMergeForCap || current.length + 2 + block.length <= PA_SAY_SPLIT_THRESHOLD_CHARS) {
+        current = `${current}\n\n${block}`;
+      } else {
+        bubbles.push(current);
+        current = block;
+      }
+    }
+    bubbles.push(current);
+
+    extraSlots -= bubbles.length - 1;
+    out.push(...bubbles);
+  }
+
+  return out;
+}
+
+export type ParsedStreamingPaSayInput = {
+  readonly parts: string[];
+  readonly replyTo?: string;
+  readonly react?: string;
+  readonly end?: boolean;
+};
+
+function isHexCharCode(code: number): boolean {
+  return (
+    (code >= 0x30 && code <= 0x39) ||
+    (code >= 0x41 && code <= 0x46) ||
+    (code >= 0x61 && code <= 0x66)
+  );
+}
+
+function decodeStreamingJsonStringAt(
+  src: string,
+  startQuoteIdx: number
+): { value: string; nextIndex: number; complete: boolean } {
+  let out = '';
+  let i = startQuoteIdx + 1;
+  while (i < src.length) {
+    const ch = src[i]!;
+    if (ch === '"') {
+      return { value: out, nextIndex: i + 1, complete: true };
+    }
+    if (ch === '\\') {
+      if (i + 1 >= src.length) {
+        return { value: out, nextIndex: src.length, complete: false };
+      }
+      const esc = src[i + 1]!;
+      switch (esc) {
+        case '"':
+          out += '"';
+          i += 2;
+          break;
+        case '\\':
+          out += '\\';
+          i += 2;
+          break;
+        case '/':
+          out += '/';
+          i += 2;
+          break;
+        case 'n':
+          out += '\n';
+          i += 2;
+          break;
+        case 'r':
+          out += '\r';
+          i += 2;
+          break;
+        case 't':
+          out += '\t';
+          i += 2;
+          break;
+        case 'b':
+          out += '\b';
+          i += 2;
+          break;
+        case 'f':
+          out += '\f';
+          i += 2;
+          break;
+        case 'u': {
+          if (i + 6 > src.length) {
+            return { value: out, nextIndex: src.length, complete: false };
+          }
+          const validHex =
+            isHexCharCode(src.charCodeAt(i + 2)) &&
+            isHexCharCode(src.charCodeAt(i + 3)) &&
+            isHexCharCode(src.charCodeAt(i + 4)) &&
+            isHexCharCode(src.charCodeAt(i + 5));
+          if (!validHex) {
+            i += 2;
+            break;
+          }
+          const code = Number.parseInt(src.slice(i + 2, i + 6), 16);
+          if (code >= 0xd800 && code <= 0xdbff) {
+            if (i + 6 === src.length) {
+              return { value: out, nextIndex: src.length, complete: false };
+            }
+            if (src[i + 6] === '\\') {
+              if (i + 12 > src.length) {
+                return { value: out, nextIndex: src.length, complete: false };
+              }
+              if (
+                src[i + 7] === 'u' &&
+                isHexCharCode(src.charCodeAt(i + 8)) &&
+                isHexCharCode(src.charCodeAt(i + 9)) &&
+                isHexCharCode(src.charCodeAt(i + 10)) &&
+                isHexCharCode(src.charCodeAt(i + 11))
+              ) {
+                const low = Number.parseInt(src.slice(i + 8, i + 12), 16);
+                if (low >= 0xdc00 && low <= 0xdfff) {
+                  out += String.fromCharCode(code, low);
+                  i += 12;
+                  break;
+                }
+              }
+            }
+          }
+          out += String.fromCharCode(code);
+          i += 6;
+          break;
+        }
+        default:
+          out += esc;
+          i += 2;
+          break;
+      }
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return { value: out, nextIndex: src.length, complete: false };
+}
+
+function skipJsonWhitespace(src: string, index: number): number {
+  let i = index;
+  while (i < src.length) {
+    const code = src.charCodeAt(i);
+    if (code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d) {
+      i += 1;
+    } else {
+      break;
+    }
+  }
+  return i;
+}
+
+function skipStreamingJsonValue(src: string, startIdx: number): number {
+  let i = skipJsonWhitespace(src, startIdx);
+  if (i >= src.length) return src.length;
+  const first = src[i]!;
+  if (first === '"') {
+    return decodeStreamingJsonStringAt(src, i).nextIndex;
+  }
+  if (first === '{' || first === '[') {
+    let depth = 0;
+    while (i < src.length) {
+      const ch = src[i]!;
+      if (ch === '"') {
+        i = decodeStreamingJsonStringAt(src, i).nextIndex;
+        continue;
+      }
+      if (ch === '{' || ch === '[') {
+        depth += 1;
+      } else if (ch === '}' || ch === ']') {
+        depth -= 1;
+        if (depth <= 0) return i + 1;
+      }
+      i += 1;
+    }
+    return src.length;
+  }
+  while (i < src.length) {
+    const ch = src[i]!;
+    if (
+      ch === ',' ||
+      ch === '}' ||
+      ch === ']' ||
+      ch === ' ' ||
+      ch === '\t' ||
+      ch === '\n' ||
+      ch === '\r'
+    ) {
+      break;
+    }
+    i += 1;
+  }
+  return i;
+}
+
+function scanStreamingPaSayJson(src: string): ParsedStreamingPaSayInput | null {
+  let i = skipJsonWhitespace(src, 0);
+  if (i >= src.length || src[i] !== '{') return null;
+  i += 1;
+
+  const parts: string[] = [];
+  let replyTo: string | undefined;
+  let react: string | undefined;
+  let end: boolean | undefined;
+
+  while (i < src.length) {
+    i = skipJsonWhitespace(src, i);
+    if (i < src.length && src[i] === ',') {
+      i += 1;
+      continue;
+    }
+    if (i >= src.length || src[i] === '}') break;
+    if (src[i] !== '"') break;
+
+    const key = decodeStreamingJsonStringAt(src, i);
+    if (!key.complete) break;
+    i = skipJsonWhitespace(src, key.nextIndex);
+    if (i >= src.length || src[i] !== ':') break;
+    i = skipJsonWhitespace(src, i + 1);
+    if (i >= src.length) break;
+
+    if (key.value === 'parts' && src[i] === '[') {
+      i += 1;
+      while (i < src.length) {
+        i = skipJsonWhitespace(src, i);
+        if (i < src.length && src[i] === ',') {
+          i += 1;
+          continue;
+        }
+        if (i >= src.length) break;
+        if (src[i] === ']') {
+          i += 1;
+          break;
+        }
+        if (src[i] === '"') {
+          const elem = decodeStreamingJsonStringAt(src, i);
+          const cleaned = elem.value.replace(/\r\n/g, '\n').trim();
+          if (cleaned.length > 0) {
+            parts.push(cleaned);
+          }
+          i = elem.nextIndex;
+          if (!elem.complete) break;
+        } else {
+          i = skipStreamingJsonValue(src, i);
+        }
+      }
+      continue;
+    }
+
+    if (key.value === 'replyTo' && src[i] === '"') {
+      const val = decodeStreamingJsonStringAt(src, i);
+      i = val.nextIndex;
+      if (val.complete && val.value.trim().length > 0) {
+        replyTo = val.value.trim();
+      }
+      continue;
+    }
+
+    if (key.value === 'react' && src[i] === '"') {
+      const val = decodeStreamingJsonStringAt(src, i);
+      i = val.nextIndex;
+      if (val.complete && val.value.trim().length > 0) {
+        react = val.value.trim();
+      }
+      continue;
+    }
+
+    if (key.value === 'end') {
+      if (src.startsWith('true', i)) {
+        const after = src[i + 4];
+        if (
+          after === undefined ||
+          after === ',' ||
+          after === '}' ||
+          after === ' ' ||
+          after === '\t' ||
+          after === '\n' ||
+          after === '\r'
+        ) {
+          end = true;
+          i += 4;
+          continue;
+        }
+      }
+      i = skipStreamingJsonValue(src, i);
+      continue;
+    }
+
+    i = skipStreamingJsonValue(src, i);
+  }
+
+  if (parts.length === 0 && !react && !end) return null;
+  return {
+    parts,
+    ...(replyTo ? { replyTo } : {}),
+    ...(react ? { react } : {}),
+    ...(end ? { end: true } : {}),
+  };
+}
+
+/**
+ * Linear-time incremental parser for streaming `lody_pa_say` `rawInput`:
+ * supports incomplete JSON strings, Codex `{ server, tool, arguments }` envelopes,
+ * `argumentsJson` wrappers, and parsed objects while truncating incomplete escape sequences.
+ */
+export function parseStreamingPaSayInput(rawInput: unknown): ParsedStreamingPaSayInput | null {
+  if (typeof rawInput === 'string') {
+    return scanStreamingPaSayJson(rawInput);
+  }
+  const record = asRecord(rawInput);
+  if (!record) return null;
+
+  if (isCodexEnvelope(record)) {
+    const wrapped = record['arguments'] ?? record['argumentsJson'];
+    return wrapped !== undefined ? parseStreamingPaSayInput(wrapped) : null;
+  }
+
+  if (typeof record['argumentsJson'] === 'string') {
+    const parsed = parseStreamingPaSayInput(record['argumentsJson']);
+    if (parsed) return parsed;
+  }
+
+  if (typeof record['arguments'] === 'string' || asRecord(record['arguments'])) {
+    const parsed = parseStreamingPaSayInput(record['arguments']);
+    if (parsed) return parsed;
+  }
+
+  const parts = Array.isArray(record['parts'])
+    ? record['parts']
+        .filter((part): part is string => typeof part === 'string')
+        .map((part) => part.replace(/\r\n/g, '\n').trim())
+        .filter((part) => part.length > 0)
+    : [];
+  const replyTo =
+    typeof record['replyTo'] === 'string' && record['replyTo'].trim().length > 0
+      ? record['replyTo'].trim()
+      : undefined;
+  const react =
+    typeof record['react'] === 'string' && record['react'].trim().length > 0
+      ? record['react'].trim()
+      : undefined;
+  const end = record['end'] === true ? true : undefined;
+
+  if (parts.length === 0 && !react && !end) return null;
+  return {
+    parts,
+    ...(replyTo ? { replyTo } : {}),
+    ...(react ? { react } : {}),
+    ...(end ? { end: true } : {}),
+  };
+}
+
 export const PaReactionsMapSchema = z.record(
   z.string().trim().min(1).max(256),
   z.array(z.string().trim().min(1).max(32)).max(24)
@@ -722,20 +1369,45 @@ function resolvePaSayFromToolCall(toolCall: PaSayToolCallLike): ResolvedPaSayFro
   if (toolCall.status === 'failed') return null;
   const isSynthetic = toolCall.toolCallId.startsWith('pa_say_');
   const fromMeta = parsePaSayFromMeta(toolCall._meta);
-  if (fromMeta) {
+  const fromMetaAuthoritative =
+    fromMeta !== null && (isSynthetic || !isProvisionalPaSay(fromMeta, toolCall.toolCallId));
+  if (fromMetaAuthoritative) {
     return {
       payload: fromMeta,
-      authoritative: isSynthetic || !isProvisionalPaSay(fromMeta, toolCall.toolCallId),
+      authoritative: true,
       synthetic: isSynthetic,
     };
   }
-  if (!isPaSayToolCall(toolCall)) return null;
+  if (!isPaSayToolCall(toolCall)) {
+    return fromMeta
+      ? {
+          payload: {
+            ...stripPaSayForV1Wire(fromMeta),
+            parts: splitOversizedPaSayParts(fromMeta.parts),
+            ...(fromMeta.timestamp ? { timestamp: fromMeta.timestamp } : {}),
+          },
+          authoritative: false,
+          synthetic: isSynthetic,
+        }
+      : null;
+  }
+
+  const metaLody = asRecord(asRecord(toolCall._meta)?.lody);
+  const siblingTimestamp = fromMeta?.timestamp ?? normalizePaSayTimestamp(metaLody?.paSayTimestamp);
 
   const rawOut = asRecord(toolCall.rawOutput);
   if (rawOut) {
     const parsedOut = parsePaSayFromRecord(rawOut);
     if (parsedOut) {
-      return { payload: parsedOut, authoritative: true, synthetic: isSynthetic };
+      const mergedTimestamp = parsedOut.timestamp ?? siblingTimestamp;
+      return {
+        payload: {
+          ...stripPaSayForV1Wire(parsedOut),
+          ...(mergedTimestamp ? { timestamp: mergedTimestamp } : {}),
+        },
+        authoritative: true,
+        synthetic: isSynthetic,
+      };
     }
   }
   for (const block of toolCall.content ?? []) {
@@ -747,7 +1419,15 @@ function resolvePaSayFromToolCall(toolCall: PaSayToolCallLike): ResolvedPaSayFro
           if (decoded) {
             const parsed = parsePaSayFromRecord(decoded);
             if (parsed) {
-              return { payload: parsed, authoritative: true, synthetic: isSynthetic };
+              const mergedTimestamp = parsed.timestamp ?? siblingTimestamp;
+              return {
+                payload: {
+                  ...stripPaSayForV1Wire(parsed),
+                  ...(mergedTimestamp ? { timestamp: mergedTimestamp } : {}),
+                },
+                authoritative: true,
+                synthetic: isSynthetic,
+              };
             }
           }
         } catch {
@@ -757,27 +1437,39 @@ function resolvePaSayFromToolCall(toolCall: PaSayToolCallLike): ResolvedPaSayFro
     }
   }
 
-  const args = asRecord(toolArguments(toolCall));
-  if (!args) return null;
-  const parts = Array.isArray(args.parts)
-    ? args.parts.filter((p): p is string => typeof p === 'string' && p.trim().length > 0)
-    : [];
-  const replyTo =
-    typeof args.replyTo === 'string' && args.replyTo.trim() ? args.replyTo.trim() : undefined;
-  const react = typeof args.react === 'string' && args.react.trim() ? args.react.trim() : undefined;
-  const end = args.end === true ? true : undefined;
-  if (parts.length === 0 && !react && !end) return null;
-  return {
-    payload: {
-      spokeId: provisionalPaSaySpokeId(toolCall.toolCallId),
-      parts,
-      ...(replyTo ? { replyTo } : {}),
-      ...(react ? { react } : {}),
-      ...(end ? { end } : {}),
-    },
-    authoritative: false,
-    synthetic: isSynthetic,
-  };
+  const streamedInput =
+    parseStreamingPaSayInput(toolCall.rawInput) ??
+    parseStreamingPaSayInput(toolArguments(toolCall));
+  if (streamedInput) {
+    const parts = splitOversizedPaSayParts(streamedInput.parts);
+    if (parts.length > 0 || streamedInput.react || streamedInput.end) {
+      return {
+        payload: {
+          spokeId: provisionalPaSaySpokeId(toolCall.toolCallId),
+          parts,
+          ...(streamedInput.replyTo ? { replyTo: streamedInput.replyTo } : {}),
+          ...(streamedInput.react ? { react: streamedInput.react } : {}),
+          ...(streamedInput.end ? { end: true } : {}),
+          ...(siblingTimestamp ? { timestamp: siblingTimestamp } : {}),
+        },
+        authoritative: false,
+        synthetic: isSynthetic,
+      };
+    }
+  }
+
+  if (fromMeta) {
+    return {
+      payload: {
+        ...stripPaSayForV1Wire(fromMeta),
+        parts: splitOversizedPaSayParts(fromMeta.parts),
+        ...(siblingTimestamp ? { timestamp: siblingTimestamp } : {}),
+      },
+      authoritative: false,
+      synthetic: isSynthetic,
+    };
+  }
+  return null;
 }
 
 /**
@@ -808,10 +1500,52 @@ export function paSayContentSignature(payload: PaSayPayload): string {
   ]);
 }
 
+function normalizePaSayComparableText(parts: readonly string[]): string {
+  return parts
+    .map((part) => part.replace(/\r\n/g, '\n').trim())
+    .filter((part) => part.length > 0)
+    .join(' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * Match a streaming/provisional `lody_pa_say` payload against a committed authoritative one via
+ * exact signature, normalized full text (invariant to part splitting), or streaming prefix.
+ */
+export function doesProvisionalPaSayMatchAuthoritative(
+  provisional: PaSayPayload,
+  authoritative: PaSayPayload
+): boolean {
+  if (paSayContentSignature(provisional) === paSayContentSignature(authoritative)) {
+    return true;
+  }
+  if (
+    provisional.replyTo &&
+    authoritative.replyTo &&
+    provisional.replyTo !== authoritative.replyTo
+  ) {
+    return false;
+  }
+  if (provisional.react && provisional.react !== authoritative.react) {
+    return false;
+  }
+  if (provisional.end === true && authoritative.end !== true) {
+    return false;
+  }
+  const provText = normalizePaSayComparableText(provisional.parts);
+  const authText = normalizePaSayComparableText(authoritative.parts);
+  if (provText.length > 0 && authText.length > 0) {
+    return authText === provText || authText.startsWith(provText);
+  }
+  return false;
+}
+
 export type ResolvedPaSayTimelineItem = {
   readonly itemIndex: number;
   readonly toolCallId: string;
   readonly say: PaSayPayload;
+  readonly authoritative: boolean;
 };
 
 export function resolvePaSayTimelineItems(
@@ -846,7 +1580,7 @@ export function resolvePaSayTimelineItems(
     const existingIdx = seenToolCallIds.get(item.toolCallId);
     if (existingIdx !== undefined) {
       const prev = extracted[existingIdx]!;
-      const mergedTimestamp = entry.payload.timestamp ?? prev.payload.timestamp;
+      const mergedTimestamp = prev.payload.timestamp ?? entry.payload.timestamp;
       extracted[existingIdx] = {
         ...entry,
         itemIndex: prev.itemIndex,
@@ -889,10 +1623,12 @@ export function resolvePaSayTimelineItems(
 
   const consumedProvisionals = new Set<number>();
   const itemIndexOverrides = new Map<number, number>();
+  const toolCallIdOverrides = new Map<number, string>();
+  const timestampOverrides = new Map<number, string>();
   for (let authIdx = 0; authIdx < bySpokeId.length; authIdx += 1) {
     const auth = bySpokeId[authIdx]!;
     if (!auth.authoritative || !auth.synthetic) continue;
-    const matchIdx = bySpokeId.findIndex(
+    let matchIdx = bySpokeId.findIndex(
       (candidate, idx) =>
         idx !== authIdx &&
         !candidate.authoritative &&
@@ -900,12 +1636,24 @@ export function resolvePaSayTimelineItems(
         !consumedProvisionals.has(idx) &&
         candidate.signature === auth.signature
     );
-    if (matchIdx >= 0) {
-      consumedProvisionals.add(matchIdx);
-      itemIndexOverrides.set(
-        authIdx,
-        Math.min(auth.itemIndex, bySpokeId[matchIdx]!.itemIndex)
+    if (matchIdx < 0) {
+      matchIdx = bySpokeId.findIndex(
+        (candidate, idx) =>
+          idx !== authIdx &&
+          !candidate.authoritative &&
+          !candidate.synthetic &&
+          !consumedProvisionals.has(idx) &&
+          doesProvisionalPaSayMatchAuthoritative(candidate.payload, auth.payload)
       );
+    }
+    if (matchIdx >= 0) {
+      const matched = bySpokeId[matchIdx]!;
+      consumedProvisionals.add(matchIdx);
+      itemIndexOverrides.set(authIdx, Math.min(auth.itemIndex, matched.itemIndex));
+      toolCallIdOverrides.set(authIdx, matched.toolCallId);
+      if (!auth.payload.timestamp && matched.payload.timestamp) {
+        timestampOverrides.set(authIdx, matched.payload.timestamp);
+      }
     }
   }
 
@@ -913,10 +1661,12 @@ export function resolvePaSayTimelineItems(
   for (let idx = 0; idx < bySpokeId.length; idx += 1) {
     if (consumedProvisionals.has(idx)) continue;
     const entry = bySpokeId[idx]!;
+    const overrideTs = timestampOverrides.get(idx);
     out.push({
       itemIndex: itemIndexOverrides.get(idx) ?? entry.itemIndex,
-      toolCallId: entry.toolCallId,
-      say: entry.payload,
+      toolCallId: toolCallIdOverrides.get(idx) ?? entry.toolCallId,
+      say: overrideTs ? { ...entry.payload, timestamp: overrideTs } : entry.payload,
+      authoritative: entry.authoritative,
     });
   }
   out.sort((a, b) => a.itemIndex - b.itemIndex);

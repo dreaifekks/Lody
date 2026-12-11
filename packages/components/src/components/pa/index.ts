@@ -2,9 +2,14 @@ export { Hebi8PaSidebarRow, type Hebi8PaSidebarRowProps } from './hebi8-pa-sideb
 export { PaAvatar, isSafePaAvatarImageUrl, type PaAvatarProps } from './pa-avatar';
 export {
   PaAssistantTurnView,
+  PaSystemWakePill,
   PaUserBubbleView,
+  collectPaAssistantTimelineUnits,
+  type PaAssistantTimelineUnitDescriptor,
+  type PaAssistantTurnSlice,
   type PaAssistantTurnViewProps,
   type PaSuppressedDelegations,
+  type PaSystemWakePillProps,
   type PaUserBubbleViewProps,
 } from './pa-conversation-stream';
 export {
@@ -27,5 +32,9 @@ export {
   type PaToggleReactionInput,
 } from './pa-context';
 export { PaFoldRolloverDivider, type PaFoldRolloverDividerProps } from './pa-fold-rollover-divider';
-export { PaSettingsPopover, type PaSettingsPopoverProps } from './pa-settings-popover';
+export {
+  PaSettingsPopover,
+  type PaSettingsPopoverCloseReason,
+  type PaSettingsPopoverProps,
+} from './pa-settings-popover';
 export { selectPaAttentionPrompts, useHebi8Pa, type PaAttentionPromptItem } from './use-hebi8-pa';

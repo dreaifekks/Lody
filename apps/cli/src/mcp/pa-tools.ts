@@ -20,7 +20,9 @@ const PA_SAY_INPUT_SCHEMA = z
       .array(z.string().max(16_000))
       .max(12)
       .optional()
-      .describe('Short conversational bubbles delivered to the user in order.'),
+      .describe(
+        'Short 1-3 sentence conversational bubbles delivered in order; prefer multiple short entries over one long wall of text.'
+      ),
     replyTo: z
       .string()
       .trim()
@@ -122,7 +124,7 @@ export function registerPaTools(
     {
       summary: 'Send conversational bubble(s) or an emoji reaction to the user in the PA stream.',
       description:
-        'Send one or more short visible bubbles (parts), optionally replying to a specific msg_id/spokeId (replyTo) or adding a reaction (react). Returns stable spokeId and structured paSay metadata.',
+        'Send one or more short visible bubbles (parts), optionally replying to a specific msg_id/spokeId (replyTo) or adding a reaction (react). Prefer multiple 1-3 sentence bubbles in parts over a single long wall of text; during multi-step or long investigations, call lody_pa_say mid-round to share initial direction and meaningful discoveries as they emerge rather than waiting until turn end. Returns stable spokeId and structured paSay metadata.',
       inputSchema: PA_SAY_INPUT_SCHEMA,
       annotations: { readOnlyHint: false },
     },

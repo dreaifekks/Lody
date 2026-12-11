@@ -11,14 +11,7 @@ import {
   SmilePlus,
   Terminal,
 } from 'lucide-react';
-import {
-  useCallback,
-  useEffect,
-  useLayoutEffect,
-  useRef,
-  useState,
-  type ReactNode,
-} from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { useAtomValue } from 'jotai';
 import {
   HEBI8_PA_DEFAULT_QUICK_REACTIONS,
@@ -424,6 +417,73 @@ const styles = stylex.create({
     maxWidth: 'min(84%, 100%)',
     minWidth: 0,
   },
+  systemWakeWrap: {
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'center',
+    gap: space[1.5],
+    width: '100%',
+    minWidth: 0,
+    paddingBlock: '2px',
+  },
+  systemWakePill: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: '5px',
+    maxWidth: 'min(100%, 420px)',
+    height: '24px',
+    paddingInline: '10px',
+    borderRadius: radius.full,
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: colors.separator,
+    backgroundColor: { default: colors.trayBackground, ':hover': colors.hoverFill },
+    color: { default: colors.secondaryLabel, ':hover': colors.label },
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
+    cursor: 'pointer',
+    minWidth: 0,
+  },
+  systemWakePillText: {
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    minWidth: 0,
+  },
+  systemWakeChevron: {
+    flexShrink: 0,
+    opacity: 0.7,
+    transitionProperty: 'transform',
+    transitionDuration: '120ms',
+  },
+  systemWakeChevronOpen: {
+    transform: 'rotate(90deg)',
+  },
+  systemWakePayload: {
+    width: 'min(100%, 560px)',
+    maxHeight: '240px',
+    overflowY: 'auto',
+    paddingInline: space[3],
+    paddingBlock: space[2],
+    borderRadius: radius.medium,
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: colors.separator,
+    backgroundColor: colors.secondaryBackground,
+    color: colors.secondaryLabel,
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
+    whiteSpace: 'pre-wrap',
+    overflowWrap: 'anywhere',
+    textAlign: 'start',
+  },
+  systemWakePayloadMeta: {
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
+    color: colors.tertiaryLabel,
+    marginBottom: space[1],
+    fontVariantNumeric: 'tabular-nums',
+  },
 });
 
 function formatPaTimestamp(value: string | number | undefined): string {
@@ -629,6 +689,20 @@ export type PaSuppressedDelegations = {
   readonly adjacentUnscopedKindSessionKeys?: ReadonlySet<string>;
 };
 
+export type PaAssistantTurnSlice = {
+  readonly sliceKey: string;
+  readonly includeHeader: boolean;
+  readonly includeFooter: boolean;
+  readonly unitKeys: readonly string[];
+  readonly isTailSlice: boolean;
+};
+
+export type PaAssistantTimelineUnitDescriptor = {
+  readonly unitKey: string;
+  readonly kind: 'say' | 'fallback_text' | 'native_surface';
+  readonly atMs: number;
+};
+
 function isPaDelegationCardSuppressed(
   card: PaDelegationCardDescriptor,
   suppressedDelegations?: PaSuppressedDelegations,
@@ -646,6 +720,162 @@ function isPaDelegationCardSuppressed(
     return false;
   }
   return Boolean(suppressedDelegationSessionIds?.has(card.sessionId));
+}
+
+function parseTimestampMs(value: string | number | undefined): number {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : Number.NaN;
+  if (typeof value === 'string' && value.trim().length > 0) {
+    const parsed = Date.parse(value);
+    return Number.isFinite(parsed) ? parsed : Number.NaN;
+  }
+  return Number.NaN;
+}
+
+/**
+ * Derive the ordered, stable-keyed timeline units of a PA assistant turn along with
+ * monotonic wall-clock timestamps so virtual-row projection can interleave mid-round
+ * user messages accurately without key churn.
+ */
+export function collectPaAssistantTimelineUnits(args: {
+  items: readonly MessageContent[] | undefined;
+  messageTimestamp?: string;
+  endedAt?: number;
+  surfaceKey?: AgentSurfaceKey;
+  suppressedDelegations?: PaSuppressedDelegations;
+  suppressedDelegationSessionIds?: ReadonlySet<string>;
+}): {
+  hasFoldedTraces: boolean;
+  units: PaAssistantTimelineUnitDescriptor[];
+  turnStartMs: number;
+} {
+  const {
+    items,
+    messageTimestamp,
+    endedAt,
+    surfaceKey = '',
+    suppressedDelegations,
+    suppressedDelegationSessionIds,
+  } = args;
+  const startRaw = parseTimestampMs(messageTimestamp);
+  const turnStartMs = Number.isFinite(startRaw) ? startRaw : 0;
+  let monotonicMs = turnStartMs;
+  let maxToolRecordedAtMs = turnStartMs;
+  let hasFoldedTraces = false;
+  const units: PaAssistantTimelineUnitDescriptor[] = [];
+
+  const resolvedPaSays = resolvePaSayTimelineItems(items);
+  const canonicalSayByItemIndex = new Map(resolvedPaSays.map((entry) => [entry.itemIndex, entry]));
+
+  for (let itemIndex = 0; itemIndex < (items?.length ?? 0); itemIndex += 1) {
+    const item = items![itemIndex]!;
+    if (item.type === 'thought') {
+      if (item.text.trim()) hasFoldedTraces = true;
+      continue;
+    }
+    if (item.type === 'available_commands' || item.type === 'subagent_task') {
+      continue;
+    }
+    if (item.type === 'text') {
+      const trimmed = item.text.trim();
+      if (!trimmed) continue;
+      if (resolvedPaSays.length > 0) {
+        hasFoldedTraces = true;
+      } else {
+        const previous = units[units.length - 1];
+        if (previous?.kind !== 'fallback_text') {
+          const endedMs = parseTimestampMs(endedAt);
+          const atMs = Math.max(
+            monotonicMs,
+            maxToolRecordedAtMs,
+            Number.isFinite(endedMs) ? endedMs : -Infinity
+          );
+          monotonicMs = atMs;
+          units.push({
+            unitKey: `fallback:${itemIndex}`,
+            kind: 'fallback_text',
+            atMs,
+          });
+        }
+      }
+      continue;
+    }
+    if (item.type === 'tool_call') {
+      if (typeof item.recordedAtMs === 'number' && Number.isFinite(item.recordedAtMs)) {
+        maxToolRecordedAtMs = Math.max(maxToolRecordedAtMs, item.recordedAtMs);
+      }
+      const canonicalSay = canonicalSayByItemIndex.get(itemIndex);
+      if (canonicalSay) {
+        const sayMsRaw = parseTimestampMs(canonicalSay.say.timestamp);
+        const toolRecordedMs =
+          typeof item.recordedAtMs === 'number' && Number.isFinite(item.recordedAtMs)
+            ? item.recordedAtMs
+            : Number.NaN;
+        const candidateMs = Number.isFinite(sayMsRaw)
+          ? sayMsRaw
+          : Number.isFinite(toolRecordedMs)
+            ? toolRecordedMs
+            : monotonicMs;
+        const atMs = Math.max(candidateMs, monotonicMs);
+        monotonicMs = atMs;
+        if (canonicalSay.say.parts.length > 0) {
+          units.push({
+            unitKey: `say:${canonicalSay.toolCallId}`,
+            kind: 'say',
+            atMs,
+          });
+        }
+        continue;
+      }
+      if (isPaSayToolCall(item)) {
+        continue;
+      }
+      if (
+        isSurfaceToolCall(surfaceKey, item) ||
+        item.kind === 'switch_mode' ||
+        (item.permissionRequest && parseAskUserQuestionPermissionMeta(item.permissionRequest._meta))
+      ) {
+        const atMs =
+          typeof item.recordedAtMs === 'number' && Number.isFinite(item.recordedAtMs)
+            ? Math.max(item.recordedAtMs, monotonicMs)
+            : monotonicMs;
+        monotonicMs = atMs;
+        units.push({
+          unitKey: `tool:${item.toolCallId}`,
+          kind: 'native_surface',
+          atMs,
+        });
+        continue;
+      }
+      const delegationCards = extractDelegationCardsFromToolCall(item).filter(
+        (card) =>
+          !isPaDelegationCardSuppressed(card, suppressedDelegations, suppressedDelegationSessionIds)
+      );
+      if (delegationCards.length > 0) {
+        const atMs =
+          typeof item.recordedAtMs === 'number' && Number.isFinite(item.recordedAtMs)
+            ? Math.max(item.recordedAtMs, monotonicMs)
+            : monotonicMs;
+        monotonicMs = atMs;
+        units.push({
+          unitKey: `delegation:${item.toolCallId}`,
+          kind: 'native_surface',
+          atMs,
+        });
+        continue;
+      }
+      hasFoldedTraces = true;
+      continue;
+    }
+    if (isPaNativeAssistantItem(item)) {
+      units.push({
+        unitKey: `native:${item.type}:${itemIndex}`,
+        kind: 'native_surface',
+        atMs: monotonicMs,
+      });
+    }
+  }
+
+  return { hasFoldedTraces, units, turnStartMs };
 }
 
 export interface PaAssistantTurnViewProps {
@@ -670,6 +900,8 @@ export interface PaAssistantTurnViewProps {
   surfaceKey?: AgentSurfaceKey;
   suppressedDelegations?: PaSuppressedDelegations;
   suppressedDelegationSessionIds?: ReadonlySet<string>;
+  /** Optional slice descriptor for chronologically interleaved PA turns. */
+  slice?: PaAssistantTurnSlice;
   renderNativeItem?: (item: MessageContent, itemIndex: number) => ReactNode;
   onReplyTo?: (target: PaReplyTo) => void;
   onToggleReaction?: (input: {
@@ -936,7 +1168,10 @@ function PaAssistantSegmentItem({
 type PaTimelineEntry =
   | {
       kind: 'say_segment';
+      unitKey: string;
       key: string;
+      toolCallId: string;
+      authoritative: boolean;
       say: PaSayPayload;
       part: string;
       partIdx: number;
@@ -946,12 +1181,14 @@ type PaTimelineEntry =
     }
   | {
       kind: 'fallback_text';
+      unitKey: string;
       key: string;
       text: string;
       index: number;
     }
   | {
       kind: 'native_surface';
+      unitKey: string;
       key: string;
       element: ReactNode;
     };
@@ -978,6 +1215,7 @@ export function PaAssistantTurnView({
   surfaceKey: surfaceKeyProp,
   suppressedDelegations,
   suppressedDelegationSessionIds,
+  slice,
   renderNativeItem,
   onReplyTo: onReplyToProp,
   onToggleReaction: onToggleReactionProp,
@@ -1001,20 +1239,23 @@ export function PaAssistantTurnView({
   const [workOpen, setWorkOpen] = useState(false);
 
   const resolvedPaSays = resolvePaSayTimelineItems(items);
-  const canonicalSayByItemIndex = new Map<number, PaSayPayload>(
-    resolvedPaSays.map((entry) => [entry.itemIndex, entry.say])
-  );
+  const canonicalSayByItemIndex = new Map(resolvedPaSays.map((entry) => [entry.itemIndex, entry]));
   const foldedTraces: string[] = [];
   const timelineEntries: PaTimelineEntry[] = [];
   let fallbackIndex = 0;
 
-  const pushSaySegments = (say: PaSayPayload) => {
+  const pushSaySegments = (resolved: (typeof resolvedPaSays)[number]) => {
+    const { say, toolCallId, authoritative } = resolved;
+    const unitKey = `say:${toolCallId}`;
     const resolvedQuote = say.replyTo ? quoteLookup?.get(say.replyTo) : undefined;
     const tsLabel = formatPaTimestamp(say.timestamp ?? effectiveTimestamp);
     say.parts.forEach((part, partIdx) => {
       timelineEntries.push({
         kind: 'say_segment',
-        key: `${say.spokeId}-${partIdx}`,
+        unitKey,
+        key: `${toolCallId}:${partIdx}`,
+        toolCallId,
+        authoritative,
         say,
         part,
         partIdx,
@@ -1046,6 +1287,7 @@ export function PaAssistantTurnView({
         } else {
           timelineEntries.push({
             kind: 'fallback_text',
+            unitKey: `fallback:${itemIndex}`,
             key: `fallback-${itemIndex}`,
             text: trimmed,
             index: fallbackIndex,
@@ -1071,6 +1313,7 @@ export function PaAssistantTurnView({
         if (surfaceNode !== null && surfaceNode !== undefined) {
           timelineEntries.push({
             kind: 'native_surface',
+            unitKey: `tool:${item.toolCallId}`,
             key: `surface-${item.toolCallId}-${itemIndex}`,
             element: surfaceNode,
           });
@@ -1085,6 +1328,7 @@ export function PaAssistantTurnView({
         if (interactiveNode !== null && interactiveNode !== undefined) {
           timelineEntries.push({
             kind: 'native_surface',
+            unitKey: `tool:${item.toolCallId}`,
             key: `interactive-${item.toolCallId}-${itemIndex}`,
             element: interactiveNode,
           });
@@ -1095,12 +1339,17 @@ export function PaAssistantTurnView({
       if (delegationCards.length > 0) {
         for (const card of delegationCards) {
           if (
-            isPaDelegationCardSuppressed(card, suppressedDelegations, suppressedDelegationSessionIds)
+            isPaDelegationCardSuppressed(
+              card,
+              suppressedDelegations,
+              suppressedDelegationSessionIds
+            )
           ) {
             continue;
           }
           timelineEntries.push({
             kind: 'native_surface',
+            unitKey: `delegation:${item.toolCallId}`,
             key: `delegation-${item.toolCallId}-${card.operationId ?? ''}-${card.kind}-${card.sessionId}`,
             element: renderPaDelegationCard(card, effectiveNavigateSession),
           });
@@ -1116,6 +1365,7 @@ export function PaAssistantTurnView({
       if (nativeNode !== null && nativeNode !== undefined) {
         timelineEntries.push({
           kind: 'native_surface',
+          unitKey: `native:${item.type}:${itemIndex}`,
           key: `native-${item.type}-${itemIndex}`,
           element: nativeNode,
         });
@@ -1123,26 +1373,37 @@ export function PaAssistantTurnView({
     }
   }
 
+  const allowedUnitKeys = slice ? new Set(slice.unitKeys) : null;
+  const visibleEntries = allowedUnitKeys
+    ? timelineEntries.filter((entry) => allowedUnitKeys.has(entry.unitKey))
+    : timelineEntries;
+  const includeHeader = slice ? slice.includeHeader : true;
+  const includeFooter = slice ? slice.includeFooter : true;
+  const isTailStreaming = isStreaming && (slice ? slice.isTailSlice : true);
+
   const workLabel = isStreaming
     ? '思考中'
     : durationSeconds !== undefined && durationSeconds >= 1
       ? `工作了 ${Math.round(durationSeconds)}s`
       : '工作了 1s';
 
-  const hasCards = Boolean(sessionCards && sessionCards.length > 0);
+  const hasCards = Boolean(includeFooter && sessionCards && sessionCards.length > 0);
+  const showHeaderToggle = includeHeader && (foldedTraces.length > 0 || isStreaming);
+  const showPlanHeader = Boolean(includeHeader && planHeader);
+  const showSubagentFooter = Boolean(includeFooter && subagentTasksFooter);
   if (
-    !isStreaming &&
-    !planHeader &&
-    timelineEntries.length === 0 &&
+    !showHeaderToggle &&
+    !showPlanHeader &&
+    visibleEntries.length === 0 &&
     !hasCards &&
-    !subagentTasksFooter
+    !showSubagentFooter
   ) {
     return null;
   }
 
   let lastBubbleIndex = -1;
-  for (let idx = timelineEntries.length - 1; idx >= 0; idx -= 1) {
-    const kind = timelineEntries[idx]?.kind;
+  for (let idx = visibleEntries.length - 1; idx >= 0; idx -= 1) {
+    const kind = visibleEntries[idx]?.kind;
     if (kind === 'say_segment' || kind === 'fallback_text') {
       lastBubbleIndex = idx;
       break;
@@ -1154,15 +1415,16 @@ export function PaAssistantTurnView({
     <div
       data-testid="pa-assistant-turn"
       data-pa-style={messageStyle}
+      data-pa-slice={slice?.sliceKey}
       {...stylex.props(styles.turnStack)}
     >
-      {planHeader ? (
+      {showPlanHeader ? (
         <div data-testid="pa-native-surface" {...stylex.props(styles.nativeSurfaceSlot)}>
           {planHeader}
         </div>
       ) : null}
 
-      {foldedTraces.length > 0 || isStreaming ? (
+      {showHeaderToggle ? (
         <div>
           <button
             type="button"
@@ -1188,7 +1450,7 @@ export function PaAssistantTurnView({
         </div>
       ) : null}
 
-      {timelineEntries.map((entry, idx) => {
+      {visibleEntries.map((entry, idx) => {
         if (entry.kind === 'native_surface') {
           return (
             <div
@@ -1201,7 +1463,7 @@ export function PaAssistantTurnView({
           );
         }
         if (entry.kind === 'fallback_text') {
-          const nextEntry = timelineEntries[idx + 1];
+          const nextEntry = visibleEntries[idx + 1];
           const targetId = entry.index === 0 ? turnId : `${turnId}-fallback-${entry.index}`;
           const reactions = userReactionsByTargetId?.get(targetId) ?? [];
           return (
@@ -1219,7 +1481,7 @@ export function PaAssistantTurnView({
                 avatar={avatar}
                 quickReactions={quickReactions}
                 reactions={reactions}
-                isStreaming={isStreaming && idx === lastBubbleIndex}
+                isStreaming={isTailStreaming && idx === lastBubbleIndex}
                 conversationFontSize={conversationFontSize}
                 onFilePathClick={onFilePathClick}
                 onReplyTo={onReplyTo}
@@ -1228,9 +1490,11 @@ export function PaAssistantTurnView({
             </div>
           );
         }
-        const nextEntry = timelineEntries[idx + 1];
+        const nextEntry = visibleEntries[idx + 1];
         const segmentTargetId = paSayPartTargetId(entry.say.spokeId, entry.partIdx);
-        const segmentReactions = userReactionsByTargetId?.get(segmentTargetId) ?? [];
+        const segmentReactions = entry.authoritative
+          ? (userReactionsByTargetId?.get(segmentTargetId) ?? [])
+          : [];
         return (
           <PaAssistantSegmentItem
             key={entry.key}
@@ -1247,24 +1511,79 @@ export function PaAssistantTurnView({
             avatar={avatar}
             quickReactions={quickReactions}
             reactions={segmentReactions}
-            isStreaming={isStreaming && idx === lastBubbleIndex}
+            isStreaming={(!entry.authoritative || isTailStreaming) && idx === lastBubbleIndex}
             conversationFontSize={conversationFontSize}
             onFilePathClick={onFilePathClick}
-            onReplyTo={onReplyTo}
-            onToggleReaction={onToggleReaction}
+            onReplyTo={entry.authoritative ? onReplyTo : undefined}
+            onToggleReaction={entry.authoritative ? onToggleReaction : undefined}
           />
         );
       })}
 
-      {sessionCards?.map((card) => (
-        <div key={card.id} {...stylex.props(styles.cardSlotWrap)}>
-          <div {...stylex.props(styles.cardSlotBody)}>{card.element}</div>
-        </div>
-      ))}
+      {hasCards
+        ? sessionCards?.map((card) => (
+            <div key={card.id} {...stylex.props(styles.cardSlotWrap)}>
+              <div {...stylex.props(styles.cardSlotBody)}>{card.element}</div>
+            </div>
+          ))
+        : null}
 
-      {subagentTasksFooter ? (
+      {showSubagentFooter ? (
         <div data-testid="pa-native-surface" {...stylex.props(styles.nativeSurfaceSlot)}>
           {subagentTasksFooter}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+export interface PaSystemWakePillProps {
+  turnId: string;
+  label: string;
+  payloadText?: string;
+  timestamp?: string;
+}
+
+/**
+ * Centered Telegram-style system wake pill for non-human automation, schedule,
+ * completion receipt, and cross-agent wakes in a PA stream. Clicking toggles the raw payload.
+ */
+export function PaSystemWakePill({
+  turnId,
+  label,
+  payloadText = '',
+  timestamp,
+}: PaSystemWakePillProps) {
+  const [expanded, setExpanded] = useState(false);
+  const timestampLabel = formatPaTimestamp(timestamp);
+  const trimmedPayload = payloadText.trim();
+
+  return (
+    <div data-pa-wake-turn-id={turnId} {...stylex.props(styles.systemWakeWrap)}>
+      <button
+        type="button"
+        data-testid="pa-system-wake-pill"
+        aria-expanded={expanded}
+        onClick={() => setExpanded((prev) => !prev)}
+        {...stylex.props(styles.systemWakePill)}
+      >
+        <span {...stylex.props(styles.systemWakePillText)}>⚡ 自动唤醒 · {label}</span>
+        <ChevronRight
+          size={11}
+          aria-hidden
+          {...stylex.props(styles.systemWakeChevron, expanded && styles.systemWakeChevronOpen)}
+        />
+      </button>
+      {expanded ? (
+        <div
+          data-testid="pa-system-wake-payload"
+          data-text-selectable=""
+          {...stylex.props(styles.systemWakePayload)}
+        >
+          {timestampLabel ? (
+            <div {...stylex.props(styles.systemWakePayloadMeta)}>{timestampLabel}</div>
+          ) : null}
+          {trimmedPayload || label}
         </div>
       ) : null}
     </div>

@@ -131,8 +131,10 @@ import {
   BoardMaintenanceMetaSchema,
   PaFoldRolloverNoticeMetaSchema,
   SessionRolloverNoticeMetaSchema,
+  classifyPaUserTurn,
   extractDelegationCardsFromToolCall,
   extractPaSaysFromHistoryItems,
+  isPaFoldTurnId,
   isPaNativeAssistantItem,
   isPaSayToolCall,
 } from '@lody/shared';
@@ -141,9 +143,12 @@ import { SessionRolloverDivider } from './session-rollover-divider';
 import {
   PaAssistantTurnView,
   PaFoldRolloverDivider,
+  PaSystemWakePill,
   PaUserBubbleView,
+  collectPaAssistantTimelineUnits,
   mergePaTurnUserReactions,
   usePaConversationContext,
+  type PaAssistantTurnSlice,
   type PaSuppressedDelegations,
 } from '../pa';
 import { scrollDebug } from '@/hooks/scroll-debug-log';
@@ -1811,7 +1816,11 @@ type AssistantVirtualContent =
       /** Suppresses finished timestamp/duration/fork while background wakeup work streams. */
       suppressFinishedMetadata?: boolean;
     }
-  | { kind: 'pa_turn'; suppressedDelegations?: PaSuppressedDelegations };
+  | {
+      kind: 'pa_turn';
+      suppressedDelegations?: PaSuppressedDelegations;
+      slice?: PaAssistantTurnSlice;
+    };
 
 type AssistantChatVirtualRow = {
   type: 'assistant';
@@ -2813,11 +2822,172 @@ const isPaNativeItemWithSurfaceKey = (
   }
   if (isPaSayToolCall(entry)) return false;
   if (entry.kind === 'switch_mode') return true;
-  if (entry.permissionRequest && parseAskUserQuestionPermissionMeta(entry.permissionRequest._meta)) {
+  if (
+    entry.permissionRequest &&
+    parseAskUserQuestionPermissionMeta(entry.permissionRequest._meta)
+  ) {
     return true;
   }
   if (isSurfaceToolCall(surfaceKey, entry)) return true;
   return extractDelegationCardsFromToolCall(entry).length > 0;
+};
+
+const isPaHumanUserRow = (row: ChatVirtualRow | undefined): boolean =>
+  row?.type === 'standard' &&
+  row.item.type === 'message' &&
+  row.item.message.role === 'user' &&
+  classifyPaUserTurn(row.item.message).kind === 'human';
+
+const isPaUserOrPlaceholderRow = (row: ChatVirtualRow | undefined): boolean => {
+  if (!row) return false;
+  if (row.type === 'standard') {
+    return row.item.type === 'message' && row.item.message.role === 'user';
+  }
+  if (row.type === 'placeholder') {
+    return row.item.row.role === 'user';
+  }
+  return false;
+};
+
+const buildPaInterleavedTurnRows = ({
+  assistantItem,
+  messageIndex,
+  suppressedDelegations,
+  surfaceKey,
+  followingRows,
+}: {
+  assistantItem: SessionMessageItem;
+  messageIndex: number;
+  suppressedDelegations?: PaSuppressedDelegations;
+  surfaceKey: AgentSurfaceKey;
+  followingRows: Array<{ row: StandardChatVirtualRow; rawMs: number }>;
+}): ChatVirtualRow[] | null => {
+  if (followingRows.length === 0) return null;
+  const message = assistantItem.message;
+  const { hasFoldedTraces, units } = collectPaAssistantTimelineUnits({
+    items: message.items,
+    messageTimestamp: message.timestamp,
+    endedAt: message.endedAt,
+    surfaceKey,
+    suppressedDelegations,
+  });
+  if (units.length === 0) return null;
+
+  const hasVisibleHeader =
+    (message.plan?.length ?? 0) > 0 || hasFoldedTraces || message.finished !== true;
+  const maxUnitMs = units[units.length - 1]!.atMs;
+
+  let prevFollowingMs = -Infinity;
+  const effectiveFollowing = followingRows.map((entry) => {
+    if (Number.isFinite(entry.rawMs)) {
+      const effectiveMs = Math.max(entry.rawMs, prevFollowingMs);
+      prevFollowingMs = effectiveMs;
+      return { row: entry.row, effectiveMs };
+    }
+    return { row: entry.row, effectiveMs: Number.POSITIVE_INFINITY };
+  });
+
+  if (!effectiveFollowing.some((entry) => entry.effectiveMs < maxUnitMs)) {
+    return null;
+  }
+
+  type MergedToken =
+    | { kind: 'header' }
+    | { kind: 'unit'; unitKey: string }
+    | { kind: 'following'; row: StandardChatVirtualRow };
+
+  const tokens: MergedToken[] = [];
+  if (hasVisibleHeader) {
+    tokens.push({ kind: 'header' });
+  }
+  let unitIdx = 0;
+  let followIdx = 0;
+  while (unitIdx < units.length && followIdx < effectiveFollowing.length) {
+    if (units[unitIdx]!.atMs <= effectiveFollowing[followIdx]!.effectiveMs) {
+      tokens.push({ kind: 'unit', unitKey: units[unitIdx]!.unitKey });
+      unitIdx += 1;
+    } else {
+      tokens.push({ kind: 'following', row: effectiveFollowing[followIdx]!.row });
+      followIdx += 1;
+    }
+  }
+  while (unitIdx < units.length) {
+    tokens.push({ kind: 'unit', unitKey: units[unitIdx]!.unitKey });
+    unitIdx += 1;
+  }
+  while (followIdx < effectiveFollowing.length) {
+    tokens.push({ kind: 'following', row: effectiveFollowing[followIdx]!.row });
+    followIdx += 1;
+  }
+
+  const out: ChatVirtualRow[] = [];
+  const assistantSliceRowIndices: number[] = [];
+  let tokenIdx = 0;
+  while (tokenIdx < tokens.length) {
+    const token = tokens[tokenIdx]!;
+    if (token.kind === 'following') {
+      out.push(token.row);
+      tokenIdx += 1;
+      continue;
+    }
+    let includeHeader = false;
+    const unitKeys: string[] = [];
+    while (tokenIdx < tokens.length && tokens[tokenIdx]!.kind !== 'following') {
+      const current = tokens[tokenIdx]!;
+      if (current.kind === 'header') {
+        includeHeader = true;
+      } else if (current.kind === 'unit') {
+        unitKeys.push(current.unitKey);
+      }
+      tokenIdx += 1;
+    }
+    const sliceKey = includeHeader ? 'head' : (unitKeys[0] ?? 'tail');
+    const key = includeHeader
+      ? `assistant:${message.id}:pa-turn`
+      : `assistant:${message.id}:pa-slice:${sliceKey}`;
+    assistantSliceRowIndices.push(out.length);
+    out.push({
+      type: 'assistant',
+      key,
+      messageIndex,
+      item: assistantItem,
+      content: {
+        kind: 'pa_turn',
+        suppressedDelegations,
+        slice: {
+          sliceKey,
+          includeHeader,
+          includeFooter: false,
+          unitKeys,
+          isTailSlice: false,
+        },
+      },
+      isFirstRowForMessage: false,
+      isLastRowForMessage: false,
+      endsRound: false,
+    });
+  }
+
+  if (assistantSliceRowIndices.length > 0) {
+    const firstRow = out[assistantSliceRowIndices[0]!] as AssistantChatVirtualRow;
+    firstRow.isFirstRowForMessage = true;
+    const lastRow = out[
+      assistantSliceRowIndices[assistantSliceRowIndices.length - 1]!
+    ] as AssistantChatVirtualRow;
+    lastRow.isLastRowForMessage = true;
+    if (lastRow.content.kind === 'pa_turn' && lastRow.content.slice) {
+      lastRow.content = {
+        ...lastRow.content,
+        slice: {
+          ...lastRow.content.slice,
+          includeFooter: true,
+          isTailSlice: true,
+        },
+      };
+    }
+  }
+
+  return out;
 };
 
 // Exported for tests only (chat-virtual-rows-identity.test.ts).
@@ -2860,6 +3030,62 @@ export const buildChatVirtualRows = ({
       ? { operationIds: streamOperationIds }
       : undefined;
 
+  const buildStandardRowAt = (
+    startPos: number
+  ): { row: StandardChatVirtualRow | null; nextPos: number } => {
+    const entry = items[startPos];
+    if (!entry || entry.type !== 'message') return { row: null, nextPos: startPos };
+    if (
+      entry.message.role === 'system' &&
+      entry.message.items.length > 0 &&
+      !entry.message.items.some(hasVisibleOperationContent)
+    ) {
+      return { row: null, nextPos: startPos };
+    }
+    if (
+      paMode &&
+      entry.message.role === 'user' &&
+      classifyPaUserTurn(entry.message).kind === 'reaction_wake'
+    ) {
+      return { row: null, nextPos: startPos };
+    }
+    let pos = startPos;
+    const groupedItems = [entry];
+    const progressGroup = groupCreatedSessions ? getOperationProgressGroup(entry.message) : null;
+    if (progressGroup) {
+      while (pos + 1 < items.length) {
+        const next = items[pos + 1];
+        if (
+          next?.type !== 'message' ||
+          next.sessionId !== entry.sessionId ||
+          getOperationProgressGroup(next.message)?.kind !== progressGroup.kind
+        )
+          break;
+        groupedItems.push(next);
+        pos += 1;
+      }
+    }
+    return {
+      row: {
+        type: 'standard',
+        key: entry.message.id,
+        messageIndex: entry.turnIndex,
+        groupedItems: groupedItems.length > 1 ? groupedItems : undefined,
+        item:
+          groupedItems.length === 1
+            ? entry
+            : {
+                ...entry,
+                message: {
+                  ...entry.message,
+                  items: groupedItems.flatMap((grouped) => grouped.message.items),
+                },
+              },
+      },
+      nextPos: pos,
+    };
+  };
+
   for (let position = 0; position < items.length; position += 1) {
     const item = items[position];
     // Empty presentation must not seed Virtua's size cache for the first row.
@@ -2881,51 +3107,11 @@ export const buildChatVirtualRows = ({
     )
       continue;
     if (item.message.role !== 'assistant') {
-      const groupedItems = [item];
-      const progressGroup = groupCreatedSessions ? getOperationProgressGroup(item.message) : null;
-      if (progressGroup) {
-        while (position + 1 < items.length) {
-          const next = items[position + 1];
-          if (
-            next?.type !== 'message' ||
-            next.sessionId !== item.sessionId ||
-            getOperationProgressGroup(next.message)?.kind !== progressGroup.kind
-          )
-            break;
-          groupedItems.push(next);
-          position += 1;
-        }
+      const built = buildStandardRowAt(position);
+      position = built.nextPos;
+      if (built.row) {
+        rows.push(built.row);
       }
-      const prevItem = items[position - 1];
-      const nextItemAfterGroup = items[position + 1];
-      const paPrevSameRole =
-        paMode &&
-        item.message.role === 'user' &&
-        prevItem?.type === 'message' &&
-        prevItem.message.role === 'user';
-      const paNextSameRole =
-        paMode &&
-        item.message.role === 'user' &&
-        nextItemAfterGroup?.type === 'message' &&
-        nextItemAfterGroup.message.role === 'user';
-      rows.push({
-        type: 'standard',
-        key: item.message.id,
-        messageIndex,
-        paPrevSameRole,
-        paNextSameRole,
-        groupedItems: groupedItems.length > 1 ? groupedItems : undefined,
-        item:
-          groupedItems.length === 1
-            ? item
-            : {
-                ...item,
-                message: {
-                  ...item.message,
-                  items: groupedItems.flatMap((entry) => entry.message.items),
-                },
-              },
-      });
       continue;
     }
 
@@ -2958,16 +3144,56 @@ export const buildChatVirtualRows = ({
                 adjacentUnscopedKindSessionKeys,
               }
             : sharedStreamSuppressedDelegations;
-        rows.push({
-          type: 'assistant',
-          key: `assistant:${message.id}:pa-turn`,
-          messageIndex,
-          item,
-          content: { kind: 'pa_turn', suppressedDelegations },
-          isFirstRowForMessage: true,
-          isLastRowForMessage: true,
-          endsRound: nextIsUser,
-        });
+
+        const followingRows: Array<{ row: StandardChatVirtualRow; rawMs: number }> = [];
+        let scanPos = position + 1;
+        while (scanPos < items.length) {
+          const candidate = items[scanPos];
+          if (!candidate || candidate.type === 'empty') {
+            scanPos += 1;
+            continue;
+          }
+          if (candidate.type === 'placeholder') break;
+          if (candidate.message.role === 'assistant') break;
+          if (candidate.message.role === 'system' && isPaFoldTurnId(candidate.message.id)) break;
+          const built = buildStandardRowAt(scanPos);
+          scanPos = built.nextPos + 1;
+          if (built.row) {
+            const ts =
+              built.row.item.type === 'message'
+                ? Date.parse(built.row.item.message.timestamp)
+                : NaN;
+            followingRows.push({ row: built.row, rawMs: ts });
+          }
+        }
+
+        const interleaved = followingRows.some(
+          (entry) => entry.row.item.type === 'message' && entry.row.item.message.role === 'user'
+        )
+          ? buildPaInterleavedTurnRows({
+              assistantItem: item,
+              messageIndex,
+              suppressedDelegations,
+              surfaceKey,
+              followingRows,
+            })
+          : null;
+
+        if (interleaved) {
+          rows.push(...interleaved);
+          position = scanPos - 1;
+        } else {
+          rows.push({
+            type: 'assistant',
+            key: `assistant:${message.id}:pa-turn`,
+            messageIndex,
+            item,
+            content: { kind: 'pa_turn', suppressedDelegations },
+            isFirstRowForMessage: true,
+            isLastRowForMessage: true,
+            endsRound: nextIsUser,
+          });
+        }
       }
       continue;
     }
@@ -3791,6 +4017,23 @@ export const buildChatVirtualRows = ({
       paMode,
     });
     rows.push(...assistantRows);
+  }
+
+  if (paMode) {
+    for (let idx = 0; idx < rows.length; idx += 1) {
+      const row = rows[idx]!;
+      if (row.type === 'standard') {
+        if (isPaHumanUserRow(row)) {
+          row.paPrevSameRole = isPaHumanUserRow(rows[idx - 1]);
+          row.paNextSameRole = isPaHumanUserRow(rows[idx + 1]);
+        } else {
+          row.paPrevSameRole = false;
+          row.paNextSameRole = false;
+        }
+      } else if (row.type === 'assistant' && row.content.kind === 'pa_turn') {
+        row.endsRound = isPaUserOrPlaceholderRow(rows[idx + 1]);
+      }
+    }
   }
 
   return rows;
@@ -5496,12 +5739,77 @@ export const MessageRowView = memo(function MessageRowView({
   }
 
   if (message.role === 'user') {
+    if (isContinueDeliveryTurn(message)) {
+      return (
+        <ContinueTurnRowView
+          message={message}
+          sessionId={sessionId}
+          user={user}
+          showSenderIdentity={showSenderIdentity}
+          timestampLabel={timestampLabel}
+          hasWideContent={hasWideContent}
+          conversationFontSize={conversationFontSize}
+          onNavigateSession={onNavigateSession}
+          onEdit={onEdit}
+          onResendUndelivered={onResendUndelivered}
+          editMentionContext={editMentionContext}
+        />
+      );
+    }
     if (paContext) {
+      const turnClass = classifyPaUserTurn(message);
+      if (turnClass.kind === 'reaction_wake') {
+        return null;
+      }
       const text = message.items
         .filter((item): item is Extract<MessageContent, { type: 'text' }> => item.type === 'text')
         .map((item) => item.text)
         .join('\n')
         .trim();
+      if (turnClass.kind === 'system_wake') {
+        const fallbackPayload =
+          text ||
+          message.items
+            .flatMap((item) => {
+              if (item.type === 'operation_completion') {
+                const { completion } = item;
+                let detail: string = completion.type;
+                if (completion.type === 'error') {
+                  detail = completion.error.message.trim() || completion.error.code;
+                } else if (completion.type === 'result') {
+                  detail =
+                    completion.value.items
+                      .map((entry) => {
+                        if (entry.status === 'succeeded') {
+                          return entry.output?.text?.trim() || entry.label || entry.status;
+                        }
+                        if (entry.status === 'failed') {
+                          return entry.error.message.trim() || entry.error.code;
+                        }
+                        return entry.label || entry.status;
+                      })
+                      .filter(Boolean)
+                      .join('\n') || 'completed';
+                }
+                return [`[${item.operationKind}] ${item.operationId}: ${detail}`];
+              }
+              if (item.type === 'operation_completion_batch') {
+                return [`Batch ${item.batchId} (${item.memberCount} results)`];
+              }
+              return [];
+            })
+            .join('\n') ||
+          message.inputConfig?.prompt?.trim() ||
+          '';
+        return (
+          <PaSystemWakePill
+            turnId={message.id}
+            label={turnClass.label}
+            payloadText={fallbackPayload}
+            timestamp={message.timestamp}
+          />
+        );
+      }
       const hasAttachments = message.items.some((item) => item.type !== 'text');
       return (
         <PaUserBubbleView
@@ -5532,9 +5840,8 @@ export const MessageRowView = memo(function MessageRowView({
         />
       );
     }
-    const UserRow = isContinueDeliveryTurn(message) ? ContinueTurnRowView : UserMessageRowView;
     return (
-      <UserRow
+      <UserMessageRowView
         message={message}
         sessionId={sessionId}
         user={user}
@@ -9116,6 +9423,23 @@ const areAssistantVirtualContentsEqual = (
       );
     case 'pa_turn': {
       if (b.kind !== 'pa_turn') return false;
+      const aSlice = a.slice;
+      const bSlice = b.slice;
+      if (aSlice !== bSlice) {
+        if (!aSlice || !bSlice) return false;
+        if (
+          aSlice.sliceKey !== bSlice.sliceKey ||
+          aSlice.includeHeader !== bSlice.includeHeader ||
+          aSlice.includeFooter !== bSlice.includeFooter ||
+          aSlice.isTailSlice !== bSlice.isTailSlice ||
+          aSlice.unitKeys.length !== bSlice.unitKeys.length
+        ) {
+          return false;
+        }
+        for (let idx = 0; idx < aSlice.unitKeys.length; idx += 1) {
+          if (aSlice.unitKeys[idx] !== bSlice.unitKeys[idx]) return false;
+        }
+      }
       const aSup = a.suppressedDelegations;
       const bSup = b.suppressedDelegations;
       if (aSup === bSup) return true;
@@ -9269,6 +9593,7 @@ const AssistantChatItem = memo(function AssistantChatItem({
           subagentTasksFooter={subagentTasksFooter}
           surfaceKey={surfaceKey}
           suppressedDelegations={content.suppressedDelegations}
+          slice={content.slice}
           renderNativeItem={(nativeItem, itemIndex) => {
             if (nativeItem.type === 'tool_call') {
               if (isSurfaceToolCall(surfaceKey, nativeItem)) {

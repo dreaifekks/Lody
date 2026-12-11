@@ -10,11 +10,13 @@ import type { SessionHistoryInput, SessionPlanEntry } from '../schema';
 import type { AgentHistoryTargets } from '../history-agent-window';
 import { sanitizeLodyInternalInstructions } from '../goal';
 import { agentSurfaceStoredInput, matchLodySessionDelegationTool } from '../lody-agent-tools';
+import { isCodexEnvelope } from '../lody-agent-tool-names';
 import {
   extractPaSayFromToolCall,
   isPaSayToolCall,
   isProvisionalPaSay,
   parsePaSayFromMeta,
+  parseStreamingPaSayInput,
   stampPaSayOntoMeta,
 } from '../hebi8-pa';
 import { Immer, enablePatches, type Patch } from 'immer';
@@ -1106,6 +1108,12 @@ const mergeToolCallMessage = (
 
   const prevPaSay = parsePaSayFromMeta(prev._meta);
   const incomingPaSay = parsePaSayFromMeta(incoming._meta);
+  const prevLodyMeta = asRecordOrUndefined(asRecordOrUndefined(prev._meta)?.lody);
+  const prevSiblingPaSayTs =
+    typeof prevLodyMeta?.paSayTimestamp === 'string' && prevLodyMeta.paSayTimestamp.trim()
+      ? prevLodyMeta.paSayTimestamp.trim()
+      : undefined;
+  const retainedPaSayTs = prevPaSay?.timestamp ?? prevSiblingPaSayTs;
   const prevPaSayAuthoritative =
     prevPaSay !== null && !isProvisionalPaSay(prevPaSay, prev.toolCallId);
   const incomingPaSayAuthoritative =
@@ -1133,11 +1141,29 @@ const mergeToolCallMessage = (
             : {}),
         },
       };
-      mergedMeta = stampPaSayOntoMeta(mergedBaseMeta, prevPaSay);
+      const mergedPrevTs = prevPaSay.timestamp ?? retainedPaSayTs ?? incomingPaSay?.timestamp;
+      mergedMeta = stampPaSayOntoMeta(
+        mergedBaseMeta,
+        mergedPrevTs ? { ...prevPaSay, timestamp: mergedPrevTs } : prevPaSay
+      );
     } else {
       const selectedMeta = incoming._meta ?? prev._meta;
       const selectedPaSay = incoming._meta !== undefined ? incomingPaSay : prevPaSay;
-      mergedMeta = selectedPaSay ? stampPaSayOntoMeta(selectedMeta, selectedPaSay) : selectedMeta;
+      const selectedTs = selectedPaSay?.timestamp;
+      const retainedMs = retainedPaSayTs ? Date.parse(retainedPaSayTs) : Number.NaN;
+      const selectedMs = selectedTs ? Date.parse(selectedTs) : Number.NaN;
+      const mergedTs =
+        incomingPaSayAuthoritative &&
+        Number.isFinite(selectedMs) &&
+        (!Number.isFinite(retainedMs) || selectedMs < retainedMs)
+          ? selectedTs
+          : (retainedPaSayTs ?? selectedTs);
+      mergedMeta = selectedPaSay
+        ? stampPaSayOntoMeta(
+            selectedMeta,
+            mergedTs ? { ...selectedPaSay, timestamp: mergedTs } : selectedPaSay
+          )
+        : selectedMeta;
     }
   }
 
@@ -1401,7 +1427,8 @@ const buildToolCallMessageForHistory = (
     AcpSessionNotification['update'],
     { sessionUpdate: 'tool_call' | 'tool_call_update' }
   >,
-  previousTool?: ToolCallMessage
+  previousTool?: ToolCallMessage,
+  nowIso?: string
 ): ToolCallMessage => {
   const kind = (update.kind ?? previousTool?.kind) as ToolKind | null | undefined;
 
@@ -1483,12 +1510,32 @@ const buildToolCallMessageForHistory = (
     toolName,
     rawInput: effectiveRawInput,
   });
+  let paSayStructuredRawInput: Record<string, unknown> | undefined;
+  if (isPaSay) {
+    const parsedStreaming = parseStreamingPaSayInput(update.rawInput);
+    if (parsedStreaming) {
+      const bounded: Record<string, unknown> = {
+        parts: parsedStreaming.parts.slice(0, 32).map((part) => truncateToolTextForHistory(part)),
+        ...(parsedStreaming.replyTo ? { replyTo: parsedStreaming.replyTo.slice(0, 256) } : {}),
+        ...(parsedStreaming.react ? { react: parsedStreaming.react.slice(0, 32) } : {}),
+        ...(parsedStreaming.end ? { end: true } : {}),
+      };
+      paSayStructuredRawInput =
+        input && isCodexEnvelope(input)
+          ? { server: input.server, tool: input.tool, arguments: bounded }
+          : bounded;
+    } else if (input) {
+      paSayStructuredRawInput = boundJsonValueForHistory(input) as
+        | Record<string, unknown>
+        | undefined;
+    }
+  }
   const resolvedPaSay = isPaSay
     ? extractPaSayFromToolCall({
         toolCallId: update.toolCallId,
         title: effectiveTitle,
         toolName,
-        rawInput: effectiveRawInput,
+        rawInput: paSayStructuredRawInput ?? effectiveRawInput,
         rawOutput: asRecordOrUndefined(update.rawOutput),
         content,
         _meta: (update as ToolCallUpdateWithMeta)._meta,
@@ -1496,6 +1543,19 @@ const buildToolCallMessageForHistory = (
       })
     : null;
   const prevPaSay = parsePaSayFromMeta(previousTool?._meta);
+  const prevLodyMeta = asRecordOrUndefined(asRecordOrUndefined(previousTool?._meta)?.lody);
+  const prevSiblingPaSayTs =
+    typeof prevLodyMeta?.paSayTimestamp === 'string' && prevLodyMeta.paSayTimestamp.trim()
+      ? prevLodyMeta.paSayTimestamp.trim()
+      : undefined;
+  const updateRecordedAtMs = (update as { recordedAtMs?: unknown }).recordedAtMs;
+  const paSayFirstSeenMs =
+    typeof updateRecordedAtMs === 'number' && Number.isFinite(updateRecordedAtMs)
+      ? updateRecordedAtMs
+      : (previousTool?.recordedAtMs ??
+        (nowIso !== undefined && Number.isFinite(Date.parse(nowIso))
+          ? Date.parse(nowIso)
+          : Date.now()));
   const prevPaSayAuthoritative =
     prevPaSay !== null && !isProvisionalPaSay(prevPaSay, update.toolCallId);
   const resolvedPaSayAuthoritative =
@@ -1505,6 +1565,22 @@ const buildToolCallMessageForHistory = (
     : prevPaSayAuthoritative
       ? prevPaSay
       : (resolvedPaSay ?? prevPaSay);
+  const firstSeenPaSayTs = prevPaSay?.timestamp ?? prevSiblingPaSayTs;
+  const firstSeenMs = firstSeenPaSayTs ? Date.parse(firstSeenPaSayTs) : Number.NaN;
+  const chosenTs = chosenPaSay?.timestamp;
+  const chosenMs = chosenTs ? Date.parse(chosenTs) : Number.NaN;
+  const resolvedTimestamp =
+    resolvedPaSayAuthoritative &&
+    Number.isFinite(chosenMs) &&
+    (!Number.isFinite(firstSeenMs) || chosenMs < firstSeenMs)
+      ? chosenTs
+      : (firstSeenPaSayTs ?? chosenTs ?? new Date(paSayFirstSeenMs).toISOString());
+  const stampedPaSay = chosenPaSay
+    ? {
+        ...chosenPaSay,
+        timestamp: resolvedTimestamp,
+      }
+    : null;
   const updateMeta = (update as ToolCallUpdateWithMeta)._meta;
   const paSayBaseMeta =
     previousTool?._meta !== undefined || updateMeta !== undefined
@@ -1538,9 +1614,17 @@ const buildToolCallMessageForHistory = (
             : {}),
         }
       : undefined;
-  const paSayMeta = chosenPaSay
-    ? stampPaSayOntoMeta(paSayBaseMeta, chosenPaSay)
-    : (updateMeta ?? previousTool?._meta);
+  const paSayMeta = stampedPaSay
+    ? stampPaSayOntoMeta(paSayBaseMeta, stampedPaSay)
+    : isPaSay
+      ? {
+          ...(paSayBaseMeta ?? {}),
+          lody: {
+            ...(asRecordOrUndefined(paSayBaseMeta?.lody) ?? {}),
+            paSayTimestamp: firstSeenPaSayTs ?? new Date(paSayFirstSeenMs).toISOString(),
+          },
+        }
+      : (updateMeta ?? previousTool?._meta);
   return {
     type: 'tool_call',
     toolCallId: update.toolCallId,
@@ -1548,6 +1632,7 @@ const buildToolCallMessageForHistory = (
     toolName,
     ...(backgroundTaskId !== undefined ? { backgroundTaskId } : {}),
     ...(paSayMeta !== undefined ? { _meta: paSayMeta } : {}),
+    ...(isPaSay ? { recordedAtMs: previousTool?.recordedAtMs ?? paSayFirstSeenMs } : {}),
     kind: kind ?? undefined,
     status: update.status ?? previousTool?.status ?? 'pending',
     content: content.length ? content : undefined,
@@ -1557,7 +1642,7 @@ const buildToolCallMessageForHistory = (
       : kind === 'switch_mode' && typeof input?.plan === 'string'
         ? { plan: truncateToolTextForHistory(input.plan) }
         : isPaSay
-          ? (boundJsonValueForHistory(input) as Record<string, unknown> | undefined)
+          ? paSayStructuredRawInput
           : (agentSurfaceRawInput(update.rawInput, effectiveTitle, toolName) ??
             sessionDelegationRawInput(update.rawInput, effectiveTitle, toolName)),
     rawOutput: isSchedulingTool
@@ -1574,7 +1659,8 @@ const buildToolCallMessageForHistory = (
 
 export const buildMessageContentFromNotification = (
   message: AcpSessionNotification,
-  previousTool?: ToolCallMessage
+  previousTool?: ToolCallMessage,
+  nowIso?: string
 ): MessageContent[] => {
   const { update } = message;
   switch (update.sessionUpdate) {
@@ -1611,7 +1697,7 @@ export const buildMessageContentFromNotification = (
       const subagentTasks = toolUpdateSubagentTasks(update);
       if (subagentTasks.length > 0) return subagentTasks;
 
-      return [buildToolCallMessageForHistory(update, previousTool)];
+      return [buildToolCallMessageForHistory(update, previousTool, nowIso)];
     }
     case 'plan':
       return [];
@@ -1763,7 +1849,7 @@ class NotificationOnHistoryApplier {
               (item): item is ToolCallMessage =>
                 item.type === 'tool_call' && item.toolCallId === toolUpdate?.toolCallId
             );
-      const contents = buildMessageContentFromNotification(notification, previousTool);
+      const contents = buildMessageContentFromNotification(notification, previousTool, this.now());
       for (const message of contents) {
         this.applyMessageContent(message, toolUpdate?.content != null);
       }

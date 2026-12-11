@@ -4,6 +4,7 @@ import { SlidersHorizontal } from 'lucide-react';
 import {
   HEBI8_PA_DEFAULT_QUICK_REACTIONS,
   HEBI8_PA_TITLE,
+  classifyPaUserTurn,
   extractPaSaysFromHistoryItems,
   findFreshSessionPresenceState,
   isPaSession,
@@ -8694,18 +8695,6 @@ export const SessionChatInterface = memo(
       ) : null;
     const headerArchivedNode = session.isArchived === true ? <SessionArchivedBadge /> : null;
 
-    const toolbarNode = (
-      <ErrorBoundary name="SessionChatHeader" variant="inline" resetKeys={[session.id]}>
-        <div {...stylex.props(styles.toolbarHeader)}>
-          {headerLauncherActions}
-          {headerArchivedNode}
-          {headerAccessNode}
-          {headerMenuNode}
-          {toolbar ? toolbar.endSlot : headerEndSlot}
-        </div>
-      </ErrorBoundary>
-    );
-
     const hebi8Pa = useHebi8Pa({
       workspaceId,
       localMachineId,
@@ -8717,6 +8706,94 @@ export const SessionChatInterface = memo(
       familyReadThrough: isPaConversation ? familyReadThrough : undefined,
       treeOpen: isPaConversation && paTreeOpen,
     });
+
+    const paHeaderActionsNode =
+      isPaConversation && hebi8PaSetting ? (
+        <div {...stylex.props(styles.paHeaderActions)}>
+          <Button
+            ref={paTreeTriggerRef}
+            variant="ghost"
+            size="small"
+            icon
+            aria-label="上下文"
+            aria-pressed={paTreeOpen}
+            data-testid="pa-header-tree-toggle"
+            onClick={() => {
+              setPaTreeOpen((prev) => !prev);
+              setPaSettingsOpen(false);
+            }}
+          >
+            <GitBranch size={16} {...stylex.props(paTreeOpen && styles.paHeaderIconActive)} />
+          </Button>
+          <Button
+            ref={paSettingsTriggerRef}
+            variant="ghost"
+            size="small"
+            icon
+            aria-label="Hebi8 设置"
+            aria-pressed={paSettingsOpen}
+            data-testid="pa-header-settings-toggle"
+            onClick={() => {
+              setPaSettingsOpen((prev) => {
+                const next = !prev;
+                if (next && isPaTreeOverlay) {
+                  setPaTreeOpen(false);
+                }
+                return next;
+              });
+            }}
+          >
+            <SlidersHorizontal
+              size={16}
+              {...stylex.props(paSettingsOpen && styles.paHeaderIconActive)}
+            />
+          </Button>
+          {paSettingsOpen ? (
+            <PaSettingsPopover
+              setting={hebi8PaSetting}
+              machines={workspaceMachines}
+              anchorRef={paSettingsTriggerRef}
+              inRound={isAgentBusy}
+              switchingHost={hebi8Pa.switchingHost}
+              onClose={(reason) => {
+                setPaSettingsOpen(false);
+                if (reason !== 'outside') {
+                  paSettingsTriggerRef.current?.focus();
+                }
+              }}
+              onSelectHost={(machineId) => {
+                void hebi8Pa.switchHost(machineId);
+              }}
+              onChangeHoldMs={(holdMs) => {
+                void hebi8Pa.updateSettings({ holdMs });
+              }}
+              onChangeMessageStyle={(messageStyle) => {
+                void hebi8Pa.updateSettings({ messageStyle });
+              }}
+              onChangeLegacyBoardsMode={(legacyBoardsMode) => {
+                void hebi8Pa.updateSettings({ legacyBoardsMode });
+              }}
+              onOpenAllSettings={() => {
+                setPaSettingsOpen(false);
+                openSettings('hebi8');
+              }}
+            />
+          ) : null}
+        </div>
+      ) : null;
+
+    const renderToolbarNode = (includePaActions: boolean) => (
+      <ErrorBoundary name="SessionChatHeader" variant="inline" resetKeys={[session.id]}>
+        <div {...stylex.props(styles.toolbarHeader)}>
+          {headerLauncherActions}
+          {headerArchivedNode}
+          {headerAccessNode}
+          {includePaActions ? paHeaderActionsNode : null}
+          {headerMenuNode}
+          {toolbar ? toolbar.endSlot : headerEndSlot}
+        </div>
+      </ErrorBoundary>
+    );
 
     const handleSelectPaAttentionPrompt = useCallback(
       (prompt: PaAttentionPromptItem) => {
@@ -8800,6 +8877,7 @@ export const SessionChatInterface = memo(
       const userReactionsByTargetId = new Map<string, string[]>();
       const quoteLookupByTargetId = new Map<string, { from: PaReplyTo['from']; quote: string }>();
       let lastUserTurnId: string | undefined;
+      const nonHumanUserTurnIds = new Set<string>();
       for (const entry of sessionHistory) {
         if (entry.paReactions && typeof entry.paReactions === 'object') {
           for (const [targetId, emojis] of Object.entries(entry.paReactions)) {
@@ -8816,13 +8894,22 @@ export const SessionChatInterface = memo(
           }
         }
         if (entry.role === 'user') {
-          lastUserTurnId = entry.id;
+          const turnClass = classifyPaUserTurn(entry);
+          if (turnClass.kind === 'reaction_wake') {
+            nonHumanUserTurnIds.add(entry.id);
+            continue;
+          }
+          if (turnClass.kind === 'human') {
+            lastUserTurnId = entry.id;
+          } else {
+            nonHumanUserTurnIds.add(entry.id);
+          }
           const text = (entry.items ?? [])
             .filter((item): item is { type: 'text'; text: string } => item.type === 'text')
             .map((item) => item.text)
             .join(' ')
             .trim();
-          if (text) {
+          if (text && (turnClass.kind === 'human' || turnClass.kind === 'system_wake')) {
             quoteLookupByTargetId.set(entry.id, { from: 'user', quote: text.slice(0, 140) });
           }
         } else if (entry.role === 'assistant') {
@@ -8850,7 +8937,11 @@ export const SessionChatInterface = memo(
               }
             });
             if (say.react) {
-              const target = say.replyTo ?? entry.userTurnId ?? lastUserTurnId;
+              const owningUserTurnId =
+                entry.userTurnId && !nonHumanUserTurnIds.has(entry.userTurnId)
+                  ? entry.userTurnId
+                  : undefined;
+              const target = say.replyTo ?? owningUserTurnId ?? lastUserTurnId;
               if (target) {
                 const list = reactionsByTargetId.get(target) ?? [];
                 if (!list.includes(say.react)) {
@@ -8982,7 +9073,7 @@ export const SessionChatInterface = memo(
             {toolbar?.container &&
               createPortal(
                 <SessionConversationPage className={toolbar.className} hideMessageArea>
-                  {toolbarNode}
+                  {renderToolbarNode(true)}
                 </SessionConversationPage>,
                 toolbar.container
               )}
@@ -9013,7 +9104,10 @@ export const SessionChatInterface = memo(
               {...pageDropHandlers}
             >
               {!shouldHideHeader &&
-                (isPaConversation && hebi8PaSetting ? (
+                (isPaConversation &&
+                hebi8PaSetting &&
+                !toolbar?.container &&
+                headerVariant !== 'toolbar' ? (
                   <SessionConversationPageHeader
                     sidePanel
                     startSlot={headerStartSlot}
@@ -9022,79 +9116,7 @@ export const SessionChatInterface = memo(
                         {hebi8PaSetting.displayName?.trim() || HEBI8_PA_TITLE}
                       </span>
                     }
-                    endSlot={
-                      <div {...stylex.props(styles.paHeaderActions)}>
-                        <Button
-                          ref={paTreeTriggerRef}
-                          variant="ghost"
-                          size="small"
-                          icon
-                          aria-label="上下文"
-                          aria-pressed={paTreeOpen}
-                          data-testid="pa-header-tree-toggle"
-                          onClick={() => {
-                            setPaTreeOpen((prev) => !prev);
-                            setPaSettingsOpen(false);
-                          }}
-                        >
-                          <GitBranch
-                            size={16}
-                            {...stylex.props(paTreeOpen && styles.paHeaderIconActive)}
-                          />
-                        </Button>
-                        <Button
-                          ref={paSettingsTriggerRef}
-                          variant="ghost"
-                          size="small"
-                          icon
-                          aria-label="Hebi8 设置"
-                          aria-pressed={paSettingsOpen}
-                          data-testid="pa-header-settings-toggle"
-                          onClick={() => {
-                            setPaSettingsOpen((prev) => {
-                              const next = !prev;
-                              if (next && isPaTreeOverlay) {
-                                setPaTreeOpen(false);
-                              }
-                              return next;
-                            });
-                          }}
-                        >
-                          <SlidersHorizontal
-                            size={16}
-                            {...stylex.props(paSettingsOpen && styles.paHeaderIconActive)}
-                          />
-                        </Button>
-                        {paSettingsOpen ? (
-                          <PaSettingsPopover
-                            setting={hebi8PaSetting}
-                            machines={workspaceMachines}
-                            inRound={isAgentBusy}
-                            switchingHost={hebi8Pa.switchingHost}
-                            onClose={() => {
-                              setPaSettingsOpen(false);
-                              paSettingsTriggerRef.current?.focus();
-                            }}
-                            onSelectHost={(machineId) => {
-                              void hebi8Pa.switchHost(machineId);
-                            }}
-                            onChangeHoldMs={(holdMs) => {
-                              void hebi8Pa.updateSettings({ holdMs });
-                            }}
-                            onChangeMessageStyle={(messageStyle) => {
-                              void hebi8Pa.updateSettings({ messageStyle });
-                            }}
-                            onChangeLegacyBoardsMode={(legacyBoardsMode) => {
-                              void hebi8Pa.updateSettings({ legacyBoardsMode });
-                            }}
-                            onOpenAllSettings={() => {
-                              setPaSettingsOpen(false);
-                              openSettings('hebi8');
-                            }}
-                          />
-                        ) : null}
-                      </div>
-                    }
+                    endSlot={paHeaderActionsNode}
                     nativeApp={isNativeApp}
                     reserveMacTrafficLightInset={
                       !isNativeApp &&
@@ -9107,7 +9129,7 @@ export const SessionChatInterface = memo(
                   /* Compact toolbar for the merged desktop tab row: right-side
                    controls only — no title (the context strip owns identity) and
                    no PR badge (the strip owns PR). */
-                  toolbarNode
+                  renderToolbarNode(!toolbar?.container)
                 ) : headerVariant === 'board-thread' ? (
                   <BoardThreadHeader
                     title={session.title || t('boards.untitled', 'Untitled session')}

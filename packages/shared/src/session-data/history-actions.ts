@@ -11,6 +11,7 @@ import {
 } from './permission-request';
 import type { MessageContent } from '../ai';
 import {
+  doesProvisionalPaSayMatchAuthoritative,
   extractPaSayFromToolCall,
   isPaSayToolCall,
   isProvisionalPaSay,
@@ -540,38 +541,115 @@ export function applyHistoryAction(
                 item.type === 'tool_call' && item.toolCallId === action.toolCallId
             )
           : undefined;
-      const byProvisional =
-        !bySpokeId && !byToolCallId && action.toolCallId === undefined
-          ? [...target.items]
-              .reverse()
-              .find((item): item is Extract<MessageContent, { type: 'tool_call' }> => {
-                if (item.type !== 'tool_call' || item.status === 'failed') return false;
-                if (!isPaSayToolCall(item)) return false;
-                const existingMetaSay = parsePaSayFromMeta(item._meta);
-                if (existingMetaSay && !isProvisionalPaSay(existingMetaSay, item.toolCallId)) {
-                  return false;
-                }
-                const extracted = existingMetaSay ?? extractPaSayFromToolCall(item);
-                if (extracted) {
-                  return paSayContentSignature(extracted) === incomingSignature;
-                }
-                return item.status !== 'completed';
-              })
-          : undefined;
+      let byProvisional: Extract<MessageContent, { type: 'tool_call' }> | undefined;
+      if (!bySpokeId && !byToolCallId && action.toolCallId === undefined) {
+        const provisionalCandidates: Array<{
+          item: Extract<MessageContent, { type: 'tool_call' }>;
+          extracted: PaSayPayload | null;
+        }> = [];
+        for (let idx = target.items.length - 1; idx >= 0; idx -= 1) {
+          const item = target.items[idx]!;
+          if (item.type !== 'tool_call' || item.status === 'failed') continue;
+          if (!isPaSayToolCall(item)) continue;
+          const existingMetaSay = parsePaSayFromMeta(item._meta);
+          if (existingMetaSay && !isProvisionalPaSay(existingMetaSay, item.toolCallId)) {
+            continue;
+          }
+          const extracted = extractPaSayFromToolCall(item) ?? existingMetaSay;
+          provisionalCandidates.push({ item, extracted });
+        }
+        byProvisional =
+          provisionalCandidates.find(
+            (candidate) =>
+              candidate.extracted !== null &&
+              paSayContentSignature(candidate.extracted) === incomingSignature
+          )?.item ??
+          provisionalCandidates.find(
+            (candidate) =>
+              candidate.extracted !== null &&
+              doesProvisionalPaSayMatchAuthoritative(candidate.extracted, action.paSay)
+          )?.item ??
+          provisionalCandidates.find(
+            (candidate) => candidate.extracted === null && candidate.item.status !== 'completed'
+          )?.item;
+      }
       const existing = bySpokeId ?? byToolCallId ?? byProvisional;
+      const targetTurnMs = Date.parse(target.timestamp);
+      let maxPriorSayMs = Number.NaN;
+      for (const item of target.items) {
+        if (item === existing) break;
+        if (item.type !== 'tool_call') continue;
+        const priorSay = parsePaSayFromMeta(item._meta);
+        if (!priorSay?.timestamp) continue;
+        const priorMs = Date.parse(priorSay.timestamp);
+        if (
+          Number.isFinite(priorMs) &&
+          (!Number.isFinite(maxPriorSayMs) || priorMs > maxPriorSayMs)
+        ) {
+          maxPriorSayMs = priorMs;
+        }
+      }
+
+      const resolveMonotonicTimestamp = (
+        preferredStr: string | undefined,
+        fallbackStr: string | undefined
+      ): string | undefined => {
+        const preferredMs = preferredStr ? Date.parse(preferredStr) : Number.NaN;
+        const fallbackMs = fallbackStr ? Date.parse(fallbackStr) : Number.NaN;
+        const usePreferred =
+          Number.isFinite(preferredMs) &&
+          (!Number.isFinite(targetTurnMs) || preferredMs >= targetTurnMs) &&
+          (!Number.isFinite(fallbackMs) || preferredMs <= fallbackMs);
+        let chosenStr = usePreferred ? preferredStr : fallbackStr;
+        let chosenMs = usePreferred ? preferredMs : fallbackMs;
+        if (
+          Number.isFinite(maxPriorSayMs) &&
+          Number.isFinite(chosenMs) &&
+          chosenMs < maxPriorSayMs
+        ) {
+          chosenMs = maxPriorSayMs + 1;
+          chosenStr = new Date(chosenMs).toISOString();
+        }
+        return chosenStr;
+      };
+
       if (existing) {
-        existing._meta = stampPaSayOntoMeta(existing._meta, action.paSay);
+        const existingMetaLody =
+          existing._meta &&
+          typeof existing._meta === 'object' &&
+          'lody' in existing._meta &&
+          existing._meta.lody &&
+          typeof existing._meta.lody === 'object'
+            ? (existing._meta.lody as Record<string, unknown>)
+            : undefined;
+        const existingSiblingTs =
+          typeof existingMetaLody?.paSayTimestamp === 'string' &&
+          existingMetaLody.paSayTimestamp.trim().length > 0
+            ? existingMetaLody.paSayTimestamp.trim()
+            : undefined;
+        const existingTs = parsePaSayFromMeta(existing._meta)?.timestamp ?? existingSiblingTs;
+        const resolvedTimestamp = resolveMonotonicTimestamp(existingTs, action.paSay.timestamp);
+        const finalPayload: PaSayPayload = {
+          ...action.paSay,
+          ...(resolvedTimestamp ? { timestamp: resolvedTimestamp } : {}),
+        };
+        existing._meta = stampPaSayOntoMeta(existing._meta, finalPayload);
         return { turns: history, matched: true };
       }
-      const readable = action.paSay.parts.join('\n\n') || action.paSay.react || 'ok';
+      const resolvedTimestamp = resolveMonotonicTimestamp(undefined, action.paSay.timestamp);
+      const finalPayload: PaSayPayload = {
+        ...action.paSay,
+        ...(resolvedTimestamp ? { timestamp: resolvedTimestamp } : {}),
+      };
+      const readable = finalPayload.parts.join('\n\n') || finalPayload.react || 'ok';
       target.items.push({
         type: 'tool_call',
-        toolCallId: action.toolCallId ?? `pa_say_${action.paSay.spokeId}`,
+        toolCallId: action.toolCallId ?? `pa_say_${finalPayload.spokeId}`,
         toolName: 'lody_pa_say',
         title: 'lody_pa_say',
         status: 'completed',
         content: [{ type: 'content', content: { type: 'text', text: readable } }],
-        _meta: stampPaSayOntoMeta(undefined, action.paSay),
+        _meta: stampPaSayOntoMeta(undefined, finalPayload),
       });
       return { turns: history, matched: true };
     }
