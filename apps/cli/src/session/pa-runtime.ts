@@ -36,7 +36,6 @@ import {
   type PaReleasedBatchMember,
   type PaUnreadQueueItem,
 } from '@/lib/pa-line-store';
-import { isHumanUserTurn } from '@/orchestration/board-fold-opening';
 import {
   buildPaFallbackSegmentSummary,
   buildPaFoldOpening,
@@ -213,6 +212,8 @@ type PaSessionState = {
   seenOrConsumedTurnIds: Set<string>;
   activeRoundTurnIds: Set<string>;
   nonHumanWakeTurnIds: Set<string>;
+  knownHumanWakeTurnIds: Set<string>;
+  checkedUnreadIdentityTurnIds: Set<string>;
   /** Durable released batches keyed by their queue-head `representativeTurnId`. */
   releasedBatches: Map<string, PaReleasedBatch>;
   pendingReactions: PaPendingReaction[];
@@ -249,6 +250,8 @@ function createEmptySessionState(): PaSessionState {
     seenOrConsumedTurnIds: new Set(),
     activeRoundTurnIds: new Set(),
     nonHumanWakeTurnIds: new Set(),
+    knownHumanWakeTurnIds: new Set(),
+    checkedUnreadIdentityTurnIds: new Set(),
     releasedBatches: new Map(),
     pendingReactions: [],
     pendingReactionWakes: [],
@@ -384,7 +387,54 @@ export class PaRuntime {
     return next;
   }
 
-  private async ensureUnreadHydrated(state: PaSessionState): Promise<void> {
+  private async backfillUnreadWakeIdentityLocked(
+    sessionId: SessionId,
+    state: PaSessionState
+  ): Promise<void> {
+    let dirty = false;
+    const uncheckedIds = new Set<string>();
+    for (const item of state.unreadQueue) {
+      if (item.isNonHumanWake === true) {
+        state.nonHumanWakeTurnIds.add(item.userTurnId);
+        state.checkedUnreadIdentityTurnIds.add(item.userTurnId);
+      } else if (item.isNonHumanWake === false) {
+        state.knownHumanWakeTurnIds.add(item.userTurnId);
+        state.checkedUnreadIdentityTurnIds.add(item.userTurnId);
+      } else if (!state.checkedUnreadIdentityTurnIds.has(item.userTurnId)) {
+        uncheckedIds.add(item.userTurnId);
+      }
+    }
+    if (uncheckedIds.size > 0 && this.options.callbacks?.readSessionHistory) {
+      try {
+        const history = await this.options.callbacks.readSessionHistory(sessionId);
+        const byId = new Map<string, SessionHistoryInput>();
+        for (const entry of history) {
+          byId.set(entry.id, entry);
+        }
+        for (const item of state.unreadQueue) {
+          if (!uncheckedIds.has(item.userTurnId)) continue;
+          const orig = byId.get(item.userTurnId);
+          if (!orig) continue;
+          state.checkedUnreadIdentityTurnIds.add(item.userTurnId);
+          const turnClass = classifyPaUserTurn(orig);
+          if (turnClass.kind === 'system_wake' || turnClass.kind === 'continue') {
+            item.isNonHumanWake = true;
+            state.nonHumanWakeTurnIds.add(item.userTurnId);
+            dirty = true;
+          } else if (turnClass.kind === 'human') {
+            state.knownHumanWakeTurnIds.add(item.userTurnId);
+          }
+        }
+      } catch {
+        void 0;
+      }
+    }
+    if (dirty) {
+      await this.persistUnreadQueue(state);
+    }
+  }
+
+  private async ensureUnreadHydrated(sessionId: SessionId, state: PaSessionState): Promise<void> {
     if (state.unreadHydrated) return;
     state.unreadHydrated = true;
     try {
@@ -395,6 +445,7 @@ export class PaRuntime {
     } catch {
       void 0;
     }
+    await this.backfillUnreadWakeIdentityLocked(sessionId, state);
     try {
       const persistedBatches = await this.options.lineStore.readReleasedBatches(
         this.options.workspaceId
@@ -565,7 +616,7 @@ export class PaRuntime {
           'PA_HOST_TRANSFERRING:Hebi8 host switch is in progress; retry reaction after transfer completes.'
         );
       }
-      await this.ensureUnreadHydrated(state);
+      await this.ensureUnreadHydrated(sessionId, state);
       const targetId = input.targetId.trim();
       const emoji = input.emoji.trim();
       const quote = input.quote?.replace(/\s+/g, ' ').trim() || undefined;
@@ -691,7 +742,7 @@ export class PaRuntime {
    */
   async beginHostTransfer(sessionId: SessionId): Promise<void> {
     await this.runSerialized(sessionId, async (state) => {
-      await this.ensureUnreadHydrated(state);
+      await this.ensureUnreadHydrated(sessionId, state);
       if (state.inRound) {
         throw new Error('PA_BUSY:Cannot switch Hebi8 host while a response is in progress.');
       }
@@ -727,6 +778,8 @@ export class PaRuntime {
         state.seenOrConsumedTurnIds.clear();
         state.activeRoundTurnIds.clear();
         state.nonHumanWakeTurnIds.clear();
+        state.knownHumanWakeTurnIds.clear();
+        state.checkedUnreadIdentityTurnIds.clear();
         state.unreadHydrated = false;
         await this.persistPendingReactions(state);
         return;
@@ -778,7 +831,7 @@ export class PaRuntime {
     | { action: 'ignored' }
   > {
     return await this.runSerialized(sessionId, async (state) => {
-      await this.ensureUnreadHydrated(state);
+      await this.ensureUnreadHydrated(sessionId, state);
       if (turns.length === 0) {
         return { action: 'holding', holdMs: 0 };
       }
@@ -855,11 +908,23 @@ export class PaRuntime {
           if (isPaControlCommand(turn.text)) {
             continue;
           }
-          if (state.seenOrConsumedTurnIds.has(turn.userTurnId)) {
+          const existingQueued = state.unreadQueue.find(
+            (item) => item.userTurnId === turn.userTurnId
+          );
+          if (existingQueued) {
+            if (turn.isNonHumanWake && !existingQueued.isNonHumanWake) {
+              existingQueued.isNonHumanWake = true;
+              state.nonHumanWakeTurnIds.add(turn.userTurnId);
+              state.checkedUnreadIdentityTurnIds.add(turn.userTurnId);
+              added = true;
+            } else if (turn.isNonHumanWake === false) {
+              state.knownHumanWakeTurnIds.add(turn.userTurnId);
+              state.checkedUnreadIdentityTurnIds.add(turn.userTurnId);
+            }
+            state.seenOrConsumedTurnIds.add(turn.userTurnId);
             continue;
           }
-          if (state.unreadQueue.some((item) => item.userTurnId === turn.userTurnId)) {
-            state.seenOrConsumedTurnIds.add(turn.userTurnId);
+          if (state.seenOrConsumedTurnIds.has(turn.userTurnId)) {
             continue;
           }
           const turnState = await this.options.callbacks?.readUserTurnState?.({
@@ -884,10 +949,15 @@ export class PaRuntime {
             timestamp: turn.timestamp,
             ...(turn.paReplyTo ? { replyTo: turn.paReplyTo } : {}),
             ...(turn.hasAttachments ? { hasAttachments: true } : {}),
+            ...(turn.isNonHumanWake ? { isNonHumanWake: true } : {}),
             offset: 0,
           });
           if (turn.isNonHumanWake) {
             state.nonHumanWakeTurnIds.add(turn.userTurnId);
+            state.checkedUnreadIdentityTurnIds.add(turn.userTurnId);
+          } else if (turn.isNonHumanWake === false) {
+            state.knownHumanWakeTurnIds.add(turn.userTurnId);
+            state.checkedUnreadIdentityTurnIds.add(turn.userTurnId);
           }
           state.seenOrConsumedTurnIds.add(turn.userTurnId);
           added = true;
@@ -935,6 +1005,7 @@ export class PaRuntime {
         return { action: 'dispatch_now', representativeTurnId: representative };
       }
 
+      let sawTrailingBoundary = false;
       const burst: PaIncomingUserTurn[] = [first];
       for (const candidate of turns.slice(1)) {
         if (
@@ -942,13 +1013,17 @@ export class PaRuntime {
           candidate.hasAttachments ||
           candidate.isNonHumanWake
         ) {
+          if (candidate.isNonHumanWake || isPaControlCommand(candidate.text)) {
+            sawTrailingBoundary = true;
+          }
           break;
         }
         burst.push(candidate);
       }
 
       const holdMs = clampHoldMs(setting.holdMs);
-      const mustDispatchNow = holdMs <= 0 || burst.some((item) => item.immediate === true);
+      const mustDispatchNow =
+        holdMs <= 0 || sawTrailingBoundary || burst.some((item) => item.immediate === true);
       if (mustDispatchNow) {
         this.clearHoldTimer(state);
         const batch: PaHeldMessage[] = [...state.holdingBatch];
@@ -978,6 +1053,7 @@ export class PaRuntime {
         return { action: 'dispatch_now', representativeTurnId: representative };
       }
 
+      let addedNewHuman = false;
       for (const item of burst) {
         if (state.holdingBatch.length > 0 && item.hasAttachments) {
           break;
@@ -990,14 +1066,17 @@ export class PaRuntime {
             ...(item.paReplyTo ? { paReplyTo: item.paReplyTo } : {}),
             ...(item.hasAttachments ? { hasAttachments: true } : {}),
           });
+          addedNewHuman = true;
+          await this.options.callbacks?.markUserTurnDelivery?.({
+            sessionId,
+            userTurnId: item.userTurnId,
+            delivery: 'holding',
+          });
         }
-        await this.options.callbacks?.markUserTurnDelivery?.({
-          sessionId,
-          userTurnId: item.userTurnId,
-          delivery: 'holding',
-        });
       }
-      this.armHoldTimer(sessionId, state, holdMs);
+      if (addedNewHuman || state.holdTimer === null) {
+        this.armHoldTimer(sessionId, state, holdMs);
+      }
       return { action: 'holding', holdMs };
     });
   }
@@ -1338,7 +1417,7 @@ export class PaRuntime {
     injectedNetworkDelta: boolean;
   }> {
     return await this.runSerialized(args.sessionId, async (state) => {
-      await this.ensureUnreadHydrated(state);
+      await this.ensureUnreadHydrated(args.sessionId, state);
       if (state.transferringHost) {
         throw new Error(
           'PA_HOST_TRANSFERRING:Cannot start a Hebi8 round while a host transfer is in progress.'
@@ -1607,8 +1686,8 @@ export class PaRuntime {
   async recordSay(sessionId: SessionId, input: PaRecordSayInput): Promise<PaRecordSayResult> {
     const rawParts = input.parts ?? [];
     const normalizedParts = rawParts
-      .map((part) => part.replace(/\r\n/g, '\n').trim())
-      .filter((part) => part.length > 0);
+      .map((part) => part.replace(/\r\n/g, '\n'))
+      .filter((part) => part.trim().length > 0);
     const replyTo = input.replyTo?.trim() || undefined;
     const react = input.react?.trim() || undefined;
     const end = input.end === true ? true : undefined;
@@ -1661,7 +1740,7 @@ export class PaRuntime {
    */
   async readUnread(sessionId: SessionId): Promise<PaReadUnreadResult> {
     return await this.runSerialized(sessionId, async (state) => {
-      await this.ensureUnreadHydrated(state);
+      await this.ensureUnreadHydrated(sessionId, state);
 
       const actionableMessages = state.unreadQueue.filter((item) => !item.readNotified).length;
       const actionableCount = actionableMessages + state.pendingReactions.length;
@@ -1927,14 +2006,23 @@ export class PaRuntime {
       state.seenOrConsumedTurnIds.clear();
       state.activeRoundTurnIds.clear();
 
+      await this.ensureUnreadHydrated(args.sessionId, state);
       if (!args.cancelled && !args.promptFailed && state.unreadQueue.length > 0) {
-        const isUnreadNonHuman = (item: PaUnreadQueueItem): boolean =>
-          state.nonHumanWakeTurnIds.has(item.userTurnId) ||
-          classifyPaUserTurn({
+        await this.backfillUnreadWakeIdentityLocked(args.sessionId, state);
+        const isUnreadNonHuman = (item: PaUnreadQueueItem): boolean => {
+          if (item.isNonHumanWake === true || state.nonHumanWakeTurnIds.has(item.userTurnId)) {
+            return true;
+          }
+          if (item.isNonHumanWake === false || state.knownHumanWakeTurnIds.has(item.userTurnId)) {
+            return false;
+          }
+          const cls = classifyPaUserTurn({
             id: item.userTurnId,
             role: 'user',
             items: [{ type: 'text', text: item.text }],
-          }).kind === 'system_wake';
+          });
+          return cls.kind === 'system_wake' || cls.kind === 'continue';
+        };
         const firstIsNonHuman = isUnreadNonHuman(state.unreadQueue[0]!);
         const batchItems: PaUnreadQueueItem[] = [state.unreadQueue[0]!];
         for (const candidate of state.unreadQueue.slice(1)) {
@@ -1945,6 +2033,8 @@ export class PaRuntime {
         }
         for (const item of batchItems) {
           state.nonHumanWakeTurnIds.delete(item.userTurnId);
+          state.knownHumanWakeTurnIds.delete(item.userTurnId);
+          state.checkedUnreadIdentityTurnIds.delete(item.userTurnId);
         }
         const heldBatch: PaHeldMessage[] = batchItems.map((item) => {
           const remainingText =
@@ -2016,7 +2106,9 @@ export class PaRuntime {
       history,
       lineState.activeSegmentAfterTurnId
     );
-    const headTurns = activeEntries.filter((entry) => isHumanUserTurn(entry)).length;
+    const headTurns = activeEntries.filter(
+      (entry) => entry.role === 'user' && classifyPaUserTurn(entry).kind === 'human'
+    ).length;
     return {
       hostMachineId: (this.options.hostMachineId ?? meta?.machineId ?? 'local') as string,
       paSessionId: sessionId,
@@ -2130,7 +2222,9 @@ export class PaRuntime {
       const coversFrom = firstEntry.timestamp;
       const coversTo = lastEntry.timestamp;
       const turnCount =
-        activeEntries.filter((entry) => isHumanUserTurn(entry)).length || activeEntries.length;
+        activeEntries.filter(
+          (entry) => entry.role === 'user' && classifyPaUserTurn(entry).kind === 'human'
+        ).length || activeEntries.length;
 
       let summaryResult: PaSegmentSummaryResult | null = null;
       if (this.options.callbacks?.summarizeSegment) {

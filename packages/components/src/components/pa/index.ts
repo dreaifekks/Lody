@@ -33,6 +33,14 @@ export {
 } from './pa-context';
 export { PaFoldRolloverDivider, type PaFoldRolloverDividerProps } from './pa-fold-rollover-divider';
 export {
+  PaHeaderActions,
+  PaToolbarActionsPortal,
+  resolvePaHeaderActionsMountTarget,
+  type PaHeaderActionsMountTarget,
+  type PaHeaderActionsProps,
+  type PaToolbarActionsPortalProps,
+} from './pa-header-actions';
+export {
   PaSettingsPopover,
   type PaSettingsPopoverCloseReason,
   type PaSettingsPopoverProps,

@@ -1317,4 +1317,317 @@ describe('Hebi8 PA shared contracts & cross-client backward compatibility', () =
     ]);
     expect(historicalResolved[0]?.say.parts).toEqual([oversizedHistorical]);
   });
+
+  it('terminates in linear time on malformed brackets and parses serialized Codex envelopes while isolating toolSummary', () => {
+    expect(parseStreamingPaSayInput('{"parts":["ok", }]}')).toEqual({ parts: ['ok'] });
+    expect(parseStreamingPaSayInput('{"parts":["ok", ]}')).toEqual({ parts: ['ok'] });
+    expect(parseStreamingPaSayInput('{"parts":["ok", , }')).toEqual({ parts: ['ok'] });
+    expect(parseStreamingPaSayInput('{"end":}')).toBeNull();
+    expect(parseStreamingPaSayInput('{"unknown":]}')).toBeNull();
+
+    expect(
+      parseStreamingPaSayInput(
+        JSON.stringify({
+          server: 'lody',
+          tool: 'lody_pa_say',
+          toolSummary: 'should never become part',
+          arguments: {
+            parts: ['序列化对象包络正文'],
+            toolSummary: 'nested summary ignored',
+          },
+        })
+      )
+    ).toEqual({ parts: ['序列化对象包络正文'] });
+
+    expect(
+      parseStreamingPaSayInput(
+        '{"server":"lody","tool":"lody_pa_say","arguments":"{\\"parts\\":[\\"双层序列化流式\\u4e'
+      )
+    ).toEqual({ parts: ['双层序列化流式'] });
+
+    expect(
+      parseStreamingPaSayInput(
+        JSON.stringify({
+          server: 'lody',
+          tool: 'lody_pa_say',
+          toolSummary: 'only summary',
+        })
+      )
+    ).toBeNull();
+  });
+
+  it('preserves loose-list continuation indentation and 4-space indented code blocks when splitting oversized parts', () => {
+    const looseListLongItem = `- ${'超长宽松列表项说明文字，用于触发 280 字符阈值，确保列表项本身已超过单气泡预算。'.repeat(6)}`;
+    const looseListContinuation =
+      '  这段是两空格缩进的列表续段，必须和上一条列表项留在同一气泡内并保留缩进。';
+    const conclusion = '列表结束后的普通收尾段落。'.repeat(16);
+    const listSplit = splitOversizedPaSayParts([
+      `${looseListLongItem}\n\n${looseListContinuation}\n\n${conclusion}`,
+    ]);
+    expect(listSplit).toHaveLength(2);
+    expect(listSplit[0]).toContain(looseListLongItem);
+    expect(listSplit[0]).toContain(`\n\n${looseListContinuation}`);
+    expect(listSplit[1]).toBe(conclusion);
+
+    const intro = '先说明一下缩进代码块的背景逻辑。'.repeat(20);
+    const indentedCodeA = '    const a = 1;\n    const b = 2;';
+    const indentedCodeB = '    return a + b;';
+    const codeSplit = splitOversizedPaSayParts([
+      `${intro}\n\n${indentedCodeA}\n\n${indentedCodeB}`,
+    ]);
+    expect(codeSplit).toHaveLength(2);
+    expect(codeSplit[0]).toBe(intro);
+    expect(codeSplit[1]).toBe(`${indentedCodeA}\n\n${indentedCodeB}`);
+  });
+
+  it('never misclaims ambiguous concurrent in-progress says and preserves earlier first-seen timestamps on merge', () => {
+    const t0 = '2026-12-07T10:00:00.000Z';
+    const t1 = '2026-12-07T10:00:01.000Z';
+    const t2 = '2026-12-07T10:00:02.000Z';
+    const t3 = '2026-12-07T10:00:03.000Z';
+    const t4 = '2026-12-07T10:00:04.000Z';
+
+    const baseHistory: SessionHistory[] = [
+      {
+        id: 'a-conc',
+        role: 'assistant',
+        timestamp: t0,
+        fileDiff: [],
+        items: [],
+      },
+    ];
+
+    const step1 = applyNotificationOnHistory(
+      baseHistory,
+      [
+        {
+          sessionId: 'sess-pa',
+          update: {
+            sessionUpdate: 'tool_call',
+            toolCallId: 'tc-a',
+            toolName: 'mcp_lody_lody_pa_say',
+            title: 'lody_pa_say',
+            status: 'in_progress',
+            rawInput: '{"parts":["正在',
+          },
+        },
+      ] as unknown as AcpSessionNotification[],
+      undefined,
+      { targetAssistantEntryId: 'a-conc', now: () => t1 }
+    );
+    const step2 = applyNotificationOnHistory(
+      step1,
+      [
+        {
+          sessionId: 'sess-pa',
+          update: {
+            sessionUpdate: 'tool_call',
+            toolCallId: 'tc-b',
+            toolName: 'mcp_lody_lody_pa_say',
+            title: 'lody_pa_say',
+            status: 'in_progress',
+            rawInput: '{"parts":["正',
+          },
+        },
+      ] as unknown as AcpSessionNotification[],
+      undefined,
+      { targetAssistantEntryId: 'a-conc', now: () => t2 }
+    );
+
+    const step3 = applyHistoryAction(step2 as never, {
+      kind: 'pa-say-meta',
+      turnId: 'a-conc',
+      paSay: {
+        spokeId: 'say_aaaa1111',
+        parts: ['正在查配置'],
+        timestamp: t3,
+      },
+    });
+    const tcBAfterStep3 = step3.turns[0]?.items.find(
+      (item) => item.type === 'tool_call' && item.toolCallId === 'tc-b'
+    );
+    expect(
+      tcBAfterStep3?.type === 'tool_call' && parsePaSayFromMeta(tcBAfterStep3._meta)?.spokeId
+    ).not.toBe('say_aaaa1111');
+
+    const step4 = applyNotificationOnHistory(
+      step3.turns as unknown as SessionHistory[],
+      [
+        {
+          sessionId: 'sess-pa',
+          update: {
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'tc-a',
+            toolName: 'mcp_lody_lody_pa_say',
+            title: 'lody_pa_say',
+            status: 'completed',
+            rawInput: '{"parts":["正在查配置"]}',
+          },
+        },
+      ] as unknown as AcpSessionNotification[],
+      undefined,
+      { targetAssistantEntryId: 'a-conc', now: () => t3 }
+    );
+    const midTimeline = resolvePaSayTimelineItems(step4[0]?.items);
+    expect(midTimeline).toHaveLength(2);
+    expect(midTimeline[0]?.toolCallId).toBe('tc-a');
+    expect(midTimeline[0]?.say.spokeId).toBe('say_aaaa1111');
+    expect(midTimeline[0]?.say.parts).toEqual(['正在查配置']);
+    expect(midTimeline[0]?.say.timestamp).toBe(t1);
+    expect(midTimeline[1]?.toolCallId).toBe('tc-b');
+    expect(midTimeline[1]?.authoritative).toBe(false);
+    expect(midTimeline[1]?.say.parts).toEqual(['正']);
+    expect(midTimeline[1]?.say.timestamp).toBe(t2);
+
+    const step5 = applyNotificationOnHistory(
+      step4,
+      [
+        {
+          sessionId: 'sess-pa',
+          update: {
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'tc-b',
+            toolName: 'mcp_lody_lody_pa_say',
+            title: 'lody_pa_say',
+            status: 'completed',
+            rawInput: '{"parts":["正好顺便看下日志"]}',
+          },
+        },
+      ] as unknown as AcpSessionNotification[],
+      undefined,
+      { targetAssistantEntryId: 'a-conc', now: () => t4 }
+    );
+    const step6 = applyHistoryAction(step5 as never, {
+      kind: 'pa-say-meta',
+      turnId: 'a-conc',
+      paSay: {
+        spokeId: 'say_bbbb2222',
+        parts: ['正好顺便看下日志'],
+        timestamp: t4,
+      },
+    });
+    const finalTimeline = resolvePaSayTimelineItems(step6.turns[0]?.items);
+    expect(finalTimeline).toHaveLength(2);
+    expect(finalTimeline[0]).toMatchObject({
+      toolCallId: 'tc-a',
+      authoritative: true,
+      interactive: true,
+      say: { spokeId: 'say_aaaa1111', parts: ['正在查配置'], timestamp: t1 },
+    });
+    expect(finalTimeline[1]).toMatchObject({
+      toolCallId: 'tc-b',
+      authoritative: true,
+      interactive: true,
+      say: { spokeId: 'say_bbbb2222', parts: ['正好顺便看下日志'], timestamp: t2 },
+    });
+  });
+
+  it('trusts explicit human author over system/schedule/delegation text prefixes in classifyPaUserTurn', () => {
+    const humanAuthor = { v: 1, kind: 'human', userId: 'me' };
+    expect(
+      classifyPaUserTurn({
+        id: 'u-paste-sched',
+        role: 'user',
+        author: humanAuthor,
+        items: [{ type: 'text', text: 'Scheduled task: backup failed at 03:00' }],
+      })
+    ).toEqual({ kind: 'human' });
+    expect(
+      classifyPaUserTurn({
+        id: 'u-paste-receipt',
+        role: 'user',
+        author: humanAuthor,
+        items: [{ type: 'text', text: 'Results returned by delegated work:\n- ok' }],
+      })
+    ).toEqual({ kind: 'human' });
+    expect(
+      classifyPaUserTurn({
+        id: 'u-paste-agent',
+        role: 'user',
+        author: humanAuthor,
+        items: [
+          {
+            type: 'text',
+            text: '[Lody] This message was sent by another agent, not by a human.\nSource Session: "Demo"',
+          },
+        ],
+      })
+    ).toEqual({ kind: 'human' });
+
+    expect(
+      classifyPaUserTurn({
+        id: 'u-legacy-receipt',
+        role: 'user',
+        items: [{ type: 'text', text: 'Results returned by delegated work:\n- ok' }],
+      })
+    ).toEqual({ kind: 'system_wake', label: '子任务回执' });
+  });
+
+  it('preserves original part indices and interactive flag on completed legacy rawInput-only says while still deduplicating synthetics', () => {
+    const oversizedPart0 = `${'第一段历史长文本第一句。'.repeat(16)}\n\n${'第一段历史长文本第二句。'.repeat(16)}`;
+    const part1 = '原来的第二段内容，应该继续保持 :1 索引。';
+
+    const completedLegacy = resolvePaSayTimelineItems([
+      {
+        type: 'tool_call',
+        toolCallId: 'call_abcd1234',
+        toolName: 'lody_pa_say',
+        title: 'lody_pa_say',
+        status: 'completed',
+        rawInput: { parts: [oversizedPart0, part1] },
+      },
+    ]);
+    expect(completedLegacy).toHaveLength(1);
+    expect(completedLegacy[0]?.authoritative).toBe(false);
+    expect(completedLegacy[0]?.interactive).toBe(true);
+    expect(completedLegacy[0]?.say.spokeId).toBe('say_abcd1234');
+    expect(completedLegacy[0]?.say.parts).toEqual([oversizedPart0, part1]);
+
+    const liveStreaming = resolvePaSayTimelineItems([
+      {
+        type: 'tool_call',
+        toolCallId: 'call_abcd1234',
+        toolName: 'lody_pa_say',
+        title: 'lody_pa_say',
+        status: 'in_progress',
+        rawInput: { parts: [oversizedPart0, part1] },
+      },
+    ]);
+    expect(liveStreaming).toHaveLength(1);
+    expect(liveStreaming[0]?.interactive).toBe(false);
+    expect(liveStreaming[0]?.say.parts.length).toBe(3);
+
+    const dedupedWithSynthetic = resolvePaSayTimelineItems([
+      {
+        type: 'tool_call',
+        toolCallId: 'call_abcd1234',
+        toolName: 'lody_pa_say',
+        title: 'lody_pa_say',
+        status: 'completed',
+        rawInput: { parts: [oversizedPart0, part1] },
+        _meta: { lody: { paSayTimestamp: '2026-12-07T10:00:01.000Z' } },
+      },
+      {
+        type: 'tool_call',
+        toolCallId: 'pa_say_say_server99',
+        toolName: 'lody_pa_say',
+        title: 'lody_pa_say',
+        status: 'completed',
+        _meta: {
+          lody: {
+            paSay: {
+              spokeId: 'say_server99',
+              parts: splitOversizedPaSayParts([oversizedPart0, part1]),
+            },
+            paSayTimestamp: '2026-12-07T10:00:04.000Z',
+          },
+        },
+      },
+    ]);
+    expect(dedupedWithSynthetic).toHaveLength(1);
+    expect(dedupedWithSynthetic[0]?.toolCallId).toBe('call_abcd1234');
+    expect(dedupedWithSynthetic[0]?.say.spokeId).toBe('say_server99');
+    expect(dedupedWithSynthetic[0]?.say.timestamp).toBe('2026-12-07T10:00:01.000Z');
+    expect(dedupedWithSynthetic[0]?.say.parts.length).toBe(3);
+  });
 });

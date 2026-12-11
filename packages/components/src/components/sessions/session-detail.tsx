@@ -946,6 +946,9 @@ const detailStyles = stylex.create({
     gap: space[1],
     marginInlineEnd: '-8px',
   },
+  mobilePaActionsHost: {
+    display: 'contents',
+  },
   contextLabel: {
     overflow: 'hidden',
     textOverflow: 'ellipsis',
@@ -1163,6 +1166,7 @@ function AdaptiveMobileSessionHeader({
   inset,
   title,
   hasUnread,
+  extraActions,
   onBack,
   onTabs,
   onMore,
@@ -1170,6 +1174,7 @@ function AdaptiveMobileSessionHeader({
   inset: string;
   title: ReactNode;
   hasUnread: boolean;
+  extraActions?: ReactNode;
   onBack: () => void;
   onTabs: () => void;
   onMore: () => void;
@@ -1197,6 +1202,7 @@ function AdaptiveMobileSessionHeader({
       title={title}
       actions={
         <div {...stylex.props(detailStyles.mobileHeaderRight)}>
+          {extraActions}
           <MobileSessionTabButton hasUnread={hasUnread} onOpen={onTabs} />
           {!sideRailVisible && (
             <GlassIconButton label={t('sessions.moreActions', 'More actions')} onClick={onMore}>
@@ -1378,6 +1384,9 @@ const SessionDetail = ({
   // machine's PR poller priority); actively cleared on switch/hide/unmount.
   usePublishSessionViewing(sessionId);
   const [desktopToolbarContainer, setDesktopToolbarContainer] = useState<HTMLElement | null>(null);
+  const [mobilePaActionsContainer, setMobilePaActionsContainer] = useState<HTMLElement | null>(
+    null
+  );
   const chatRefsMap = useRef<
     Map<string, SessionChatInterfaceHandle | DraftSessionChatInterfaceHandle | null>
   >(new Map());
@@ -7999,6 +8008,12 @@ const SessionDetail = ({
             onTabs={() => setMobileTabSheetOpen(true)}
             onMore={() => setMobileMenuSheetOpen(true)}
             hasUnread={hasBackgroundUnread(mobileConversations)}
+            extraActions={
+              <div
+                ref={setMobilePaActionsContainer}
+                {...stylex.props(detailStyles.mobilePaActionsHost)}
+              />
+            }
             title={
               <MobileProjectInfo
                 session={activeSession}
@@ -8088,6 +8103,7 @@ const SessionDetail = ({
                     workspaceSession={activeSession}
                     className={stylex.props(detailStyles.rootFill).className}
                     hideHeader
+                    paActionsContainer={isActive ? mobilePaActionsContainer : null}
                     syncEnabled={isActive || pendingForkSourceId !== undefined}
                     isVisible={isActive}
                     isChildTab={tabSession.id !== sessionId}

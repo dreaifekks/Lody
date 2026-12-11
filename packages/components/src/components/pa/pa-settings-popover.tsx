@@ -23,6 +23,9 @@ const styles = stylex.create({
     zIndex: z.popover,
     width: '264px',
     maxWidth: 'calc(100vw - 16px)',
+    maxHeight: 'calc(100vh - 16px)',
+    overflowY: 'auto',
+    boxSizing: 'border-box',
     padding: space[3],
     borderRadius: radius.medium,
     backgroundColor: colors.elevatedBackground,
@@ -33,6 +36,7 @@ const styles = stylex.create({
     display: 'flex',
     flexDirection: 'column',
     gap: space[3],
+    outline: 'none',
   },
   popoverFixed: {
     position: 'fixed',
@@ -257,30 +261,47 @@ export function PaSettingsPopover({
       const anchorRect = anchorEl.getBoundingClientRect();
       const viewportW = window.innerWidth > 0 ? window.innerWidth : 1280;
       const viewportH = window.innerHeight > 0 ? window.innerHeight : 800;
-      const measuredW = popoverEl.offsetWidth || POPOVER_DEFAULT_WIDTH;
-      const measuredH = popoverEl.offsetHeight || POPOVER_DEFAULT_HEIGHT;
-      const effectiveW = Math.min(
-        measuredW,
-        Math.max(120, viewportW - POPOVER_VIEWPORT_MARGIN * 2)
-      );
 
-      const bounds = useContainedPosition
+      const containerBounds = useContainedPosition
         ? (() => {
             const rect = portalTarget.getBoundingClientRect();
+            const width = rect.width > 0 ? rect.width : viewportW;
+            const height = rect.height > 0 ? rect.height : viewportH;
             return {
               left: rect.left,
               top: rect.top,
-              width: rect.width > 0 ? rect.width : viewportW,
-              height: rect.height > 0 ? rect.height : viewportH,
+              right: rect.left + width,
+              bottom: rect.top + height,
             };
           })()
-        : { left: 0, top: 0, width: viewportW, height: viewportH };
+        : { left: 0, top: 0, right: viewportW, bottom: viewportH };
+
+      const clipLeft = Math.max(0, containerBounds.left);
+      const clipTop = Math.max(0, containerBounds.top);
+      const clipRight = Math.min(viewportW, containerBounds.right);
+      const clipBottom = Math.min(viewportH, containerBounds.bottom);
+      const clipWidth = Math.max(0, clipRight - clipLeft);
+      const clipHeight = Math.max(0, clipBottom - clipTop);
+
+      const availW = Math.max(0, clipWidth - POPOVER_VIEWPORT_MARGIN * 2);
+      const availH = Math.max(0, clipHeight - POPOVER_VIEWPORT_MARGIN * 2);
+      if (availW > 0) {
+        popoverEl.style.maxWidth = `${Math.floor(availW)}px`;
+      }
+      if (availH > 0) {
+        popoverEl.style.maxHeight = `${Math.floor(availH)}px`;
+      }
+
+      const rawMeasuredW = popoverEl.offsetWidth || POPOVER_DEFAULT_WIDTH;
+      const rawMeasuredH = popoverEl.offsetHeight || POPOVER_DEFAULT_HEIGHT;
+      const effectiveW = availW > 0 ? Math.min(rawMeasuredW, availW) : rawMeasuredW;
+      const effectiveH = availH > 0 ? Math.min(rawMeasuredH, availH) : rawMeasuredH;
 
       const desiredViewportLeft = anchorRect.right - effectiveW;
-      const minViewportLeft = bounds.left + POPOVER_VIEWPORT_MARGIN;
+      const minViewportLeft = clipLeft + POPOVER_VIEWPORT_MARGIN;
       const maxViewportLeft = Math.max(
         minViewportLeft,
-        bounds.left + bounds.width - effectiveW - POPOVER_VIEWPORT_MARGIN
+        clipRight - effectiveW - POPOVER_VIEWPORT_MARGIN
       );
       const clampedViewportLeft = Math.min(
         Math.max(minViewportLeft, desiredViewportLeft),
@@ -288,15 +309,14 @@ export function PaSettingsPopover({
       );
 
       const belowTop = anchorRect.bottom + POPOVER_ANCHOR_GAP;
-      const aboveTop = anchorRect.top - measuredH - POPOVER_ANCHOR_GAP;
-      const minViewportTop = bounds.top + POPOVER_VIEWPORT_MARGIN;
+      const aboveTop = anchorRect.top - effectiveH - POPOVER_ANCHOR_GAP;
+      const minViewportTop = clipTop + POPOVER_VIEWPORT_MARGIN;
       const maxViewportTop = Math.max(
         minViewportTop,
-        bounds.top + bounds.height - measuredH - POPOVER_VIEWPORT_MARGIN
+        clipBottom - effectiveH - POPOVER_VIEWPORT_MARGIN
       );
       const desiredViewportTop =
-        belowTop + measuredH <= bounds.top + bounds.height - POPOVER_VIEWPORT_MARGIN ||
-        aboveTop < minViewportTop
+        belowTop + effectiveH <= clipBottom - POPOVER_VIEWPORT_MARGIN || aboveTop < minViewportTop
           ? belowTop
           : aboveTop;
       const clampedViewportTop = Math.min(
@@ -304,8 +324,12 @@ export function PaSettingsPopover({
         maxViewportTop
       );
 
-      const left = useContainedPosition ? clampedViewportLeft - bounds.left : clampedViewportLeft;
-      const top = useContainedPosition ? clampedViewportTop - bounds.top : clampedViewportTop;
+      const left = useContainedPosition
+        ? clampedViewportLeft - containerBounds.left
+        : clampedViewportLeft;
+      const top = useContainedPosition
+        ? clampedViewportTop - containerBounds.top
+        : clampedViewportTop;
       popoverEl.style.left = `${Math.round(left)}px`;
       popoverEl.style.top = `${Math.round(top)}px`;
     };
@@ -343,11 +367,22 @@ export function PaSettingsPopover({
     };
   }, [anchorRef, onClose]);
 
+  useEffect(() => {
+    const popoverEl = popoverRef.current;
+    if (!popoverEl || typeof document === 'undefined') return;
+    if (popoverEl.contains(document.activeElement)) return;
+    const firstFocusable = popoverEl.querySelector<HTMLElement>(
+      'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+    );
+    (firstFocusable ?? popoverEl).focus({ preventScroll: true });
+  }, []);
+
   const popoverNode = (
     <div
       ref={popoverRef}
       role="dialog"
       aria-label="Hebi8 设置"
+      tabIndex={-1}
       data-testid="pa-settings-popover"
       {...stylex.props(
         styles.popover,

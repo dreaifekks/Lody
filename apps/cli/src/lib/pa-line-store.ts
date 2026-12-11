@@ -85,6 +85,7 @@ export const PaUnreadQueueItemSchema = z
     text: z.string(),
     replyTo: PaReplyToSchema.optional(),
     hasAttachments: z.boolean().optional(),
+    isNonHumanWake: z.boolean().optional(),
     readNotified: z.boolean().optional(),
     /** Code-point offset already returned by a partial `lody_pa_read` call. */
     offset: z.number().int().min(0).default(0),
@@ -99,6 +100,7 @@ export type PaUnreadQueueItem = {
   text: string;
   replyTo?: PaReplyTo;
   hasAttachments?: boolean;
+  isNonHumanWake?: boolean;
   readNotified?: boolean;
   offset: number;
 };

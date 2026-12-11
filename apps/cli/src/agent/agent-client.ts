@@ -1357,16 +1357,19 @@ export class AgentClient implements acp.Client {
       return false;
     }
 
-    const size = typeof update.size === 'number' ? update.size : null;
+    const rawSize =
+      typeof update.size === 'number' && Number.isFinite(update.size) && update.size > 0
+        ? update.size
+        : null;
     const used = typeof update.used === 'number' ? update.used : null;
-    if (
-      size !== null &&
-      used !== null &&
-      Number.isFinite(size) &&
-      Number.isFinite(used) &&
-      size >= 0 &&
-      used >= 0
-    ) {
+    if (used !== null && Number.isFinite(used) && used >= 0) {
+      const previousKnownSize =
+        this.latestContextObservation &&
+        Number.isFinite(this.latestContextObservation.size) &&
+        this.latestContextObservation.size > 0
+          ? this.latestContextObservation.size
+          : 0;
+      const size = rawSize ?? previousKnownSize;
       this.latestContextObservation = { size, used };
       this.options.onContextWindowUsageUpdate?.({ size, used });
     }
@@ -2936,7 +2939,9 @@ export class AgentClient implements acp.Client {
               result,
               sessionId,
               antigravityModel,
-              this.latestContextObservation?.size
+              this.latestContextObservation && this.latestContextObservation.size > 0
+                ? this.latestContextObservation.size
+                : undefined
             );
             if (usage) this.options.onUsageUpdate?.(usage, usageAccountingId);
           })

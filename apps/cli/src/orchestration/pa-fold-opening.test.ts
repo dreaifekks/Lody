@@ -13,6 +13,7 @@ import {
   PA_FOLD_OPENING_MAX_TOKENS,
   PA_LINE_EXPAND_MAX_BYTES,
   PA_NETWORK_DELTA_MAX_TOKENS,
+  buildPaFallbackSegmentSummary,
   buildPaFoldOpening,
   buildPaNetworkDelta,
   expandPaLineNode,
@@ -225,5 +226,44 @@ describe('PA fold opening, network_delta watermark, and <=32KiB node expand', ()
       PA_LINE_EXPAND_MAX_BYTES
     );
     expect(page2.turns?.[0]?.charOffset).toBe(page1.nextCharOffset);
+  });
+
+  it('excludes unattributed _lodyAutomation wakes from recentUserMessages and fallback summaries while keeping explicit human pasted text', () => {
+    const history: SessionHistoryInput[] = [
+      {
+        id: 'u-auto-no-author',
+        role: 'user',
+        timestamp: '2026-12-07T09:00:00.000Z',
+        fileDiff: [],
+        inputConfig: { _lodyAutomation: { ruleId: 'ext-check-1' } },
+        items: [{ type: 'text', text: '普通巡检文本没有特殊前缀' }],
+      },
+      {
+        id: 'u-human-pasted-sched',
+        role: 'user',
+        timestamp: '2026-12-07T09:01:00.000Z',
+        fileDiff: [],
+        author: { v: 1, kind: 'human', userId: 'me' },
+        items: [{ type: 'text', text: 'Scheduled task: backup failed — 帮我看一下' }],
+      },
+      {
+        id: 'pa-react-hidden',
+        role: 'user',
+        timestamp: '2026-12-07T09:02:00.000Z',
+        fileDiff: [],
+        items: [{ type: 'text', text: '[Reaction] 👍' }],
+      },
+    ];
+    const { recentUserMessages } = extractRecentPaContext(history);
+    expect(recentUserMessages.map((m) => m.turnId)).toEqual(['u-human-pasted-sched']);
+
+    const fallback = buildPaFallbackSegmentSummary(
+      history,
+      '2026-12-07T09:00:00.000Z',
+      '2026-12-07T09:02:00.000Z',
+      1
+    );
+    expect(fallback.title).toContain('Scheduled task: backup failed');
+    expect(fallback.summary).not.toContain('普通巡检文本没有特殊前缀');
   });
 });

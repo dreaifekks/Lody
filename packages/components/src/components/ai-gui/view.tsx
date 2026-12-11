@@ -3086,11 +3086,20 @@ export const buildChatVirtualRows = ({
     };
   };
 
+  const isHiddenPaPlaceholder = (entry: ChatStreamItem | undefined): boolean =>
+    Boolean(
+      paMode &&
+      entry?.type === 'placeholder' &&
+      entry.row.role === 'user' &&
+      entry.row.id.startsWith('pa-react-')
+    );
+
   for (let position = 0; position < items.length; position += 1) {
     const item = items[position];
     // Empty presentation must not seed Virtua's size cache for the first row.
     if (!item || item.type === 'empty') continue;
     if (item.type === 'placeholder') {
+      if (isHiddenPaPlaceholder(item)) continue;
       // No per-row cache: `TurnPlaceholderRow` is memoized on `item.row`, which
       // `buildChatStreamItems` already keeps stable, so the row object is never
       // compared by identity (unlike an assistant row, which is passed whole).
@@ -3116,7 +3125,14 @@ export const buildChatVirtualRows = ({
     }
 
     const message = item.message;
-    const nextItem = items[position + 1];
+    let nextLookahead = position + 1;
+    while (
+      nextLookahead < items.length &&
+      (items[nextLookahead]?.type === 'empty' || isHiddenPaPlaceholder(items[nextLookahead]))
+    ) {
+      nextLookahead += 1;
+    }
+    const nextItem = items[nextLookahead];
     const nextIsUser =
       nextItem?.type === 'message'
         ? nextItem.message.role === 'user'
@@ -3149,7 +3165,7 @@ export const buildChatVirtualRows = ({
         let scanPos = position + 1;
         while (scanPos < items.length) {
           const candidate = items[scanPos];
-          if (!candidate || candidate.type === 'empty') {
+          if (!candidate || candidate.type === 'empty' || isHiddenPaPlaceholder(candidate)) {
             scanPos += 1;
             continue;
           }

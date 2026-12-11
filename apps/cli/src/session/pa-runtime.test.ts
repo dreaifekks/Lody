@@ -12,6 +12,8 @@ import type {
   WorkspaceId,
 } from '@lody/shared';
 import { applyHistoryAction } from '@lody/shared/session-data';
+import { AgentClient } from '@/agent/agent-client';
+import type { Logger } from '@/utils/logger';
 import { PaLineStore } from '@/lib/pa-line-store';
 import { findNextDispatchableUserTurn } from './session-dispatch-logic';
 import { PA_READ_MAX_BYTES, PaRuntime } from './pa-runtime';
@@ -1679,12 +1681,6 @@ describe('PaRuntime deterministic full-duplex lifecycle', () => {
           text: '第一句人类消息',
           timestamp: '2026-12-07T14:01:00.000Z',
         },
-        {
-          userTurnId: 'wake-auto-2',
-          text: 'Results returned by delegated work',
-          timestamp: '2026-12-07T14:01:00.500Z',
-          isNonHumanWake: true,
-        },
       ],
       { holdMs: 1800 }
     );
@@ -1694,6 +1690,11 @@ describe('PaRuntime deterministic full-duplex lifecycle', () => {
     const flushHumanFirst = await runtime.ingestPendingBatch(
       paSessionId,
       [
+        {
+          userTurnId: 'human-held-1',
+          text: '第一句人类消息',
+          timestamp: '2026-12-07T14:01:00.000Z',
+        },
         {
           userTurnId: 'wake-auto-2',
           text: 'Results returned by delegated work',
@@ -1707,6 +1708,7 @@ describe('PaRuntime deterministic full-duplex lifecycle', () => {
       action: 'dispatch_now',
       representativeTurnId: 'human-held-1',
     });
+    expect(runtime.getHoldingCount(paSessionId)).toBe(0);
     const humanRound = await runtime.beginRound({
       sessionId: paSessionId,
       userTurnId: 'human-held-1',
@@ -1768,6 +1770,284 @@ describe('PaRuntime deterministic full-duplex lifecycle', () => {
     expect(stampedPayloads[0]?.parts).toEqual(first.paSay.parts);
     expect(Date.parse(first.paSay.timestamp!)).toBe(fixedNow);
     expect(Date.parse(second.paSay.timestamp!)).toBe(fixedNow + 1);
+
+    runtime.dispose();
+  });
+
+  it('persists non-human wake identity across PaRuntime restart and backfills legacy unread-queue.json from history', async () => {
+    const dispatched: string[] = [];
+    const runtime1 = new PaRuntime({
+      workspaceId,
+      hostMachineId,
+      lineStore: store,
+      callbacks: {
+        scheduleDispatch: (_sid, turnId) => {
+          dispatched.push(turnId);
+        },
+      },
+    });
+
+    await runtime1.beginRound({
+      sessionId: paSessionId,
+      userTurnId: 'u-root',
+      assistantTurnId: 'a-root',
+      rawPromptText: '开始巡检',
+      freshAcpSession: false,
+    });
+    await runtime1.ingestPendingBatch(
+      paSessionId,
+      [
+        {
+          userTurnId: 'u-h1',
+          text: '第一句人类补充',
+          timestamp: '2026-12-07T16:00:01.000Z',
+          isNonHumanWake: false,
+        },
+        {
+          userTurnId: 'u-auto-ext',
+          text: '普通巡检文本没有特殊前缀',
+          timestamp: '2026-12-07T16:00:02.000Z',
+          isNonHumanWake: true,
+        },
+        {
+          userTurnId: 'u-h2',
+          text: '第二句人类补充',
+          timestamp: '2026-12-07T16:00:03.000Z',
+          isNonHumanWake: false,
+        },
+      ],
+      { holdMs: 1800 }
+    );
+    runtime1.dispose();
+
+    const persisted = await store.readUnreadQueue(workspaceId);
+    expect(persisted.map((i) => [i.userTurnId, i.isNonHumanWake])).toEqual([
+      ['u-h1', undefined],
+      ['u-auto-ext', true],
+      ['u-h2', undefined],
+    ]);
+
+    const runtime2 = new PaRuntime({
+      workspaceId,
+      hostMachineId,
+      lineStore: store,
+      callbacks: {
+        scheduleDispatch: (_sid, turnId) => {
+          dispatched.push(turnId);
+        },
+      },
+    });
+    await runtime2.beginRound({
+      sessionId: paSessionId,
+      userTurnId: 'u-root-2',
+      assistantTurnId: 'a-root-2',
+      rawPromptText: '恢复后回合',
+      freshAcpSession: false,
+    });
+    const finish1 = await runtime2.finishRound({
+      sessionId: paSessionId,
+      cancelled: false,
+      stopReason: 'end_turn',
+    });
+    expect(finish1.flushedUnreadCount).toBe(1);
+    expect(finish1.representativeTurnId).toBe('u-h1');
+    const releasedAfter1 = await store.readReleasedBatches(workspaceId);
+    expect(releasedAfter1.find((b) => b.representativeTurnId === 'u-h1')?.memberTurnIds).toEqual([
+      'u-h1',
+    ]);
+    runtime2.dispose();
+
+    await store.writeUnreadQueue(workspaceId, [
+      {
+        id: 'u-leg-h1',
+        userTurnId: 'u-leg-h1',
+        userId: 'user',
+        timestamp: '2026-12-07T16:10:01.000Z',
+        text: '人类第一句',
+        offset: 0,
+      },
+      {
+        id: 'u-leg-auto',
+        userTurnId: 'u-leg-auto',
+        userId: 'user',
+        timestamp: '2026-12-07T16:10:02.000Z',
+        text: '普通巡检文本没有特殊前缀',
+        offset: 0,
+      },
+      {
+        id: 'u-leg-h2',
+        userTurnId: 'u-leg-h2',
+        userId: 'user',
+        timestamp: '2026-12-07T16:10:03.000Z',
+        text: '人类第二句',
+        offset: 0,
+      },
+    ]);
+    const legacyHistory: SessionHistoryInput[] = [
+      {
+        id: 'u-leg-h1',
+        role: 'user',
+        timestamp: '2026-12-07T16:10:01.000Z',
+        fileDiff: [],
+        author: { v: 1, kind: 'human', userId: 'me' },
+        items: [{ type: 'text', text: '人类第一句' }],
+      },
+      {
+        id: 'u-leg-auto',
+        role: 'user',
+        timestamp: '2026-12-07T16:10:02.000Z',
+        fileDiff: [],
+        inputConfig: { _lodyAutomation: { ruleId: 'ext-check' } },
+        items: [{ type: 'text', text: '普通巡检文本没有特殊前缀' }],
+      },
+      {
+        id: 'u-leg-h2',
+        role: 'user',
+        timestamp: '2026-12-07T16:10:03.000Z',
+        fileDiff: [],
+        author: { v: 1, kind: 'human', userId: 'me' },
+        items: [{ type: 'text', text: '人类第二句' }],
+      },
+    ];
+    const runtime3 = new PaRuntime({
+      workspaceId,
+      hostMachineId,
+      lineStore: store,
+      callbacks: {
+        readSessionHistory: async () => legacyHistory,
+        scheduleDispatch: (_sid, turnId) => {
+          dispatched.push(turnId);
+        },
+      },
+    });
+    const finishLegacy = await runtime3.finishRound({
+      sessionId: paSessionId,
+      cancelled: false,
+      stopReason: 'end_turn',
+    });
+    expect(finishLegacy.flushedUnreadCount).toBe(1);
+    expect(finishLegacy.representativeTurnId).toBe('u-leg-h1');
+    runtime3.dispose();
+  });
+
+  it('does not extend HoldMS timer when watcher rescans the same held human turn', async () => {
+    const dispatched: string[] = [];
+    let resolveDispatch!: () => void;
+    const dispatchReady = new Promise<void>((resolve) => {
+      resolveDispatch = resolve;
+    });
+    const runtime = new PaRuntime({
+      workspaceId,
+      hostMachineId,
+      lineStore: store,
+      callbacks: {
+        scheduleDispatch: (_sid, turnId) => {
+          dispatched.push(turnId);
+          resolveDispatch();
+        },
+      },
+    });
+
+    const first = await runtime.ingestPendingBatch(
+      paSessionId,
+      [
+        {
+          userTurnId: 'u-hold-only',
+          text: '等一下看还有没有补充',
+          timestamp: '2026-12-07T17:00:00.000Z',
+        },
+      ],
+      { holdMs: 1800 }
+    );
+    expect(first).toEqual({ action: 'holding', holdMs: 1800 });
+
+    await vi.advanceTimersByTimeAsync(1700);
+    expect(dispatched).toEqual([]);
+
+    const rescan = await runtime.ingestPendingBatch(
+      paSessionId,
+      [
+        {
+          userTurnId: 'u-hold-only',
+          text: '等一下看还有没有补充',
+          timestamp: '2026-12-07T17:00:00.000Z',
+        },
+      ],
+      { holdMs: 1800 }
+    );
+    expect(rescan).toEqual({ action: 'holding', holdMs: 1800 });
+
+    await vi.advanceTimersByTimeAsync(150);
+    await dispatchReady;
+    expect(dispatched).toEqual(['u-hold-only']);
+
+    runtime.dispose();
+  });
+
+  it('triggers 250k auto-fold when real AgentClient receives ACP usage_update omitting size', async () => {
+    let latestUsage: { size: number; used: number } | undefined;
+    const silentLogger: Logger = {
+      debug: vi.fn(),
+      trace: vi.fn(),
+      info: vi.fn(),
+      warn: vi.fn(),
+      error: vi.fn(),
+      success: vi.fn(),
+      setLevel: vi.fn(),
+      setDebug: vi.fn(),
+      child: vi.fn(() => silentLogger),
+      close: vi.fn(async () => undefined),
+    };
+    const client = new AgentClient({
+      logger: silentLogger,
+      sessionId: paSessionId,
+      terminalManager: {} as never,
+      onUpdateMessage: vi.fn(),
+      onRequestPermission: vi.fn(),
+      onContextWindowUsageUpdate: (usage) => {
+        latestUsage = usage;
+      },
+    });
+
+    const handleUsageUpdate = (
+      client as unknown as { handleUsageUpdate: (update: unknown) => boolean }
+    ).handleUsageUpdate.bind(client);
+
+    expect(handleUsageUpdate({ sessionUpdate: 'usage_update', used: 250_000 })).toBe(true);
+    expect(latestUsage).toEqual({ size: 0, used: 250_000 });
+
+    const runtime = new PaRuntime({
+      workspaceId,
+      hostMachineId,
+      lineStore: store,
+      callbacks: {
+        readSessionMeta: async () =>
+          ({
+            id: paSessionId,
+            contextWindowUsage: latestUsage,
+          }) as SessionMeta,
+      },
+    });
+    const outcome = await runtime.finishRound({
+      sessionId: paSessionId,
+      cancelled: false,
+      stopReason: 'end_turn',
+    });
+    expect(outcome.shouldAutoFold).toBe(true);
+
+    expect(handleUsageUpdate({ sessionUpdate: 'usage_update', size: 200_000, used: 50_000 })).toBe(
+      true
+    );
+    expect(latestUsage).toEqual({ size: 200_000, used: 50_000 });
+    expect(handleUsageUpdate({ sessionUpdate: 'usage_update', used: 80_000 })).toBe(true);
+    expect(latestUsage).toEqual({ size: 200_000, used: 80_000 });
+
+    const outcome200k = await runtime.finishRound({
+      sessionId: paSessionId,
+      cancelled: false,
+      stopReason: 'end_turn',
+    });
+    expect(outcome200k.shouldAutoFold).toBe(true);
 
     runtime.dispose();
   });

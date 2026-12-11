@@ -1,4 +1,5 @@
 import {
+  classifyPaUserTurn,
   estimateTokenCount,
   extractPaVisibleAssistantText,
   HEBI8_PA_TITLE,
@@ -24,11 +25,13 @@ import type {
 import {
   extractVisibleTurnText,
   formatElapsedInterval,
-  isHumanUserTurn,
   truncateToTokenBudget,
   type CoordinatorQaExchange,
   type CoordinatorUserUtterance,
 } from './board-fold-opening';
+
+const isPaHumanUserTurn = (entry: SessionHistoryInput): boolean =>
+  entry.role === 'user' && classifyPaUserTurn(entry).kind === 'human';
 
 export const PA_FOLD_OPENING_MAX_TOKENS = 14_000;
 export const PA_NETWORK_DELTA_MAX_TOKENS = 4_000;
@@ -99,7 +102,7 @@ export function extractRecentPaContext(history: readonly SessionHistoryInput[]):
     ) {
       continue;
     }
-    if (isHumanUserTurn(entry)) {
+    if (isPaHumanUserTurn(entry)) {
       userEntries.push(entry);
     } else if (entry.role === 'assistant' && entry.userTurnId) {
       const text = extractPaVisibleTurnText(entry);
@@ -148,7 +151,7 @@ export function buildPaFallbackSegmentSummary(
   for (const entry of segmentEntries) {
     const text = extractPaVisibleTurnText(entry);
     if (!text) continue;
-    if (isHumanUserTurn(entry)) userTexts.push(text);
+    if (isPaHumanUserTurn(entry)) userTexts.push(text);
     else if (entry.role === 'assistant') lastAssistantText = text;
   }
   const firstUser = userTexts[0];
@@ -430,7 +433,9 @@ function buildExpandGuideSection(input: {
 }): string {
   const interval = formatElapsedInterval(input.lastSegmentEndedAtIso, input.nowIso);
   const usageLine = input.usage
-    ? `Previous segment usage: ${input.usage.used} / ${input.usage.size} tokens.`
+    ? input.usage.size > 0
+      ? `Previous segment usage: ${input.usage.used} / ${input.usage.size} tokens.`
+      : `Previous segment usage: ${input.usage.used} tokens.`
     : 'Previous segment usage: unavailable.';
   return truncateToTokenBudget(
     [

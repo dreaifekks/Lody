@@ -11,12 +11,12 @@ import {
 } from './permission-request';
 import type { MessageContent } from '../ai';
 import {
-  doesProvisionalPaSayMatchAuthoritative,
   extractPaSayFromToolCall,
   isPaSayToolCall,
   isProvisionalPaSay,
   paSayContentSignature,
   parsePaSayFromMeta,
+  selectProvisionalPaSayMatchIndex,
   stampPaSayOntoMeta,
   type PaDeliveryState,
   type PaSayPayload,
@@ -528,7 +528,6 @@ export function applyHistoryAction(
       const target = history.find((entry) => entry.id === action.turnId);
       if (!target) return { turns: history, matched: false };
       target.items ??= [];
-      const incomingSignature = paSayContentSignature(action.paSay);
       const bySpokeId = target.items.find(
         (item): item is Extract<MessageContent, { type: 'tool_call' }> =>
           item.type === 'tool_call' &&
@@ -545,33 +544,53 @@ export function applyHistoryAction(
       if (!bySpokeId && !byToolCallId && action.toolCallId === undefined) {
         const provisionalCandidates: Array<{
           item: Extract<MessageContent, { type: 'tool_call' }>;
-          extracted: PaSayPayload | null;
+          payload: PaSayPayload | null;
+          isInProgress: boolean;
         }> = [];
-        for (let idx = target.items.length - 1; idx >= 0; idx -= 1) {
+        const existingSynthetics: PaSayPayload[] = [];
+        for (let idx = 0; idx < target.items.length; idx += 1) {
           const item = target.items[idx]!;
           if (item.type !== 'tool_call' || item.status === 'failed') continue;
-          if (!isPaSayToolCall(item)) continue;
           const existingMetaSay = parsePaSayFromMeta(item._meta);
+          if (item.toolCallId.startsWith('pa_say_')) {
+            if (existingMetaSay) existingSynthetics.push(existingMetaSay);
+            continue;
+          }
+          if (!isPaSayToolCall(item)) continue;
           if (existingMetaSay && !isProvisionalPaSay(existingMetaSay, item.toolCallId)) {
             continue;
           }
           const extracted = extractPaSayFromToolCall(item) ?? existingMetaSay;
-          provisionalCandidates.push({ item, extracted });
+          provisionalCandidates.push({
+            item,
+            payload: extracted,
+            isInProgress: item.status !== 'completed',
+          });
         }
-        byProvisional =
-          provisionalCandidates.find(
-            (candidate) =>
-              candidate.extracted !== null &&
-              paSayContentSignature(candidate.extracted) === incomingSignature
-          )?.item ??
-          provisionalCandidates.find(
-            (candidate) =>
-              candidate.extracted !== null &&
-              doesProvisionalPaSayMatchAuthoritative(candidate.extracted, action.paSay)
-          )?.item ??
-          provisionalCandidates.find(
-            (candidate) => candidate.extracted === null && candidate.item.status !== 'completed'
-          )?.item;
+        const pairedBySynthetic = new Set<number>();
+        for (const syntheticSay of existingSynthetics) {
+          const available = provisionalCandidates
+            .map((candidate, idx) => ({ idx, candidate }))
+            .filter(({ idx }) => !pairedBySynthetic.has(idx));
+          const matchedLocal = selectProvisionalPaSayMatchIndex(
+            available.map(({ candidate }) => candidate),
+            syntheticSay,
+            { allowPrefix: false }
+          );
+          if (matchedLocal >= 0) {
+            pairedBySynthetic.add(available[matchedLocal]!.idx);
+          }
+        }
+        const unclaimedCandidates = provisionalCandidates.filter(
+          (_, idx) => !pairedBySynthetic.has(idx)
+        );
+        const matchIdx = selectProvisionalPaSayMatchIndex(unclaimedCandidates, action.paSay, {
+          allowPrefix: true,
+          allowSoleEmptyInProgress: true,
+        });
+        if (matchIdx >= 0) {
+          byProvisional = unclaimedCandidates[matchIdx]!.item;
+        }
       }
       const existing = bySpokeId ?? byToolCallId ?? byProvisional;
       const targetTurnMs = Date.parse(target.timestamp);
@@ -627,7 +646,12 @@ export function applyHistoryAction(
           existingMetaLody.paSayTimestamp.trim().length > 0
             ? existingMetaLody.paSayTimestamp.trim()
             : undefined;
-        const existingTs = parsePaSayFromMeta(existing._meta)?.timestamp ?? existingSiblingTs;
+        const existingRecordedTs =
+          typeof existing.recordedAtMs === 'number' && Number.isFinite(existing.recordedAtMs)
+            ? new Date(existing.recordedAtMs).toISOString()
+            : undefined;
+        const existingTs =
+          parsePaSayFromMeta(existing._meta)?.timestamp ?? existingSiblingTs ?? existingRecordedTs;
         const resolvedTimestamp = resolveMonotonicTimestamp(existingTs, action.paSay.timestamp);
         const finalPayload: PaSayPayload = {
           ...action.paSay,

@@ -751,7 +751,6 @@ export function collectPaAssistantTimelineUnits(args: {
   const {
     items,
     messageTimestamp,
-    endedAt,
     surfaceKey = '',
     suppressedDelegations,
     suppressedDelegationSessionIds,
@@ -783,12 +782,7 @@ export function collectPaAssistantTimelineUnits(args: {
       } else {
         const previous = units[units.length - 1];
         if (previous?.kind !== 'fallback_text') {
-          const endedMs = parseTimestampMs(endedAt);
-          const atMs = Math.max(
-            monotonicMs,
-            maxToolRecordedAtMs,
-            Number.isFinite(endedMs) ? endedMs : -Infinity
-          );
+          const atMs = Math.max(monotonicMs, maxToolRecordedAtMs);
           monotonicMs = atMs;
           units.push({
             unitKey: `fallback:${itemIndex}`,
@@ -810,11 +804,14 @@ export function collectPaAssistantTimelineUnits(args: {
           typeof item.recordedAtMs === 'number' && Number.isFinite(item.recordedAtMs)
             ? item.recordedAtMs
             : Number.NaN;
-        const candidateMs = Number.isFinite(sayMsRaw)
-          ? sayMsRaw
-          : Number.isFinite(toolRecordedMs)
-            ? toolRecordedMs
-            : monotonicMs;
+        const candidateMs =
+          Number.isFinite(sayMsRaw) && Number.isFinite(toolRecordedMs)
+            ? Math.min(sayMsRaw, toolRecordedMs)
+            : Number.isFinite(sayMsRaw)
+              ? sayMsRaw
+              : Number.isFinite(toolRecordedMs)
+                ? toolRecordedMs
+                : monotonicMs;
         const atMs = Math.max(candidateMs, monotonicMs);
         monotonicMs = atMs;
         if (canonicalSay.say.parts.length > 0) {
@@ -1172,6 +1169,7 @@ type PaTimelineEntry =
       key: string;
       toolCallId: string;
       authoritative: boolean;
+      interactive: boolean;
       say: PaSayPayload;
       part: string;
       partIdx: number;
@@ -1245,7 +1243,7 @@ export function PaAssistantTurnView({
   let fallbackIndex = 0;
 
   const pushSaySegments = (resolved: (typeof resolvedPaSays)[number]) => {
-    const { say, toolCallId, authoritative } = resolved;
+    const { say, toolCallId, authoritative, interactive } = resolved;
     const unitKey = `say:${toolCallId}`;
     const resolvedQuote = say.replyTo ? quoteLookup?.get(say.replyTo) : undefined;
     const tsLabel = formatPaTimestamp(say.timestamp ?? effectiveTimestamp);
@@ -1256,6 +1254,7 @@ export function PaAssistantTurnView({
         key: `${toolCallId}:${partIdx}`,
         toolCallId,
         authoritative,
+        interactive,
         say,
         part,
         partIdx,
@@ -1492,7 +1491,8 @@ export function PaAssistantTurnView({
         }
         const nextEntry = visibleEntries[idx + 1];
         const segmentTargetId = paSayPartTargetId(entry.say.spokeId, entry.partIdx);
-        const segmentReactions = entry.authoritative
+        const canInteract = entry.interactive;
+        const segmentReactions = canInteract
           ? (userReactionsByTargetId?.get(segmentTargetId) ?? [])
           : [];
         return (
@@ -1511,11 +1511,11 @@ export function PaAssistantTurnView({
             avatar={avatar}
             quickReactions={quickReactions}
             reactions={segmentReactions}
-            isStreaming={(!entry.authoritative || isTailStreaming) && idx === lastBubbleIndex}
+            isStreaming={(!canInteract || isTailStreaming) && idx === lastBubbleIndex}
             conversationFontSize={conversationFontSize}
             onFilePathClick={onFilePathClick}
-            onReplyTo={entry.authoritative ? onReplyTo : undefined}
-            onToggleReaction={entry.authoritative ? onToggleReaction : undefined}
+            onReplyTo={canInteract ? onReplyTo : undefined}
+            onToggleReaction={canInteract ? onToggleReaction : undefined}
           />
         );
       })}

@@ -5,8 +5,15 @@ import { radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { Button } from '@lody/ui/button';
 import { PopupContainerProvider } from '@lody/ui/popup-container';
 import { ArrowDown, ArrowUp, GitBranch, MessageSquarePlus, SlidersHorizontal } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
-import { createPortal } from 'react-dom';
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+} from 'react';
 import {
   HEBI8_PA_DEFAULT_HOLD_MS,
   HEBI8_PA_DEFAULT_QUICK_REACTIONS,
@@ -34,10 +41,13 @@ import {
   PaContextTreePanel,
   PaConversationContext,
   PaFoldRolloverDivider,
+  PaHeaderActions,
   PaReplyChip,
   PaSettingsPopover,
   PaSystemWakePill,
+  PaToolbarActionsPortal,
   PaUserBubbleView,
+  resolvePaHeaderActionsMountTarget,
   type PaAttentionPromptItem,
   type PaToggleReactionInput,
 } from '@/components/pa';
@@ -57,7 +67,11 @@ import {
   SessionConversationPage,
   SessionConversationPageHeader,
 } from '@/components/sessions/session-conversation-page';
-import { createThemeCssVariables, getBundledVSCodeThemeByIdSync } from '@/lib/vscode-theme';
+import {
+  applyVSCodeThemeCssVariables,
+  createThemeCssVariables,
+  getBundledVSCodeThemeByIdSync,
+} from '@/lib/vscode-theme';
 import { productDarkPalette, productLightPalette } from '@/lib/vscode-theme/lody-ui-palette.stylex';
 import type { SidebarUpdatedItem } from '@/components/sidebar-updated-session-list';
 import type { ComposerInputElement } from '@/ui/mention/composer-input';
@@ -655,6 +669,32 @@ type StoryUserMessage = {
   reactions?: string[];
 };
 
+function useSyncStoryRootTheme(themeMode: 'light' | 'dark') {
+  useLayoutEffect(() => {
+    if (typeof document === 'undefined') return undefined;
+    const root = document.documentElement;
+    const prevClassName = root.className;
+    const prevDataTheme = root.getAttribute('data-theme');
+    const prevColorScheme = root.style.colorScheme;
+    const bundled = getBundledVSCodeThemeByIdSync(themeMode === 'dark' ? 'vesper' : 'lody-light');
+    const applied = bundled ? applyVSCodeThemeCssVariables(root, bundled) : null;
+    root.classList.remove('light', 'dark');
+    root.classList.add(themeMode);
+    root.setAttribute('data-theme', themeMode);
+    root.style.colorScheme = themeMode;
+    return () => {
+      applied?.dispose();
+      root.className = prevClassName;
+      if (prevDataTheme === null) {
+        root.removeAttribute('data-theme');
+      } else {
+        root.setAttribute('data-theme', prevDataTheme);
+      }
+      root.style.colorScheme = prevColorScheme;
+    };
+  }, [themeMode]);
+}
+
 function Hebi8PaShowcase({
   themeMode,
   initialMessageStyle = 'lody',
@@ -680,6 +720,7 @@ function Hebi8PaShowcase({
   showFallbackTurn?: boolean;
   showNativeSurfacesTurn?: boolean;
 }) {
+  useSyncStoryRootTheme(themeMode);
   const [treeOpen, setTreeOpen] = useState(initialTreeOpen);
   const [settingsOpen, setSettingsOpen] = useState(initialSettingsOpen);
   const [focusRequest, setFocusRequest] = useState<{ nodeId: string; seq: number } | null>(
@@ -1326,6 +1367,7 @@ export const LightConversation: Story = {
 };
 
 export const DarkConversationWithContextTree: Story = {
+  globals: { theme: 'dark' },
   args: {
     themeMode: 'dark',
     initialTreeOpen: true,
@@ -1348,6 +1390,7 @@ export const LightSettingsPopover: Story = {
 };
 
 export const TelegramStyleDark: Story = {
+  globals: { theme: 'dark' },
   args: {
     themeMode: 'dark',
     initialMessageStyle: 'telegram',
@@ -1369,6 +1412,7 @@ function Hebi8SettingsPageShowcase({
   themeMode: 'light' | 'dark';
   uninitializedWithError?: boolean;
 }) {
+  useSyncStoryRootTheme(themeMode);
   const [setting, setSetting] = useState<WorkspaceHebi8PaSetting | null>(() =>
     uninitializedWithError
       ? null
@@ -1430,6 +1474,7 @@ function Hebi8SettingsPageShowcase({
 }
 
 function SidebarWithRealLoroSidebarShowcase({ themeMode }: { themeMode: 'light' | 'dark' }) {
+  useSyncStoryRootTheme(themeMode);
   const [selected, setSelected] = useState<'hebi8' | string>('hebi8');
   const themeVars = useMemo(() => {
     const bundled = getBundledVSCodeThemeByIdSync(themeMode === 'dark' ? 'vesper' : 'lody-light');
@@ -1520,6 +1565,7 @@ const STORY_OFFLINE_CONVEX_AUTH: AuthenticatedConvexContextValue = {
 };
 
 function RealComposerBottomScrollShowcase({ themeMode }: { themeMode: 'light' | 'dark' }) {
+  useSyncStoryRootTheme(themeMode);
   const existingConvexAuth = useOptionalAuthenticatedConvex();
   const [prompt, setPrompt] = useState('');
   const [blockerVisible, setBlockerVisible] = useState(true);
@@ -1737,20 +1783,24 @@ export const SettingsHebi8Page: StoryObj<typeof Hebi8SettingsPageShowcase> = {
 };
 
 export const SettingsHebi8PageDark: StoryObj<typeof Hebi8SettingsPageShowcase> = {
+  globals: { theme: 'dark' },
   render: () => <Hebi8SettingsPageShowcase themeMode="dark" />,
 };
 
 export const SettingsHebi8InitError: StoryObj<typeof Hebi8SettingsPageShowcase> = {
+  globals: { theme: 'dark' },
   render: () => <Hebi8SettingsPageShowcase themeMode="dark" uninitializedWithError />,
 };
 
 export const SidebarWithRealLoroSidebar: StoryObj<typeof SidebarWithRealLoroSidebarShowcase> = {
+  globals: { theme: 'dark' },
   render: () => <SidebarWithRealLoroSidebarShowcase themeMode="dark" />,
 };
 
 export const AttentionPromptsBottomScrollRealComposer: StoryObj<
   typeof RealComposerBottomScrollShowcase
 > = {
+  globals: { theme: 'dark' },
   render: () => <RealComposerBottomScrollShowcase themeMode="dark" />,
 };
 
@@ -1761,6 +1811,7 @@ function DesktopPortalToolbarShowcase({
   themeMode: 'light' | 'dark';
   initialSettingsOpen?: boolean;
 }) {
+  useSyncStoryRootTheme(themeMode);
   const [shellEl, setShellEl] = useState<HTMLDivElement | null>(null);
   const [toolbarHostEl, setToolbarHostEl] = useState<HTMLDivElement | null>(null);
   const [treeOpen, setTreeOpen] = useState(false);
@@ -1780,7 +1831,7 @@ function DesktopPortalToolbarShowcase({
     attentionPromptScope: 'low_stimulus',
   });
   const treeBtnRef = useRef<HTMLButtonElement | null>(null);
-  const settingsBtnRef = useRef<HTMLButtonElement | null>(null);
+  const closeSettings = useCallback(() => setSettingsOpen(false), []);
   const themeVars = useMemo(() => {
     const bundled = getBundledVSCodeThemeByIdSync(themeMode === 'dark' ? 'vesper' : 'lody-light');
     return bundled ? (createThemeCssVariables(bundled) as CSSProperties) : undefined;
@@ -1806,74 +1857,51 @@ function DesktopPortalToolbarShowcase({
     [setting.avatar, setting.displayName, setting.messageStyle, setting.quickReactions]
   );
 
-  const portalToolbarNode = (
-    <div {...stylex.props(storyStyles.desktopToolbarRow)}>
-      <div {...stylex.props(storyStyles.headerActions)}>
-        <Button
-          ref={treeBtnRef}
-          variant="ghost"
-          size="small"
-          icon
-          aria-label="上下文"
-          aria-pressed={treeOpen}
-          data-testid="pa-header-tree-toggle"
-          onClick={() => {
-            setTreeOpen((prev) => !prev);
-            setSettingsOpen(false);
-          }}
-        >
-          <GitBranch size={16} {...stylex.props(treeOpen && storyStyles.headerIconActive)} />
-        </Button>
-        <Button
-          ref={settingsBtnRef}
-          variant="ghost"
-          size="small"
-          icon
-          aria-label="Hebi8 设置"
-          aria-pressed={settingsOpen}
-          data-testid="pa-header-settings-toggle"
-          onClick={() => setSettingsOpen((prev) => !prev)}
-        >
-          <SlidersHorizontal
-            size={16}
-            {...stylex.props(settingsOpen && storyStyles.headerIconActive)}
-          />
-        </Button>
-        {settingsOpen ? (
-          <PaSettingsPopover
-            setting={setting}
-            machines={SYNTHETIC_MACHINES}
-            anchorRef={settingsBtnRef}
-            onClose={(reason) => {
-              setSettingsOpen(false);
-              if (reason !== 'outside') {
-                settingsBtnRef.current?.focus();
-              }
-            }}
-            onSelectHost={(hostMachineId) => {
-              setSetting((prev) => ({ ...prev, hostMachineId }));
-              setLastAction(`host:${hostMachineId}`);
-            }}
-            onChangeHoldMs={(holdMs) => {
-              setSetting((prev) => ({ ...prev, holdMs }));
-              setLastAction(`hold:${holdMs}`);
-            }}
-            onChangeMessageStyle={(messageStyle) => {
-              setSetting((prev) => ({ ...prev, messageStyle }));
-              setLastAction(`style:${messageStyle}`);
-            }}
-            onChangeLegacyBoardsMode={(legacyBoardsMode) => {
-              setSetting((prev) => ({ ...prev, legacyBoardsMode }));
-              setLastAction(`boards:${legacyBoardsMode}`);
-            }}
-            onOpenAllSettings={() => {
-              setSettingsOpen(false);
-              setLastAction('open:settings');
-            }}
-          />
-        ) : null}
-      </div>
-    </div>
+  const mountTarget = resolvePaHeaderActionsMountTarget({
+    isPaConversation: true,
+    hasPaSetting: true,
+    isVisible: true,
+    hideHeader: true,
+    headerVariant: 'page',
+    hasToolbarContainer: Boolean(toolbarHostEl),
+    hasPaActionsContainer: false,
+  });
+
+  const paHeaderActionsNode = (
+    <PaHeaderActions
+      setting={setting}
+      machines={SYNTHETIC_MACHINES}
+      treeOpen={treeOpen}
+      settingsOpen={settingsOpen}
+      isVisible
+      treeTriggerRef={treeBtnRef}
+      onToggleTree={() => {
+        setTreeOpen((prev) => !prev);
+        setSettingsOpen(false);
+      }}
+      onToggleSettings={() => setSettingsOpen((prev) => !prev)}
+      onCloseSettings={closeSettings}
+      onSelectHost={(hostMachineId) => {
+        setSetting((prev) => ({ ...prev, hostMachineId }));
+        setLastAction(`host:${hostMachineId}`);
+      }}
+      onChangeHoldMs={(holdMs) => {
+        setSetting((prev) => ({ ...prev, holdMs }));
+        setLastAction(`hold:${holdMs}`);
+      }}
+      onChangeMessageStyle={(messageStyle) => {
+        setSetting((prev) => ({ ...prev, messageStyle }));
+        setLastAction(`style:${messageStyle}`);
+      }}
+      onChangeLegacyBoardsMode={(legacyBoardsMode) => {
+        setSetting((prev) => ({ ...prev, legacyBoardsMode }));
+        setLastAction(`boards:${legacyBoardsMode}`);
+      }}
+      onOpenAllSettings={() => {
+        setSettingsOpen(false);
+        setLastAction('open:settings');
+      }}
+    />
   );
 
   return (
@@ -1896,13 +1924,18 @@ function DesktopPortalToolbarShowcase({
                 />
               </div>
 
-              {toolbarHostEl &&
-                createPortal(
+              <PaToolbarActionsPortal
+                toolbarContainer={toolbarHostEl}
+                mountTarget={mountTarget}
+                renderDesktopToolbar={(includePaActions) => (
                   <SessionConversationPage hideMessageArea>
-                    {portalToolbarNode}
-                  </SessionConversationPage>,
-                  toolbarHostEl
+                    <div {...stylex.props(storyStyles.desktopToolbarRow)}>
+                      {includePaActions ? paHeaderActionsNode : null}
+                    </div>
+                  </SessionConversationPage>
                 )}
+                paActionsNode={paHeaderActionsNode}
+              />
 
               <div {...stylex.props(storyStyles.bodyRow)}>
                 <div {...stylex.props(storyStyles.streamCol)}>
@@ -2062,6 +2095,7 @@ const V3_WAKE_HISTORY: SessionHistory[] = [
 ];
 
 function SystemWakePillsShowcase({ themeMode }: { themeMode: 'light' | 'dark' }) {
+  useSyncStoryRootTheme(themeMode);
   const themeVars = useMemo(() => {
     const bundled = getBundledVSCodeThemeByIdSync(themeMode === 'dark' ? 'vesper' : 'lody-light');
     return bundled ? (createThemeCssVariables(bundled) as CSSProperties) : undefined;
@@ -2292,6 +2326,7 @@ const V3_INTERLEAVED_HISTORY: SessionHistory[] = [
 ];
 
 function MidRoundInterleavedShowcase({ themeMode }: { themeMode: 'light' | 'dark' }) {
+  useSyncStoryRootTheme(themeMode);
   const [userReactions, setUserReactions] = useState<Record<string, string[]>>({
     say_inter_1: ['👀'],
     say_inter_2: ['👍'],
@@ -2435,6 +2470,7 @@ const V3_OVERSIZED_PART_TEXT = [
 ].join('\n\n');
 
 function StreamingAndOversizedSplitShowcase({ themeMode }: { themeMode: 'light' | 'dark' }) {
+  useSyncStoryRootTheme(themeMode);
   const [settled, setSettled] = useState(false);
   const [messageStyle, setMessageStyle] = useState<PaMessageStyle>('telegram');
   const [userReactions, setUserReactions] = useState<Record<string, string[]>>({});
@@ -2614,6 +2650,7 @@ export const DesktopPortalToolbarLight: StoryObj<typeof DesktopPortalToolbarShow
 };
 
 export const DesktopPortalToolbarDark: StoryObj<typeof DesktopPortalToolbarShowcase> = {
+  globals: { theme: 'dark' },
   render: () => <DesktopPortalToolbarShowcase themeMode="dark" initialSettingsOpen />,
 };
 
@@ -2622,6 +2659,7 @@ export const SystemWakePillsLight: StoryObj<typeof SystemWakePillsShowcase> = {
 };
 
 export const SystemWakePillsDark: StoryObj<typeof SystemWakePillsShowcase> = {
+  globals: { theme: 'dark' },
   render: () => <SystemWakePillsShowcase themeMode="dark" />,
 };
 
@@ -2630,6 +2668,7 @@ export const MidRoundInterleavedLight: StoryObj<typeof MidRoundInterleavedShowca
 };
 
 export const MidRoundInterleavedDark: StoryObj<typeof MidRoundInterleavedShowcase> = {
+  globals: { theme: 'dark' },
   render: () => <MidRoundInterleavedShowcase themeMode="dark" />,
 };
 
@@ -2639,5 +2678,6 @@ export const StreamingAndOversizedSplitLight: StoryObj<typeof StreamingAndOversi
   };
 
 export const StreamingAndOversizedSplitDark: StoryObj<typeof StreamingAndOversizedSplitShowcase> = {
+  globals: { theme: 'dark' },
   render: () => <StreamingAndOversizedSplitShowcase themeMode="dark" />,
 };

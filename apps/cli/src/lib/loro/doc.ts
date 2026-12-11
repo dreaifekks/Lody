@@ -4425,12 +4425,18 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
     const current = await this.repo.getDocMeta(this.roomId);
     if (isLoroRepoDocDeleted(current)) return;
     const currentUsage = (current?.meta as SessionMeta | undefined)?.contextWindowUsage;
-    if (currentUsage && currentUsage.size === size && currentUsage.used === used) {
+    const resolvedSize =
+      size > 0
+        ? size
+        : currentUsage && Number.isFinite(currentUsage.size) && currentUsage.size > 0
+          ? currentUsage.size
+          : size;
+    if (currentUsage && currentUsage.size === resolvedSize && currentUsage.used === used) {
       return;
     }
     await this.repo.upsertDocMeta(this.roomId, {
       contextWindowUsage: {
-        size,
+        size: resolvedSize,
         used,
       },
     });

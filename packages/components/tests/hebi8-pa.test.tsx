@@ -26,15 +26,20 @@ import {
   PaContextTreePanel,
   PaConversationContext,
   PaFoldRolloverDivider,
+  PaHeaderActions,
   PaReplyChip,
   PaSettingsPopover,
   PaSystemWakePill,
+  PaToolbarActionsPortal,
   PaUnreadUpdatesChip,
   PaUserBubbleView,
   mergePaTurnUserReactions,
+  resolvePaHeaderActionsMountTarget,
   selectPaAttentionPrompts,
   useHebi8Pa,
 } from '../src/components/pa';
+import { PopupContainerProvider } from '@lody/ui/popup-container';
+import { useState } from 'react';
 import { Hebi8SettingsView } from '../src/components/settings/hebi8-setting';
 import { LoroSidebar } from '../src/components/loro-sidebar';
 import { buildChatStreamItems } from '../src/components/ai-gui/build-chat-stream-items';
@@ -2324,5 +2329,373 @@ describe('Hebi8 PA native StyleX components', () => {
     expect(
       streamStory.container.querySelector('[data-testid="pa-reply-btn-say_settled_1-0"]')
     ).not.toBeNull();
+  });
+
+  it('keeps synthetic pa_say_* settled timestamp at T1 so virtual rows stay say -> user_2 and keeps 0-say fallback_text stable on endedAt', () => {
+    const t0 = '2026-12-07T10:00:00.000Z';
+    const t1 = '2026-12-07T10:00:01.000Z';
+    const t2 = '2026-12-07T10:00:02.000Z';
+    const t4 = '2026-12-07T10:00:04.000Z';
+
+    const syntheticMergeHistory: SessionHistory[] = [
+      {
+        id: 'u-1',
+        role: 'user',
+        timestamp: t0,
+        fileDiff: [],
+        items: [{ type: 'text', text: '第一问' }],
+      },
+      {
+        id: 'a-1',
+        role: 'assistant',
+        userTurnId: 'u-1',
+        timestamp: t0,
+        finished: true,
+        fileDiff: [],
+        items: [
+          {
+            type: 'tool_call',
+            toolCallId: 'tc-live-1',
+            toolName: 'mcp_lody_lody_pa_say',
+            title: 'lody_pa_say',
+            status: 'completed',
+            rawInput: { parts: ['先回复你一句'] },
+            _meta: { lody: { paSayTimestamp: t1 } },
+          },
+          {
+            type: 'tool_call',
+            toolCallId: 'pa_say_say_11223344',
+            toolName: 'lody_pa_say',
+            title: 'lody_pa_say',
+            status: 'completed',
+            _meta: {
+              lody: {
+                paSay: { spokeId: 'say_11223344', parts: ['先回复你一句'] },
+                paSayTimestamp: t4,
+              },
+            },
+          },
+        ],
+      },
+      {
+        id: 'u-2',
+        role: 'user',
+        timestamp: t2,
+        fileDiff: [],
+        items: [{ type: 'text', text: 'T2 补发一句' }],
+      },
+    ];
+    const view1 = createConversationViewFromHistory({
+      sessionId: 'sess-pa' as SessionId,
+      getHistory: () => syntheticMergeHistory,
+      subscribe: () => () => {},
+    });
+    const rows1 = buildChatVirtualRows({
+      items: buildChatStreamItems(view1, 'sess-pa' as SessionId).items,
+      lastAssistantMessageId: 'a-1',
+      expansionVersion: 0,
+      paMode: true,
+    });
+    expect(rows1.map((r) => r.key)).toEqual(['u-1', 'assistant:a-1:pa-turn', 'u-2']);
+
+    const fallbackHistory: SessionHistory[] = [
+      {
+        id: 'u-fb-1',
+        role: 'user',
+        timestamp: t0,
+        fileDiff: [],
+        items: [{ type: 'text', text: '问一个普通问题' }],
+      },
+      {
+        id: 'a-fb-1',
+        role: 'assistant',
+        userTurnId: 'u-fb-1',
+        timestamp: t1,
+        endedAt: Date.parse(t4),
+        finished: true,
+        fileDiff: [],
+        items: [{ type: 'text', text: '直接输出的普通正文（0 say）' }],
+      },
+      {
+        id: 'u-fb-2',
+        role: 'user',
+        timestamp: t2,
+        fileDiff: [],
+        items: [{ type: 'text', text: '中途补充一句' }],
+      },
+    ];
+    const view2 = createConversationViewFromHistory({
+      sessionId: 'sess-pa' as SessionId,
+      getHistory: () => fallbackHistory,
+      subscribe: () => () => {},
+    });
+    const rows2 = buildChatVirtualRows({
+      items: buildChatStreamItems(view2, 'sess-pa' as SessionId).items,
+      lastAssistantMessageId: 'a-fb-1',
+      expansionVersion: 0,
+      paMode: true,
+    });
+    expect(rows2.map((r) => r.key)).toEqual(['u-fb-1', 'assistant:a-fb-1:pa-turn', 'u-fb-2']);
+  });
+
+  it('skips unloaded pa-react-* placeholder rows in paMode without interrupting interleaving', () => {
+    const streamItems = [
+      {
+        type: 'placeholder' as const,
+        turnIndex: 0,
+        row: {
+          id: 'pa-react-hidden-1',
+          role: 'user' as const,
+          timestamp: '2026-12-07T10:00:00.000Z',
+          summary: { headText: '[Reaction] 👍' },
+        },
+      },
+      {
+        type: 'placeholder' as const,
+        turnIndex: 1,
+        row: {
+          id: 'u-real-placeholder',
+          role: 'user' as const,
+          timestamp: '2026-12-07T10:00:01.000Z',
+          summary: { headText: '真实人类占位' },
+        },
+      },
+    ];
+    const rows = buildChatVirtualRows({
+      items: streamItems as never,
+      lastAssistantMessageId: null,
+      expansionVersion: 0,
+      paMode: true,
+    });
+    expect(rows.map((r) => r.key)).toEqual(['u-real-placeholder']);
+  });
+
+  it('preserves completed legacy rawInput-only part indices, displays existing reactions, and keeps interactions enabled', async () => {
+    const oversizedPart0 = `${'第一段历史长文本第一句。'.repeat(16)}\n\n${'第一段历史长文本第二句。'.repeat(16)}`;
+    const part1 = '原来的第二段内容，应该保留 :1 索引和已有 Reaction。';
+    const onToggleReaction = vi.fn();
+    const view = await mount(
+      <PaConversationContext.Provider
+        value={{
+          isPa: true,
+          messageStyle: 'telegram',
+          displayName: 'Hebi8',
+          avatar: '🐍',
+          quickReactions: ['👍', '❤️'],
+          reactionsByTargetId: new Map(),
+          userReactionsByTargetId: new Map([['say_abcd1234:1', ['👍']]]),
+          quoteLookupByTargetId: new Map(),
+          onReplyTo: vi.fn(),
+          onToggleReaction,
+          onFlushHold: vi.fn(),
+        }}
+      >
+        <PaAssistantTurnView
+          turnId="a-legacy-raw"
+          timestamp="2026-12-07T10:00:00.000Z"
+          items={[
+            {
+              type: 'tool_call',
+              toolCallId: 'call_abcd1234',
+              toolName: 'lody_pa_say',
+              title: 'lody_pa_say',
+              status: 'completed',
+              rawInput: { parts: [oversizedPart0, part1] },
+            },
+          ]}
+        />
+      </PaConversationContext.Provider>
+    );
+    expect(view.container.querySelectorAll('[data-testid="pa-say-bubble"]')).toHaveLength(2);
+    expect(
+      view.container.querySelector('[data-testid="pa-reaction-pill-say_abcd1234:1-👍"]')
+    ).not.toBeNull();
+    expect(
+      view.container.querySelector('[data-testid="pa-react-trigger-say_abcd1234-1"]')
+    ).not.toBeNull();
+  });
+
+  it('mounts production PaToolbarActionsPortal + PaHeaderActions once, moves focus into popover, clamps tiny containers, and hides PA actions when tab is not visible', async () => {
+    const setting: WorkspaceHebi8PaSetting = {
+      v: 1,
+      paSessionId: 'sess-pa' as SessionId,
+      hostMachineId: 'mac-dev' as MachineId,
+      legacyBoardsMode: 'readonly',
+      holdMs: HEBI8_PA_DEFAULT_HOLD_MS,
+      messageStyle: 'telegram',
+      displayName: 'Hebi8',
+      avatar: '🐍',
+      quickReactions: [...HEBI8_PA_DEFAULT_QUICK_REACTIONS],
+      reactionWakeMode: 'silent',
+      attentionPromptScope: 'low_stimulus',
+    };
+    const machines = [
+      {
+        id: 'mac-dev' as MachineId,
+        name: 'devNuc',
+        lanHubRole: { hosting: false },
+        lanAgents: [{ id: 'agy', name: 'Antigravity', status: 'ready' }],
+      },
+    ] as unknown as MachineMeta[];
+
+    expect(
+      resolvePaHeaderActionsMountTarget({
+        isPaConversation: true,
+        hasPaSetting: true,
+        isVisible: true,
+        hideHeader: true,
+        headerVariant: 'page',
+        hasToolbarContainer: true,
+        hasPaActionsContainer: false,
+      })
+    ).toBe('toolbar-portal');
+    expect(
+      resolvePaHeaderActionsMountTarget({
+        isPaConversation: true,
+        hasPaSetting: true,
+        isVisible: false,
+        hideHeader: true,
+        headerVariant: 'page',
+        hasToolbarContainer: true,
+        hasPaActionsContainer: false,
+      })
+    ).toBe('none');
+    expect(
+      resolvePaHeaderActionsMountTarget({
+        isPaConversation: true,
+        hasPaSetting: true,
+        isVisible: true,
+        hideHeader: true,
+        headerVariant: 'page',
+        hasToolbarContainer: false,
+        hasPaActionsContainer: true,
+      })
+    ).toBe('mobile-portal');
+
+    function Harness({ mode, isVisible }: { mode: 'desktop' | 'mobile'; isVisible: boolean }) {
+      const [shellEl, setShellEl] = useState<HTMLDivElement | null>(null);
+      const [desktopHost, setDesktopHost] = useState<HTMLDivElement | null>(null);
+      const [mobileHost, setMobileHost] = useState<HTMLDivElement | null>(null);
+      const [treeOpen, setTreeOpen] = useState(false);
+      const [settingsOpen, setSettingsOpen] = useState(false);
+
+      const mountTarget = resolvePaHeaderActionsMountTarget({
+        isPaConversation: true,
+        hasPaSetting: true,
+        isVisible,
+        hideHeader: true,
+        headerVariant: 'page',
+        hasToolbarContainer: mode === 'desktop' && Boolean(desktopHost),
+        hasPaActionsContainer: mode === 'mobile' && Boolean(mobileHost),
+      });
+
+      const paActions = (
+        <PaHeaderActions
+          setting={setting}
+          machines={machines}
+          treeOpen={treeOpen}
+          settingsOpen={settingsOpen}
+          isVisible={isVisible}
+          onToggleTree={() => {
+            setTreeOpen((p) => !p);
+            setSettingsOpen(false);
+          }}
+          onToggleSettings={() => setSettingsOpen((p) => !p)}
+          onCloseSettings={() => setSettingsOpen(false)}
+          onSelectHost={vi.fn()}
+          onChangeHoldMs={vi.fn()}
+          onChangeMessageStyle={vi.fn()}
+        />
+      );
+
+      return (
+        <div
+          ref={(el) => {
+            if (el) {
+              el.style.position = 'relative';
+              Object.defineProperty(el, 'getBoundingClientRect', {
+                configurable: true,
+                value: () => ({
+                  left: 0,
+                  top: 0,
+                  right: 220,
+                  bottom: 210,
+                  width: 220,
+                  height: 210,
+                  x: 0,
+                  y: 0,
+                  toJSON: () => ({}),
+                }),
+              });
+            }
+            setShellEl(el);
+          }}
+          data-testid="tiny-shell"
+        >
+          <PopupContainerProvider container={shellEl}>
+            <div ref={setDesktopHost} data-testid="desktop-toolbar-host" />
+            <div ref={setMobileHost} data-testid="mobile-actions-host" />
+            <PaToolbarActionsPortal
+              toolbarContainer={mode === 'desktop' ? desktopHost : null}
+              paActionsContainer={mode === 'mobile' ? mobileHost : null}
+              mountTarget={mountTarget}
+              renderDesktopToolbar={(includePaActions) => (
+                <div data-testid="shared-desktop-toolbar">
+                  <span data-testid="shared-chrome">chrome</span>
+                  {includePaActions ? paActions : null}
+                </div>
+              )}
+              paActionsNode={paActions}
+            />
+          </PopupContainerProvider>
+        </div>
+      );
+    }
+
+    const mounted = await mount(<Harness mode="desktop" isVisible={true} />);
+    const desktopHost = mounted.container.querySelector('[data-testid="desktop-toolbar-host"]')!;
+    expect(desktopHost.querySelectorAll('[data-testid="pa-header-tree-toggle"]')).toHaveLength(1);
+    expect(desktopHost.querySelectorAll('[data-testid="pa-header-settings-toggle"]')).toHaveLength(
+      1
+    );
+    expect(document.querySelectorAll('[data-testid="pa-header-settings-toggle"]')).toHaveLength(1);
+
+    const settingsBtn = desktopHost.querySelector(
+      '[data-testid="pa-header-settings-toggle"]'
+    ) as HTMLButtonElement;
+    await act(async () => {
+      settingsBtn.click();
+    });
+
+    const popover = document.querySelector('[data-testid="pa-settings-popover"]') as HTMLElement;
+    expect(popover).not.toBeNull();
+    expect(popover.contains(document.activeElement)).toBe(true);
+    expect(popover.style.maxWidth).toBe('204px');
+    expect(popover.style.maxHeight).toBe('194px');
+
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+    expect(document.querySelector('[data-testid="pa-settings-popover"]')).toBeNull();
+    expect(document.activeElement).toBe(settingsBtn);
+
+    await act(async () => {
+      settingsBtn.click();
+    });
+    expect(document.querySelector('[data-testid="pa-settings-popover"]')).not.toBeNull();
+    await mounted.rerender(<Harness mode="desktop" isVisible={false} />);
+    expect(desktopHost.querySelector('[data-testid="shared-chrome"]')).not.toBeNull();
+    expect(desktopHost.querySelector('[data-testid="pa-header-tree-toggle"]')).toBeNull();
+    expect(desktopHost.querySelector('[data-testid="pa-header-settings-toggle"]')).toBeNull();
+    expect(document.querySelector('[data-testid="pa-settings-popover"]')).toBeNull();
+
+    await mounted.rerender(<Harness mode="mobile" isVisible={true} />);
+    const mobileHost = mounted.container.querySelector('[data-testid="mobile-actions-host"]')!;
+    expect(mobileHost.querySelectorAll('[data-testid="pa-header-tree-toggle"]')).toHaveLength(1);
+    expect(mobileHost.querySelectorAll('[data-testid="pa-header-settings-toggle"]')).toHaveLength(
+      1
+    );
+    await mounted.rerender(<Harness mode="mobile" isVisible={false} />);
+    expect(mobileHost.querySelector('[data-testid="pa-header-tree-toggle"]')).toBeNull();
   });
 });
