@@ -449,6 +449,7 @@ export function hasWorkspaceChanges(change: LineChange | null | undefined): bool
 export type SessionContextWindowUsage = {
   size: number;
   used: number;
+  resetSize?: boolean;
 };
 
 export type SessionTitleSource = 'user' | 'generated' | 'draft';

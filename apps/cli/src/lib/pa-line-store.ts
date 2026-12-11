@@ -144,6 +144,14 @@ const PaUnreadQueueFileSchema = z
   })
   .strict();
 
+const PaUnreadWakeOriginsFileSchema = z
+  .object({
+    v: z.literal(BOARD_LINE_SCHEMA_VERSION),
+    wakeTurnIds: z.array(z.string().min(1).max(256)),
+    humanTurnIds: z.array(z.string().min(1).max(256)).optional(),
+  })
+  .strict();
+
 export const PaPendingReactionSchema = z.object({
   targetId: z.string().min(1).max(256),
   quote: z.string().max(1_000).optional(),
@@ -752,10 +760,13 @@ export class PaLineStore {
     const dirs = await this.resolveSafeDirs(workspaceId, false);
     if (!dirs) return [];
     const queuePath = path.join(dirs.paDir, 'unread-queue.json');
+    const originsPath = path.join(dirs.paDir, 'unread-wake-origins.json');
+    let parsedItems: PaUnreadQueueItem[] = [];
     try {
       const raw = await this.readTextNoFollow(queuePath);
       const parsed = PaUnreadQueueFileSchema.safeParse(JSON.parse(raw));
-      return parsed.success ? (parsed.data.items as PaUnreadQueueItem[]) : [];
+      if (!parsed.success) return [];
+      parsedItems = parsed.data.items as PaUnreadQueueItem[];
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
         this.logger?.warn(
@@ -764,16 +775,64 @@ export class PaLineStore {
       }
       return [];
     }
+    if (parsedItems.length === 0) return [];
+    try {
+      const rawOrigins = await this.readTextNoFollow(originsPath);
+      const parsedOrigins = PaUnreadWakeOriginsFileSchema.safeParse(JSON.parse(rawOrigins));
+      if (parsedOrigins.success) {
+        const wakeIds = new Set(parsedOrigins.data.wakeTurnIds);
+        const humanIds = new Set(parsedOrigins.data.humanTurnIds ?? []);
+        return parsedItems.map((item) => {
+          if (item.isNonHumanWake !== undefined) return item;
+          if (wakeIds.has(item.userTurnId)) return { ...item, isNonHumanWake: true };
+          if (humanIds.has(item.userTurnId)) return { ...item, isNonHumanWake: false };
+          return item;
+        });
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        this.logger?.warn(
+          `[pa-line] Ignoring unreadable unread-wake-origins.json: ${error instanceof Error ? error.message : String(error)}`
+        );
+      }
+    }
+    return parsedItems;
   }
 
   writeUnreadQueue(workspaceId: string, items: readonly PaUnreadQueueItem[]): Promise<void> {
     return this.enqueue(workspaceId, async () => {
       const dirs = (await this.resolveSafeDirs(workspaceId, true))!;
       const queuePath = path.join(dirs.paDir, 'unread-queue.json');
+      const originsPath = path.join(dirs.paDir, 'unread-wake-origins.json');
+      const wakeTurnIds: string[] = [];
+      const humanTurnIds: string[] = [];
+      const v1Items = items.map((item) => {
+        if (item.isNonHumanWake === true) {
+          wakeTurnIds.push(item.userTurnId);
+        } else if (item.isNonHumanWake === false) {
+          humanTurnIds.push(item.userTurnId);
+        }
+        const { isNonHumanWake: _stripped, ...v1Item } = item;
+        return v1Item;
+      });
       await this.writeAtomicReplace(
         queuePath,
-        `${JSON.stringify({ v: BOARD_LINE_SCHEMA_VERSION, items }, null, 2)}\n`
+        `${JSON.stringify({ v: BOARD_LINE_SCHEMA_VERSION, items: v1Items }, null, 2)}\n`
       );
+      if (wakeTurnIds.length === 0 && humanTurnIds.length === 0) {
+        await fs.promises.unlink(originsPath).catch((err: NodeJS.ErrnoException) => {
+          if (err.code !== 'ENOENT') throw err;
+        });
+      } else {
+        await this.writeAtomicReplace(
+          originsPath,
+          `${JSON.stringify(
+            { v: BOARD_LINE_SCHEMA_VERSION, wakeTurnIds, humanTurnIds },
+            null,
+            2
+          )}\n`
+        );
+      }
     });
   }
 

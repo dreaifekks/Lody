@@ -1701,31 +1701,25 @@ export function selectProvisionalPaSayMatchIndex<T>(
     }
   }
 
-  if (allowPrefix) {
-    const prefixIndices: number[] = [];
-    let hasEmptyInProgress = false;
-    for (let idx = 0; idx < candidates.length; idx += 1) {
-      const candidate = candidates[idx]!;
-      if (candidate.payload === null) {
-        if (candidate.isInProgress) hasEmptyInProgress = true;
-        continue;
-      }
-      if (classifyProvisionalPaSayMatch(candidate.payload, authoritative) === 'prefix') {
-        prefixIndices.push(idx);
-      }
+  const prefixIndices: number[] = [];
+  const emptyInProgressIndices: number[] = [];
+  for (let idx = 0; idx < candidates.length; idx += 1) {
+    const candidate = candidates[idx]!;
+    if (candidate.payload === null) {
+      if (candidate.isInProgress) emptyInProgressIndices.push(idx);
+      continue;
     }
-    if (prefixIndices.length === 1 && !hasEmptyInProgress) {
-      return prefixIndices[0]!;
+    if (classifyProvisionalPaSayMatch(candidate.payload, authoritative) === 'prefix') {
+      prefixIndices.push(idx);
     }
   }
 
-  if (
-    allowSoleEmpty &&
-    candidates.length === 1 &&
-    candidates[0]!.payload === null &&
-    candidates[0]!.isInProgress === true
-  ) {
-    return 0;
+  if (allowPrefix && prefixIndices.length === 1 && emptyInProgressIndices.length === 0) {
+    return prefixIndices[0]!;
+  }
+
+  if (allowSoleEmpty && prefixIndices.length === 0 && emptyInProgressIndices.length === 1) {
+    return emptyInProgressIndices[0]!;
   }
 
   return -1;
@@ -1754,19 +1748,47 @@ export function resolvePaSayTimelineItems(
     recordedAtIso?: string;
     signature: string;
   };
+  type EmptyInProgressEntry = {
+    itemIndex: number;
+    toolCallId: string;
+    recordedAtIso?: string;
+  };
   const extracted: ExtractedEntry[] = [];
   const seenToolCallIds = new Map<string, number>();
+  const emptyInProgressByToolCallId = new Map<string, EmptyInProgressEntry>();
 
   for (let itemIndex = 0; itemIndex < items.length; itemIndex += 1) {
     const item = items[itemIndex]!;
     if (item.type !== 'tool_call') continue;
-    if (item.status === 'failed') continue;
-    const resolved = resolvePaSayFromToolCall(item);
-    if (!resolved) continue;
+    if (item.status === 'failed') {
+      emptyInProgressByToolCallId.delete(item.toolCallId);
+      continue;
+    }
     const recordedAtIso =
       typeof item.recordedAtMs === 'number' && Number.isFinite(item.recordedAtMs)
         ? new Date(item.recordedAtMs).toISOString()
         : undefined;
+    const resolved = resolvePaSayFromToolCall(item);
+    if (!resolved) {
+      if (
+        !seenToolCallIds.has(item.toolCallId) &&
+        !item.toolCallId.startsWith('pa_say_') &&
+        isPaSayToolCall(item)
+      ) {
+        if (item.status !== 'completed') {
+          const prevEmpty = emptyInProgressByToolCallId.get(item.toolCallId);
+          emptyInProgressByToolCallId.set(item.toolCallId, {
+            itemIndex: prevEmpty ? prevEmpty.itemIndex : itemIndex,
+            toolCallId: item.toolCallId,
+            recordedAtIso: pickEarlierPaSayTimestamp(prevEmpty?.recordedAtIso, recordedAtIso),
+          });
+        } else {
+          emptyInProgressByToolCallId.delete(item.toolCallId);
+        }
+      }
+      continue;
+    }
+    emptyInProgressByToolCallId.delete(item.toolCallId);
     const entry: ExtractedEntry = {
       itemIndex,
       toolCallId: item.toolCallId,
@@ -1836,8 +1858,11 @@ export function resolvePaSayTimelineItems(
     };
   }
 
+  const emptyInProgressList = [...emptyInProgressByToolCallId.values()];
+  const consumedEmptyIndices = new Set<number>();
   const consumedProvisionals = new Set<number>();
   const matchedSynthetics = new Set<number>();
+  const deferredSynthetics = new Set<number>();
   const itemIndexOverrides = new Map<number, number>();
   const toolCallIdOverrides = new Map<number, string>();
   const timestampOverrides = new Map<number, string>();
@@ -1854,6 +1879,19 @@ export function resolvePaSayTimelineItems(
       matched.recordedAtIso
     );
     const mergedTs = pickEarlierPaSayTimestamp(provisionalTs, auth.payload.timestamp);
+    if (mergedTs && mergedTs !== auth.payload.timestamp) {
+      timestampOverrides.set(authIdx, mergedTs);
+    }
+  };
+
+  const applySyntheticEmptyMatch = (authIdx: number, emptyIdx: number) => {
+    const auth = bySpokeId[authIdx]!;
+    const empty = emptyInProgressList[emptyIdx]!;
+    matchedSynthetics.add(authIdx);
+    consumedEmptyIndices.add(emptyIdx);
+    itemIndexOverrides.set(authIdx, Math.min(auth.itemIndex, empty.itemIndex));
+    toolCallIdOverrides.set(authIdx, empty.toolCallId);
+    const mergedTs = pickEarlierPaSayTimestamp(empty.recordedAtIso, auth.payload.timestamp);
     if (mergedTs && mergedTs !== auth.payload.timestamp) {
       timestampOverrides.set(authIdx, mergedTs);
     }
@@ -1892,7 +1930,10 @@ export function resolvePaSayTimelineItems(
   for (let authIdx = 0; authIdx < bySpokeId.length; authIdx += 1) {
     const auth = bySpokeId[authIdx]!;
     if (!auth.authoritative || !auth.synthetic || matchedSynthetics.has(authIdx)) continue;
-    const candidateEntries: Array<{ idx: number; entry: ExtractedEntry }> = [];
+    type CombinedRef =
+      | { kind: 'non_empty'; bySpokeIdx: number; entry: ExtractedEntry }
+      | { kind: 'empty'; emptyIdx: number; empty: EmptyInProgressEntry };
+    const combinedRefs: CombinedRef[] = [];
     for (let idx = 0; idx < bySpokeId.length; idx += 1) {
       const candidate = bySpokeId[idx]!;
       if (
@@ -1903,25 +1944,59 @@ export function resolvePaSayTimelineItems(
       ) {
         continue;
       }
-      candidateEntries.push({ idx, entry: candidate });
+      combinedRefs.push({ kind: 'non_empty', bySpokeIdx: idx, entry: candidate });
     }
-    const matchedLocal = selectProvisionalPaSayMatchIndex(
-      candidateEntries.map(({ entry }) => ({
-        item: entry,
-        payload: entry.payload,
-        isInProgress: entry.isInProgress,
-      })),
+    for (let eIdx = 0; eIdx < emptyInProgressList.length; eIdx += 1) {
+      if (consumedEmptyIndices.has(eIdx)) continue;
+      combinedRefs.push({ kind: 'empty', emptyIdx: eIdx, empty: emptyInProgressList[eIdx]! });
+    }
+    const matchedLocal = selectProvisionalPaSayMatchIndex<CombinedRef>(
+      combinedRefs.map((ref): PaSayProvisionalCandidate<CombinedRef> =>
+        ref.kind === 'non_empty'
+          ? {
+              item: ref,
+              payload: ref.entry.payload,
+              isInProgress: ref.entry.isInProgress,
+            }
+          : {
+              item: ref,
+              payload: null,
+              isInProgress: true,
+            }
+      ),
       auth.payload,
-      { allowPrefix: true }
+      { allowPrefix: true, allowSoleEmptyInProgress: true }
     );
     if (matchedLocal >= 0) {
-      applySyntheticMatch(authIdx, candidateEntries[matchedLocal]!.idx);
+      const chosen = combinedRefs[matchedLocal]!;
+      if (chosen.kind === 'non_empty') {
+        applySyntheticMatch(authIdx, chosen.bySpokeIdx);
+      } else {
+        applySyntheticEmptyMatch(authIdx, chosen.emptyIdx);
+      }
+      continue;
+    }
+
+    let inProgressPrefixCount = 0;
+    let unclaimedEmptyCount = 0;
+    for (const ref of combinedRefs) {
+      if (ref.kind === 'empty') {
+        unclaimedEmptyCount += 1;
+      } else if (
+        ref.entry.isInProgress &&
+        classifyProvisionalPaSayMatch(ref.entry.payload, auth.payload) === 'prefix'
+      ) {
+        inProgressPrefixCount += 1;
+      }
+    }
+    if (inProgressPrefixCount >= 1 && inProgressPrefixCount + unclaimedEmptyCount >= 2) {
+      deferredSynthetics.add(authIdx);
     }
   }
 
   const out: ResolvedPaSayTimelineItem[] = [];
   for (let idx = 0; idx < bySpokeId.length; idx += 1) {
-    if (consumedProvisionals.has(idx)) continue;
+    if (consumedProvisionals.has(idx) || deferredSynthetics.has(idx)) continue;
     const entry = bySpokeId[idx]!;
     const overrideTs = timestampOverrides.get(idx);
     out.push({

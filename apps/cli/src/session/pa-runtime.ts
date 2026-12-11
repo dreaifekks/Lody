@@ -422,7 +422,9 @@ export class PaRuntime {
             state.nonHumanWakeTurnIds.add(item.userTurnId);
             dirty = true;
           } else if (turnClass.kind === 'human') {
+            item.isNonHumanWake = false;
             state.knownHumanWakeTurnIds.add(item.userTurnId);
+            dirty = true;
           }
         }
       } catch {
@@ -912,14 +914,16 @@ export class PaRuntime {
             (item) => item.userTurnId === turn.userTurnId
           );
           if (existingQueued) {
-            if (turn.isNonHumanWake && !existingQueued.isNonHumanWake) {
+            if (turn.isNonHumanWake && existingQueued.isNonHumanWake !== true) {
               existingQueued.isNonHumanWake = true;
               state.nonHumanWakeTurnIds.add(turn.userTurnId);
               state.checkedUnreadIdentityTurnIds.add(turn.userTurnId);
               added = true;
-            } else if (turn.isNonHumanWake === false) {
+            } else if (turn.isNonHumanWake === false && existingQueued.isNonHumanWake !== false) {
+              existingQueued.isNonHumanWake = false;
               state.knownHumanWakeTurnIds.add(turn.userTurnId);
               state.checkedUnreadIdentityTurnIds.add(turn.userTurnId);
+              added = true;
             }
             state.seenOrConsumedTurnIds.add(turn.userTurnId);
             continue;
@@ -949,7 +953,7 @@ export class PaRuntime {
             timestamp: turn.timestamp,
             ...(turn.paReplyTo ? { replyTo: turn.paReplyTo } : {}),
             ...(turn.hasAttachments ? { hasAttachments: true } : {}),
-            ...(turn.isNonHumanWake ? { isNonHumanWake: true } : {}),
+            ...(turn.isNonHumanWake !== undefined ? { isNonHumanWake: turn.isNonHumanWake } : {}),
             offset: 0,
           });
           if (turn.isNonHumanWake) {
@@ -1131,8 +1135,11 @@ export class PaRuntime {
               timestamp: msg.timestamp,
               ...(msg.paReplyTo ? { replyTo: msg.paReplyTo } : {}),
               ...(msg.hasAttachments ? { hasAttachments: true } : {}),
+              isNonHumanWake: false,
               offset: 0,
             });
+            state.knownHumanWakeTurnIds.add(msg.userTurnId);
+            state.checkedUnreadIdentityTurnIds.add(msg.userTurnId);
           }
           state.seenOrConsumedTurnIds.add(msg.userTurnId);
           await this.options.callbacks?.markUserTurnDelivery?.({
@@ -1213,8 +1220,11 @@ export class PaRuntime {
               timestamp: msg.timestamp,
               ...(msg.paReplyTo ? { replyTo: msg.paReplyTo } : {}),
               ...(msg.hasAttachments ? { hasAttachments: true } : {}),
+              isNonHumanWake: false,
               offset: 0,
             });
+            state.knownHumanWakeTurnIds.add(msg.userTurnId);
+            state.checkedUnreadIdentityTurnIds.add(msg.userTurnId);
           }
           state.seenOrConsumedTurnIds.add(msg.userTurnId);
           await this.options.callbacks?.markUserTurnDelivery?.({
@@ -1532,9 +1542,12 @@ export class PaRuntime {
             timestamp: msg.timestamp,
             ...(msg.paReplyTo ? { replyTo: msg.paReplyTo } : {}),
             ...(msg.hasAttachments ? { hasAttachments: true } : {}),
+            isNonHumanWake: false,
             offset: 0,
           });
         }
+        state.knownHumanWakeTurnIds.add(msg.userTurnId);
+        state.checkedUnreadIdentityTurnIds.add(msg.userTurnId);
       }
 
       const prevPendingOpeningText = state.pendingOpeningText;
@@ -2009,24 +2022,27 @@ export class PaRuntime {
       await this.ensureUnreadHydrated(args.sessionId, state);
       if (!args.cancelled && !args.promptFailed && state.unreadQueue.length > 0) {
         await this.backfillUnreadWakeIdentityLocked(args.sessionId, state);
-        const isUnreadNonHuman = (item: PaUnreadQueueItem): boolean => {
+        const resolveUnreadOrigin = (item: PaUnreadQueueItem): 'wake' | 'human' | 'unknown' => {
           if (item.isNonHumanWake === true || state.nonHumanWakeTurnIds.has(item.userTurnId)) {
-            return true;
+            return 'wake';
           }
           if (item.isNonHumanWake === false || state.knownHumanWakeTurnIds.has(item.userTurnId)) {
-            return false;
+            return 'human';
           }
           const cls = classifyPaUserTurn({
             id: item.userTurnId,
             role: 'user',
             items: [{ type: 'text', text: item.text }],
           });
-          return cls.kind === 'system_wake' || cls.kind === 'continue';
+          if (cls.kind === 'system_wake' || cls.kind === 'continue') {
+            return 'wake';
+          }
+          return 'unknown';
         };
-        const firstIsNonHuman = isUnreadNonHuman(state.unreadQueue[0]!);
+        const firstOrigin = resolveUnreadOrigin(state.unreadQueue[0]!);
         const batchItems: PaUnreadQueueItem[] = [state.unreadQueue[0]!];
         for (const candidate of state.unreadQueue.slice(1)) {
-          if (firstIsNonHuman || isUnreadNonHuman(candidate)) break;
+          if (firstOrigin !== 'human' || resolveUnreadOrigin(candidate) !== 'human') break;
           if (batchItems[0]!.hasAttachments || candidate.hasAttachments) break;
           if (isPaControlCommand(candidate.text)) break;
           batchItems.push(candidate);

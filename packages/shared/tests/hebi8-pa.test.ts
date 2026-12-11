@@ -1449,6 +1449,78 @@ describe('Hebi8 PA shared contracts & cross-client backward compatibility', () =
     expect(
       tcBAfterStep3?.type === 'tool_call' && parsePaSayFromMeta(tcBAfterStep3._meta)?.spokeId
     ).not.toBe('say_aaaa1111');
+    const step3Timeline = resolvePaSayTimelineItems(step3.turns[0]?.items);
+    expect(step3Timeline).toHaveLength(2);
+    expect(step3Timeline.map((item) => item.toolCallId)).toEqual(['tc-a', 'tc-b']);
+
+    const emptyAStep = applyHistoryAction(
+      [
+        {
+          id: 'a-empty-conc',
+          role: 'assistant',
+          timestamp: '2026-12-07T14:00:00.000Z',
+          finished: false,
+          fileDiff: [],
+          items: [
+            {
+              type: 'tool_call',
+              toolCallId: 'tc-empty-a',
+              toolName: 'mcp_lody_lody_pa_say',
+              title: 'lody_pa_say',
+              status: 'in_progress',
+              recordedAtMs: Date.parse(t1),
+            },
+            {
+              type: 'tool_call',
+              toolCallId: 'tc-stream-b',
+              toolName: 'mcp_lody_lody_pa_say',
+              title: 'lody_pa_say',
+              status: 'in_progress',
+              rawInput: { parts: ['正在'] },
+              recordedAtMs: Date.parse(t2),
+            },
+          ],
+        },
+      ] as never,
+      {
+        kind: 'pa-say-meta',
+        turnId: 'a-empty-conc',
+        paSay: {
+          spokeId: 'say_empty1111',
+          parts: ['正在查配置'],
+          timestamp: t3,
+        },
+      }
+    );
+    const emptyAMidTimeline = resolvePaSayTimelineItems(emptyAStep.turns[0]?.items);
+    expect(emptyAMidTimeline).toHaveLength(1);
+    expect(emptyAMidTimeline[0]).toMatchObject({
+      toolCallId: 'tc-stream-b',
+      authoritative: false,
+      interactive: false,
+      say: { parts: ['正在'] },
+    });
+    const emptyAResolvedItems = [
+      ...(emptyAStep.turns[0]?.items ?? []).map((item) =>
+        item.type === 'tool_call' && item.toolCallId === 'tc-stream-b'
+          ? { ...item, rawInput: { parts: ['正在查日志'] } }
+          : item
+      ),
+    ];
+    const emptyADisambiguated = resolvePaSayTimelineItems(emptyAResolvedItems);
+    expect(emptyADisambiguated).toHaveLength(2);
+    expect(emptyADisambiguated[0]).toMatchObject({
+      toolCallId: 'tc-empty-a',
+      authoritative: true,
+      interactive: true,
+      say: { spokeId: 'say_empty1111', parts: ['正在查配置'], timestamp: t1 },
+    });
+    expect(emptyADisambiguated[1]).toMatchObject({
+      toolCallId: 'tc-stream-b',
+      authoritative: false,
+      interactive: false,
+      say: { parts: ['正在查日志'] },
+    });
 
     const step4 = applyNotificationOnHistory(
       step3.turns as unknown as SessionHistory[],

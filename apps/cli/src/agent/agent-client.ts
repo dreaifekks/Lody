@@ -692,6 +692,31 @@ export class AgentClient implements acp.Client {
   public currentModel?: ModelInfo;
   private latestCapacityObservation: RateLimitsSnapshot | undefined;
   private latestContextObservation: SessionContextWindowUsage | undefined;
+  private latestContextModelId: string | undefined;
+  private pendingContextSizeReset = false;
+
+  private assignCurrentModel(
+    nextModel: ModelInfo | undefined,
+    options?: { resetSession?: boolean }
+  ): void {
+    const prevModelId = this.currentModel?.modelId ?? this.latestContextModelId;
+    const nextModelId = nextModel?.modelId;
+    this.currentModel = nextModel;
+    if (options?.resetSession) {
+      this.latestContextObservation = undefined;
+      this.latestContextModelId = nextModelId;
+      this.pendingContextSizeReset = false;
+      return;
+    }
+    if (prevModelId !== undefined && nextModelId !== undefined && prevModelId !== nextModelId) {
+      this.latestContextObservation = undefined;
+      this.latestContextModelId = nextModelId;
+      this.pendingContextSizeReset = true;
+      this.options.onContextWindowUsageUpdate?.({ size: 0, used: 0, resetSize: true });
+    } else if (this.latestContextModelId === undefined && nextModelId !== undefined) {
+      this.latestContextModelId = nextModelId;
+    }
+  }
   getAutomationObservations() {
     return { capacity: this.latestCapacityObservation, context: this.latestContextObservation };
   }
@@ -1363,15 +1388,34 @@ export class AgentClient implements acp.Client {
         : null;
     const used = typeof update.used === 'number' ? update.used : null;
     if (used !== null && Number.isFinite(used) && used >= 0) {
+      const activeModelId = this.currentModel?.modelId;
+      if (
+        this.latestContextModelId !== undefined &&
+        activeModelId !== undefined &&
+        this.latestContextModelId !== activeModelId
+      ) {
+        this.latestContextObservation = undefined;
+        this.pendingContextSizeReset = true;
+      }
+      if (activeModelId !== undefined) {
+        this.latestContextModelId = activeModelId;
+      }
+      if (rawSize !== null) {
+        this.pendingContextSizeReset = false;
+      }
       const previousKnownSize =
+        !this.pendingContextSizeReset &&
         this.latestContextObservation &&
         Number.isFinite(this.latestContextObservation.size) &&
         this.latestContextObservation.size > 0
           ? this.latestContextObservation.size
           : 0;
       const size = rawSize ?? previousKnownSize;
+      const resetSize = rawSize === null && this.pendingContextSizeReset;
       this.latestContextObservation = { size, used };
-      this.options.onContextWindowUsageUpdate?.({ size, used });
+      this.options.onContextWindowUsageUpdate?.(
+        resetSize ? { size, used, resetSize: true } : { size, used }
+      );
     }
     return true;
   }
@@ -1948,9 +1992,8 @@ export class AgentClient implements acp.Client {
       readSessionAvailableCommands(sessionResponse) ?? this.availableCommands;
     // Drop config options the current version intentionally skips (e.g. the
     // `agent` option from acp-extension-claude); see acp-config-option-filter.ts.
-    this.currentModel = undefined;
+    this.assignCurrentModel(undefined, { resetSession: true });
     this.latestCapacityObservation = undefined;
-    this.latestContextObservation = undefined;
     this.applyConfigOptionsState(
       sessionResponse.configOptions ?? [],
       sessionResponse.configOptions !== undefined
@@ -1961,9 +2004,13 @@ export class AgentClient implements acp.Client {
       initialModelOption?.type === 'select' &&
       typeof initialModelOption.currentValue === 'string'
     ) {
-      this.currentModel = this.resolveModelInfo(initialModelOption.currentValue);
+      this.assignCurrentModel(this.resolveModelInfo(initialModelOption.currentValue), {
+        resetSession: true,
+      });
     } else if (this.legacySessionModelState?.currentModelId) {
-      this.currentModel = this.resolveModelInfo(this.legacySessionModelState.currentModelId);
+      this.assignCurrentModel(this.resolveModelInfo(this.legacySessionModelState.currentModelId), {
+        resetSession: true,
+      });
     }
   }
 
@@ -1985,20 +2032,22 @@ export class AgentClient implements acp.Client {
 
     const modelOption = this.findConfigOptionByCategory('model');
     if (modelOption?.type === 'select' && typeof modelOption.currentValue === 'string') {
-      this.currentModel = this.resolveModelInfo(modelOption.currentValue);
+      this.assignCurrentModel(this.resolveModelInfo(modelOption.currentValue));
     } else if (this.currentModel) {
-      this.currentModel = this.resolveModelInfo(this.currentModel.modelId);
+      this.assignCurrentModel(this.resolveModelInfo(this.currentModel.modelId));
     } else {
-      this.currentModel = undefined;
+      this.assignCurrentModel(undefined);
     }
     for (const listener of this.configOptionsListeners) listener();
   }
 
   private retainLegacyConfigOptionValue(configId: string, value: AcpConfigOptionValue): void {
     this.configOptionValues[configId] = value;
+    let updatedModelValue: string | undefined;
     this.configOptions = this.configOptions.map((option) => {
       if (option.id !== configId) return option;
       if (option.type === 'select' && typeof value === 'string') {
+        if (option.category === 'model') updatedModelValue = value;
         return { ...option, currentValue: value };
       }
       if (option.type === 'boolean' && typeof value === 'boolean') {
@@ -2006,6 +2055,9 @@ export class AgentClient implements acp.Client {
       }
       return option;
     });
+    if (updatedModelValue !== undefined) {
+      this.assignCurrentModel(this.resolveModelInfo(updatedModelValue));
+    }
     for (const listener of this.configOptionsListeners) listener();
   }
 
@@ -3337,7 +3389,7 @@ export class AgentClient implements acp.Client {
           modelId
         );
         if (!updatedConfigOptions) return;
-        this.currentModel = this.resolveModelInfo(modelId);
+        this.assignCurrentModel(this.resolveModelInfo(modelId));
         this.logger.debug(
           `[${this.options.sessionId}] ACP session model set via configOption: ${modelId}`
         );
@@ -3381,7 +3433,7 @@ export class AgentClient implements acp.Client {
       this.options.sessionId
     );
     if (!switched) return;
-    this.currentModel = this.resolveModelInfo(modelId);
+    this.assignCurrentModel(this.resolveModelInfo(modelId));
     this.logger.debug(
       `[${this.options.sessionId}] ACP session model set via legacy session/set_model: ${modelId}`
     );

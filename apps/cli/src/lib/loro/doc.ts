@@ -4428,9 +4428,11 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
     const resolvedSize =
       size > 0
         ? size
-        : currentUsage && Number.isFinite(currentUsage.size) && currentUsage.size > 0
-          ? currentUsage.size
-          : size;
+        : usage.resetSize
+          ? 0
+          : currentUsage && Number.isFinite(currentUsage.size) && currentUsage.size > 0
+            ? currentUsage.size
+            : size;
     if (currentUsage && currentUsage.size === resolvedSize && currentUsage.used === used) {
       return;
     }

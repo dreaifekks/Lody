@@ -1822,10 +1822,14 @@ describe('PaRuntime deterministic full-duplex lifecycle', () => {
 
     const persisted = await store.readUnreadQueue(workspaceId);
     expect(persisted.map((i) => [i.userTurnId, i.isNonHumanWake])).toEqual([
-      ['u-h1', undefined],
+      ['u-h1', false],
       ['u-auto-ext', true],
-      ['u-h2', undefined],
+      ['u-h2', false],
     ]);
+    const rawQueueDisk = JSON.parse(
+      await fs.promises.readFile(path.join(tmpDir, 'pa', workspaceId, 'unread-queue.json'), 'utf8')
+    ) as { items: Array<Record<string, unknown>> };
+    expect(rawQueueDisk.items.every((item) => !('isNonHumanWake' in item))).toBe(true);
 
     const runtime2 = new PaRuntime({
       workspaceId,
@@ -2049,6 +2053,172 @@ describe('PaRuntime deterministic full-duplex lifecycle', () => {
     });
     expect(outcome200k.shouldAutoFold).toBe(true);
 
+    let docUsage: { size: number; used: number } | undefined = { size: 200_000, used: 80_000 };
+    const syncToDocMeta = (usage: { size: number; used: number; resetSize?: boolean }) => {
+      const resolvedSize =
+        usage.size > 0
+          ? usage.size
+          : usage.resetSize
+            ? 0
+            : docUsage && docUsage.size > 0
+              ? docUsage.size
+              : usage.size;
+      docUsage = { size: resolvedSize, used: usage.used };
+      latestUsage = docUsage;
+    };
+    (
+      client as unknown as {
+        options: {
+          onContextWindowUsageUpdate?: (u: {
+            size: number;
+            used: number;
+            resetSize?: boolean;
+          }) => void;
+        };
+      }
+    ).options.onContextWindowUsageUpdate = syncToDocMeta;
+    const applyConfigOptionsState = (
+      client as unknown as {
+        applyConfigOptionsState: (options: unknown[], replace: boolean) => void;
+      }
+    ).applyConfigOptionsState.bind(client);
+
+    applyConfigOptionsState(
+      [
+        {
+          id: 'model',
+          name: 'Model',
+          category: 'model',
+          type: 'select',
+          currentValue: 'model-200k',
+          options: [
+            { value: 'model-200k', name: 'Model 200k' },
+            { value: 'model-1m', name: 'Model 1M' },
+          ],
+        },
+      ],
+      true
+    );
+    expect(handleUsageUpdate({ sessionUpdate: 'usage_update', size: 200_000, used: 50_000 })).toBe(
+      true
+    );
+    expect(docUsage).toEqual({ size: 200_000, used: 50_000 });
+
+    applyConfigOptionsState(
+      [
+        {
+          id: 'model',
+          name: 'Model',
+          category: 'model',
+          type: 'select',
+          currentValue: 'model-1m',
+          options: [
+            { value: 'model-200k', name: 'Model 200k' },
+            { value: 'model-1m', name: 'Model 1M' },
+          ],
+        },
+      ],
+      true
+    );
+    expect(handleUsageUpdate({ sessionUpdate: 'usage_update', used: 80_000 })).toBe(true);
+    expect(docUsage).toEqual({ size: 0, used: 80_000 });
+    expect(
+      (
+        await runtime.finishRound({
+          sessionId: paSessionId,
+          cancelled: false,
+          stopReason: 'end_turn',
+        })
+      ).shouldAutoFold
+    ).toBe(false);
+
+    expect(handleUsageUpdate({ sessionUpdate: 'usage_update', used: 250_000 })).toBe(true);
+    expect(
+      (
+        await runtime.finishRound({
+          sessionId: paSessionId,
+          cancelled: false,
+          stopReason: 'end_turn',
+        })
+      ).shouldAutoFold
+    ).toBe(true);
+
     runtime.dispose();
+  });
+
+  it('treats unknown-origin legacy unread items as solo batch boundaries when history turn is unavailable', async () => {
+    await store.writeUnreadQueue(workspaceId, [
+      {
+        id: 'u-unavail-h1',
+        userTurnId: 'u-unavail-h1',
+        userId: 'user',
+        timestamp: '2026-12-07T18:00:01.000Z',
+        text: '人类首句',
+        offset: 0,
+      },
+      {
+        id: 'u-unavail-w',
+        userTurnId: 'u-unavail-w',
+        userId: 'user',
+        timestamp: '2026-12-07T18:00:02.000Z',
+        text: '普通外部检查内容',
+        offset: 0,
+      },
+      {
+        id: 'u-unavail-h2',
+        userTurnId: 'u-unavail-h2',
+        userId: 'user',
+        timestamp: '2026-12-07T18:00:03.000Z',
+        text: '人类次句',
+        offset: 0,
+      },
+    ]);
+    const partialRuntime = new PaRuntime({
+      workspaceId,
+      hostMachineId,
+      lineStore: store,
+      callbacks: {
+        readSessionHistory: async () => [
+          {
+            id: 'u-unavail-h1',
+            role: 'user',
+            timestamp: '2026-12-07T18:00:01.000Z',
+            fileDiff: [],
+            author: { v: 1, kind: 'human', userId: 'me' },
+            items: [{ type: 'text', text: '人类首句' }],
+          },
+          {
+            id: 'u-unavail-h2',
+            role: 'user',
+            timestamp: '2026-12-07T18:00:03.000Z',
+            fileDiff: [],
+            author: { v: 1, kind: 'human', userId: 'me' },
+            items: [{ type: 'text', text: '人类次句' }],
+          },
+        ],
+      },
+    });
+    const partialDrain1 = await partialRuntime.finishRound({
+      sessionId: paSessionId,
+      cancelled: false,
+      stopReason: 'end_turn',
+    });
+    expect(partialDrain1.flushedUnreadCount).toBe(1);
+    expect(partialDrain1.representativeTurnId).toBe('u-unavail-h1');
+    const partialDrain2 = await partialRuntime.finishRound({
+      sessionId: paSessionId,
+      cancelled: false,
+      stopReason: 'end_turn',
+    });
+    expect(partialDrain2.flushedUnreadCount).toBe(1);
+    expect(partialDrain2.representativeTurnId).toBe('u-unavail-w');
+    const partialDrain3 = await partialRuntime.finishRound({
+      sessionId: paSessionId,
+      cancelled: false,
+      stopReason: 'end_turn',
+    });
+    expect(partialDrain3.flushedUnreadCount).toBe(1);
+    expect(partialDrain3.representativeTurnId).toBe('u-unavail-h2');
+    partialRuntime.dispose();
   });
 });
