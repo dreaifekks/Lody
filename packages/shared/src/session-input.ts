@@ -777,7 +777,14 @@ export const queuedInputEvidence = (config: unknown): string | undefined => {
     inputBlocks,
     mcpServerIds: input.mcpServerIds?.length ? input.mcpServerIds : undefined,
   });
-  const evidence = { ...chosen, _lodyAutomation: input._lodyAutomation };
+  const evidence = {
+    ...chosen,
+    _lodyAutomation: input._lodyAutomation,
+    ...(input.paChannel !== undefined ? { paChannel: input.paChannel } : {}),
+    ...(input.paTgMessageId !== undefined ? { paTgMessageId: input.paTgMessageId } : {}),
+    ...(input.paReplyTo !== undefined ? { paReplyTo: input.paReplyTo } : {}),
+    ...(input.paSticker !== undefined ? { paSticker: input.paSticker } : {}),
+  };
   return JSON.stringify(sortedJson(JSON.parse(JSON.stringify(evidence))));
 };
 

@@ -12,6 +12,8 @@ import {
   type MachineMeta,
   type PaLegacyBoardsMode,
   type PaMessageStyle,
+  type PaTelegramConfigureParams,
+  type PaTelegramStatus,
   type WorkspaceHebi8PaSetting,
 } from '@lody/shared';
 
@@ -167,6 +169,37 @@ const styles = stylex.create({
     flex: '1 1 0',
     minWidth: 0,
   },
+  tgStatusWrap: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: space[1.5],
+    minWidth: 0,
+  },
+  tgDot: {
+    width: '6px',
+    height: '6px',
+    borderRadius: radius.full,
+    flexShrink: 0,
+    backgroundColor: colors.tertiaryLabel,
+  },
+  tgDotRunning: {
+    backgroundColor: colors.success,
+  },
+  tgDotError: {
+    backgroundColor: colors.destructive,
+  },
+  tgConfigBtn: {
+    borderWidth: 0,
+    borderRadius: radius.small,
+    height: '22px',
+    paddingInline: space[2],
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
+    color: colors.accent,
+    backgroundColor: { default: colors.trayBackground, ':hover': colors.hoverFill },
+    cursor: 'pointer',
+    whiteSpace: 'nowrap',
+  },
 });
 
 export type PaSettingsPopoverCloseReason = 'escape' | 'outside' | 'action';
@@ -177,6 +210,10 @@ export interface PaSettingsPopoverProps {
   anchorRef?: RefObject<HTMLElement | null>;
   inRound?: boolean;
   switchingHost?: boolean;
+  telegramSupported?: boolean;
+  telegramStatus?: PaTelegramStatus | null;
+  telegramSaving?: boolean;
+  onConfigureTelegram?: (patch: PaTelegramConfigureParams) => void;
   onClose?: (reason?: PaSettingsPopoverCloseReason) => void;
   onSelectHost: (machineId: MachineId) => void;
   onChangeHoldMs: (holdMs: number) => void;
@@ -226,6 +263,10 @@ export function PaSettingsPopover({
   anchorRef,
   inRound = false,
   switchingHost = false,
+  telegramSupported = false,
+  telegramStatus = null,
+  telegramSaving = false,
+  onConfigureTelegram,
   onClose,
   onSelectHost,
   onChangeHoldMs,
@@ -236,6 +277,19 @@ export function PaSettingsPopover({
   const holdEnabled = setting.holdMs > 0;
   const messageStyle: PaMessageStyle = setting.messageStyle ?? 'lody';
   const legacyMode = setting.legacyBoardsMode;
+  const tgConfigured = Boolean(telegramStatus?.hasBotToken && telegramStatus?.allowedUserId);
+  const tgHasError = Boolean(telegramStatus?.conflict || telegramStatus?.lastError);
+  const tgStateLabel = !telegramStatus
+    ? 'Telegram'
+    : telegramStatus.conflict
+      ? 'Telegram · 冲突'
+      : telegramStatus.running
+        ? 'Telegram · 运行中'
+        : telegramStatus.lastError
+          ? 'Telegram · 异常'
+          : tgConfigured
+            ? 'Telegram · 已停用'
+            : 'Telegram · 未配置';
   const popoverRef = useRef<HTMLDivElement | null>(null);
   const popupContainer = usePopupContainer();
   const portalTarget = anchorRef ? resolvePortalContainer(popupContainer) : null;
@@ -520,6 +574,64 @@ export function PaSettingsPopover({
               完整
             </button>
           </div>
+        </div>
+      ) : null}
+
+      {telegramSupported ? (
+        <div {...stylex.props(styles.inlineRow)}>
+          <span data-testid="pa-popover-tg-status" {...stylex.props(styles.tgStatusWrap)}>
+            <span
+              aria-hidden
+              {...stylex.props(
+                styles.tgDot,
+                telegramStatus?.running && styles.tgDotRunning,
+                tgHasError && styles.tgDotError
+              )}
+            />
+            <span {...stylex.props(styles.sectionLabel)}>{tgStateLabel}</span>
+          </span>
+          {tgConfigured && onConfigureTelegram ? (
+            <div role="group" aria-label="Telegram 开关" {...stylex.props(styles.segmented)}>
+              <button
+                type="button"
+                disabled={telegramSaving}
+                aria-pressed={!telegramStatus?.enabled}
+                data-testid="pa-popover-tg-off"
+                onClick={() => onConfigureTelegram({ enabled: false })}
+                {...stylex.props(
+                  styles.segmentButton,
+                  !telegramStatus?.enabled && styles.segmentButtonActive
+                )}
+              >
+                关
+              </button>
+              <button
+                type="button"
+                disabled={telegramSaving}
+                aria-pressed={Boolean(telegramStatus?.enabled)}
+                data-testid="pa-popover-tg-on"
+                onClick={() => onConfigureTelegram({ enabled: true })}
+                {...stylex.props(
+                  styles.segmentButton,
+                  Boolean(telegramStatus?.enabled) && styles.segmentButtonActive
+                )}
+              >
+                开
+              </button>
+            </div>
+          ) : onOpenAllSettings ? (
+            <button
+              type="button"
+              data-testid="pa-popover-tg-configure"
+              onClick={() => {
+                onClose?.('action');
+                onOpenAllSettings();
+              }}
+              {...stylex.props(styles.tgConfigBtn)}
+            >
+              配置 Telegram…
+            </button>
+          ) : null}
         </div>
       ) : null}
 

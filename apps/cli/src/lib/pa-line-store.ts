@@ -2,8 +2,22 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
-import type { PaReplyTo, PaLineTreeNode } from '@lody/shared';
-import { PaReplyToSchema } from '@lody/shared';
+import type {
+  PaChannel,
+  PaLineTreeNode,
+  PaReplyTo,
+  PaStickerMeta,
+  PaTelegramMirrorMode,
+} from '@lody/shared';
+import {
+  PaChannelSchema,
+  PaReplyToSchema,
+  PaStickerMetaSchema,
+  PaTelegramMirrorModeSchema,
+  isCanonicalTelegramMsgId,
+  parseCanonicalTelegramMsgId,
+  redactTelegramBotToken,
+} from '@lody/shared';
 import type { Logger } from '@/utils/logger';
 import {
   BOARD_LINE_MAX_PINS,
@@ -101,6 +115,8 @@ export type PaUnreadQueueItem = {
   replyTo?: PaReplyTo;
   hasAttachments?: boolean;
   isNonHumanWake?: boolean;
+  channel?: PaChannel;
+  tgMessageId?: string;
   readNotified?: boolean;
   offset: number;
 };
@@ -113,6 +129,9 @@ export const PaReleasedBatchMemberSchema = z
     paReplyTo: PaReplyToSchema.optional(),
     hasAttachments: z.boolean().optional(),
     overridePrimaryText: z.string().optional(),
+    isNonHumanWake: z.boolean().optional(),
+    channel: PaChannelSchema.optional(),
+    tgMessageId: z.string().refine(isCanonicalTelegramMsgId).optional(),
   })
   .strict();
 export type PaReleasedBatchMember = z.infer<typeof PaReleasedBatchMemberSchema>;
@@ -149,14 +168,89 @@ const PaUnreadWakeOriginsFileSchema = z
     v: z.literal(BOARD_LINE_SCHEMA_VERSION),
     wakeTurnIds: z.array(z.string().min(1).max(256)),
     humanTurnIds: z.array(z.string().min(1).max(256)).optional(),
+    paChannels: z.record(z.string(), PaChannelSchema).optional(),
+    telegramTurnMsgIds: z
+      .record(z.string(), z.string().refine(isCanonicalTelegramMsgId))
+      .optional(),
   })
   .strict();
+
+export const PA_TELEGRAM_MAX_MAPPINGS = 512;
+const canonicalTgIdSchema = z.string().refine(isCanonicalTelegramMsgId);
+
+export const PaTelegramSecretSchema = z
+  .object({
+    v: z.literal(BOARD_LINE_SCHEMA_VERSION),
+    enabled: z.boolean(),
+    botToken: z.string().max(512).nullable(),
+    allowedUserId: z.string().max(32),
+    mirrorMode: PaTelegramMirrorModeSchema,
+    updatedAt: z.string().max(64).optional(),
+  })
+  .strict();
+export type PaTelegramSecret = z.infer<typeof PaTelegramSecretSchema>;
+
+export const PaTelegramMessageMappingSchema = z
+  .object({
+    tgMessageId: canonicalTgIdSchema,
+    turnId: z.string().min(1).max(256),
+    targetId: z.string().min(1).max(256),
+    from: z.enum(['pa', 'user']),
+    spokeId: z.string().min(1).max(128).optional(),
+    partIndex: z.number().int().min(0).optional(),
+    chunkIndex: z.number().int().min(0).optional(),
+    quote: z.string().max(1_000),
+    timestamp: z.string().max(64),
+    sticker: PaStickerMetaSchema.optional(),
+  })
+  .strict();
+export type PaTelegramMessageMapping = z.infer<typeof PaTelegramMessageMappingSchema>;
+
+const PaTelegramStateSchema = z
+  .object({
+    v: z.literal(BOARD_LINE_SCHEMA_VERSION),
+    botId: z.string().max(32).optional(),
+    allowedUserId: z.string().max(32).optional(),
+    offset: z
+      .union([z.number().int().nonnegative(), z.string().regex(/^\d{1,19}$/)])
+      .transform(String),
+    lastUpdateReceivedAt: z.string().max(64).optional(),
+    lastInboundTgMessageId: canonicalTgIdSchema.optional(),
+    mappings: z.record(canonicalTgIdSchema, PaTelegramMessageMappingSchema),
+  })
+  .strict();
+export type PaTelegramState = z.infer<typeof PaTelegramStateSchema>;
+
+export function findTelegramMapping(
+  state: PaTelegramState,
+  id: string
+): PaTelegramMessageMapping | undefined {
+  const canonicalDigit = parseCanonicalTelegramMsgId(id);
+  if (canonicalDigit) return state.mappings[`tg:${canonicalDigit}`];
+  const entries = Object.values(state.mappings);
+  const exact = entries.filter((m) => m.targetId === id);
+  return (
+    exact.find((m) => (m.chunkIndex ?? 0) === 0) ??
+    exact[0] ??
+    entries.find(
+      (m) => m.spokeId === id && (m.partIndex ?? 0) === 0 && (m.chunkIndex ?? 0) === 0
+    ) ??
+    entries.find((m) => m.turnId === id)
+  );
+}
+
+export function telegramJsonInteger(value: bigint): number | object {
+  if (value <= BigInt(Number.MAX_SAFE_INTEGER)) return Number(value);
+  return (JSON as JSON & { rawJSON(raw: string): object }).rawJSON(value.toString(10));
+}
 
 export const PaPendingReactionSchema = z.object({
   targetId: z.string().min(1).max(256),
   quote: z.string().max(1_000).optional(),
   emoji: z.string().min(1).max(32),
   timestamp: z.string().min(1),
+  channel: PaChannelSchema.optional(),
+  tgMessageId: z.string().refine(isCanonicalTelegramMsgId).optional(),
 });
 export type PaPendingReaction = z.infer<typeof PaPendingReactionSchema>;
 
@@ -334,9 +428,7 @@ export class PaLineStore {
       if (!stat) {
         if (!create) return null;
         await fs.promises.mkdir(current, { recursive: true, mode: 0o700 });
-        if (segment === 'line' || segment === 'nodes') {
-          await fs.promises.chmod(current, 0o700).catch(() => undefined);
-        }
+        await fs.promises.chmod(current, 0o700).catch(() => undefined);
         stat = await fs.promises.lstat(current);
       }
       if (stat.isSymbolicLink() || !stat.isDirectory()) {
@@ -782,11 +874,25 @@ export class PaLineStore {
       if (parsedOrigins.success) {
         const wakeIds = new Set(parsedOrigins.data.wakeTurnIds);
         const humanIds = new Set(parsedOrigins.data.humanTurnIds ?? []);
+        const channels = parsedOrigins.data.paChannels ?? {};
+        const tgIds = parsedOrigins.data.telegramTurnMsgIds ?? {};
         return parsedItems.map((item) => {
-          if (item.isNonHumanWake !== undefined) return item;
-          if (wakeIds.has(item.userTurnId)) return { ...item, isNonHumanWake: true };
-          if (humanIds.has(item.userTurnId)) return { ...item, isNonHumanWake: false };
-          return item;
+          const channel = channels[item.userTurnId];
+          const tgMessageId = tgIds[item.userTurnId];
+          const isNonHumanWake =
+            item.isNonHumanWake !== undefined
+              ? item.isNonHumanWake
+              : wakeIds.has(item.userTurnId)
+                ? true
+                : humanIds.has(item.userTurnId)
+                  ? false
+                  : undefined;
+          return {
+            ...item,
+            ...(isNonHumanWake !== undefined ? { isNonHumanWake } : {}),
+            ...(channel ? { channel } : {}),
+            ...(tgMessageId ? { tgMessageId } : {}),
+          };
         });
       }
     } catch (error) {
@@ -806,20 +912,31 @@ export class PaLineStore {
       const originsPath = path.join(dirs.paDir, 'unread-wake-origins.json');
       const wakeTurnIds: string[] = [];
       const humanTurnIds: string[] = [];
+      const paChannels: Record<string, PaChannel> = {};
+      const telegramTurnMsgIds: Record<string, string> = {};
       const v1Items = items.map((item) => {
         if (item.isNonHumanWake === true) {
           wakeTurnIds.push(item.userTurnId);
         } else if (item.isNonHumanWake === false) {
           humanTurnIds.push(item.userTurnId);
         }
-        const { isNonHumanWake: _stripped, ...v1Item } = item;
+        if (item.channel) paChannels[item.userTurnId] = item.channel;
+        if (item.tgMessageId) telegramTurnMsgIds[item.userTurnId] = item.tgMessageId;
+        const {
+          isNonHumanWake: _strippedWake,
+          channel: _strippedChannel,
+          tgMessageId: _strippedTgId,
+          ...v1Item
+        } = item;
         return v1Item;
       });
       await this.writeAtomicReplace(
         queuePath,
         `${JSON.stringify({ v: BOARD_LINE_SCHEMA_VERSION, items: v1Items }, null, 2)}\n`
       );
-      if (wakeTurnIds.length === 0 && humanTurnIds.length === 0) {
+      const hasChannels = Object.keys(paChannels).length > 0;
+      const hasTgIds = Object.keys(telegramTurnMsgIds).length > 0;
+      if (wakeTurnIds.length === 0 && humanTurnIds.length === 0 && !hasChannels && !hasTgIds) {
         await fs.promises.unlink(originsPath).catch((err: NodeJS.ErrnoException) => {
           if (err.code !== 'ENOENT') throw err;
         });
@@ -827,7 +944,13 @@ export class PaLineStore {
         await this.writeAtomicReplace(
           originsPath,
           `${JSON.stringify(
-            { v: BOARD_LINE_SCHEMA_VERSION, wakeTurnIds, humanTurnIds },
+            {
+              v: BOARD_LINE_SCHEMA_VERSION,
+              wakeTurnIds,
+              humanTurnIds,
+              ...(hasChannels ? { paChannels } : {}),
+              ...(hasTgIds ? { telegramTurnMsgIds } : {}),
+            },
             null,
             2
           )}\n`
@@ -954,6 +1077,76 @@ export class PaLineStore {
         ? path.join(dirs.nodesDir, relativePath.slice('nodes/'.length))
         : path.join(dirs.lineDir, relativePath);
       await this.writeAtomicReplace(targetPath, content);
+    });
+  }
+
+  private async readPaJsonOrFallback<T>(
+    workspaceId: string,
+    filename: string,
+    schema: z.ZodType<T>,
+    fallback: T
+  ): Promise<T> {
+    const dirs = await this.resolveSafeDirs(workspaceId, false);
+    if (!dirs) return fallback;
+    try {
+      const parsed = schema.safeParse(
+        JSON.parse(await this.readTextNoFollow(path.join(dirs.paDir, filename)))
+      );
+      return parsed.success ? parsed.data : fallback;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        const msg = error instanceof Error ? error.message : String(error);
+        this.logger?.warn(
+          `[pa-line] Ignoring unreadable ${filename}: ${redactTelegramBotToken(msg)}`
+        );
+      }
+      return fallback;
+    }
+  }
+
+  readTelegramSecret(workspaceId: string): Promise<PaTelegramSecret> {
+    return this.readPaJsonOrFallback(workspaceId, 'telegram-secret.json', PaTelegramSecretSchema, {
+      v: BOARD_LINE_SCHEMA_VERSION,
+      enabled: false,
+      botToken: null,
+      allowedUserId: '',
+      mirrorMode: 'tg_and_proactive',
+    });
+  }
+
+  writeTelegramSecret(workspaceId: string, secret: PaTelegramSecret): Promise<PaTelegramSecret> {
+    return this.enqueue(workspaceId, async () => {
+      const dirs = (await this.resolveSafeDirs(workspaceId, true))!;
+      const validated = PaTelegramSecretSchema.parse(secret);
+      await this.writeAtomicReplace(
+        path.join(dirs.paDir, 'telegram-secret.json'),
+        `${JSON.stringify(validated, null, 2)}\n`
+      );
+      return validated;
+    });
+  }
+
+  readTelegramState(workspaceId: string): Promise<PaTelegramState> {
+    return this.readPaJsonOrFallback(workspaceId, 'telegram-state.json', PaTelegramStateSchema, {
+      v: BOARD_LINE_SCHEMA_VERSION,
+      offset: '0',
+      mappings: {},
+    });
+  }
+
+  writeTelegramState(workspaceId: string, state: PaTelegramState): Promise<PaTelegramState> {
+    return this.enqueue(workspaceId, async () => {
+      const dirs = (await this.resolveSafeDirs(workspaceId, true))!;
+      const parsed = PaTelegramStateSchema.parse(state);
+      const mappings = Object.fromEntries(
+        Object.entries(parsed.mappings).slice(-PA_TELEGRAM_MAX_MAPPINGS)
+      );
+      const next: PaTelegramState = { ...parsed, mappings };
+      await this.writeAtomicReplace(
+        path.join(dirs.paDir, 'telegram-state.json'),
+        `${JSON.stringify(next, null, 2)}\n`
+      );
+      return next;
     });
   }
 

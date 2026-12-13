@@ -1516,6 +1516,7 @@ const buildToolCallMessageForHistory = (
     if (parsedStreaming) {
       const bounded: Record<string, unknown> = {
         parts: parsedStreaming.parts.slice(0, 32).map((part) => truncateToolTextForHistory(part)),
+        ...(parsedStreaming.sticker ? { sticker: parsedStreaming.sticker.slice(0, 512) } : {}),
         ...(parsedStreaming.replyTo ? { replyTo: parsedStreaming.replyTo.slice(0, 256) } : {}),
         ...(parsedStreaming.react ? { react: parsedStreaming.react.slice(0, 32) } : {}),
         ...(parsedStreaming.end ? { end: true } : {}),

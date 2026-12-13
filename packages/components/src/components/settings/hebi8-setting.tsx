@@ -12,12 +12,18 @@ import {
   HEBI8_PA_TITLE,
   findFreshSessionPresenceState,
   isEligiblePaHostMachine,
+  normalizeTelegramAllowedUserId,
+  normalizeTelegramBotToken,
+  redactTelegramBotToken,
   type MachineId,
   type MachineMeta,
   type PaAttentionPromptScope,
   type PaLegacyBoardsMode,
   type PaMessageStyle,
   type PaReactionWakeMode,
+  type PaTelegramConfigureParams,
+  type PaTelegramMirrorMode,
+  type PaTelegramStatus,
   type PaUpdateSettingsParams,
   type WorkspaceHebi8PaSetting,
 } from '@lody/shared';
@@ -285,6 +291,36 @@ const styles = stylex.create({
     cursor: 'pointer',
     flexShrink: 0,
   },
+  tgControlRow: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'flex-end',
+    flexWrap: 'wrap',
+    gap: space[2],
+    maxWidth: '360px',
+  },
+  tgInputWrap: {
+    width: '188px',
+    maxWidth: '100%',
+  },
+  tgBadge: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: space[1.5],
+    height: '24px',
+    paddingInline: space[2],
+    borderRadius: radius.full,
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: colors.separator,
+    backgroundColor: colors.trayBackground,
+    fontSize: text.footnoteSize,
+    color: colors.secondaryLabel,
+    fontVariantNumeric: 'tabular-nums',
+  },
+  onlineDotError: {
+    backgroundColor: colors.destructive,
+  },
 });
 
 function formatMachineName(machine: MachineMeta): string {
@@ -303,6 +339,13 @@ export interface Hebi8SettingsViewProps {
   switchingHost?: boolean;
   initializing?: boolean;
   error?: string | null;
+  telegramSupported?: boolean;
+  telegramStatus?: PaTelegramStatus | null;
+  telegramLoading?: boolean;
+  telegramSaving?: boolean;
+  onConfigureTelegram?: (
+    patch: PaTelegramConfigureParams
+  ) => Promise<PaTelegramStatus | null> | void;
   onDismissError?: () => void;
   onInitialize?: () => void;
   onUpdateSettings: (patch: PaUpdateSettingsParams) => void;
@@ -317,6 +360,11 @@ export function Hebi8SettingsView({
   switchingHost = false,
   initializing = false,
   error = null,
+  telegramSupported = false,
+  telegramStatus = null,
+  telegramLoading = false,
+  telegramSaving = false,
+  onConfigureTelegram,
   onDismissError,
   onInitialize,
   onUpdateSettings,
@@ -333,6 +381,9 @@ export function Hebi8SettingsView({
   const [displayNameDraft, setDisplayNameDraft] = useState(persistedDisplayName);
   const [avatarDraft, setAvatarDraft] = useState(persistedAvatar);
   const [newEmojiDraft, setNewEmojiDraft] = useState('');
+  const [tgTokenDraft, setTgTokenDraft] = useState('');
+  const [tgEditingToken, setTgEditingToken] = useState(false);
+  const [tgUidDraft, setTgUidDraft] = useState(telegramStatus?.allowedUserId ?? '');
 
   useEffect(() => {
     setDisplayNameDraft(persistedDisplayName);
@@ -341,6 +392,15 @@ export function Hebi8SettingsView({
   useEffect(() => {
     setAvatarDraft(persistedAvatar);
   }, [persistedAvatar]);
+
+  useEffect(() => {
+    setTgUidDraft(telegramStatus?.allowedUserId ?? '');
+  }, [telegramStatus?.allowedUserId, setting?.hostMachineId]);
+
+  useEffect(() => {
+    setTgTokenDraft('');
+    setTgEditingToken(false);
+  }, [setting?.hostMachineId]);
 
   const errorBanner = error ? (
     <div role="alert" data-testid="hebi8-settings-error" {...stylex.props(styles.errorBanner)}>
@@ -702,6 +762,247 @@ export function Hebi8SettingsView({
         </CompactRow>
       </CompactSection>
 
+      {telegramSupported && onConfigureTelegram
+        ? (() => {
+            const parsedUid = normalizeTelegramAllowedUserId(tgUidDraft);
+            const trimmedTok = tgTokenDraft.trim();
+            const parsedTok = trimmedTok ? normalizeTelegramBotToken(trimmedTok) : null;
+            const canSubmitTg = Boolean(
+              !telegramSaving &&
+              parsedUid &&
+              (telegramStatus?.hasBotToken || parsedTok) &&
+              (!trimmedTok || parsedTok)
+            );
+            const submitTg = () => {
+              if (!parsedUid || (trimmedTok && !parsedTok)) return;
+              void Promise.resolve(
+                onConfigureTelegram({
+                  enabled: true,
+                  allowedUserId: parsedUid,
+                  ...(parsedTok ? { botToken: parsedTok } : {}),
+                })
+              ).then((res) => {
+                if (res) {
+                  setTgTokenDraft('');
+                  setTgEditingToken(false);
+                }
+              });
+            };
+            const tgStateText =
+              telegramLoading && !telegramStatus
+                ? '读取中…'
+                : telegramStatus?.conflict
+                  ? '冲突已暂停 (409)'
+                  : telegramStatus?.running
+                    ? '运行中'
+                    : telegramStatus?.lastError
+                      ? '异常已暂停'
+                      : telegramStatus?.hasBotToken && telegramStatus?.allowedUserId
+                        ? '已停用'
+                        : '未配置';
+            const currentMirror = telegramStatus?.mirrorMode ?? 'tg_and_proactive';
+            return (
+              <CompactSection title="Telegram Bot 通道">
+                {telegramStatus?.lastError ? (
+                  <div
+                    role="alert"
+                    data-testid="hebi8-setting-tg-error"
+                    {...stylex.props(styles.errorBanner)}
+                  >
+                    <AlertCircle size={14} aria-hidden="true" {...stylex.props(styles.errorIcon)} />
+                    <span {...stylex.props(styles.errorText)}>
+                      {redactTelegramBotToken(telegramStatus.lastError)}
+                    </span>
+                  </div>
+                ) : null}
+
+                <CompactRow label="桥接状态">
+                  <div {...stylex.props(styles.tgControlRow)}>
+                    <span data-testid="hebi8-setting-tg-status" {...stylex.props(styles.tgBadge)}>
+                      <span
+                        aria-hidden="true"
+                        {...stylex.props(
+                          styles.onlineDot,
+                          telegramStatus?.running && styles.onlineDotActive,
+                          Boolean(telegramStatus?.conflict || telegramStatus?.lastError) &&
+                            styles.onlineDotError
+                        )}
+                      />
+                      <span>{tgStateText}</span>
+                    </span>
+                    <div
+                      role="group"
+                      aria-label="Telegram 启用状态"
+                      {...stylex.props(styles.segmented)}
+                    >
+                      <button
+                        type="button"
+                        disabled={telegramSaving}
+                        aria-pressed={!telegramStatus?.enabled}
+                        data-testid="hebi8-setting-tg-off"
+                        onClick={() => void onConfigureTelegram({ enabled: false })}
+                        {...stylex.props(
+                          styles.segmentButton,
+                          !telegramStatus?.enabled && styles.segmentButtonActive,
+                          telegramSaving && styles.segmentButtonDisabled
+                        )}
+                      >
+                        停用
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!canSubmitTg}
+                        aria-pressed={Boolean(telegramStatus?.enabled)}
+                        data-testid="hebi8-setting-tg-on"
+                        onClick={submitTg}
+                        {...stylex.props(
+                          styles.segmentButton,
+                          Boolean(telegramStatus?.enabled) && styles.segmentButtonActive,
+                          !canSubmitTg && styles.segmentButtonDisabled
+                        )}
+                      >
+                        启用
+                      </button>
+                    </div>
+                  </div>
+                </CompactRow>
+
+                <CompactRow
+                  label="Bot Token"
+                  helper="仅存宿主机本机 0600 文件，不入 Loro，切宿主机需重配"
+                  alignTop
+                >
+                  <div {...stylex.props(styles.tgControlRow)}>
+                    {telegramStatus?.hasBotToken && !tgEditingToken ? (
+                      <>
+                        <span
+                          data-testid="hebi8-setting-tg-masked-token"
+                          {...stylex.props(styles.tgBadge)}
+                        >
+                          已保存 {telegramStatus.maskedBotToken ?? '...'}
+                        </span>
+                        <Button
+                          type="button"
+                          variant="secondary"
+                          size="small"
+                          disabled={telegramSaving}
+                          data-testid="hebi8-setting-tg-edit-token"
+                          onClick={() => setTgEditingToken(true)}
+                        >
+                          更换
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="small"
+                          disabled={telegramSaving}
+                          data-testid="hebi8-setting-tg-clear-token"
+                          onClick={() => {
+                            setTgTokenDraft('');
+                            setTgEditingToken(false);
+                            void onConfigureTelegram({ botToken: null, enabled: false });
+                          }}
+                        >
+                          清空
+                        </Button>
+                      </>
+                    ) : (
+                      <>
+                        <div {...stylex.props(styles.tgInputWrap)}>
+                          <Input
+                            type="password"
+                            autoComplete="off"
+                            value={tgTokenDraft}
+                            maxLength={300}
+                            placeholder="123456:ABC-DEF..."
+                            aria-label="Telegram Bot Token"
+                            data-testid="hebi8-setting-tg-token-input"
+                            onChange={(e) => setTgTokenDraft(e.target.value)}
+                          />
+                        </div>
+                        {telegramStatus?.hasBotToken ? (
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="small"
+                            disabled={telegramSaving}
+                            onClick={() => {
+                              setTgTokenDraft('');
+                              setTgEditingToken(false);
+                            }}
+                          >
+                            取消
+                          </Button>
+                        ) : null}
+                      </>
+                    )}
+                  </div>
+                </CompactRow>
+
+                <CompactRow
+                  label="白名单 User ID"
+                  helper="仅接收该 64 位正整数 UID 私聊消息，其余静默丢弃"
+                  alignTop
+                >
+                  <div {...stylex.props(styles.tgControlRow)}>
+                    <div {...stylex.props(styles.tgInputWrap)}>
+                      <Input
+                        inputMode="numeric"
+                        value={tgUidDraft}
+                        maxLength={20}
+                        placeholder="Telegram 数字 User ID"
+                        aria-label="Telegram 白名单 User ID"
+                        data-testid="hebi8-setting-tg-uid-input"
+                        onChange={(e) => setTgUidDraft(e.target.value)}
+                      />
+                    </div>
+                    <Button
+                      type="button"
+                      size="small"
+                      disabled={!canSubmitTg}
+                      data-testid="hebi8-setting-tg-save"
+                      onClick={submitTg}
+                    >
+                      {telegramSaving
+                        ? '保存中…'
+                        : telegramStatus?.enabled
+                          ? '保存配置'
+                          : '保存并启用'}
+                    </Button>
+                  </div>
+                </CompactRow>
+
+                <CompactRow label="出站镜像策略">
+                  <div role="group" aria-label="出站镜像策略" {...stylex.props(styles.segmented)}>
+                    {(
+                      [
+                        ['tg_and_proactive', 'TG 与主动唤醒'],
+                        ['all', '全部对话'],
+                      ] as readonly [PaTelegramMirrorMode, string][]
+                    ).map(([value, label]) => (
+                      <button
+                        key={value}
+                        type="button"
+                        disabled={telegramSaving}
+                        aria-pressed={currentMirror === value}
+                        data-testid={`hebi8-setting-tg-mirror-${value}`}
+                        onClick={() => void onConfigureTelegram({ mirrorMode: value })}
+                        {...stylex.props(
+                          styles.segmentButton,
+                          currentMirror === value && styles.segmentButtonActive,
+                          telegramSaving && styles.segmentButtonDisabled
+                        )}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                </CompactRow>
+              </CompactSection>
+            );
+          })()
+        : null}
+
       <CompactSection title="注意力与工作区">
         <CompactRow label={crossSessionPromptsLabel}>
           <div
@@ -789,6 +1090,7 @@ export function Hebi8Setting() {
     workspaceId,
     localMachineId,
     setting,
+    telegramOpen: true,
   });
 
   const handleInitialize = () => {
@@ -811,6 +1113,11 @@ export function Hebi8Setting() {
       switchingHost={hebi8Pa.switchingHost}
       initializing={initializing}
       error={hebi8Pa.error}
+      telegramSupported={hebi8Pa.telegramSupported}
+      telegramStatus={hebi8Pa.telegramStatus}
+      telegramLoading={hebi8Pa.telegramLoading}
+      telegramSaving={hebi8Pa.telegramSaving}
+      onConfigureTelegram={hebi8Pa.configureTelegram}
       onDismissError={hebi8Pa.clearError}
       onInitialize={
         workspaceId && (localMachineId ?? setting?.hostMachineId) ? handleInitialize : undefined

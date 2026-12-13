@@ -9,6 +9,8 @@ import type {
   PaSwitchHostResult,
   PaUpdateSettingsResult,
   PaReactResult,
+  PaTelegramStatusResult,
+  PaTelegramConfigureResult,
   SessionHistoryPublication,
   SessionHistorySubscription,
   SessionHistorySubscriptionResponse,
@@ -280,6 +282,9 @@ const redactRpcRequestForLog = (raw: unknown): unknown => {
   }
   if (request.method === 'machine/sorbet-control') {
     return { method: request.method, params: '[REDACTED SORBET CONTROL]' };
+  }
+  if (request.method === 'pa/telegram-configure') {
+    return { method: request.method, params: '[REDACTED TELEGRAM CONFIGURE]' };
   }
   if (
     request.method === 'session/btw' &&
@@ -754,7 +759,9 @@ type RpcServerDeps = {
       | 'pa/switch-host'
       | 'pa/flush-hold'
       | 'pa/update-settings'
-      | 'pa/react',
+      | 'pa/react'
+      | 'pa/telegram-status'
+      | 'pa/telegram-configure',
     params: unknown
   ) => Promise<
     | PaEnsureResult
@@ -766,6 +773,8 @@ type RpcServerDeps = {
     | PaFlushHoldResult
     | PaUpdateSettingsResult
     | PaReactResult
+    | PaTelegramStatusResult
+    | PaTelegramConfigureResult
   >;
   /**
    * Invoked when the request loop hits a non-retriable auth failure
@@ -1279,9 +1288,17 @@ export class LoroStreamsMachineRpcServer {
   private async handleRawRequest(raw: unknown): Promise<void> {
     const parsed = LoroStreamsRpcRequestSchema.safeParse(raw);
     if (!parsed.success) {
+      const rawMethod =
+        typeof raw === 'object' && raw !== null && !Array.isArray(raw)
+          ? (raw as { method?: unknown }).method
+          : undefined;
+      const safeIssues =
+        rawMethod === 'pa/telegram-configure'
+          ? parsed.error.issues.map((issue) => ({ code: issue.code, path: issue.path }))
+          : parsed.error.issues;
       this.deps.logger.warn(
         `[rpc-server:${this.deps.machineId}] ignored invalid RPC request: issues=${JSON.stringify(
-          parsed.error.issues
+          safeIssues
         )} raw=${JSON.stringify(redactRpcRequestForLog(raw))}`
       );
       return;
@@ -2911,7 +2928,9 @@ export class LoroStreamsMachineRpcServer {
         case 'pa/switch-host':
         case 'pa/flush-hold':
         case 'pa/update-settings':
-        case 'pa/react': {
+        case 'pa/react':
+        case 'pa/telegram-status':
+        case 'pa/telegram-configure': {
           if (!this.deps.handlePaRpc) {
             await appendErrorResponse(request.replyTo, request.id, request.method, {
               code: LORO_STREAMS_RPC_ERROR_CODES.methodUnavailable,
@@ -3168,7 +3187,9 @@ export class LoroStreamsMachineRpcServer {
       | PaSwitchHostResult
       | PaFlushHoldResult
       | PaUpdateSettingsResult
-      | PaReactResult,
+      | PaReactResult
+      | PaTelegramStatusResult
+      | PaTelegramConfigureResult,
     options: {
       readonly codeCollabOwnerSessionId?: string;
       readonly beforeSend?: () => Promise<void>;

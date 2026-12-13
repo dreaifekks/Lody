@@ -29,10 +29,12 @@ import {
   PaHeaderActions,
   PaReplyChip,
   PaSettingsPopover,
+  PaStickerVisualCard,
   PaSystemWakePill,
   PaToolbarActionsPortal,
   PaUnreadUpdatesChip,
   PaUserBubbleView,
+  isSafeStickerPreviewDataUrl,
   mergePaTurnUserReactions,
   resolvePaHeaderActionsMountTarget,
   selectPaAttentionPrompts,
@@ -45,7 +47,7 @@ import { LoroSidebar } from '../src/components/loro-sidebar';
 import { buildChatStreamItems } from '../src/components/ai-gui/build-chat-stream-items';
 import { CreatedSessionOperationCard } from '../src/components/ai-gui/created-session-operation-card';
 import { SessionLinkProvider } from '../src/components/ai-gui/session-link-context';
-import { buildChatVirtualRows } from '../src/components/ai-gui/view';
+import { MessageRowView, buildChatVirtualRows } from '../src/components/ai-gui/view';
 import { createConversationViewFromHistory } from '../src/lib/conversation-view';
 import { SESSION_DEEP_LINK_EVENT } from '../src/lib/session-deep-link';
 import { BoardSidebarSection } from '../src/components/boards/board-sidebar-section';
@@ -2697,5 +2699,461 @@ describe('Hebi8 PA native StyleX components', () => {
     );
     await mounted.rerender(<Harness mode="mobile" isVisible={false} />);
     expect(mobileHost.querySelector('[data-testid="pa-header-tree-toggle"]')).toBeNull();
+  });
+
+  it('renders single complete Telegram Bot form in Hebi8SettingsView, compact status/toggle/jump in PaSettingsPopover, and single-shot useHebi8Pa status fetch without background polling', async () => {
+    const setting: WorkspaceHebi8PaSetting = {
+      v: 1,
+      paSessionId: 'sess-pa' as SessionId,
+      hostMachineId: 'mac-dev' as MachineId,
+      legacyBoardsMode: 'readonly',
+      holdMs: HEBI8_PA_DEFAULT_HOLD_MS,
+      messageStyle: 'telegram',
+      displayName: 'Hebi8',
+      avatar: '🐍',
+      quickReactions: [...HEBI8_PA_DEFAULT_QUICK_REACTIONS],
+      reactionWakeMode: 'confirm_only',
+      attentionPromptScope: 'low_stimulus',
+    };
+    const machines = [
+      {
+        id: 'mac-dev' as MachineId,
+        name: 'devNuc',
+        lanHubRole: { hosting: false },
+        lanAgents: [{ id: 'agy', name: 'Antigravity', status: 'ready' }],
+      },
+    ] as unknown as MachineMeta[];
+
+    const onOpenAllSettings = vi.fn();
+    const onClosePopover = vi.fn();
+    const onConfigurePopover = vi.fn();
+    const popoverUnconfigured = await mount(
+      <PaSettingsPopover
+        setting={setting}
+        machines={machines}
+        telegramSupported={true}
+        telegramStatus={{
+          enabled: false,
+          hasBotToken: false,
+          allowedUserId: '',
+          mirrorMode: 'tg_and_proactive',
+          running: false,
+        }}
+        onConfigureTelegram={onConfigurePopover}
+        onOpenAllSettings={onOpenAllSettings}
+        onClose={onClosePopover}
+        onSelectHost={vi.fn()}
+        onChangeHoldMs={vi.fn()}
+      />
+    );
+    expect(
+      popoverUnconfigured.container.querySelector('[data-testid="pa-popover-tg-status"]')
+        ?.textContent
+    ).toContain('Telegram · 未配置');
+    expect(
+      popoverUnconfigured.container.querySelector('[data-testid="hebi8-setting-tg-token-input"]')
+    ).toBeNull();
+    const jumpBtn = popoverUnconfigured.container.querySelector(
+      '[data-testid="pa-popover-tg-configure"]'
+    ) as HTMLButtonElement;
+    expect(jumpBtn).not.toBeNull();
+    await act(async () => {
+      jumpBtn.click();
+    });
+    expect(onClosePopover).toHaveBeenCalledWith('action');
+    expect(onOpenAllSettings).toHaveBeenCalledTimes(1);
+
+    await popoverUnconfigured.rerender(
+      <PaSettingsPopover
+        setting={setting}
+        machines={machines}
+        telegramSupported={true}
+        telegramStatus={{
+          enabled: true,
+          hasBotToken: true,
+          maskedBotToken: '...mNoP',
+          allowedUserId: '9007199254740993',
+          mirrorMode: 'tg_and_proactive',
+          running: true,
+        }}
+        onConfigureTelegram={onConfigurePopover}
+        onOpenAllSettings={onOpenAllSettings}
+        onClose={onClosePopover}
+        onSelectHost={vi.fn()}
+        onChangeHoldMs={vi.fn()}
+      />
+    );
+    expect(
+      popoverUnconfigured.container.querySelector('[data-testid="pa-popover-tg-status"]')
+        ?.textContent
+    ).toContain('Telegram · 运行中');
+    await act(async () => {
+      (
+        popoverUnconfigured.container.querySelector(
+          '[data-testid="pa-popover-tg-off"]'
+        ) as HTMLButtonElement
+      ).click();
+    });
+    expect(onConfigurePopover).toHaveBeenCalledWith({ enabled: false });
+
+    const rawTok = '123456789:AAHfiqksKZ8WmR2z9X1vBcDeFgHiJkLmNoP';
+    const configureCalls: Array<Record<string, unknown>> = [];
+    const onConfigureSettings = vi.fn(async (patch) => {
+      configureCalls.push(patch as Record<string, unknown>);
+      return {
+        enabled: true,
+        hasBotToken: true,
+        maskedBotToken: '...mNoP',
+        allowedUserId: '9007199254740993',
+        mirrorMode: 'tg_and_proactive' as const,
+        running: true,
+      };
+    });
+
+    const settingsView = await mount(
+      <Hebi8SettingsView
+        setting={setting}
+        machines={machines}
+        telegramSupported={true}
+        telegramStatus={{
+          enabled: false,
+          hasBotToken: false,
+          allowedUserId: '',
+          mirrorMode: 'tg_and_proactive',
+          running: false,
+          lastError: `Telegram 401 for ${rawTok}`,
+        }}
+        onConfigureTelegram={onConfigureSettings}
+        onUpdateSettings={vi.fn()}
+        onSwitchHost={vi.fn()}
+      />
+    );
+
+    const tgError = settingsView.container.querySelector('[data-testid="hebi8-setting-tg-error"]');
+    expect(tgError?.textContent).not.toContain(rawTok);
+    expect(tgError?.textContent).not.toContain('AAHfiqksKZ8WmR2z9X1vBcDeFgHiJkLmNoP');
+
+    const saveBtn = settingsView.container.querySelector(
+      '[data-testid="hebi8-setting-tg-save"]'
+    ) as HTMLButtonElement;
+    expect(saveBtn.disabled).toBe(true);
+
+    const tokenInput = settingsView.container.querySelector(
+      '[data-testid="hebi8-setting-tg-token-input"]'
+    ) as HTMLInputElement;
+    const uidInput = settingsView.container.querySelector(
+      '[data-testid="hebi8-setting-tg-uid-input"]'
+    ) as HTMLInputElement;
+
+    const setNativeValue = (el: HTMLInputElement, val: string) => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+      setter?.call(el, val);
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    };
+
+    await act(async () => {
+      setNativeValue(tokenInput, rawTok);
+      setNativeValue(uidInput, '0123');
+    });
+    expect(saveBtn.disabled).toBe(true);
+
+    await act(async () => {
+      setNativeValue(uidInput, '9007199254740993');
+    });
+    expect(saveBtn.disabled).toBe(false);
+
+    await act(async () => {
+      saveBtn.click();
+    });
+    expect(configureCalls[0]).toEqual({
+      enabled: true,
+      allowedUserId: '9007199254740993',
+      botToken: rawTok,
+    });
+
+    await settingsView.rerender(
+      <Hebi8SettingsView
+        setting={setting}
+        machines={machines}
+        telegramSupported={true}
+        telegramStatus={{
+          enabled: true,
+          hasBotToken: true,
+          maskedBotToken: '...mNoP',
+          allowedUserId: '9007199254740993',
+          mirrorMode: 'tg_and_proactive',
+          running: true,
+        }}
+        onConfigureTelegram={onConfigureSettings}
+        onUpdateSettings={vi.fn()}
+        onSwitchHost={vi.fn()}
+      />
+    );
+    expect(
+      settingsView.container.querySelector('[data-testid="hebi8-setting-tg-masked-token"]')
+        ?.textContent
+    ).toContain('...mNoP');
+
+    await act(async () => {
+      (
+        settingsView.container.querySelector(
+          '[data-testid="hebi8-setting-tg-mirror-all"]'
+        ) as HTMLButtonElement
+      ).click();
+    });
+    expect(configureCalls.at(-1)).toEqual({ mirrorMode: 'all' });
+
+    await act(async () => {
+      (
+        settingsView.container.querySelector(
+          '[data-testid="hebi8-setting-tg-clear-token"]'
+        ) as HTMLButtonElement
+      ).click();
+    });
+    expect(configureCalls.at(-1)).toEqual({ botToken: null, enabled: false });
+
+    vi.useFakeTimers();
+    const prevIpc = window.ipc;
+    const rpcCalls: Array<{ method: string; params: unknown }> = [];
+    window.ipc = {
+      invoke: async (channel: string, req: unknown) => {
+        if (channel === 'machineRpc.send') {
+          const r = req as { method: string; params: unknown };
+          rpcCalls.push({ method: r.method, params: r.params });
+          if (r.method === 'pa/telegram-status') {
+            return {
+              ok: true,
+              result: {
+                type: 'pa/telegram-status',
+                enabled: true,
+                hasBotToken: true,
+                maskedBotToken: '...mNoP',
+                allowedUserId: '9007199254740993',
+                mirrorMode: 'tg_and_proactive',
+                running: true,
+              },
+            };
+          }
+          return { ok: false, error: `Upstream failed for ${rawTok}` };
+        }
+        return null;
+      },
+    };
+    try {
+      let liveHook: ReturnType<typeof useHebi8Pa> | null = null;
+      function TgHookHarness() {
+        liveHook = useHebi8Pa({
+          workspaceId: 'ws-tg' as WorkspaceId,
+          localMachineId: 'mac-dev' as MachineId,
+          setting,
+          telegramOpen: true,
+        });
+        return <div data-testid="tg-hook-err">{liveHook.error ?? ''}</div>;
+      }
+      const hookView = await mount(<TgHookHarness />);
+      expect(rpcCalls.filter((c) => c.method === 'pa/telegram-status')).toHaveLength(1);
+
+      await act(async () => {
+        vi.advanceTimersByTime(20_000);
+      });
+      expect(rpcCalls.filter((c) => c.method === 'pa/telegram-status')).toHaveLength(1);
+
+      await act(async () => {
+        await liveHook!.configureTelegram({ botToken: rawTok, enabled: true });
+      });
+      expect(rpcCalls.at(-1)).toEqual({
+        method: 'pa/telegram-configure',
+        params: {
+          expectedHostMachineId: 'mac-dev',
+          botToken: rawTok,
+          enabled: true,
+        },
+      });
+      expect(
+        hookView.container.querySelector('[data-testid="tg-hook-err"]')?.textContent
+      ).not.toContain(rawTok);
+    } finally {
+      window.ipc = prevIpc;
+      vi.useRealTimers();
+    }
+  });
+
+  it('renders PaStickerVisualCard safe image preview vs emoji fallback, TG channel badge, and hides synthetic sticker v1 fallback bubble', async () => {
+    const validDataUrl =
+      'data:image/webp;base64,UklGRhIAAABXRUJQVlA4TAYAAAAvAAAAAAfQ//73v/+BiOh/AAA=';
+    expect(isSafeStickerPreviewDataUrl(validDataUrl)).toBe(true);
+    expect(isSafeStickerPreviewDataUrl('javascript:alert(1)')).toBe(false);
+    expect(isSafeStickerPreviewDataUrl('https://evil.example/a.webp')).toBe(false);
+
+    const cardView = await mount(
+      <div>
+        <PaStickerVisualCard
+          sticker={{
+            fileId: 'stk_1',
+            emoji: '🐍',
+            setName: 'HebiPack',
+            kind: 'static',
+            previewDataUrl: validDataUrl,
+          }}
+        />
+        <PaStickerVisualCard
+          sticker={{
+            fileId: 'stk_2',
+            emoji: '🔥',
+            setName: 'AnimPack',
+            kind: 'animated',
+            previewDataUrl: 'https://disallowed.example/x.webp',
+          }}
+        />
+      </div>
+    );
+    expect(cardView.container.querySelectorAll('[data-testid="pa-sticker-image"]')).toHaveLength(1);
+    expect(
+      cardView.container.querySelector('[data-testid="pa-sticker-emoji-fallback"]')?.textContent
+    ).toBe('🔥');
+    expect(cardView.container.textContent).toContain('动态贴纸');
+
+    const userView = await mount(
+      <PaConversationContext.Provider
+        value={{
+          isPa: true,
+          messageStyle: 'telegram',
+          displayName: 'Hebi8',
+          avatar: '🐍',
+          quickReactions: ['👍'],
+          reactionsByTargetId: new Map([
+            ['u-tg-1', ['👍']],
+            ['tg:888', ['❤']],
+          ]),
+          userReactionsByTargetId: new Map(),
+          quoteLookupByTargetId: new Map(),
+          onReplyTo: vi.fn(),
+          onToggleReaction: vi.fn(),
+          onFlushHold: vi.fn(),
+        }}
+      >
+        <PaUserBubbleView
+          turnId="u-tg-1"
+          text="[Sticker emoji=🐍 set=HebiPack sticker_id=stk_1 kind=static]\n附带一句话"
+          timestamp="2026-12-13T02:00:00.000Z"
+          paChannel="telegram"
+          paTgMessageId="tg:888"
+          paSticker={{
+            fileId: 'stk_1',
+            emoji: '🐍',
+            setName: 'HebiPack',
+            previewDataUrl: validDataUrl,
+          }}
+        />
+      </PaConversationContext.Provider>
+    );
+    expect(
+      userView.container.querySelector('[data-testid="pa-channel-badge-telegram"]')?.textContent
+    ).toBe('TG');
+    expect(userView.container.textContent).not.toContain('[Sticker emoji=');
+    expect(userView.container.textContent).toContain('附带一句话');
+    expect(
+      userView.container.querySelector('[data-testid="pa-reactions-u-tg-1"]')?.textContent
+    ).toContain('👍');
+    expect(
+      userView.container.querySelector('[data-testid="pa-reactions-u-tg-1"]')?.textContent
+    ).toContain('❤');
+
+    const assistantView = await mount(
+      <PaAssistantTurnView
+        items={[
+          {
+            type: 'tool_call',
+            toolCallId: 'tc-stk-say',
+            title: 'lody_pa_say',
+            status: 'completed',
+            _meta: {
+              lody: {
+                paSay: {
+                  spokeId: 'say_stk9999',
+                  parts: ['收到了！', '[贴纸 🐍 · HebiPack]'],
+                },
+                paSaySticker: {
+                  fileId: 'stk_out_1',
+                  emoji: '🐍',
+                  setName: 'HebiPack',
+                  previewDataUrl: validDataUrl,
+                  syntheticFallbackPartIndex: 1,
+                },
+              },
+            },
+          },
+        ]}
+      />
+    );
+    expect(assistantView.container.querySelectorAll('[data-testid="pa-say-bubble"]')).toHaveLength(
+      1
+    );
+    expect(
+      assistantView.container.querySelectorAll('[data-testid="pa-say-sticker-bubble"]')
+    ).toHaveLength(1);
+    expect(
+      assistantView.container.querySelector('[data-testid="pa-say-bubble"]')?.textContent
+    ).not.toContain('[贴纸');
+
+    const rowView = await mount(
+      <PaConversationContext.Provider
+        value={{
+          isPa: true,
+          messageStyle: 'telegram',
+          displayName: 'Hebi8',
+          avatar: '🐍',
+          quickReactions: ['👍'],
+          reactionsByTargetId: new Map(),
+          userReactionsByTargetId: new Map(),
+          quoteLookupByTargetId: new Map(),
+          onReplyTo: vi.fn(),
+          onToggleReaction: vi.fn(),
+          onFlushHold: vi.fn(),
+        }}
+      >
+        <MessageRowView
+          sessionId={'sess-pa' as SessionId}
+          message={
+            {
+              id: 'u-row-stk',
+              role: 'user',
+              timestamp: '2026-12-13T02:10:00.000Z',
+              fileDiff: [],
+              inputConfig: {
+                paChannel: 'telegram',
+                paTgMessageId: 'tg:901',
+                paSticker: {
+                  fileId: 'stk_dedupe',
+                  emoji: '🐍',
+                  setName: 'HebiPack',
+                  previewDataUrl: validDataUrl,
+                },
+              },
+              items: [
+                {
+                  type: 'text',
+                  text: '[Sticker emoji=🐍 set=HebiPack sticker_id=stk_dedupe kind=static]',
+                },
+                {
+                  type: 'file',
+                  fileId: 'file-stk-1',
+                  fileName: 'sticker.webp',
+                  mimeType: 'image/webp',
+                  sizeBytes: 120,
+                  sha256: 'deadbeef',
+                  textPreview: false,
+                  transport: 'local',
+                  machineId: 'mac-dev' as MachineId,
+                  uploadedAt: Date.now(),
+                },
+              ],
+            } as unknown as SessionHistoryParsed
+          }
+        />
+      </PaConversationContext.Provider>
+    );
+    expect(rowView.container.querySelectorAll('[data-testid="pa-sticker-image"]')).toHaveLength(1);
+    expect(rowView.container.textContent).not.toContain('sticker.webp');
   });
 });

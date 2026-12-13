@@ -2,6 +2,8 @@ import { z } from 'zod';
 import {
   getWorkspaceFlockDocId,
   getWorkspaceHebi8PaSetting,
+  isValidRawTelegramStickerFileId,
+  normalizePaOutboundQuote,
   readWorkspaceFlockRowsFromFlock,
   stripPaSayForV1Wire,
   type SessionId,
@@ -23,6 +25,18 @@ const PA_SAY_INPUT_SCHEMA = z
       .describe(
         'Short 1-3 sentence conversational bubbles delivered in order; prefer multiple short entries over one long wall of text.'
       ),
+    quote: z
+      .string()
+      .refine((v) => Boolean(normalizePaOutboundQuote(v)))
+      .optional()
+      .describe('Exact text selected in replyTo, up to 1024 UTF-16 units.'),
+    sticker: z
+      .string()
+      .min(1)
+      .max(512)
+      .refine(isValidRawTelegramStickerFileId)
+      .optional()
+      .describe('Telegram sticker file_id, with or without text.'),
     replyTo: z
       .string()
       .trim()
@@ -124,7 +138,7 @@ export function registerPaTools(
     {
       summary: 'Send conversational bubble(s) or an emoji reaction to the user in the PA stream.',
       description:
-        'Send one or more short visible bubbles (parts), optionally replying to a specific msg_id/spokeId (replyTo) or adding a reaction (react). Prefer multiple 1-3 sentence bubbles in parts over a single long wall of text; during multi-step or long investigations, call lody_pa_say mid-round to share initial direction and meaningful discoveries as they emerge rather than waiting until turn end. Returns stable spokeId and structured paSay metadata.',
+        'Send one or more short visible bubbles (parts), optionally replying to a specific msg_id/spokeId (replyTo) or adding a reaction (react). Prefer multiple 1-3 sentence bubbles in parts over a single long wall of text; during multi-step or long investigations, call lody_pa_say mid-round to share initial direction and meaningful discoveries as they emerge rather than waiting until turn end. [tg:<id>] marks external Telegram. Use replyTo: "tg:<id>", react from Telegram’s 73-emoji whitelist, or sticker: "<file_id>". Returns stable spokeId and structured paSay metadata.',
       inputSchema: PA_SAY_INPUT_SCHEMA,
       annotations: { readOnlyHint: false },
     },
@@ -135,7 +149,11 @@ export function registerPaTools(
         const wireResult = {
           ok: true as const,
           spokeId: result.spokeId,
+          ...(result.telegramDelivery ? { telegramDelivery: result.telegramDelivery } : {}),
           paSay: stripPaSayForV1Wire(result.paSay),
+          ...(result.paSay.sticker ? { paSaySticker: result.paSay.sticker } : {}),
+          ...(result.paSay.tgReplyTo ? { paSayTgReplyTo: result.paSay.tgReplyTo } : {}),
+          ...(result.paSay.quote ? { paSayQuote: result.paSay.quote } : {}),
           ...(result.paSay.timestamp ? { paSayTimestamp: result.paSay.timestamp } : {}),
         };
         return {

@@ -11,6 +11,7 @@ import {
 import { matchAgentSurfaceToolCall } from './lody-agent-tools';
 import { parseAskUserQuestionPermissionMeta } from './acp/ask-user-question';
 import { readMessageAuthor } from './message-author';
+import { RpcSecretEnvelopeSchema, RpcSecretPublicKeySchema } from './rpc-secret';
 
 /** Fixed display title for the workspace's singleton Hebi8 PA session. */
 export const HEBI8_PA_TITLE = 'Hebi8' as const;
@@ -286,18 +287,22 @@ function sha256Bytes(input: string): Uint8Array {
   return out;
 }
 
+export function deriveDeterministicPaUuid(seed: string): string {
+  const hash = sha256Bytes(seed);
+  const bytes = hash.slice(0, 16);
+  bytes[6] = (bytes[6]! & 0x0f) | 0x50;
+  bytes[8] = (bytes[8]! & 0x3f) | 0x80;
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+}
+
 /**
  * Deterministically derive a valid RFC-4122 UUID (version 5 layout) for a workspace's
  * singleton Hebi8 PA session so concurrent first opens across devices converge to the
  * exact same `paSessionId` and satisfy strict UUID checks across E2EE and presence.
  */
 export function deriveDeterministicPaSessionId(workspaceId: string): SessionId {
-  const hash = sha256Bytes(`lody:hebi8-pa:v1:${workspaceId.trim()}`);
-  const bytes = hash.slice(0, 16);
-  bytes[6] = (bytes[6]! & 0x0f) | 0x50;
-  bytes[8] = (bytes[8]! & 0x3f) | 0x80;
-  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}` as SessionId;
+  return deriveDeterministicPaUuid(`lody:hebi8-pa:v1:${workspaceId.trim()}`) as SessionId;
 }
 
 /** Excludes `--no-agent` hub-only machines (hosting without active `lanAgents`) and zero-config non-hub machines. */
@@ -334,21 +339,369 @@ export const PaReplyToSchema = z
   .strict();
 export type PaReplyTo = z.infer<typeof PaReplyToSchema>;
 
+export const PA_CHANNELS = ['lody', 'telegram'] as const;
+export type PaChannel = (typeof PA_CHANNELS)[number];
+export const PaChannelSchema = z.enum(PA_CHANNELS);
+
+export const PA_TELEGRAM_MIRROR_MODES = ['tg_and_proactive', 'all'] as const;
+export type PaTelegramMirrorMode = (typeof PA_TELEGRAM_MIRROR_MODES)[number];
+export const PaTelegramMirrorModeSchema = z.enum(PA_TELEGRAM_MIRROR_MODES);
+
+export const PA_STICKER_KINDS = ['static', 'animated', 'video'] as const;
+export type PaStickerKind = (typeof PA_STICKER_KINDS)[number];
+export const PaStickerKindSchema = z.enum(PA_STICKER_KINDS);
+
+export const PaStickerMetaSchema = z
+  .object({
+    fileId: z.string().trim().min(1).max(512),
+    telegramFileId: z.string().trim().min(1).max(512).optional(),
+    uniqueId: z.string().trim().min(1).max(256).optional(),
+    emoji: z.string().trim().min(1).max(32).optional(),
+    setName: z.string().trim().min(1).max(128).optional(),
+    kind: PaStickerKindSchema.optional(),
+    previewDataUrl: z.string().max(360_000).optional(),
+    syntheticFallbackPart: z.boolean().optional(),
+    syntheticFallbackPartIndex: z.number().int().min(0).max(31).optional(),
+  })
+  .strict();
+export type PaStickerMeta = z.infer<typeof PaStickerMetaSchema>;
+
+const RAW_STICKER_FORBIDDEN_CHAR_RE = /[\s\p{Cc}]/u;
+
+export function isValidRawTelegramStickerFileId(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    value.length >= 1 &&
+    value.length <= 512 &&
+    !RAW_STICKER_FORBIDDEN_CHAR_RE.test(value)
+  );
+}
+
+export const TELEGRAM_MAX_QUOTE_UTF16_UNITS = 1024;
+
+export function normalizePaOutboundQuote(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const normalized = value.replace(/\r\n/g, '\n');
+  if (normalized.trim().length === 0 || normalized.length > TELEGRAM_MAX_QUOTE_UTF16_UNITS) {
+    return null;
+  }
+  return normalized;
+}
+
+export function formatPaStickerFallbackText(
+  sticker: Pick<PaStickerMeta, 'emoji' | 'setName'> | null | undefined
+): string {
+  const emoji = sticker?.emoji?.trim() || '';
+  const setName = sticker?.setName?.trim() || '';
+  if (emoji && setName) return `[贴纸 ${emoji} · ${setName}]`;
+  if (emoji) return `[贴纸 ${emoji}]`;
+  if (setName) return `[贴纸 · ${setName}]`;
+  return '[贴纸]';
+}
+
+export function formatPaStickerPromptEnvelope(
+  sticker: Pick<PaStickerMeta, 'fileId' | 'uniqueId' | 'emoji' | 'setName' | 'kind'>
+): string {
+  const fields: string[] = [];
+  if (sticker.emoji?.trim()) fields.push(`emoji=${sticker.emoji.trim()}`);
+  if (sticker.setName?.trim()) fields.push(`set=${sticker.setName.trim()}`);
+  fields.push(`sticker_id=${sticker.fileId.trim()}`);
+  if (sticker.uniqueId?.trim()) fields.push(`unique_id=${sticker.uniqueId.trim()}`);
+  fields.push(`kind=${sticker.kind ?? 'static'}`);
+  return `[Sticker ${fields.join(' ')}]`;
+}
+
+const MAX_TELEGRAM_INT64 = 9_223_372_036_854_775_807n;
+const POSITIVE_DECIMAL_INT_RE = /^[1-9][0-9]{0,18}$/;
+const TELEGRAM_BOT_TOKEN_RE = /^[0-9]{1,20}:[A-Za-z0-9_-]{8,256}$/;
+
+export function normalizeTelegramPositiveInt64String(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!POSITIVE_DECIMAL_INT_RE.test(trimmed)) return null;
+  try {
+    const parsed = BigInt(trimmed);
+    if (parsed < 1n || parsed > MAX_TELEGRAM_INT64) return null;
+    return parsed.toString(10);
+  } catch {
+    return null;
+  }
+}
+
+export const normalizeTelegramAllowedUserId = normalizeTelegramPositiveInt64String;
+
+export function parseCanonicalTelegramMsgId(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed.startsWith('tg:')) return null;
+  return normalizeTelegramPositiveInt64String(trimmed.slice(3));
+}
+
+export function isCanonicalTelegramMsgId(value: unknown): value is string {
+  return parseCanonicalTelegramMsgId(value) !== null;
+}
+
+export function formatCanonicalTelegramMsgId(id: string | number | bigint): string {
+  const raw = typeof id === 'bigint' ? id.toString(10) : String(id).trim();
+  const normalized = normalizeTelegramPositiveInt64String(raw);
+  return normalized ? `tg:${normalized}` : '';
+}
+
+export function normalizeTelegramBotToken(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!TELEGRAM_BOT_TOKEN_RE.test(trimmed)) return null;
+  return trimmed;
+}
+
+export function extractTelegramBotId(botToken: string | null | undefined): string | undefined {
+  if (!botToken) return undefined;
+  const normalized = normalizeTelegramBotToken(botToken);
+  if (!normalized) return undefined;
+  const colonIdx = normalized.indexOf(':');
+  return colonIdx > 0 ? normalized.slice(0, colonIdx) : undefined;
+}
+
+export function maskTelegramBotToken(botToken: string | null | undefined): {
+  hasBotToken: boolean;
+  maskedBotToken?: string;
+  botId?: string;
+} {
+  const normalized = normalizeTelegramBotToken(botToken);
+  if (!normalized) return { hasBotToken: false };
+  const colonIdx = normalized.indexOf(':');
+  const botId = colonIdx > 0 ? normalized.slice(0, colonIdx) : undefined;
+  const secretPart = colonIdx >= 0 ? normalized.slice(colonIdx + 1) : normalized;
+  const tail = secretPart.length >= 8 ? secretPart.slice(-4) : '';
+  return {
+    hasBotToken: true,
+    maskedBotToken: tail ? `...${tail}` : '...',
+    ...(botId ? { botId } : {}),
+  };
+}
+
+export function redactTelegramBotToken(
+  text: string,
+  knownTokens?: readonly (string | null | undefined)[]
+): string {
+  if (!text) return text;
+  let redacted = text;
+  if (knownTokens) {
+    for (const rawTok of knownTokens) {
+      const tok = typeof rawTok === 'string' ? rawTok.trim() : '';
+      if (!tok) continue;
+      redacted = redacted.split(tok).join('<redacted-bot-token>');
+      const encoded = encodeURIComponent(tok);
+      if (encoded !== tok) {
+        redacted = redacted.split(encoded).join('<redacted-bot-token>');
+      }
+      const colonIdx = tok.indexOf(':');
+      const secretPart = colonIdx >= 0 ? tok.slice(colonIdx + 1) : '';
+      if (secretPart.length >= 8) {
+        redacted = redacted.split(secretPart).join('<redacted-bot-secret>');
+      }
+    }
+  }
+  redacted = redacted.replace(
+    /(\/(?:file\/)?bot)[0-9]{1,20}(?::|%3A)[A-Za-z0-9_%-]+(?=\/|$|\s|\?|#|["')\]])/gi,
+    '$1<redacted-bot-token>'
+  );
+  redacted = redacted.replace(/\b[0-9]{4,20}:[A-Za-z0-9_-]{12,256}\b/g, '<redacted-bot-token>');
+  return redacted;
+}
+
+/** Official Telegram Bot API ReactionTypeEmoji 73-emoji whitelist (from hebi8/internal/hands/chat.go). */
+export const TELEGRAM_REACTION_EMOJI_LIST: readonly string[] =
+  '❤ 👍 👎 🔥 🥰 👏 😁 🤔 🤯 😱 🤬 😢 🎉 🤩 🤮 💩 🙏 👌 🕊 🤡 🥱 🥴 😍 🐳 ❤‍🔥 🌚 🌭 💯 🤣 ⚡ 🍌 🏆 💔 🤨 😐 🍓 🍾 💋 🖕 😈 😴 😭 🤓 👻 👨‍💻 👀 🎃 🙈 😇 😨 🤝 ✍ 🤗 🫡 🎅 🎄 ☃ 💅 🤪 🗿 🆒 💘 🙉 🦄 😘 💊 🙊 😎 👾 🤷‍♂ 🤷 🤷‍♀ 😡'.split(
+    ' '
+  );
+
+export const TELEGRAM_REACTION_EMOJI_SET: ReadonlySet<string> = new Set(
+  TELEGRAM_REACTION_EMOJI_LIST
+);
+
+export function normalizeTelegramReactionEmoji(emoji: string): string {
+  return emoji.trim().replace(/\ufe0f/gi, '');
+}
+
+export function isValidTelegramReactionEmoji(emoji: string): boolean {
+  const normalized = normalizeTelegramReactionEmoji(emoji);
+  return normalized.length > 0 && TELEGRAM_REACTION_EMOJI_SET.has(normalized);
+}
+
+export function formatInvalidTelegramReactionError(emoji: string): string {
+  return `PA_SAY_INVALID_TELEGRAM_REACT:Telegram reaction ${JSON.stringify(emoji)} is not supported. Telegram only allows these 73 ReactionTypeEmoji values: ${TELEGRAM_REACTION_EMOJI_LIST.join(' ')}. Retry lody_pa_say with one of those 73 emojis, or express it via parts/sticker.`;
+}
+
+export const TELEGRAM_MAX_UTF16_UNITS = 4096;
+
+export function splitTelegramTextByUtf16(
+  rawText: string,
+  maxUtf16Units: number = TELEGRAM_MAX_UTF16_UNITS
+): string[] {
+  const limit = Math.max(1, Math.floor(maxUtf16Units));
+  let remaining = rawText.replace(/\r\n/g, '\n').replace(/\n+$/g, '');
+  if (remaining.length === 0) return [];
+  const out: string[] = [];
+  while (remaining.length > 0) {
+    if (remaining.length <= limit) {
+      out.push(remaining);
+      break;
+    }
+    let utf16Count = 0;
+    let cutIndex = remaining.length;
+    let lastNewlineEnd = 0;
+    let idx = 0;
+    for (const cp of remaining) {
+      const cpLen = cp.length;
+      if (utf16Count + cpLen > limit) {
+        cutIndex = idx;
+        break;
+      }
+      utf16Count += cpLen;
+      idx += cpLen;
+      if (cp === '\n') {
+        lastNewlineEnd = idx;
+      }
+    }
+    if (cutIndex === 0) {
+      const firstCp = Array.from(remaining)[0] ?? remaining.slice(0, 1);
+      cutIndex = firstCp.length;
+    } else if (cutIndex < remaining.length && lastNewlineEnd > Math.floor(cutIndex / 2)) {
+      cutIndex = lastNewlineEnd;
+    }
+    out.push(remaining.slice(0, cutIndex));
+    remaining = remaining.slice(cutIndex);
+  }
+  return out;
+}
+
+function formatLodyUriTargetLabel(rawUri: string, explicitLabel?: string): string {
+  const label = explicitLabel?.trim().replace(/^@+/, '').trim() || '';
+  try {
+    const parsed = new URL(rawUri);
+    if (parsed.protocol !== 'lody:') return label || rawUri;
+    const segments = parsed.pathname.split('/').filter(Boolean);
+    const kind = (parsed.hostname || segments[0] || '').trim().toLowerCase();
+    const entityId = ((parsed.hostname ? segments[0] : segments[1]) ?? '').trim();
+    const shortId = entityId.slice(0, 8);
+    const customLabel = label && label !== entityId && label !== rawUri ? label : '';
+    if (kind === 'session') {
+      return customLabel
+        ? shortId
+          ? `${customLabel} [会话 #${shortId}]`
+          : customLabel
+        : shortId
+          ? `[会话 #${shortId}]`
+          : '[Lody 会话]';
+    }
+    if (customLabel) return shortId ? `${customLabel} [#${shortId}]` : customLabel;
+    return kind && shortId ? `[Lody ${kind} #${shortId}]` : label || '[Lody 链接]';
+  } catch {
+    return label || '[Lody 链接]';
+  }
+}
+
+export function formatPaOutboundTextForTelegram(text: string): string {
+  if (!/lody:\/\//i.test(text)) return text;
+  return text
+    .replace(/\[([^\]\r\n]+)\]\((lody:\/\/[^)\s]+)\)/gi, (_m, label: string, uri: string) =>
+      formatLodyUriTargetLabel(uri, label)
+    )
+    .replace(/lody:\/\/[^\s<>()[\]"'`]+/gi, (uri) => formatLodyUriTargetLabel(uri));
+}
+
 /** Structured outbound payload stored in `_meta.lody.paSay` on `lody_pa_say` tool calls. */
-export const PaSayPayloadSchema = z.object({
+export const PaSayV1WirePayloadSchema = z.object({
   spokeId: z.string().trim().min(1).max(128),
   parts: z.array(z.string().max(64 * 1024)).max(32),
   replyTo: z.string().trim().min(1).max(256).optional(),
   react: z.string().trim().min(1).max(32).optional(),
   end: z.boolean().optional(),
+});
+export type PaSayV1WirePayload = z.infer<typeof PaSayV1WirePayloadSchema>;
+
+export const PaSayPayloadSchema = PaSayV1WirePayloadSchema.extend({
   timestamp: z.string().min(1).max(64).optional(),
+  sticker: PaStickerMetaSchema.optional(),
+  tgReplyTo: z.string().trim().min(1).max(64).optional(),
+  quote: z.string().min(1).max(TELEGRAM_MAX_QUOTE_UTF16_UNITS).optional(),
 });
 export type PaSayPayload = z.infer<typeof PaSayPayloadSchema>;
 
-export function stripPaSayForV1Wire(payload: PaSayPayload): Omit<PaSayPayload, 'timestamp'> {
+export function getPaSayStickerSyntheticPartIndex(
+  payload: Pick<PaSayPayload, 'parts' | 'sticker'>
+): number | undefined {
+  const sticker = payload.sticker;
+  if (!sticker) return undefined;
+  if (
+    typeof sticker.syntheticFallbackPartIndex === 'number' &&
+    Number.isInteger(sticker.syntheticFallbackPartIndex) &&
+    sticker.syntheticFallbackPartIndex >= 0 &&
+    sticker.syntheticFallbackPartIndex < payload.parts.length
+  ) {
+    return sticker.syntheticFallbackPartIndex;
+  }
+  if (sticker.syntheticFallbackPart === true && payload.parts.length === 1) {
+    return 0;
+  }
+  return undefined;
+}
+
+export function stripSyntheticStickerFallbackParts(
+  payload: Pick<PaSayPayload, 'parts' | 'sticker'>
+): string[] {
+  const syntheticIdx = getPaSayStickerSyntheticPartIndex(payload);
+  if (syntheticIdx === undefined) return [...payload.parts];
+  return payload.parts.filter((_, idx) => idx !== syntheticIdx);
+}
+
+export function normalizePaSayWithStickerFallback(payload: PaSayPayload): {
+  parts: string[];
+  sticker?: PaStickerMeta;
+} {
+  if (!payload.sticker) {
+    return { parts: payload.parts };
+  }
+  const existingIdx = getPaSayStickerSyntheticPartIndex(payload);
+  if (existingIdx !== undefined) {
+    return {
+      parts: payload.parts,
+      sticker: {
+        ...payload.sticker,
+        syntheticFallbackPartIndex: existingIdx,
+        ...(existingIdx === 0 ? { syntheticFallbackPart: true } : {}),
+      },
+    };
+  }
+  if (payload.parts.length >= 32) {
+    return { parts: payload.parts, sticker: payload.sticker };
+  }
+  const fallbackIdx = payload.parts.length;
+  const fallbackText = formatPaStickerFallbackText(payload.sticker);
+  return {
+    parts: [...payload.parts, fallbackText],
+    sticker: {
+      ...payload.sticker,
+      syntheticFallbackPartIndex: fallbackIdx,
+      ...(fallbackIdx === 0 ? { syntheticFallbackPart: true } : {}),
+    },
+  };
+}
+
+export function getPaSayStickerTargetId(
+  payload: Pick<PaSayPayload, 'spokeId' | 'parts' | 'sticker'>
+): string | undefined {
+  if (!payload.sticker) return undefined;
+  const effectiveIdx = getPaSayStickerSyntheticPartIndex(payload) ?? payload.parts.length;
+  return paSayPartTargetId(payload.spokeId, effectiveIdx);
+}
+
+export function stripPaSayForV1Wire(payload: PaSayPayload): PaSayV1WirePayload {
+  const { parts: effectiveParts } = normalizePaSayWithStickerFallback(payload);
   return {
     spokeId: payload.spokeId,
-    parts: payload.parts,
+    parts: effectiveParts,
     ...(payload.replyTo ? { replyTo: payload.replyTo } : {}),
     ...(payload.react ? { react: payload.react } : {}),
     ...(payload.end ? { end: true } : {}),
@@ -362,13 +715,27 @@ export function stampPaSayOntoMeta(rawMeta: unknown, paSay: PaSayPayload): Recor
     prevMeta.lody && typeof prevMeta.lody === 'object'
       ? (prevMeta.lody as Record<string, unknown>)
       : {};
+  const normalizedSticker = normalizePaSayWithStickerFallback(paSay);
+  const nextLody: Record<string, unknown> = {
+    ...prevLody,
+    paSay: {
+      spokeId: paSay.spokeId,
+      parts: normalizedSticker.parts,
+      ...(paSay.replyTo ? { replyTo: paSay.replyTo } : {}),
+      ...(paSay.react ? { react: paSay.react } : {}),
+      ...(paSay.end ? { end: true } : {}),
+    },
+    ...(paSay.timestamp ? { paSayTimestamp: paSay.timestamp } : {}),
+  };
+  if (normalizedSticker.sticker) nextLody.paSaySticker = normalizedSticker.sticker;
+  else delete nextLody.paSaySticker;
+  if (paSay.tgReplyTo) nextLody.paSayTgReplyTo = paSay.tgReplyTo;
+  else delete nextLody.paSayTgReplyTo;
+  if (paSay.quote) nextLody.paSayQuote = paSay.quote;
+  else delete nextLody.paSayQuote;
   return {
     ...prevMeta,
-    lody: {
-      ...prevLody,
-      paSay: stripPaSayForV1Wire(paSay),
-      ...(paSay.timestamp ? { paSayTimestamp: paSay.timestamp } : {}),
-    },
+    lody: nextLody,
   };
 }
 
@@ -724,7 +1091,9 @@ export function splitOversizedPaSayParts(parts: readonly string[]): string[] {
 
 export type ParsedStreamingPaSayInput = {
   readonly parts: string[];
+  readonly sticker?: string;
   readonly replyTo?: string;
+  readonly quote?: string;
   readonly react?: string;
   readonly end?: boolean;
 };
@@ -909,7 +1278,9 @@ function scanStreamingPaSayJsonAt(
   i += 1;
 
   const parts: string[] = [];
+  let sticker: string | undefined;
   let replyTo: string | undefined;
+  let quote: string | undefined;
   let react: string | undefined;
   let end: boolean | undefined;
   let nestedFromEnvelope: ParsedStreamingPaSayInput | null = null;
@@ -996,11 +1367,32 @@ function scanStreamingPaSayJsonAt(
       }
     }
 
+    if (key.value === 'sticker' && src[i] === '"') {
+      const val = decodeStreamingJsonStringAt(src, i);
+      i = val.nextIndex;
+      if (val.complete && isValidRawTelegramStickerFileId(val.value)) {
+        sticker = val.value;
+      }
+      if (!val.complete) break;
+      continue;
+    }
+
     if (key.value === 'replyTo' && src[i] === '"') {
       const val = decodeStreamingJsonStringAt(src, i);
       i = val.nextIndex;
       if (val.complete && val.value.trim().length > 0) {
         replyTo = val.value.trim();
+      }
+      if (!val.complete) break;
+      continue;
+    }
+
+    if (key.value === 'quote' && src[i] === '"') {
+      const val = decodeStreamingJsonStringAt(src, i);
+      i = val.nextIndex;
+      if (val.complete) {
+        const normalizedQuote = normalizePaOutboundQuote(val.value);
+        if (normalizedQuote) quote = normalizedQuote;
       }
       if (!val.complete) break;
       continue;
@@ -1046,10 +1438,12 @@ function scanStreamingPaSayJsonAt(
   }
 
   const direct: ParsedStreamingPaSayInput | null =
-    parts.length > 0 || react || end
+    parts.length > 0 || sticker || react || end
       ? {
           parts,
+          ...(sticker ? { sticker } : {}),
           ...(replyTo ? { replyTo } : {}),
+          ...(quote ? { quote } : {}),
           ...(react ? { react } : {}),
           ...(end ? { end: true } : {}),
         }
@@ -1093,20 +1487,26 @@ export function parseStreamingPaSayInput(rawInput: unknown): ParsedStreamingPaSa
         .map((part) => trimOuterBlankLines(part))
         .filter((part) => part.length > 0)
     : [];
+  const sticker = isValidRawTelegramStickerFileId(record['sticker'])
+    ? record['sticker']
+    : undefined;
   const replyTo =
     typeof record['replyTo'] === 'string' && record['replyTo'].trim().length > 0
       ? record['replyTo'].trim()
       : undefined;
+  const quote = normalizePaOutboundQuote(record['quote']) ?? undefined;
   const react =
     typeof record['react'] === 'string' && record['react'].trim().length > 0
       ? record['react'].trim()
       : undefined;
   const end = record['end'] === true ? true : undefined;
 
-  if (parts.length === 0 && !react && !end) return null;
+  if (parts.length === 0 && !sticker && !react && !end) return null;
   return {
     parts,
+    ...(sticker ? { sticker } : {}),
     ...(replyTo ? { replyTo } : {}),
+    ...(quote ? { quote } : {}),
     ...(react ? { react } : {}),
     ...(end ? { end: true } : {}),
   };
@@ -1416,20 +1816,26 @@ const normalizePaSayTimestamp = (value: unknown): string | undefined => {
   return trimmed;
 };
 
-/** Parse a `PaSayPayload` from a `_meta.lody.paSay` dictionary, reading sibling `_meta.lody.paSayTimestamp` if present. */
+const normalizePaSaySticker = (value: unknown): PaStickerMeta | undefined => {
+  if (!value) return undefined;
+  const parsed = PaStickerMetaSchema.safeParse(value);
+  return parsed.success ? parsed.data : undefined;
+};
+
+const normalizePaSayTgReplyTo = (value: unknown): string | undefined => {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 64) return undefined;
+  return trimmed;
+};
+
+const normalizePaSayQuote = (value: unknown): string | undefined =>
+  normalizePaOutboundQuote(value) ?? undefined;
+
+/** Parse a `PaSayPayload` from a `_meta.lody.paSay` dictionary, reading sibling `_meta.lody` extensions if present. */
 export function parsePaSayFromMeta(meta: unknown): PaSayPayload | null {
-  const record = asRecord(meta);
-  const lody = asRecord(record?.lody);
-  const candidate = lody?.paSay;
-  if (!candidate) return null;
-  const parsed = PaSayPayloadSchema.safeParse(candidate);
-  if (!parsed.success) return null;
-  const timestamp =
-    normalizePaSayTimestamp(lody?.paSayTimestamp) ?? normalizePaSayTimestamp(parsed.data.timestamp);
-  return {
-    ...stripPaSayForV1Wire(parsed.data),
-    ...(timestamp ? { timestamp } : {}),
-  };
+  const lody = asRecord(asRecord(meta)?.lody);
+  return lody?.paSay ? parsePaSayFromRecord(lody) : null;
 }
 
 type PaSayToolCallLike = Pick<
@@ -1474,9 +1880,44 @@ function parsePaSayFromRecord(record: Record<string, unknown>): PaSayPayload | n
   const timestamp =
     normalizePaSayTimestamp(record.paSayTimestamp) ??
     normalizePaSayTimestamp(parsed.data.timestamp);
+  const rawSticker = normalizePaSaySticker(record.paSaySticker) ?? parsed.data.sticker;
+  const tgReplyTo =
+    normalizePaSayTgReplyTo(record.paSayTgReplyTo) ??
+    normalizePaSayTgReplyTo(parsed.data.tgReplyTo);
+  const quote = normalizePaSayQuote(record.paSayQuote) ?? normalizePaSayQuote(parsed.data.quote);
+  const normalized = normalizePaSayWithStickerFallback({
+    ...parsed.data,
+    ...(rawSticker ? { sticker: rawSticker } : {}),
+  });
   return {
-    ...stripPaSayForV1Wire(parsed.data),
+    spokeId: parsed.data.spokeId,
+    parts: normalized.parts,
+    ...(parsed.data.replyTo ? { replyTo: parsed.data.replyTo } : {}),
+    ...(parsed.data.react ? { react: parsed.data.react } : {}),
+    ...(parsed.data.end ? { end: true } : {}),
     ...(timestamp ? { timestamp } : {}),
+    ...(normalized.sticker ? { sticker: normalized.sticker } : {}),
+    ...(tgReplyTo ? { tgReplyTo } : {}),
+    ...(quote ? { quote } : {}),
+  };
+}
+
+function preservePaSayExtensions(
+  source: PaSayPayload,
+  overrides: { parts?: string[]; timestamp?: string }
+): PaSayPayload {
+  const normalized = normalizePaSayWithStickerFallback(source);
+  const effectiveTimestamp = overrides.timestamp ?? source.timestamp;
+  return {
+    spokeId: source.spokeId,
+    parts: overrides.parts !== undefined ? overrides.parts : normalized.parts,
+    ...(source.replyTo ? { replyTo: source.replyTo } : {}),
+    ...(source.react ? { react: source.react } : {}),
+    ...(source.end ? { end: true } : {}),
+    ...(effectiveTimestamp ? { timestamp: effectiveTimestamp } : {}),
+    ...(normalized.sticker ? { sticker: normalized.sticker } : {}),
+    ...(source.tgReplyTo ? { tgReplyTo: source.tgReplyTo } : {}),
+    ...(source.quote ? { quote: source.quote } : {}),
   };
 }
 
@@ -1498,11 +1939,9 @@ function resolvePaSayFromToolCall(toolCall: PaSayToolCallLike): ResolvedPaSayFro
   if (!isPaSayToolCall(toolCall)) {
     return fromMeta
       ? {
-          payload: {
-            ...stripPaSayForV1Wire(fromMeta),
+          payload: preservePaSayExtensions(fromMeta, {
             parts: isCompleted ? fromMeta.parts : splitOversizedPaSayParts(fromMeta.parts),
-            ...(fromMeta.timestamp ? { timestamp: fromMeta.timestamp } : {}),
-          },
+          }),
           authoritative: false,
           interactive: isCompleted,
           synthetic: isSynthetic,
@@ -1512,17 +1951,33 @@ function resolvePaSayFromToolCall(toolCall: PaSayToolCallLike): ResolvedPaSayFro
 
   const metaLody = asRecord(asRecord(toolCall._meta)?.lody);
   const siblingTimestamp = fromMeta?.timestamp ?? normalizePaSayTimestamp(metaLody?.paSayTimestamp);
+  const siblingSticker = fromMeta?.sticker ?? normalizePaSaySticker(metaLody?.paSaySticker);
+  const siblingTgReplyTo = fromMeta?.tgReplyTo ?? normalizePaSayTgReplyTo(metaLody?.paSayTgReplyTo);
+  const siblingQuote = fromMeta?.quote ?? normalizePaSayQuote(metaLody?.paSayQuote);
+
+  const mergeWithSiblingMeta = (parsed: PaSayPayload): PaSayPayload => {
+    const mergedTimestamp = pickEarlierPaSayTimestamp(siblingTimestamp, parsed.timestamp);
+    return preservePaSayExtensions(
+      {
+        ...parsed,
+        ...((parsed.sticker ?? siblingSticker)
+          ? { sticker: parsed.sticker ?? siblingSticker }
+          : {}),
+        ...((parsed.tgReplyTo ?? siblingTgReplyTo)
+          ? { tgReplyTo: parsed.tgReplyTo ?? siblingTgReplyTo }
+          : {}),
+        ...((parsed.quote ?? siblingQuote) ? { quote: parsed.quote ?? siblingQuote } : {}),
+      },
+      { timestamp: mergedTimestamp }
+    );
+  };
 
   const rawOut = asRecord(toolCall.rawOutput);
   if (rawOut) {
     const parsedOut = parsePaSayFromRecord(rawOut);
     if (parsedOut) {
-      const mergedTimestamp = pickEarlierPaSayTimestamp(siblingTimestamp, parsedOut.timestamp);
       return {
-        payload: {
-          ...stripPaSayForV1Wire(parsedOut),
-          ...(mergedTimestamp ? { timestamp: mergedTimestamp } : {}),
-        },
+        payload: mergeWithSiblingMeta(parsedOut),
         authoritative: true,
         interactive: true,
         synthetic: isSynthetic,
@@ -1538,12 +1993,8 @@ function resolvePaSayFromToolCall(toolCall: PaSayToolCallLike): ResolvedPaSayFro
           if (decoded) {
             const parsed = parsePaSayFromRecord(decoded);
             if (parsed) {
-              const mergedTimestamp = pickEarlierPaSayTimestamp(siblingTimestamp, parsed.timestamp);
               return {
-                payload: {
-                  ...stripPaSayForV1Wire(parsed),
-                  ...(mergedTimestamp ? { timestamp: mergedTimestamp } : {}),
-                },
+                payload: mergeWithSiblingMeta(parsed),
                 authoritative: true,
                 interactive: true,
                 synthetic: isSynthetic,
@@ -1561,16 +2012,33 @@ function resolvePaSayFromToolCall(toolCall: PaSayToolCallLike): ResolvedPaSayFro
     parseStreamingPaSayInput(toolCall.rawInput) ??
     parseStreamingPaSayInput(toolArguments(toolCall));
   if (streamedInput) {
-    const parts = isCompleted ? streamedInput.parts : splitOversizedPaSayParts(streamedInput.parts);
-    if (parts.length > 0 || streamedInput.react || streamedInput.end) {
+    const rawParts = isCompleted
+      ? streamedInput.parts
+      : splitOversizedPaSayParts(streamedInput.parts);
+    const rawProvisionalSticker: PaStickerMeta | undefined = streamedInput.sticker
+      ? { fileId: streamedInput.sticker }
+      : siblingSticker;
+    const normalizedProvisional = normalizePaSayWithStickerFallback({
+      spokeId: provisionalPaSaySpokeId(toolCall.toolCallId),
+      parts: rawParts,
+      ...(rawProvisionalSticker ? { sticker: rawProvisionalSticker } : {}),
+    });
+    const parts = normalizedProvisional.parts;
+    const provisionalSticker = normalizedProvisional.sticker;
+    if (parts.length > 0 || provisionalSticker || streamedInput.react || streamedInput.end) {
       return {
         payload: {
           spokeId: provisionalPaSaySpokeId(toolCall.toolCallId),
           parts,
           ...(streamedInput.replyTo ? { replyTo: streamedInput.replyTo } : {}),
+          ...((streamedInput.quote ?? siblingQuote)
+            ? { quote: streamedInput.quote ?? siblingQuote }
+            : {}),
           ...(streamedInput.react ? { react: streamedInput.react } : {}),
           ...(streamedInput.end ? { end: true } : {}),
           ...(siblingTimestamp ? { timestamp: siblingTimestamp } : {}),
+          ...(provisionalSticker ? { sticker: provisionalSticker } : {}),
+          ...(siblingTgReplyTo ? { tgReplyTo: siblingTgReplyTo } : {}),
         },
         authoritative: false,
         interactive: isCompleted,
@@ -1581,11 +2049,10 @@ function resolvePaSayFromToolCall(toolCall: PaSayToolCallLike): ResolvedPaSayFro
 
   if (fromMeta) {
     return {
-      payload: {
-        ...stripPaSayForV1Wire(fromMeta),
+      payload: preservePaSayExtensions(fromMeta, {
         parts: isCompleted ? fromMeta.parts : splitOversizedPaSayParts(fromMeta.parts),
-        ...(siblingTimestamp ? { timestamp: siblingTimestamp } : {}),
-      },
+        timestamp: siblingTimestamp,
+      }),
       authoritative: false,
       interactive: isCompleted,
       synthetic: isSynthetic,
@@ -1614,10 +2081,13 @@ export function isProvisionalPaSay(payload: PaSayPayload, toolCallId: string): b
 }
 
 export function paSayContentSignature(payload: PaSayPayload): string {
+  const realParts = stripSyntheticStickerFallbackParts(payload);
   return JSON.stringify([
-    payload.parts.map((part) => part.trim()),
+    realParts.map((part) => part.trim()),
+    payload.sticker?.fileId ?? '',
     payload.replyTo ?? '',
-    payload.react ?? '',
+    payload.quote ?? '',
+    payload.react ? normalizeTelegramReactionEmoji(payload.react) : '',
     payload.end === true,
   ]);
 }
@@ -1643,18 +2113,40 @@ export function classifyProvisionalPaSayMatch(
   if (
     provisional.replyTo &&
     authoritative.replyTo &&
-    provisional.replyTo !== authoritative.replyTo
+    provisional.replyTo !== authoritative.replyTo &&
+    provisional.replyTo !== authoritative.tgReplyTo
   ) {
     return 'none';
   }
-  if (provisional.react && provisional.react !== authoritative.react) {
+  if (
+    provisional.react &&
+    normalizeTelegramReactionEmoji(provisional.react) !==
+      normalizeTelegramReactionEmoji(authoritative.react ?? '')
+  ) {
+    return 'none';
+  }
+  if (provisional.sticker?.fileId && provisional.sticker.fileId !== authoritative.sticker?.fileId) {
+    return 'none';
+  }
+  if (provisional.quote && authoritative.quote && provisional.quote !== authoritative.quote) {
     return 'none';
   }
   if (provisional.end === true && authoritative.end !== true) {
     return 'none';
   }
-  const provText = normalizePaSayComparableText(provisional.parts);
-  const authText = normalizePaSayComparableText(authoritative.parts);
+  const provRealParts = stripSyntheticStickerFallbackParts(provisional);
+  const authRealParts = stripSyntheticStickerFallbackParts(authoritative);
+  if (
+    Boolean(provisional.sticker?.fileId) &&
+    Boolean(authoritative.sticker?.fileId) &&
+    provRealParts.length === 0 &&
+    authRealParts.length === 0 &&
+    provisional.sticker?.fileId === authoritative.sticker?.fileId
+  ) {
+    return 'normalized_exact';
+  }
+  const provText = normalizePaSayComparableText(provRealParts);
+  const authText = normalizePaSayComparableText(authRealParts);
   if (provText.length > 0 && authText.length > 0) {
     if (authText === provText) return 'normalized_exact';
     if (authText.startsWith(provText)) return 'prefix';
@@ -1815,10 +2307,18 @@ export function resolvePaSayTimelineItems(
         itemIndex: prev.itemIndex,
         interactive: prev.interactive || entry.interactive,
         recordedAtIso: pickEarlierPaSayTimestamp(prev.recordedAtIso, entry.recordedAtIso),
-        payload: {
-          ...stripPaSayForV1Wire(chosen.payload),
-          ...(mergedTimestamp ? { timestamp: mergedTimestamp } : {}),
-        },
+        payload: preservePaSayExtensions(
+          {
+            ...chosen.payload,
+            ...((chosen.payload.sticker ?? other.payload.sticker)
+              ? { sticker: chosen.payload.sticker ?? other.payload.sticker }
+              : {}),
+            ...((chosen.payload.tgReplyTo ?? other.payload.tgReplyTo)
+              ? { tgReplyTo: chosen.payload.tgReplyTo ?? other.payload.tgReplyTo }
+              : {}),
+          },
+          { timestamp: mergedTimestamp }
+        ),
       };
       void other;
     } else {
@@ -1851,10 +2351,18 @@ export function resolvePaSayTimelineItems(
       itemIndex: Math.min(prev.itemIndex, entry.itemIndex),
       interactive: prev.interactive || entry.interactive,
       recordedAtIso: pickEarlierPaSayTimestamp(prev.recordedAtIso, entry.recordedAtIso),
-      payload: {
-        ...stripPaSayForV1Wire(chosen.payload),
-        ...(mergedTimestamp ? { timestamp: mergedTimestamp } : {}),
-      },
+      payload: preservePaSayExtensions(
+        {
+          ...chosen.payload,
+          ...((chosen.payload.sticker ?? other.payload.sticker)
+            ? { sticker: chosen.payload.sticker ?? other.payload.sticker }
+            : {}),
+          ...((chosen.payload.tgReplyTo ?? other.payload.tgReplyTo)
+            ? { tgReplyTo: chosen.payload.tgReplyTo ?? other.payload.tgReplyTo }
+            : {}),
+        },
+        { timestamp: mergedTimestamp }
+      ),
     };
   }
 
@@ -2379,5 +2887,57 @@ export const PaReactResultSchema = z
   })
   .strict();
 export type PaReactResult = z.infer<typeof PaReactResultSchema>;
+
+export const PaTelegramStatusParamsSchema = z.object({}).strict();
+export type PaTelegramStatusParams = z.infer<typeof PaTelegramStatusParamsSchema>;
+
+export const PaTelegramStatusSchema = z
+  .object({
+    enabled: z.boolean(),
+    hasBotToken: z.boolean(),
+    maskedBotToken: z.string().max(32).optional(),
+    botId: z.string().max(32).optional(),
+    allowedUserId: z.string().max(32),
+    mirrorMode: PaTelegramMirrorModeSchema,
+    running: z.boolean(),
+    conflict: z.boolean().optional(),
+    lastError: z.string().max(500).optional(),
+    updatedAt: z.string().max(64).optional(),
+    secretPublicKey: RpcSecretPublicKeySchema.optional(),
+  })
+  .strict();
+export type PaTelegramStatus = z.infer<typeof PaTelegramStatusSchema>;
+
+export const PaTelegramStatusResultSchema = PaTelegramStatusSchema.extend({
+  type: z.literal('pa/telegram-status'),
+}).strict();
+export type PaTelegramStatusResult = z.infer<typeof PaTelegramStatusResultSchema>;
+
+export const PaTelegramConfigureParamsSchema = z
+  .object({
+    expectedHostMachineId: z.string().trim().min(1).max(256).optional(),
+    enabled: z.boolean().optional(),
+    botToken: z.string().max(512).nullable().optional(),
+    botTokenEnvelope: RpcSecretEnvelopeSchema.optional(),
+    allowedUserId: z.string().max(64).nullable().optional(),
+    mirrorMode: PaTelegramMirrorModeSchema.optional(),
+  })
+  .strict();
+export type PaTelegramConfigureParams = z.infer<typeof PaTelegramConfigureParamsSchema>;
+
+/** Loro Streams wire variant: rejects non-null plaintext botToken strings on Streams transport. */
+export const LoroPaTelegramConfigureParamsSchema = PaTelegramConfigureParamsSchema.extend({
+  botToken: z.null().optional(),
+}).strict();
+export type LoroPaTelegramConfigureParams = z.infer<typeof LoroPaTelegramConfigureParamsSchema>;
+
+export const PaTelegramConfigureResultSchema = z
+  .object({
+    type: z.literal('pa/telegram-configure'),
+    ok: z.literal(true),
+    status: PaTelegramStatusSchema,
+  })
+  .strict();
+export type PaTelegramConfigureResult = z.infer<typeof PaTelegramConfigureResultSchema>;
 
 export type PaEnsureAgentConfigId = AgentConfigId;

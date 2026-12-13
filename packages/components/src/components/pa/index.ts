@@ -2,9 +2,11 @@ export { Hebi8PaSidebarRow, type Hebi8PaSidebarRowProps } from './hebi8-pa-sideb
 export { PaAvatar, isSafePaAvatarImageUrl, type PaAvatarProps } from './pa-avatar';
 export {
   PaAssistantTurnView,
+  PaStickerVisualCard,
   PaSystemWakePill,
   PaUserBubbleView,
   collectPaAssistantTimelineUnits,
+  isSafeStickerPreviewDataUrl,
   type PaAssistantTimelineUnitDescriptor,
   type PaAssistantTurnSlice,
   type PaAssistantTurnViewProps,

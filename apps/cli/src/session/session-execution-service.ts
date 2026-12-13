@@ -3211,6 +3211,8 @@ export class SessionExecutionService {
             text,
             timestamp: options.timestamp,
             paReplyTo: options.inputConfig.paReplyTo,
+            channel: options.inputConfig.paChannel,
+            tgMessageId: options.inputConfig.paTgMessageId,
             immediate: options.inputConfig._paImmediate === true,
             hasAttachments,
             isNonHumanWake: paTurnClass.kind === 'system_wake' || paTurnClass.kind === 'continue',
@@ -6933,6 +6935,7 @@ export class SessionExecutionService {
                       Effect.catch((error) =>
                         Effect.sync(() => {
                           runtime.promptFailed = true;
+                          self.deps.paRuntime?.stopRoundTyping(runtime.sessionId, runtime.turnId);
                         }).pipe(Effect.flatMap(() => Effect.fail(error)))
                       )
                     ),
@@ -7878,6 +7881,7 @@ export class SessionExecutionService {
   }
 
   private markTurnCancelled(sessionId: SessionId, turnId: string): void {
+    this.deps.paRuntime?.stopRoundTyping(sessionId, turnId);
     this.canceledTurnBySession.set(sessionId, turnId);
   }
 
@@ -9489,6 +9493,8 @@ export class SessionExecutionService {
             assistantTurnId: runtime.turnId,
             rawPromptText: turnInputText,
             paReplyTo: runtime.invocation?.inputConfig?.paReplyTo,
+            channel: runtime.invocation?.inputConfig?.paChannel,
+            tgMessageId: runtime.invocation?.inputConfig?.paTgMessageId,
             freshAcpSession: freshAgentSession || justRolledOverInThisTurn,
           })
         );
@@ -9698,6 +9704,7 @@ export class SessionExecutionService {
 
       if (!producedOutput) {
         runtime.promptFailed = true;
+        self.deps.paRuntime?.stopRoundTyping(runtime.sessionId, runtime.turnId);
         yield* self.tryPromise(() =>
           traceAsync(
             self.deps.logger,
@@ -11473,6 +11480,8 @@ export class SessionExecutionService {
                 assistantTurnId: runtime.turnId,
                 rawPromptText: startInputText,
                 paReplyTo: runtime.invocation?.inputConfig?.paReplyTo,
+                channel: runtime.invocation?.inputConfig?.paChannel,
+                tgMessageId: runtime.invocation?.inputConfig?.paTgMessageId,
                 freshAcpSession: true,
               })
             );
@@ -11570,6 +11579,7 @@ export class SessionExecutionService {
 
           if (!producedOutput) {
             runtime.promptFailed = true;
+            self.deps.paRuntime?.stopRoundTyping(runtime.sessionId, runtime.turnId);
             yield* self.tryPromise(() =>
               traceAsync(
                 self.deps.logger,

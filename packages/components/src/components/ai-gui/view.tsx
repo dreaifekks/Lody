@@ -146,6 +146,7 @@ import {
   PaSystemWakePill,
   PaUserBubbleView,
   collectPaAssistantTimelineUnits,
+  isSafeStickerPreviewDataUrl,
   mergePaTurnUserReactions,
   usePaConversationContext,
   type PaAssistantTurnSlice,
@@ -5826,15 +5827,36 @@ export const MessageRowView = memo(function MessageRowView({
           />
         );
       }
-      const hasAttachments = message.items.some((item) => item.type !== 'text');
+      const paChannel = message.inputConfig?.paChannel;
+      const paTgMessageId = message.inputConfig?.paTgMessageId;
+      const paSticker = message.inputConfig?.paSticker;
+      const filteredAttachmentItems =
+        paSticker && isSafeStickerPreviewDataUrl(paSticker.previewDataUrl)
+          ? message.items.filter(
+              (item) =>
+                !(item.type === 'file' && /^sticker\.(?:webp|png|jpe?g)$/i.test(item.fileName))
+            )
+          : message.items;
+      const hasAttachments = filteredAttachmentItems.some((item) => item.type !== 'text');
+      const byTurnReactions = paContext.reactionsByTargetId.get(message.id) ?? [];
+      const byTgReactions = paTgMessageId
+        ? (paContext.reactionsByTargetId.get(paTgMessageId) ?? [])
+        : [];
+      const mergedReactions =
+        byTgReactions.length > 0
+          ? [...byTurnReactions, ...byTgReactions.filter((item) => !byTurnReactions.includes(item))]
+          : byTurnReactions;
       return (
         <PaUserBubbleView
           turnId={message.id}
           text={text}
           timestamp={message.timestamp}
           paDelivery={message.paDelivery}
+          paChannel={paChannel}
+          paTgMessageId={paTgMessageId}
+          paSticker={paSticker}
           paReplyTo={message.paReplyTo ?? message.inputConfig?.paReplyTo}
-          reactions={paContext.reactionsByTargetId.get(message.id)}
+          reactions={mergedReactions}
           messageStyle={paContext.messageStyle}
           showAvatar={!paRowGrouping.nextSameRole}
           userName={paContext.userProfile?.name ?? user?.name}
@@ -5845,7 +5867,11 @@ export const MessageRowView = memo(function MessageRowView({
             hasAttachments ? (
               <UserChatBubble
                 sessionId={sessionId}
-                message={message}
+                message={
+                  filteredAttachmentItems === message.items
+                    ? message
+                    : { ...message, items: filteredAttachmentItems }
+                }
                 conversationFontSize={conversationFontSize}
                 variant="attachments"
               />

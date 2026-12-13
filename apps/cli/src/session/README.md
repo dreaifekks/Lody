@@ -190,6 +190,11 @@ A notification failure cannot replay Agent execution.
   [specs/session-worktree-lifecycle.md](../../../../specs/session-worktree-lifecycle.md).
   It also cleans `<data>/chats/<rootSessionId>`: deleted roots remove recursively,
   archived roots remove only empty directories, with no scripts or Git operations.
+- `pa-telegram-api.ts` / `pa-telegram-bridge.ts` — host-local Telegram Bot long-polling
+  edge adapter for a workspace's singleton Hebi8 PA (`0600` local `telegram-secret.json`
+  and 512-entry `telegram-state.json`, private-chat `allowedUserId` whitelist, HTTP 409/401
+  auto-pause, standard `SessionDocument.appendUserTurn` + `SessionDispatchWatcher` inbound
+  admission, 73-emoji reactions, stickers, and 4s typing renewal).
 
 ## Background
 

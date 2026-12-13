@@ -15,7 +15,13 @@ import type { PermissionOutcome } from './message';
 import type { SessionGoalAction } from './goal';
 import type { BoardMaintenanceMeta } from './board-continuity';
 import type { SessionRolloverNoticeMeta } from './session-rollover';
-import type { PaDeliveryState, PaFoldRolloverNoticeMeta, PaReplyTo } from './hebi8-pa';
+import type {
+  PaChannel,
+  PaDeliveryState,
+  PaFoldRolloverNoticeMeta,
+  PaReplyTo,
+  PaStickerMeta,
+} from './hebi8-pa';
 import { createPlanModeConfigOption } from 'acp-extension-core';
 import type { LodySubagentSnapshot, LodySubagentProgress } from 'acp-extension-core';
 import type { AgentConfigId, AgentRoleId, McpServerId, SessionId } from './ids';
@@ -2227,5 +2233,11 @@ export type SessionTurnInputConfig = Partial<ACPTurnConfig> & {
   paDelivery?: PaDeliveryState;
   /** Explicit immediate PA dispatch flag (skips idle HoldMS window). */
   _paImmediate?: boolean;
+  /** Structured channel origin for PA human turns (e.g. `'telegram'`). */
+  paChannel?: PaChannel;
+  /** Canonical Telegram message identifier (`tg:<positive_int>`) when `paChannel === 'telegram'`. */
+  paTgMessageId?: string;
+  /** Structured Telegram sticker metadata attached to an inbound PA sticker message. */
+  paSticker?: PaStickerMeta;
 };
 import type { OperationCompletionContent, OperationProgressContent } from './session-orchestration';

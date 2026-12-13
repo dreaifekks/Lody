@@ -53,6 +53,8 @@ type E2eeLocalOnlyMethod =
   | 'pa/flush-hold'
   | 'pa/update-settings'
   | 'pa/react'
+  | 'pa/telegram-status'
+  | 'pa/telegram-configure'
   | 'session/dispatch-turn'
   | 'session/preview-endpoint-acquire'
   | 'session/preview-endpoint-release'

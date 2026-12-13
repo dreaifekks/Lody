@@ -37,7 +37,27 @@ import {
   readWorkspaceFlockRowsFromFlock,
   resolvePaSayTimelineItems,
   splitOversizedPaSayParts,
+  splitTelegramTextByUtf16,
+  stampPaSayOntoMeta,
   stripPaSayForV1Wire,
+  TELEGRAM_REACTION_EMOJI_LIST,
+  TELEGRAM_REACTION_EMOJI_SET,
+  formatCanonicalTelegramMsgId,
+  formatInvalidTelegramReactionError,
+  formatPaOutboundTextForTelegram,
+  formatPaStickerFallbackText,
+  formatPaStickerPromptEnvelope,
+  isValidTelegramReactionEmoji,
+  LoroPaTelegramConfigureParamsSchema,
+  maskTelegramBotToken,
+  normalizePaSayWithStickerFallback,
+  normalizeSessionTurnInputConfig,
+  normalizeTelegramAllowedUserId,
+  normalizeTelegramBotToken,
+  normalizeTelegramReactionEmoji,
+  parseCanonicalTelegramMsgId,
+  queuedInputEvidence,
+  redactTelegramBotToken,
   writeWorkspaceHebi8PaSettingToFlock,
   type AcpSessionNotification,
   type MachineId,
@@ -1701,5 +1721,204 @@ describe('Hebi8 PA shared contracts & cross-client backward compatibility', () =
     expect(dedupedWithSynthetic[0]?.say.spokeId).toBe('say_server99');
     expect(dedupedWithSynthetic[0]?.say.timestamp).toBe('2026-12-07T10:00:01.000Z');
     expect(dedupedWithSynthetic[0]?.say.parts.length).toBe(3);
+  });
+
+  it('validates 73-emoji Telegram ReactionTypeEmoji whitelist and strips U+FE0F variation selectors', () => {
+    expect(TELEGRAM_REACTION_EMOJI_LIST).toHaveLength(73);
+    expect(TELEGRAM_REACTION_EMOJI_SET.size).toBe(73);
+    for (const emoji of TELEGRAM_REACTION_EMOJI_LIST) {
+      expect(emoji.includes('\ufe0f')).toBe(false);
+      expect(isValidTelegramReactionEmoji(emoji)).toBe(true);
+    }
+
+    expect(normalizeTelegramReactionEmoji(' ❤️ ')).toBe('❤');
+    expect(normalizeTelegramReactionEmoji('❤️‍🔥')).toBe('❤‍🔥');
+    expect(normalizeTelegramReactionEmoji('⚡️')).toBe('⚡');
+    expect(normalizeTelegramReactionEmoji('✍️')).toBe('✍');
+    expect(normalizeTelegramReactionEmoji('☃️')).toBe('☃');
+    expect(normalizeTelegramReactionEmoji('🤷‍♂️')).toBe('🤷‍♂');
+    expect(normalizeTelegramReactionEmoji('🤷‍♀️')).toBe('🤷‍♀');
+
+    expect(isValidTelegramReactionEmoji('❤️')).toBe(true);
+    expect(isValidTelegramReactionEmoji('❤️‍🔥')).toBe(true);
+    expect(isValidTelegramReactionEmoji('👨‍💻')).toBe(true);
+    expect(isValidTelegramReactionEmoji('🚀')).toBe(false);
+    expect(isValidTelegramReactionEmoji('✅')).toBe(false);
+    expect(isValidTelegramReactionEmoji('')).toBe(false);
+
+    const err = formatInvalidTelegramReactionError('🚀');
+    expect(err).toContain('PA_SAY_INVALID_TELEGRAM_REACT');
+    expect(err).toContain('"🚀"');
+    expect(err).toContain('73 ReactionTypeEmoji');
+  });
+
+  it('splits outbound Telegram text safely by UTF-16 units without breaking surrogate pairs and prefers newline cuts past midpoint', () => {
+    expect(splitTelegramTextByUtf16('')).toEqual([]);
+    expect(splitTelegramTextByUtf16('\r\n\n')).toEqual([]);
+    expect(splitTelegramTextByUtf16('hello\r\nworld\n\n')).toEqual(['hello\nworld']);
+
+    const emojiWall = 'a' + '🐍'.repeat(3000);
+    const chunks = splitTelegramTextByUtf16(emojiWall, 4096);
+    expect(chunks.length).toBe(2);
+    for (const chunk of chunks) {
+      expect(chunk.length).toBeLessThanOrEqual(4096);
+      expect(
+        /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(chunk)
+      ).toBe(false);
+    }
+    expect(chunks.join('')).toBe(emojiWall);
+
+    const line1 = 'A'.repeat(2600);
+    const line2 = 'B'.repeat(2000);
+    const newlineSplit = splitTelegramTextByUtf16(`${line1}\n${line2}`, 4096);
+    expect(newlineSplit).toEqual([`${line1}\n`, line2]);
+
+    const earlyLine = `${'A'.repeat(500)}\n${'B'.repeat(4000)}`;
+    const hardSplit = splitTelegramTextByUtf16(earlyLine, 4096);
+    expect(hardSplit[0]?.length).toBe(4096);
+    expect(hardSplit.join('')).toBe(earlyLine);
+  });
+
+  it('rewrites internal lody:// URIs and Markdown links for Telegram while preserving external URLs', () => {
+    const input = [
+      '请看 [紧急排障](lody://session/abcdef1234567890) 和裸链 lody://session/9876543210fedcba',
+      '以及 [主看板](lody://board/112233445566) 与 https://example.com/docs?x=1',
+    ].join('\n');
+    expect(formatPaOutboundTextForTelegram(input)).toBe(
+      [
+        '请看 紧急排障 [会话 #abcdef12] 和裸链 [会话 #98765432]',
+        '以及 主看板 [#11223344] 与 https://example.com/docs?x=1',
+      ].join('\n')
+    );
+  });
+
+  it('validates 64-bit positive Telegram IDs, masks/redacts Bot Tokens across URL/encoded/raw forms, and blocks plaintext token on Streams wire', () => {
+    expect(normalizeTelegramAllowedUserId('1')).toBe('1');
+    expect(normalizeTelegramAllowedUserId(' 9223372036854775807 ')).toBe('9223372036854775807');
+    expect(normalizeTelegramAllowedUserId('0')).toBeNull();
+    expect(normalizeTelegramAllowedUserId('-42')).toBeNull();
+    expect(normalizeTelegramAllowedUserId('012345')).toBeNull();
+    expect(normalizeTelegramAllowedUserId('9223372036854775808')).toBeNull();
+    expect(normalizeTelegramAllowedUserId('12.34')).toBeNull();
+
+    expect(formatCanonicalTelegramMsgId('9007199254740993')).toBe('tg:9007199254740993');
+    expect(parseCanonicalTelegramMsgId('tg:9007199254740993')).toBe('9007199254740993');
+    expect(parseCanonicalTelegramMsgId('tg:0')).toBeNull();
+
+    const secretPart = 'AAHfiqksKZ8WmR2z9X1vBcDeFgHiJkLmNoP';
+    const token = `123456789:${secretPart}`;
+    expect(normalizeTelegramBotToken(` ${token} `)).toBe(token);
+    expect(normalizeTelegramBotToken('invalid-token')).toBeNull();
+    expect(maskTelegramBotToken(token)).toEqual({
+      hasBotToken: true,
+      maskedBotToken: '...mNoP',
+      botId: '123456789',
+    });
+    expect(maskTelegramBotToken(null)).toEqual({ hasBotToken: false });
+
+    const leaked = [
+      `POST https://api.telegram.org/bot${token}/sendMessage failed`,
+      `GET https://api.telegram.org/file/bot123456789%3A${secretPart}/stickers/file_0.webp`,
+      `raw_secret=${secretPart} other=99887766:ZZYxWvUtSrQpOnMlKjIhGfEdCbA`,
+    ].join(' | ');
+    const redacted = redactTelegramBotToken(leaked, [token]);
+    expect(redacted).not.toContain(token);
+    expect(redacted).not.toContain(secretPart);
+    expect(redacted).not.toContain('ZZYxWvUtSrQpOnMlKjIhGfEdCbA');
+
+    expect(
+      LoroPaTelegramConfigureParamsSchema.safeParse({
+        botToken: token,
+        allowedUserId: '12345',
+      }).success
+    ).toBe(false);
+    expect(
+      LoroPaTelegramConfigureParamsSchema.safeParse({
+        botToken: null,
+        enabled: false,
+      }).success
+    ).toBe(true);
+  });
+
+  it('maintains v1 5-field paSay wire compatibility for sticker payloads and includes PA Telegram fields in queuedInputEvidence', () => {
+    const sticker = {
+      fileId: 'CAACAgIAAxkBAAIB',
+      uniqueId: 'AgAD1234',
+      emoji: '🐍',
+      setName: 'HebiPack',
+      kind: 'static' as const,
+    };
+    expect(formatPaStickerFallbackText(sticker)).toBe('[贴纸 🐍 · HebiPack]');
+    expect(formatPaStickerPromptEnvelope(sticker)).toBe(
+      '[Sticker emoji=🐍 set=HebiPack sticker_id=CAACAgIAAxkBAAIB unique_id=AgAD1234 kind=static]'
+    );
+
+    const normalizedSolo = normalizePaSayWithStickerFallback({
+      spokeId: 'say_sticker01',
+      parts: [],
+      sticker,
+    });
+    expect(normalizedSolo.parts).toEqual(['[贴纸 🐍 · HebiPack]']);
+    expect(normalizedSolo.sticker).toMatchObject({
+      fileId: 'CAACAgIAAxkBAAIB',
+      syntheticFallbackPart: true,
+      syntheticFallbackPartIndex: 0,
+    });
+
+    const fullPayload = {
+      spokeId: 'say_sticker02',
+      parts: ['给你看个贴纸'],
+      sticker,
+      replyTo: 'u-tg-1',
+      tgReplyTo: 'tg:778899',
+      quote: '原话片段',
+      react: '❤',
+      timestamp: '2026-12-13T01:00:00.000Z',
+    };
+    const v1Wire = stripPaSayForV1Wire(fullPayload);
+    expect(Object.keys(v1Wire).sort()).toEqual(['parts', 'react', 'replyTo', 'spokeId']);
+    expect(v1Wire.parts).toEqual(['给你看个贴纸', '[贴纸 🐍 · HebiPack]']);
+
+    const stampedMeta = stampPaSayOntoMeta({}, fullPayload);
+    const lodyMeta = stampedMeta.lody as Record<string, unknown>;
+    expect(Object.keys(lodyMeta.paSay as Record<string, unknown>).sort()).toEqual([
+      'parts',
+      'react',
+      'replyTo',
+      'spokeId',
+    ]);
+    expect(lodyMeta.paSayTgReplyTo).toBe('tg:778899');
+    expect(lodyMeta.paSayQuote).toBe('原话片段');
+    expect(parsePaSayFromMeta(stampedMeta)).toMatchObject({
+      spokeId: 'say_sticker02',
+      parts: ['给你看个贴纸', '[贴纸 🐍 · HebiPack]'],
+      replyTo: 'u-tg-1',
+      tgReplyTo: 'tg:778899',
+      quote: '原话片段',
+      react: '❤',
+      timestamp: '2026-12-13T01:00:00.000Z',
+      sticker: expect.objectContaining({
+        fileId: 'CAACAgIAAxkBAAIB',
+        syntheticFallbackPartIndex: 1,
+      }),
+    });
+
+    const cfgA = normalizeSessionTurnInputConfig({
+      cliType: 'builtin',
+      agentType: 'codex',
+      prompt: 'hi',
+      paChannel: 'telegram',
+      paTgMessageId: 'tg:9007199254740993',
+      paSticker: sticker,
+    });
+    const cfgB = normalizeSessionTurnInputConfig({
+      cliType: 'builtin',
+      agentType: 'codex',
+      prompt: 'hi',
+      paChannel: 'lody',
+    });
+    expect(cfgA?.paChannel).toBe('telegram');
+    expect(cfgA?.paTgMessageId).toBe('tg:9007199254740993');
+    expect(queuedInputEvidence(cfgA)).not.toBe(queuedInputEvidence(cfgB));
   });
 });

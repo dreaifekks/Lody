@@ -68,7 +68,13 @@ import {
   readPaFoldRolloverNotice,
   readWorkspaceFlockRowsFromFlock,
   resolveSessionHistoryStatus,
+  workspaceFlockKeys,
   writeWorkspaceHebi8PaSettingToFlock,
+  PaTelegramConfigureParamsSchema,
+  PaTelegramStatusResultSchema,
+  normalizeTelegramBotToken,
+  type PaTelegramConfigureResult,
+  type PaTelegramStatusResult,
   type PaEnsureParams,
   type PaEnsureResult,
   type PaFlushHoldResult,
@@ -90,6 +96,7 @@ import {
 } from '@lody/shared';
 import { getSharedPaLineStore, type PaLineStore } from './pa-line-store';
 import { PA_DEFAULT_CONTEXT_BUDGET, PaRuntime } from '@/session/pa-runtime';
+import { PaTelegramBridge } from '@/session/pa-telegram-bridge';
 import { encodeSessionFilePath, resolveSessionPullRequests } from '@lody/shared';
 import { SessionAutomationAuthority } from '@/session/session-automation-authority';
 import { createFileBoardCompactReinjectStore } from '@/session/board-compact-reinject';
@@ -146,6 +153,8 @@ import { v4 as uuidV4 } from 'uuid';
 import { describeRoostHistoryFailure } from '@/session/roost-history-diagnostics';
 import {
   createLoroStreamsJsonStreamClient,
+  createRpcSecretRecipient,
+  encryptRpcSecret,
   getLoroWorkspaceRpcResponseStreamId,
   LoroStreamsMachineRpcClient,
   LoroStreamsMachineRpcServer,
@@ -157,6 +166,7 @@ import {
   type LocalProjectGitStateRpcResponse,
   type LocalProjectListBranchesRpcResponse,
   type LoroStreamsRpcRequest,
+  type RpcSecretRecipient,
 } from '@lody/loro-streams-rpc';
 import { resolveCliLoroStreamsWebSocketEnabled } from '@/platform/presence';
 import {
@@ -209,6 +219,7 @@ import {
   getCodeCollabFileIndexSignalFlockDocId,
   type SessionContextWindowUsage,
   type SessionHistoryInput,
+  type SessionTurnInputConfig,
   type SessionHistoryReadResponse,
   type SessionHistoryReadQuery,
   type SessionHistoryWriteOperation,
@@ -1060,6 +1071,10 @@ export class MessageHandler {
   private readonly transferPaLineDirectory: MessageHandlerConfig['transferPaLineDirectory'];
   private readonly paLineStore: PaLineStore;
   private readonly paRuntime: PaRuntime;
+  private readonly paTelegram: PaTelegramBridge;
+  private paTelegramRecipient?: Promise<RpcSecretRecipient>;
+  private unsubscribePaTelegram?: () => void;
+  private paTelegramStopping = false;
   private readonly askLanMemberDirect?: MessageHandlerConfig['askLanMemberDirect'];
   private readonly lanEnv: MessageHandlerConfig['lanEnv'];
   private readonly readWorkspaceAccess?: () => DaemonWorkspaceAccess;
@@ -3901,6 +3916,9 @@ export class MessageHandler {
               turnId: userTurnId,
               status: 'handled',
             });
+            await this.executionService
+              .abandonInboxInput(sessionId, userTurnId)
+              .catch(() => undefined);
           }
         },
         scheduleDispatch: (sessionId) => {
@@ -4048,7 +4066,7 @@ export class MessageHandler {
             active,
           });
         },
-        wakeFromReaction: async ({ sessionId, reactionLine }) => {
+        wakeFromReaction: async ({ sessionId, reactionLine, channel, tgMessageId }) => {
           const row = await this.workspaceDocument.repo.getDocMeta(getSessionRoomId(sessionId));
           const meta = row?.meta as SessionMeta | undefined;
           const defaults =
@@ -4063,7 +4081,18 @@ export class MessageHandler {
           const turnId = `pa-react-${uuidV4()}`;
           const nowMs = getServerNow();
           const timestamp = new Date(nowMs).toISOString();
-          await backend.appendHistoryTurn({
+          const inputConfig = normalizeSessionTurnInputConfig({
+            prompt: reactionLine,
+            ...(channel ? { paChannel: channel } : {}),
+            ...(tgMessageId ? { paTgMessageId: tgMessageId } : {}),
+            cliType: defaults.cliType,
+            agentType: defaults.agentType,
+            _paImmediate: true,
+          });
+          if (!inputConfig) return false;
+          const e2eeIntent = await this.signPaInput(sessionId, turnId, inputConfig);
+          doc.recordHumanInputReceipt(turnId, this.userId);
+          await backend.appendUserTurn({
             id: turnId,
             role: 'user',
             timestamp,
@@ -4072,17 +4101,15 @@ export class MessageHandler {
             userId: this.userId,
             fileDiff: [],
             items: [{ type: 'text', text: reactionLine }],
-            inputConfig: {
-              prompt: reactionLine,
-              cliType: defaults.cliType,
-              agentType: defaults.agentType,
-              _paImmediate: true,
-            },
+            inputConfig,
+            ...(e2eeIntent ? { e2eeIntent } : {}),
           });
           await this.workspaceDocument.repo.upsertDocMeta(getSessionRoomId(sessionId), {
-            latestUserMsgId: turnId,
             lastMessageAt: nowMs,
           } satisfies Partial<SessionMeta>);
+          if (this.paRuntime.isInRound(sessionId)) {
+            void this.sessionDispatchWatcher?.enqueuePaMidRoundHistoryScan(sessionId, doc);
+          }
           void this.sessionDispatchWatcher?.enqueueSessionCheck(sessionId);
           return turnId;
         },
@@ -4100,6 +4127,66 @@ export class MessageHandler {
           }
           return result.matched;
         },
+      },
+    });
+    this.paTelegram = new PaTelegramBridge({
+      workspaceId: this.workspaceId,
+      machineId: this.machineId,
+      userId: this.userId,
+      runtime: this.paRuntime,
+      lineStore: this.paLineStore,
+      signInput: (id, turnId, cfg) => this.signPaInput(id, turnId, cfg),
+      resolveAgent: async (id) => {
+        const row = await this.workspaceDocument.repo.getDocMeta(getSessionRoomId(id));
+        const meta = row?.meta as SessionMeta | undefined;
+        const { cliType, agentType } =
+          meta?.cliType && meta.agentType
+            ? meta
+            : await this.resolveDefaultAgentConfigForMachine(this.machineId);
+        if (!cliType || !agentType) throw new Error('PA Telegram agent unavailable');
+        return { cliType, agentType };
+      },
+      recordReceipt: async (sessionId, inputId, signal) => {
+        const doc = await this.workspaceDocument.getOrCreateSessionDoc(sessionId);
+        signal.throwIfAborted();
+        doc.recordHumanInputReceipt(inputId, this.userId);
+      },
+      liveSetting: async (id) => {
+        const handle = await this.workspaceDocument.repo.openFlockDoc(
+          getWorkspaceFlockDocId(this.workspaceId)
+        );
+        const row = await this.workspaceDocument.repo.getDocMeta(getSessionRoomId(id));
+        const live = getWorkspaceHebi8PaSetting(readWorkspaceFlockRowsFromFlock(handle.flock));
+        if (
+          !row ||
+          isLoroRepoDocDeleted(row) ||
+          (row.meta as SessionMeta | undefined)?.machineId !== this.machineId ||
+          live?.paSessionId !== id ||
+          live.hostMachineId !== this.machineId ||
+          this.paRuntime.isTransferringHost(id)
+        ) {
+          return null;
+        }
+        return live;
+      },
+      backend: async (id) => {
+        const row = await this.workspaceDocument.repo.getDocMeta(getSessionRoomId(id));
+        const meta = row?.meta as SessionMeta | undefined;
+        if (!row || isLoroRepoDocDeleted(row) || meta?.machineId !== this.machineId) {
+          throw new Error('PA Telegram session unavailable');
+        }
+        return this.getSessionBackend(await this.workspaceDocument.getOrCreateSessionDoc(id));
+      },
+      keepImage: (id, image) => this.keepSessionImageLocally(id, image),
+      flush: () => this.workspaceDocument.repo.flush(),
+      dispatch: (id) => {
+        if (this.paRuntime.isInRound(id)) {
+          void this.workspaceDocument
+            .getOrCreateSessionDoc(id)
+            .then((doc) => this.sessionDispatchWatcher?.enqueuePaMidRoundHistoryScan(id, doc))
+            .catch(() => undefined);
+        }
+        void this.sessionDispatchWatcher?.enqueueSessionCheck(id);
       },
     });
     this.askLanMemberDirect = config.askLanMemberDirect;
@@ -9297,6 +9384,8 @@ export class MessageHandler {
     context?: import('./e2ee/feature-rpc').EncryptedFeatureContext
   ): Promise<LocalMachineRpcResponse> {
     try {
+      if (request.method === 'pa/telegram-configure' && context)
+        throw new Error('PA_TELEGRAM_LOCAL_HOST_ONLY: Configure Telegram on the PA host');
       if (request.method === 'session/history-write' && context)
         return await this.handleEncryptedHistoryWrite(request, context);
       const result = await this.dispatchLocalMachineRpc(request, signal);
@@ -9380,9 +9469,16 @@ export class MessageHandler {
       logger: this.logger,
     });
     try {
+      const params =
+        request.method === 'pa/telegram-configure'
+          ? await this.prepareRemoteTelegramConfigureParams(
+              request.machineId as MachineId,
+              request.params
+            )
+          : request.params;
       const outcome = await client.callRaw({
         method: request.method as import('@lody/loro-streams-rpc').LoroStreamsRpcMethod,
-        params: request.params,
+        params,
         timeoutMs: remainingMs,
         ...(deadlineAtMs !== undefined ? { expiresAt: deadlineAtMs } : {}),
         signal,
@@ -10030,6 +10126,8 @@ export class MessageHandler {
       case 'pa/switch-host':
       case 'pa/flush-hold':
       case 'pa/update-settings':
+      case 'pa/telegram-status':
+      case 'pa/telegram-configure':
       case 'pa/react': {
         return await this.handlePaRpcDirect(request.method, request.params);
       }
@@ -10061,6 +10159,7 @@ export class MessageHandler {
     await this.workspaceDocument
       .syncFlockDocOrThrow(flockDocId, { reason: 'hebi8-pa-write' })
       .catch(() => undefined);
+    await this.reconcilePaTelegram(setting);
   }
 
   private async listWorkspaceMachineMetas(): Promise<MachineMeta[]> {
@@ -10111,6 +10210,70 @@ export class MessageHandler {
     return {};
   }
 
+  private async signPaInput(
+    sessionId: SessionId,
+    userTurnId: string,
+    inputConfig: SessionTurnInputConfig
+  ): Promise<string | undefined> {
+    if (!this.workspaceDocument.isEncryptedWorkspace?.() && !this.encryptedAttachments) {
+      return undefined;
+    }
+    const intent = await this.workspaceDocument.signMachineInput?.({
+      sessionId,
+      targetMachineId: this.machineId,
+      userTurnId,
+      inputConfig,
+    });
+    if (!intent) throw new Error('PA Telegram requires an encrypted workspace machine signer');
+    return intent;
+  }
+
+  private telegramRecipient(): Promise<RpcSecretRecipient> {
+    return (this.paTelegramRecipient ??= createRpcSecretRecipient().catch((error) => {
+      this.paTelegramRecipient = undefined;
+      throw error;
+    }));
+  }
+
+  private paTelegramSecretContext(machineId: MachineId): string {
+    return `pa/telegram-configure\0${this.workspaceId}\0${machineId}`;
+  }
+
+  private allowsLanTelegramForward(): boolean {
+    return (
+      this.lanWorkspace &&
+      this.cloudPort.kind === 'local' &&
+      !this.encryptedAttachments &&
+      !this.workspaceDocument.isEncryptedWorkspace?.()
+    );
+  }
+
+  private async prepareRemoteTelegramConfigureParams(
+    hostMachineId: MachineId,
+    rawParams: unknown
+  ): Promise<unknown> {
+    if (!this.allowsLanTelegramForward()) {
+      throw new Error('PA_TELEGRAM_LOCAL_HOST_ONLY: Configure Telegram on the PA host');
+    }
+    const parsed = PaTelegramConfigureParamsSchema.parse(rawParams);
+    if (typeof parsed.botToken !== 'string') return parsed;
+    const normalizedToken = normalizeTelegramBotToken(parsed.botToken);
+    if (!normalizedToken) throw new Error('A valid Telegram bot token is required');
+    const hostStatus = PaTelegramStatusResultSchema.parse(
+      await this.forwardPaRpcToHost(hostMachineId, 'pa/telegram-status', {})
+    );
+    if (!hostStatus.secretPublicKey) {
+      throw new Error('The PA host cannot receive encrypted credentials');
+    }
+    const botTokenEnvelope = await encryptRpcSecret(
+      hostStatus.secretPublicKey,
+      normalizedToken,
+      this.paTelegramSecretContext(hostMachineId)
+    );
+    const { botToken: _omitPlaintext, ...rest } = parsed;
+    return { ...rest, botTokenEnvelope };
+  }
+
   private async forwardPaRpcToHost<T>(
     hostMachineId: MachineId,
     method:
@@ -10122,6 +10285,8 @@ export class MessageHandler {
       | 'pa/switch-host'
       | 'pa/flush-hold'
       | 'pa/update-settings'
+      | 'pa/telegram-status'
+      | 'pa/telegram-configure'
       | 'pa/react',
     params: unknown
   ): Promise<T> {
@@ -10147,6 +10312,8 @@ export class MessageHandler {
       | 'pa/switch-host'
       | 'pa/flush-hold'
       | 'pa/update-settings'
+      | 'pa/telegram-status'
+      | 'pa/telegram-configure'
       | 'pa/react',
     rawParams: unknown
   ): Promise<
@@ -10159,6 +10326,8 @@ export class MessageHandler {
     | PaFlushHoldResult
     | PaUpdateSettingsResult
     | PaReactResult
+    | PaTelegramStatusResult
+    | PaTelegramConfigureResult
   > {
     if (method === 'pa/ensure') {
       const params = (rawParams ?? {}) as PaEnsureParams;
@@ -10168,6 +10337,7 @@ export class MessageHandler {
           getSessionRoomId(existing.paSessionId)
         );
         if (existingRow && !isLoroRepoDocDeleted(existingRow)) {
+          await this.reconcilePaTelegram(existing);
           return {
             setting: formatPaSettingForSchemaVersion(existing, params.schemaVersion),
             created: false,
@@ -10371,12 +10541,54 @@ export class MessageHandler {
           syncedFiles,
         };
       } finally {
-        await this.paRuntime.endHostTransfer(setting.paSessionId, transferSucceeded);
+        try {
+          await this.paRuntime.endHostTransfer(setting.paSessionId, transferSucceeded);
+        } finally {
+          await this.reconcilePaTelegram(await this.readWorkspacePaSetting().catch(() => null));
+        }
       }
     }
 
     if (setting.hostMachineId !== this.machineId) {
       return await this.forwardPaRpcToHost(setting.hostMachineId, method, rawParams);
+    }
+
+    if (method === 'pa/telegram-status') {
+      await this.paTelegram.reconcile(setting);
+      const { publicKey } = await this.telegramRecipient();
+      return {
+        type: 'pa/telegram-status',
+        ...this.paTelegram.status(),
+        secretPublicKey: publicKey,
+      };
+    }
+    if (method === 'pa/telegram-configure') {
+      const parsed = PaTelegramConfigureParamsSchema.parse(rawParams);
+      if (parsed.expectedHostMachineId && parsed.expectedHostMachineId !== this.machineId) {
+        throw new Error('PA_HOST_CHANGED: Telegram host changed');
+      }
+      let effectiveParams = parsed;
+      if (parsed.botTokenEnvelope) {
+        if (!this.allowsLanTelegramForward()) {
+          throw new Error('PA_TELEGRAM_LOCAL_HOST_ONLY: Configure Telegram on the PA host');
+        }
+        let decryptedToken: string;
+        try {
+          decryptedToken = await (
+            await this.telegramRecipient()
+          ).decrypt(parsed.botTokenEnvelope, this.paTelegramSecretContext(this.machineId));
+        } catch {
+          throw new Error('PA_TELEGRAM_INVALID_ENVELOPE');
+        }
+        const { botTokenEnvelope: _omitEnvelope, ...rest } = parsed;
+        effectiveParams = { ...rest, botToken: decryptedToken };
+      }
+      const latest = await this.readWorkspacePaSetting();
+      if (!latest || latest.hostMachineId !== this.machineId) {
+        throw new Error('PA_HOST_CHANGED: Telegram host changed');
+      }
+      const status = await this.paTelegram.configure(latest, effectiveParams);
+      return { type: 'pa/telegram-configure', ok: true, status };
     }
 
     if (method === 'pa/line-tree') {
@@ -11824,7 +12036,7 @@ export class MessageHandler {
    */
   private async keepSessionImageLocally(
     sessionId: SessionId,
-    image: UploadableImageFile
+    image: Omit<UploadableImageFile, 'absolutePath'>
   ): Promise<SessionFilePayload> {
     const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'lody-agent-image-'));
     try {
@@ -14085,9 +14297,66 @@ export class MessageHandler {
     }
   }
 
+  private async reconcilePaTelegram(setting: WorkspaceHebi8PaSetting | null): Promise<void> {
+    try {
+      await this.paTelegram.reconcile(setting);
+    } catch {
+      this.logger.warn('Could not load host-local PA Telegram configuration');
+    }
+  }
+
+  private async watchPaTelegram(): Promise<void> {
+    if (this.unsubscribePaTelegram || this.cleanedUp || this.paTelegramStopping) return;
+    const handle = await this.workspaceDocument.repo.openFlockDoc(
+      getWorkspaceFlockDocId(this.workspaceId)
+    );
+    if (this.cleanedUp || this.paTelegramStopping || this.unsubscribePaTelegram) return;
+    const refresh = () => {
+      try {
+        return this.reconcilePaTelegram(
+          normalizeWorkspaceHebi8PaSetting(handle.flock.get(workspaceFlockKeys.hebi8PaSetting()))
+        );
+      } catch {
+        return this.reconcilePaTelegram(null);
+      }
+    };
+    const unsubscribeFlock = handle.flock.subscribe(() => {
+      void refresh();
+    });
+    const metadataWatch = this.workspaceDocument.repo.watch(
+      (event) => {
+        if (event.kind !== 'doc-metadata') return;
+        const setting = normalizeWorkspaceHebi8PaSetting(
+          handle.flock.get(workspaceFlockKeys.hebi8PaSetting())
+        );
+        if (setting && event.docId === getSessionRoomId(setting.paSessionId)) {
+          void refresh();
+        }
+      },
+      { kinds: ['doc-metadata'] }
+    );
+    this.unsubscribePaTelegram = () => {
+      unsubscribeFlock();
+      metadataWatch.unsubscribe();
+    };
+    await refresh();
+  }
+
+  private async stopPaTelegram(): Promise<void> {
+    this.paTelegramStopping = true;
+    this.unsubscribePaTelegram?.();
+    this.unsubscribePaTelegram = undefined;
+    await this.paTelegram
+      ?.dispose()
+      .catch(() => this.logger?.warn('PA Telegram shutdown incomplete'));
+  }
+
   async startSessionDispatchWatcher(): Promise<void> {
     await this.sessionDispatchWatcher.start();
     this.operationCoordinator.start();
+    void this.watchPaTelegram?.().catch(() =>
+      this.logger?.warn('PA Telegram settings unavailable')
+    );
   }
 
   startMachineRpcServer(): void {
@@ -14769,6 +15038,7 @@ export class MessageHandler {
 
   /** Stop intake synchronously after the daemon-wide idle check wins. */
   stopNewIdentityRestoreDispatch(): void {
+    void this.stopPaTelegram?.().catch(() => this.logger?.warn('Could not stop PA Telegram'));
     this.executionService.stopNewIdentityRestoreExecutions();
     this.sessionDispatchWatcher.stop();
     void this.operationCoordinator
@@ -14780,6 +15050,7 @@ export class MessageHandler {
 
   /** Flush pending ACP updates and tear down session resources. */
   async prepareForShutdown(): Promise<void> {
+    const telegram = this.stopPaTelegram?.() ?? Promise.resolve();
     this.acpInteractionStopping = true;
     await (await this.acpInteractionOwner)?.close();
     this.sessionDispatchWatcher.stop();
@@ -14787,11 +15058,12 @@ export class MessageHandler {
     void this.operationCoordinator
       .recoverStop()
       .catch((cause) => this.logger.warn('Inbox shutdown incomplete', cause));
-    await this.executionService.waitForInboxReleases();
+    await Promise.all([telegram, this.executionService.waitForInboxReleases()]);
   }
 
   async cleanup(): Promise<void> {
-    this.paRuntime.dispose();
+    await this.stopPaTelegram?.();
+    this.paRuntime?.dispose();
     this.acpInteractionStopping = true;
     await (await this.acpInteractionOwner)?.close();
     this.executionService.stopCompletionPublication();

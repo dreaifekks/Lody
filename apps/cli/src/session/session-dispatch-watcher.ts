@@ -1642,15 +1642,8 @@ export class SessionDispatchWatcher {
           dispatchableBatch.length > 0
             ? dispatchableBatch.map((entry) => entry.id)
             : [nextUserTurn.id];
-        const incomingBatch: Array<{
-          userTurnId: string;
-          text: string;
-          timestamp: string;
-          paReplyTo?: SessionTurnInputConfig['paReplyTo'];
-          immediate: boolean;
-          hasAttachments: boolean;
-          isNonHumanWake: boolean;
-        }> = [];
+        const incomingBatch: Array<ReturnType<SessionDispatchWatcher['extractPaIncomingTurn']>> =
+          [];
         for (const pendingTurnId of turnIdsToIngest) {
           const fullTurn =
             pendingTurnId === nextUserTurn.id
@@ -3778,15 +3771,7 @@ export class SessionDispatchWatcher {
 
   private readonly paMidRoundScanChains = new Map<SessionId, Promise<void>>();
 
-  private extractPaIncomingTurn(fullTurn: SessionHistoryInput): {
-    userTurnId: string;
-    text: string;
-    timestamp: string;
-    paReplyTo?: SessionTurnInputConfig['paReplyTo'];
-    immediate: boolean;
-    hasAttachments: boolean;
-    isNonHumanWake: boolean;
-  } {
+  private extractPaIncomingTurn(fullTurn: SessionHistoryInput) {
     const cfg = fullTurn.inputConfig as SessionTurnInputConfig | undefined;
     const text =
       cfg?.prompt?.trim() ||
@@ -3805,6 +3790,8 @@ export class SessionDispatchWatcher {
       text,
       timestamp: fullTurn.timestamp ?? new Date(getServerNow()).toISOString(),
       paReplyTo: fullTurn.paReplyTo ?? cfg?.paReplyTo,
+      ...(cfg?.paChannel ? { channel: cfg.paChannel } : {}),
+      ...(cfg?.paTgMessageId ? { tgMessageId: cfg.paTgMessageId } : {}),
       immediate: cfg?._paImmediate === true,
       hasAttachments: hasConfigAttachments || hasItemAttachments,
       isNonHumanWake: turnClass.kind === 'system_wake' || turnClass.kind === 'continue',
@@ -3845,10 +3832,7 @@ export class SessionDispatchWatcher {
     }
   }
 
-  private enqueuePaMidRoundHistoryScan(
-    sessionId: SessionId,
-    sessionDoc: SessionDocument
-  ): Promise<void> {
+  enqueuePaMidRoundHistoryScan(sessionId: SessionId, sessionDoc: SessionDocument): Promise<void> {
     const previous = this.paMidRoundScanChains.get(sessionId) ?? Promise.resolve();
     const next = previous
       .catch(() => undefined)

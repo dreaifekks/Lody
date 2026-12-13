@@ -17,17 +17,22 @@ import {
   HEBI8_PA_DEFAULT_QUICK_REACTIONS,
   HEBI8_PA_TITLE,
   extractDelegationCardsFromToolCall,
+  formatPaStickerFallbackText,
+  getPaSayStickerSyntheticPartIndex,
+  getPaSayStickerTargetId,
   isPaNativeAssistantItem,
   isPaSayToolCall,
   paSayPartTargetId,
   parseAskUserQuestionPermissionMeta,
   resolvePaSayTimelineItems,
   type MessageContent,
+  type PaChannel,
   type PaDelegationCardDescriptor,
   type PaDeliveryState,
   type PaMessageStyle,
   type PaReplyTo,
   type PaSayPayload,
+  type PaStickerMeta,
   type SessionId,
 } from '@lody/shared';
 import {
@@ -484,7 +489,93 @@ const styles = stylex.create({
     marginBottom: space[1],
     fontVariantNumeric: 'tabular-nums',
   },
+  channelBadge: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    height: '15px',
+    paddingInline: '5px',
+    borderRadius: radius.mini,
+    backgroundColor: `color-mix(in oklab, ${colors.accent} 14%, transparent)`,
+    color: colors.accent,
+    fontSize: '0.625em',
+    fontWeight: 600,
+    letterSpacing: '0.03em',
+    lineHeight: 1,
+    userSelect: 'none',
+    flexShrink: 0,
+  },
+  stickerCard: {
+    display: 'inline-flex',
+    flexDirection: 'column',
+    alignItems: 'center',
+    gap: '4px',
+    padding: space[2],
+    borderRadius: radius.large,
+    backgroundColor: colors.trayBackground,
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: colors.separator,
+    maxWidth: '188px',
+  },
+  stickerImage: {
+    width: '132px',
+    height: '132px',
+    objectFit: 'contain',
+    display: 'block',
+    userSelect: 'none',
+  },
+  stickerEmojiFallback: {
+    fontSize: '2.75em',
+    lineHeight: 1.1,
+    paddingBlock: space[2],
+    userSelect: 'none',
+  },
+  stickerMetaLabel: {
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
+    color: colors.secondaryLabel,
+    maxWidth: '172px',
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  },
 });
+
+const SAFE_STICKER_DATA_URL_RE = /^data:image\/(?:webp|png|jpeg|gif);base64,[A-Za-z0-9+/=]+$/;
+
+export function isSafeStickerPreviewDataUrl(url?: string): boolean {
+  return Boolean(url && SAFE_STICKER_DATA_URL_RE.test(url));
+}
+
+function stripInboundStickerEnvelopeFromText(rawText: string, hasSticker: boolean): string {
+  return hasSticker ? rawText.replace(/^\s*\[Sticker [^\r\n\]]+\]\s*/u, '') : rawText;
+}
+
+export function PaStickerVisualCard({ sticker }: { sticker: PaStickerMeta }) {
+  const kindLabel =
+    sticker.kind === 'animated' ? '动态贴纸' : sticker.kind === 'video' ? '视频贴纸' : '';
+  const metaLabel =
+    [sticker.emoji?.trim(), sticker.setName?.trim(), kindLabel].filter(Boolean).join(' · ') ||
+    '贴纸';
+  return (
+    <div data-testid="pa-sticker-card" {...stylex.props(styles.stickerCard)}>
+      {isSafeStickerPreviewDataUrl(sticker.previewDataUrl) ? (
+        <img
+          src={sticker.previewDataUrl}
+          alt={formatPaStickerFallbackText(sticker)}
+          data-testid="pa-sticker-image"
+          {...stylex.props(styles.stickerImage)}
+        />
+      ) : (
+        <div data-testid="pa-sticker-emoji-fallback" {...stylex.props(styles.stickerEmojiFallback)}>
+          {sticker.emoji?.trim() || '🏷️'}
+        </div>
+      )}
+      <span {...stylex.props(styles.stickerMetaLabel)}>{metaLabel}</span>
+    </div>
+  );
+}
 
 function formatPaTimestamp(value: string | number | undefined): string {
   if (value === undefined || value === '') return '';
@@ -814,7 +905,7 @@ export function collectPaAssistantTimelineUnits(args: {
                 : monotonicMs;
         const atMs = Math.max(candidateMs, monotonicMs);
         monotonicMs = atMs;
-        if (canonicalSay.say.parts.length > 0) {
+        if (canonicalSay.say.parts.length > 0 || Boolean(canonicalSay.say.sticker)) {
           units.push({
             unitKey: `say:${canonicalSay.toolCallId}`,
             kind: 'say',
@@ -971,6 +1062,7 @@ function PaAssistantSegmentItem({
   targetId,
   replyButtonTestId,
   body,
+  sticker,
   timestampLabel,
   resolvedQuote,
   messageStyle,
@@ -990,6 +1082,7 @@ function PaAssistantSegmentItem({
   targetId: string;
   replyButtonTestId: string;
   body: string;
+  sticker?: PaStickerMeta;
   timestampLabel: string;
   resolvedQuote?: { from: PaReplyTo['from']; quote: string };
   messageStyle: PaMessageStyle;
@@ -1012,7 +1105,9 @@ function PaAssistantSegmentItem({
 }) {
   const [hovered, setHovered] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
-  const quoteText = body.slice(0, 140);
+  const effectiveText = sticker ? formatPaStickerFallbackText(sticker) : body;
+  const quoteText = effectiveText.slice(0, 140);
+  const rootTestId = sticker ? 'pa-say-sticker-bubble' : 'pa-say-bubble';
   const renderMarkdownChunk = (chunk: string) => (
     <MarkdownRenderer
       text={chunk}
@@ -1023,15 +1118,19 @@ function PaAssistantSegmentItem({
       onAgentFileLinkClick={onFilePathClick}
     />
   );
-  const markdownContent = sessionId ? (
-    <AgentTextWidgets
-      text={body}
-      sessionId={sessionId}
-      isStreaming={isStreaming}
-      renderText={(chunk) => renderMarkdownChunk(chunk)}
-    />
+  const contentNode = sticker ? (
+    <PaStickerVisualCard sticker={sticker} />
+  ) : sessionId ? (
+    <div {...stylex.props(styles.markdownBody)}>
+      <AgentTextWidgets
+        text={body}
+        sessionId={sessionId}
+        isStreaming={isStreaming}
+        renderText={(chunk) => renderMarkdownChunk(chunk)}
+      />
+    </div>
   ) : (
-    renderMarkdownChunk(body)
+    <div {...stylex.props(styles.markdownBody)}>{renderMarkdownChunk(body)}</div>
   );
   const handleReply = onReplyTo
     ? () =>
@@ -1080,7 +1179,7 @@ function PaAssistantSegmentItem({
   if (messageStyle === 'telegram') {
     return (
       <div
-        data-testid="pa-say-bubble"
+        data-testid={rootTestId}
         data-pa-style="telegram"
         onMouseEnter={() => setHovered(true)}
         onMouseLeave={() => setHovered(false)}
@@ -1097,7 +1196,7 @@ function PaAssistantSegmentItem({
                   <span {...stylex.props(styles.quoteText)}>{resolvedQuote.quote}</span>
                 </div>
               ) : null}
-              <div {...stylex.props(styles.markdownBody)}>{markdownContent}</div>
+              {contentNode}
               {timestampLabel ? (
                 <div {...stylex.props(styles.bubbleFooterInline)}>
                   <span data-testid="pa-bubble-timestamp" {...stylex.props(styles.timestampText)}>
@@ -1108,7 +1207,7 @@ function PaAssistantSegmentItem({
             </div>
             <PaAssistantActionBar
               targetId={replyButtonTestId}
-              copyText={body}
+              copyText={effectiveText}
               visible={hovered || pickerOpen}
               alignPickerEnd
               quickReactions={quickReactions}
@@ -1126,7 +1225,7 @@ function PaAssistantSegmentItem({
 
   return (
     <div
-      data-testid="pa-say-bubble"
+      data-testid={rootTestId}
       data-pa-style="lody"
       onMouseEnter={() => setHovered(true)}
       onMouseLeave={() => setHovered(false)}
@@ -1138,7 +1237,7 @@ function PaAssistantSegmentItem({
             <span {...stylex.props(styles.quoteText)}>{resolvedQuote.quote}</span>
           </div>
         ) : null}
-        <div {...stylex.props(styles.markdownBody)}>{markdownContent}</div>
+        {contentNode}
       </div>
       <div {...stylex.props(styles.lodyMetaRow)}>
         {timestampLabel ? (
@@ -1148,7 +1247,7 @@ function PaAssistantSegmentItem({
         ) : null}
         <PaAssistantActionBar
           targetId={replyButtonTestId}
-          copyText={body}
+          copyText={effectiveText}
           visible={hovered || pickerOpen}
           quickReactions={quickReactions}
           activeReactions={reactions}
@@ -1173,6 +1272,8 @@ type PaTimelineEntry =
       say: PaSayPayload;
       part: string;
       partIdx: number;
+      sticker?: PaStickerMeta;
+      targetId?: string;
       isLastPartOfSay: boolean;
       resolvedQuote?: { from: PaReplyTo['from']; quote: string };
       timestampLabel: string;
@@ -1245,9 +1346,17 @@ export function PaAssistantTurnView({
   const pushSaySegments = (resolved: (typeof resolvedPaSays)[number]) => {
     const { say, toolCallId, authoritative, interactive } = resolved;
     const unitKey = `say:${toolCallId}`;
-    const resolvedQuote = say.replyTo ? quoteLookup?.get(say.replyTo) : undefined;
+    const quoteKey = say.replyTo ?? say.tgReplyTo;
+    const resolvedQuote = quoteKey ? quoteLookup?.get(quoteKey) : undefined;
     const tsLabel = formatPaTimestamp(say.timestamp ?? effectiveTimestamp);
-    say.parts.forEach((part, partIdx) => {
+    const syntheticStickerIdx = getPaSayStickerSyntheticPartIndex(say);
+    const visibleParts = say.parts
+      .map((part, partIdx) => ({ part, partIdx }))
+      .filter(({ partIdx }) => partIdx !== syntheticStickerIdx);
+    let quoteAttached = false;
+    visibleParts.forEach(({ part, partIdx }, idx) => {
+      const attachQuote = !quoteAttached && idx === 0;
+      if (attachQuote) quoteAttached = true;
       timelineEntries.push({
         kind: 'say_segment',
         unitKey,
@@ -1258,11 +1367,30 @@ export function PaAssistantTurnView({
         say,
         part,
         partIdx,
-        isLastPartOfSay: partIdx === say.parts.length - 1,
-        resolvedQuote: partIdx === 0 ? resolvedQuote : undefined,
+        isLastPartOfSay: !say.sticker && idx === visibleParts.length - 1,
+        resolvedQuote: attachQuote ? resolvedQuote : undefined,
         timestampLabel: tsLabel,
       });
     });
+    if (say.sticker) {
+      const stickerPartIdx = syntheticStickerIdx ?? say.parts.length;
+      timelineEntries.push({
+        kind: 'say_segment',
+        unitKey,
+        key: `${toolCallId}:sticker`,
+        toolCallId,
+        authoritative,
+        interactive,
+        say,
+        part: '',
+        partIdx: stickerPartIdx,
+        sticker: say.sticker,
+        targetId: getPaSayStickerTargetId(say) ?? paSayPartTargetId(say.spokeId, stickerPartIdx),
+        isLastPartOfSay: true,
+        resolvedQuote: !quoteAttached ? resolvedQuote : undefined,
+        timestampLabel: tsLabel,
+      });
+    }
   };
 
   for (let itemIndex = 0; itemIndex < (items?.length ?? 0); itemIndex += 1) {
@@ -1490,7 +1618,8 @@ export function PaAssistantTurnView({
           );
         }
         const nextEntry = visibleEntries[idx + 1];
-        const segmentTargetId = paSayPartTargetId(entry.say.spokeId, entry.partIdx);
+        const segmentTargetId =
+          entry.targetId ?? paSayPartTargetId(entry.say.spokeId, entry.partIdx);
         const canInteract = entry.interactive;
         const segmentReactions = canInteract
           ? (userReactionsByTargetId?.get(segmentTargetId) ?? [])
@@ -1503,6 +1632,7 @@ export function PaAssistantTurnView({
             targetId={segmentTargetId}
             replyButtonTestId={`${entry.say.spokeId}-${entry.partIdx}`}
             body={entry.part}
+            sticker={entry.sticker}
             timestampLabel={entry.timestampLabel}
             resolvedQuote={entry.resolvedQuote}
             messageStyle={messageStyle}
@@ -1595,6 +1725,9 @@ export interface PaUserBubbleViewProps {
   text: string;
   timestamp?: string;
   paDelivery?: PaDeliveryState;
+  paChannel?: PaChannel;
+  paTgMessageId?: string;
+  paSticker?: PaStickerMeta;
   paReplyTo?: PaReplyTo;
   reactions?: readonly string[];
   messageStyle?: PaMessageStyle;
@@ -1611,9 +1744,12 @@ export interface PaUserBubbleViewProps {
 
 export function PaUserBubbleView({
   turnId,
-  text: body,
+  text: rawBody,
   timestamp,
   paDelivery,
+  paChannel,
+  paTgMessageId,
+  paSticker,
   paReplyTo,
   reactions: reactionsProp,
   messageStyle: messageStyleProp,
@@ -1632,14 +1768,32 @@ export function PaUserBubbleView({
   const showAvatar = showAvatarProp ?? !nextSameRole;
   const userName = userNameProp !== undefined ? userNameProp : paContext?.userProfile?.name;
   const userAvatar = userAvatarProp !== undefined ? userAvatarProp : paContext?.userProfile?.image;
-  const reactions = reactionsProp ?? paContext?.reactionsByTargetId.get(turnId);
+  const body = stripInboundStickerEnvelopeFromText(rawBody, Boolean(paSticker));
+  const copyAndQuoteText = body || (paSticker ? formatPaStickerFallbackText(paSticker) : '');
+  const reactions = (() => {
+    if (reactionsProp) return reactionsProp;
+    const byTurn = paContext?.reactionsByTargetId.get(turnId) ?? [];
+    const byTg = paTgMessageId ? (paContext?.reactionsByTargetId.get(paTgMessageId) ?? []) : [];
+    if (byTg.length === 0) return byTurn;
+    const merged = [...byTurn];
+    for (const item of byTg) {
+      if (!merged.includes(item)) merged.push(item);
+    }
+    return merged;
+  })();
   const onReplyTo = onReplyToProp ?? paContext?.onReplyTo;
   const onFlushHold = onFlushHoldProp ?? paContext?.onFlushHold;
   const [hovered, setHovered] = useState(false);
-  const { copied, copy } = useCopyMicroFeedback(body);
+  const { copied, copy } = useCopyMicroFeedback(copyAndQuoteText);
   const isQueued = paDelivery === 'queued_mid_round';
   const isHolding = paDelivery === 'holding';
   const timestampLabel = formatPaTimestamp(timestamp);
+  const channelBadgeNode =
+    paChannel === 'telegram' ? (
+      <span data-testid="pa-channel-badge-telegram" {...stylex.props(styles.channelBadge)}>
+        TG
+      </span>
+    ) : null;
 
   const deliveryAction =
     isHolding && onFlushHold ? (
@@ -1673,7 +1827,7 @@ export function PaUserBubbleView({
             onReplyTo({
               targetId: turnId,
               from: 'user',
-              quote: body.slice(0, 140),
+              quote: copyAndQuoteText.slice(0, 140),
             })
           }
           {...stylex.props(styles.hoverAction)}
@@ -1726,7 +1880,7 @@ export function PaUserBubbleView({
           {attachments ? (
             <div {...stylex.props(styles.userAttachmentsSlot)}>{attachments}</div>
           ) : null}
-          {body || paReplyTo || !attachments ? (
+          {body || paSticker || paReplyTo || !attachments ? (
             <div {...stylex.props(styles.bubbleActionLine, styles.bubbleActionLineUser)}>
               <div
                 {...stylex.props(
@@ -1742,17 +1896,21 @@ export function PaUserBubbleView({
                     <span {...stylex.props(styles.quoteText)}>{paReplyTo.quote}</span>
                   </div>
                 ) : null}
-                <div {...stylex.props(styles.markdownBody)}>
-                  <MarkdownRenderer
-                    text={body}
-                    size={conversationFontSize}
-                    compact
-                    flush
-                    onAgentFileLinkClick={onFilePathClick}
-                  />
-                </div>
-                {timestampLabel || deliveryAction ? (
+                {paSticker ? <PaStickerVisualCard sticker={paSticker} /> : null}
+                {body || !paSticker ? (
+                  <div {...stylex.props(styles.markdownBody)}>
+                    <MarkdownRenderer
+                      text={body}
+                      size={conversationFontSize}
+                      compact
+                      flush
+                      onAgentFileLinkClick={onFilePathClick}
+                    />
+                  </div>
+                ) : null}
+                {timestampLabel || channelBadgeNode || deliveryAction ? (
                   <div {...stylex.props(styles.bubbleFooterInline)}>
+                    {channelBadgeNode}
                     {timestampLabel ? (
                       <span data-testid="pa-user-timestamp" {...stylex.props(styles.timestampText)}>
                         {timestampLabel}
@@ -1780,7 +1938,7 @@ export function PaUserBubbleView({
       {attachments ? (
         <div {...stylex.props(styles.userAttachmentsLodySlot)}>{attachments}</div>
       ) : null}
-      {body || paReplyTo || !attachments ? (
+      {body || paSticker || paReplyTo || !attachments ? (
         <div
           data-testid={`pa-user-bubble-${turnId}`}
           data-pa-delivery={paDelivery ?? 'delivered'}
@@ -1800,15 +1958,18 @@ export function PaUserBubbleView({
                 <span {...stylex.props(styles.quoteText)}>{paReplyTo.quote}</span>
               </div>
             ) : null}
-            <div {...stylex.props(styles.markdownBody)}>
-              <MarkdownRenderer
-                text={body}
-                size={conversationFontSize}
-                compact
-                flush
-                onAgentFileLinkClick={onFilePathClick}
-              />
-            </div>
+            {paSticker ? <PaStickerVisualCard sticker={paSticker} /> : null}
+            {body || !paSticker ? (
+              <div {...stylex.props(styles.markdownBody)}>
+                <MarkdownRenderer
+                  text={body}
+                  size={conversationFontSize}
+                  compact
+                  flush
+                  onAgentFileLinkClick={onFilePathClick}
+                />
+              </div>
+            ) : null}
           </div>
           {deliveryAction}
         </div>
@@ -1823,9 +1984,10 @@ export function PaUserBubbleView({
         </div>
       )}
 
-      {timestampLabel || onReplyTo ? (
+      {timestampLabel || channelBadgeNode || onReplyTo ? (
         <div {...stylex.props(styles.lodyMetaRow, styles.lodyMetaRowUser)}>
           {hoverActions}
+          {channelBadgeNode}
           {timestampLabel ? (
             <span data-testid="pa-user-timestamp" {...stylex.props(styles.timestampText)}>
               {timestampLabel}

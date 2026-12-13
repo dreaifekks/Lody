@@ -6,6 +6,9 @@ import {
   classifyPaUserTurn,
   extractPaSaysFromHistoryItems,
   findFreshSessionPresenceState,
+  formatPaStickerFallbackText,
+  getPaSayStickerSyntheticPartIndex,
+  getPaSayStickerTargetId,
   isPaSession,
   paSayPartTargetId,
   type PaReplyTo,
@@ -8703,6 +8706,7 @@ export const SessionChatInterface = memo(
       lowStimulusMode: lowStimulusModeEnabled,
       familyReadThrough: isPaConversation ? familyReadThrough : undefined,
       treeOpen: isPaConversation && paTreeOpen,
+      telegramOpen: isPaConversation && paSettingsOpen,
     });
 
     const handleClosePaSettings = useCallback(() => {
@@ -8729,6 +8733,12 @@ export const SessionChatInterface = memo(
           isVisible={isVisible}
           inRound={isAgentBusy}
           switchingHost={hebi8Pa.switchingHost}
+          telegramSupported={hebi8Pa.telegramSupported}
+          telegramStatus={hebi8Pa.telegramStatus}
+          telegramSaving={hebi8Pa.telegramSaving}
+          onConfigureTelegram={(patch) => {
+            void hebi8Pa.configureTelegram(patch);
+          }}
           treeTriggerRef={paTreeTriggerRef}
           onToggleTree={() => {
             setPaTreeOpen((prev) => !prev);
@@ -8857,6 +8867,7 @@ export const SessionChatInterface = memo(
       const reactionsByTargetId = new Map<string, string[]>();
       const userReactionsByTargetId = new Map<string, string[]>();
       const quoteLookupByTargetId = new Map<string, { from: PaReplyTo['from']; quote: string }>();
+      const userTurnIdByTgMsgId = new Map<string, string>();
       let lastUserTurnId: string | undefined;
       const nonHumanUserTurnIds = new Set<string>();
       for (const entry of sessionHistory) {
@@ -8875,6 +8886,8 @@ export const SessionChatInterface = memo(
           }
         }
         if (entry.role === 'user') {
+          const tgMsgId = entry.inputConfig?.paTgMessageId;
+          if (tgMsgId) userTurnIdByTgMsgId.set(tgMsgId, entry.id);
           const turnClass = classifyPaUserTurn(entry);
           if (turnClass.kind === 'reaction_wake') {
             nonHumanUserTurnIds.add(entry.id);
@@ -8885,13 +8898,20 @@ export const SessionChatInterface = memo(
           } else {
             nonHumanUserTurnIds.add(entry.id);
           }
-          const text = (entry.items ?? [])
+          const rawText = (entry.items ?? [])
             .filter((item): item is { type: 'text'; text: string } => item.type === 'text')
             .map((item) => item.text)
             .join(' ')
             .trim();
-          if (text && (turnClass.kind === 'human' || turnClass.kind === 'system_wake')) {
-            quoteLookupByTargetId.set(entry.id, { from: 'user', quote: text.slice(0, 140) });
+          const paSticker = entry.inputConfig?.paSticker;
+          const cleanText = paSticker
+            ? rawText.replace(/^\s*\[Sticker [^\r\n\]]+\]\s*/u, '').trim() ||
+              formatPaStickerFallbackText(paSticker)
+            : rawText;
+          if (cleanText && (turnClass.kind === 'human' || turnClass.kind === 'system_wake')) {
+            const quoteInfo = { from: 'user' as const, quote: cleanText.slice(0, 140) };
+            quoteLookupByTargetId.set(entry.id, quoteInfo);
+            if (tgMsgId) quoteLookupByTargetId.set(tgMsgId, quoteInfo);
           }
         } else if (entry.role === 'assistant') {
           const says = extractPaSaysFromHistoryItems(entry.items);
@@ -8909,20 +8929,31 @@ export const SessionChatInterface = memo(
             }
           }
           for (const say of says) {
+            const syntheticIdx = getPaSayStickerSyntheticPartIndex(say);
             say.parts.forEach((part, partIdx) => {
-              if (part) {
+              if (part && partIdx !== syntheticIdx) {
                 quoteLookupByTargetId.set(paSayPartTargetId(say.spokeId, partIdx), {
                   from: 'pa',
                   quote: part.slice(0, 140),
                 });
               }
             });
+            const stickerTargetId = getPaSayStickerTargetId(say);
+            if (stickerTargetId && say.sticker) {
+              quoteLookupByTargetId.set(stickerTargetId, {
+                from: 'pa',
+                quote: formatPaStickerFallbackText(say.sticker).slice(0, 140),
+              });
+            }
             if (say.react) {
               const owningUserTurnId =
                 entry.userTurnId && !nonHumanUserTurnIds.has(entry.userTurnId)
                   ? entry.userTurnId
                   : undefined;
-              const target = say.replyTo ?? owningUserTurnId ?? lastUserTurnId;
+              const rawTarget = say.replyTo ?? say.tgReplyTo ?? owningUserTurnId ?? lastUserTurnId;
+              const target = rawTarget
+                ? (userTurnIdByTgMsgId.get(rawTarget) ?? rawTarget)
+                : undefined;
               if (target) {
                 const list = reactionsByTargetId.get(target) ?? [];
                 if (!list.includes(say.react)) {

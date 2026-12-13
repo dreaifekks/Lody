@@ -9,6 +9,8 @@ import type {
   MachineMeta,
   PaLegacyBoardsMode,
   PaMessageStyle,
+  PaTelegramConfigureParams,
+  PaTelegramStatus,
   WorkspaceHebi8PaSetting,
 } from '@lody/shared';
 import { PaSettingsPopover } from './pa-settings-popover';
@@ -67,6 +69,10 @@ export interface PaHeaderActionsProps {
   isVisible?: boolean;
   inRound?: boolean;
   switchingHost?: boolean;
+  telegramSupported?: boolean;
+  telegramStatus?: PaTelegramStatus | null;
+  telegramSaving?: boolean;
+  onConfigureTelegram?: (patch: PaTelegramConfigureParams) => void;
   treeTriggerRef?: RefObject<HTMLButtonElement | null>;
   onToggleTree: () => void;
   onToggleSettings: () => void;
@@ -86,6 +92,10 @@ export function PaHeaderActions({
   isVisible = true,
   inRound = false,
   switchingHost = false,
+  telegramSupported = false,
+  telegramStatus = null,
+  telegramSaving = false,
+  onConfigureTelegram,
   treeTriggerRef,
   onToggleTree,
   onToggleSettings,
@@ -137,6 +147,10 @@ export function PaHeaderActions({
           anchorRef={settingsTriggerRef}
           inRound={inRound}
           switchingHost={switchingHost}
+          telegramSupported={telegramSupported}
+          telegramStatus={telegramStatus}
+          telegramSaving={telegramSaving}
+          onConfigureTelegram={onConfigureTelegram}
           onClose={(reason) => {
             onCloseSettings();
             if (reason !== 'outside') {

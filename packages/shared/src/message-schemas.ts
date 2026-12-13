@@ -37,9 +37,12 @@ import { AgentRoleSnapshotSchema } from './message-author';
 import { BoardMaintenanceMetaSchema } from './board-continuity';
 import { SessionRolloverNoticeMetaSchema } from './session-rollover';
 import {
+  PaChannelSchema,
   PaDeliveryStateSchema,
   PaFoldRolloverNoticeMetaSchema,
   PaReplyToSchema,
+  PaStickerMetaSchema,
+  isCanonicalTelegramMsgId,
 } from './hebi8-pa';
 import { z } from 'zod';
 import { SessionHistoryContentPatchSchema } from './session-data/history-patches';
@@ -496,6 +499,9 @@ export const SessionHistoryInputConfigSchema = ACPTurnConfigSchema.partial()
     paReplyTo: PaReplyToSchema.optional(),
     paDelivery: PaDeliveryStateSchema.optional(),
     _paImmediate: z.boolean().optional(),
+    paChannel: PaChannelSchema.optional(),
+    paTgMessageId: z.string().trim().min(4).max(32).optional(),
+    paSticker: PaStickerMetaSchema.optional(),
   })
   .strip();
 
@@ -653,6 +659,20 @@ export const normalizeSessionTurnInputConfig = (
 
   if (record._paImmediate === true) {
     normalized._paImmediate = true;
+  }
+
+  const paChannel = maybeParseField(PaChannelSchema, record.paChannel);
+  if (paChannel !== undefined) {
+    normalized.paChannel = paChannel;
+  }
+
+  if (isCanonicalTelegramMsgId(record.paTgMessageId)) {
+    normalized.paTgMessageId = record.paTgMessageId.trim();
+  }
+
+  const paSticker = maybeParseField(PaStickerMetaSchema, record.paSticker);
+  if (paSticker !== undefined) {
+    normalized.paSticker = paSticker;
   }
 
   const looseParsed = LooseSessionTurnInputConfigSchema.safeParse(record);
@@ -2483,7 +2503,12 @@ export const SessionHistorySubscriptionResponseSchema = z.discriminatedUnion('ev
               baseCheckpoint: z.string().min(1).max(1024),
               includeBodiesFrom: z.number().int().nonnegative().optional(),
               includeBodies: z.boolean().optional(),
-              latestLimit: z.number().int().positive().max(SESSION_HISTORY_READ_MAX_PAGE).optional(),
+              latestLimit: z
+                .number()
+                .int()
+                .positive()
+                .max(SESSION_HISTORY_READ_MAX_PAGE)
+                .optional(),
               withPatches: z.literal(true).optional(),
               response: SessionHistoryReadResponseSchema,
             })

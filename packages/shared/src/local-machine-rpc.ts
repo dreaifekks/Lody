@@ -14,6 +14,10 @@ import {
   PaLineTreeResultSchema,
   PaSwitchHostParamsSchema,
   PaSwitchHostResultSchema,
+  PaTelegramConfigureParamsSchema,
+  PaTelegramConfigureResultSchema,
+  PaTelegramStatusParamsSchema,
+  PaTelegramStatusResultSchema,
   PaUpdateSettingsParamsSchema,
   PaUpdateSettingsResultSchema,
   PaReactParamsSchema,
@@ -1031,6 +1035,14 @@ export const LocalMachineRpcRequestSchema = z.discriminatedUnion('method', [
     params: PaReactParamsSchema,
   }).strict(),
   BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('pa/telegram-status'),
+    params: PaTelegramStatusParamsSchema,
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('pa/telegram-configure'),
+    params: PaTelegramConfigureParamsSchema,
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
     method: z.literal('session/cancel'),
     params: z
       .object({
@@ -1363,6 +1375,8 @@ export const LocalMachineRpcResultSchema = z.union([
   PaFlushHoldResultSchema,
   PaUpdateSettingsResultSchema,
   PaReactResultSchema,
+  PaTelegramStatusResultSchema,
+  PaTelegramConfigureResultSchema,
   // Before the looser session responses, which would strip its fields.
   MachineVoiceResponseSchema,
   SessionHistoryReadResponseSchema,

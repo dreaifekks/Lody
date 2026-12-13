@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   hasFailedLatestTurn,
   isPaSession,
+  redactTelegramBotToken,
   type MachineId,
   type PaAttentionPromptScope,
   type PaEnsureParams,
@@ -14,6 +15,10 @@ import {
   type PaReactParams,
   type PaReactResult,
   type PaSwitchHostResult,
+  type PaTelegramConfigureParams,
+  type PaTelegramConfigureResult,
+  type PaTelegramStatus,
+  type PaTelegramStatusResult,
   type PaUpdateSettingsParams,
   type PaUpdateSettingsResult,
   type SessionMeta,
@@ -154,7 +159,9 @@ async function sendPaRpc<T>(
     | 'pa/switch-host'
     | 'pa/flush-hold'
     | 'pa/update-settings'
-    | 'pa/react',
+    | 'pa/react'
+    | 'pa/telegram-status'
+    | 'pa/telegram-configure',
   params: Record<string, unknown>
 ): Promise<T> {
   const send = getIpcServices()?.machineRpc.send;
@@ -168,7 +175,7 @@ async function sendPaRpc<T>(
     params,
   } as Parameters<typeof send>[0]);
   if (!response?.ok) {
-    throw new Error(response?.error ?? `PA RPC ${method} failed`);
+    throw new Error(redactTelegramBotToken(response?.error ?? `PA RPC ${method} failed`));
   }
   return response.result as T;
 }
@@ -183,6 +190,7 @@ export function useHebi8Pa({
   lowStimulusMode = true,
   familyReadThrough,
   treeOpen,
+  telegramOpen,
 }: {
   workspaceId: WorkspaceId | null;
   localMachineId: MachineId | null;
@@ -193,17 +201,24 @@ export function useHebi8Pa({
   lowStimulusMode?: boolean;
   familyReadThrough?: (sessionId: string, lastReadAt: number | undefined) => number;
   treeOpen?: boolean;
+  telegramOpen?: boolean;
 }) {
   const [tree, setTree] = useState<PaLineTreeResult | null>(null);
   const [treeLoading, setTreeLoading] = useState(false);
   const [folding, setFolding] = useState(false);
   const [switchingHost, setSwitchingHost] = useState(false);
+  const [telegramStatus, setTelegramStatus] = useState<PaTelegramStatus | null>(null);
+  const [telegramLoading, setTelegramLoading] = useState(false);
+  const [telegramSaving, setTelegramSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [dismissedPromptCounts, setDismissedPromptCounts] = useState<
     Partial<Record<'blockers' | 'unread', number>>
   >({});
 
   const targetMachineId = localMachineId ?? setting?.hostMachineId ?? null;
+  const telegramSupported = Boolean(
+    getIpcServices()?.machineRpc.send && workspaceId && targetMachineId && setting
+  );
 
   const clearError = useCallback(() => {
     setError(null);
@@ -395,6 +410,69 @@ export function useHebi8Pa({
     [targetMachineId, workspaceId]
   );
 
+  const refreshTelegramStatus = useCallback(async (): Promise<PaTelegramStatus | null> => {
+    if (!workspaceId || !targetMachineId || !setting) return null;
+    setTelegramLoading(true);
+    try {
+      const res = await sendPaRpc<PaTelegramStatusResult>(
+        workspaceId,
+        targetMachineId,
+        'pa/telegram-status',
+        {}
+      );
+      setTelegramStatus(res);
+      return res;
+    } catch (err) {
+      setError(redactTelegramBotToken(err instanceof Error ? err.message : String(err)));
+      return null;
+    } finally {
+      setTelegramLoading(false);
+    }
+  }, [setting, targetMachineId, workspaceId]);
+
+  useEffect(() => {
+    if (!workspaceId || !setting?.hostMachineId) {
+      setTelegramStatus(null);
+      return;
+    }
+    if (!telegramOpen || !telegramSupported) return;
+    void refreshTelegramStatus();
+  }, [refreshTelegramStatus, setting?.hostMachineId, telegramOpen, telegramSupported, workspaceId]);
+
+  const configureTelegram = useCallback(
+    async (patch: PaTelegramConfigureParams): Promise<PaTelegramStatus | null> => {
+      if (!workspaceId || !targetMachineId || !setting) {
+        setError('当前无可用宿主机，Telegram 配置未保存');
+        return null;
+      }
+      setTelegramSaving(true);
+      setError(null);
+      try {
+        const res = await sendPaRpc<PaTelegramConfigureResult>(
+          workspaceId,
+          targetMachineId,
+          'pa/telegram-configure',
+          {
+            expectedHostMachineId: setting.hostMachineId,
+            ...patch,
+          } as Record<string, unknown>
+        );
+        setTelegramStatus(res.status);
+        return res.status;
+      } catch (err) {
+        setError(
+          redactTelegramBotToken(err instanceof Error ? err.message : String(err), [
+            typeof patch.botToken === 'string' ? patch.botToken : undefined,
+          ])
+        );
+        return null;
+      } finally {
+        setTelegramSaving(false);
+      }
+    },
+    [setting, targetMachineId, workspaceId]
+  );
+
   const attention = useMemo(
     () =>
       selectPaAttentionPrompts({
@@ -477,6 +555,12 @@ export function useHebi8Pa({
     flushHold,
     updateSettings,
     sendReaction,
+    telegramSupported,
+    telegramStatus,
+    telegramLoading,
+    telegramSaving,
+    refreshTelegramStatus,
+    configureTelegram,
     blockerSessions: attention.blockerSessions,
     unreadTopLevelSessions: attention.unreadStandaloneSessions,
     attentionPrompts: visibleAttentionPrompts,

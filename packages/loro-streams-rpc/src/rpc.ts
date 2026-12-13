@@ -18,6 +18,10 @@ import {
   PaUpdateSettingsResultSchema,
   PaReactParamsSchema,
   PaReactResultSchema,
+  PaTelegramStatusParamsSchema,
+  PaTelegramStatusResultSchema,
+  LoroPaTelegramConfigureParamsSchema,
+  PaTelegramConfigureResultSchema,
   type LoroStreamsWebSocketOptions,
   type ManagedDaemonUpgradeOptions,
   type PaEnsureResult,
@@ -29,6 +33,8 @@ import {
   type PaSwitchHostResult,
   type PaUpdateSettingsResult,
   type PaReactResult,
+  type PaTelegramStatusResult,
+  type PaTelegramConfigureResult,
 } from '@lody/shared';
 import {
   SessionBtwProgressSchema,
@@ -419,6 +425,8 @@ export const LoroStreamsRpcMethodSchema = z.enum([
   'pa/flush-hold',
   'pa/update-settings',
   'pa/react',
+  'pa/telegram-status',
+  'pa/telegram-configure',
 ]);
 
 export type LoroStreamsRpcMethod = z.infer<typeof LoroStreamsRpcMethodSchema>;
@@ -1054,6 +1062,16 @@ export const LoroPaReactRpcRequestSchema = BaseRpcRequestSchema.extend({
   params: PaReactParamsSchema,
 }).strict();
 
+export const LoroPaTelegramStatusRpcRequestSchema = BaseRpcRequestSchema.extend({
+  method: z.literal('pa/telegram-status'),
+  params: PaTelegramStatusParamsSchema,
+}).strict();
+
+export const LoroPaTelegramConfigureRpcRequestSchema = BaseRpcRequestSchema.extend({
+  method: z.literal('pa/telegram-configure'),
+  params: LoroPaTelegramConfigureParamsSchema,
+}).strict();
+
 export const LoroStreamsRpcRequestSchema = z.discriminatedUnion('method', [
   LoroMachineStatusRpcRequestSchema,
   LoroMachinePreviewControlRpcRequestSchema,
@@ -1119,6 +1137,8 @@ export const LoroStreamsRpcRequestSchema = z.discriminatedUnion('method', [
   LoroPaFlushHoldRpcRequestSchema,
   LoroPaUpdateSettingsRpcRequestSchema,
   LoroPaReactRpcRequestSchema,
+  LoroPaTelegramStatusRpcRequestSchema,
+  LoroPaTelegramConfigureRpcRequestSchema,
 ]);
 
 export {
@@ -2029,7 +2049,9 @@ export type LoroMachineRpcResult =
   | PaSwitchHostResult
   | PaFlushHoldResult
   | PaUpdateSettingsResult
-  | PaReactResult;
+  | PaReactResult
+  | PaTelegramStatusResult
+  | PaTelegramConfigureResult;
 
 const historyRpcFailureResponse = (
   method: 'session/history-read' | 'session/history-write',
@@ -2693,6 +2715,14 @@ const parseRpcSuccessResult = async (
     const parsed = PaReactResultSchema.safeParse(response.result);
     return parsed.success ? (parsed.data as PaReactResult) : null;
   }
+  if (response.method === 'pa/telegram-status') {
+    const parsed = PaTelegramStatusResultSchema.safeParse(response.result);
+    return parsed.success ? (parsed.data as PaTelegramStatusResult) : null;
+  }
+  if (response.method === 'pa/telegram-configure') {
+    const parsed = PaTelegramConfigureResultSchema.safeParse(response.result);
+    return parsed.success ? (parsed.data as PaTelegramConfigureResult) : null;
+  }
   const parsed = SessionPreviewRevokeResponseSchema.safeParse(response.result);
   return parsed.success ? (parsed.data as SessionPreviewRevokeResponse) : null;
 };
@@ -2803,6 +2833,8 @@ const DIRECT_RPC_METHODS: ReadonlySet<string> = new Set([
   'pa/flush-hold',
   'pa/update-settings',
   'pa/react',
+  'pa/telegram-status',
+  'pa/telegram-configure',
 ]);
 
 export function isDirectRpcMethod(method: string): boolean {
@@ -3510,6 +3542,15 @@ export class LoroStreamsMachineRpcClient {
     signal?: AbortSignal;
   }): Promise<LoroStreamsMachineRpcRawOutcome | null> {
     if (this.stopped || args.signal?.aborted) return null;
+    if (args.method === 'pa/telegram-configure') {
+      const parsedWire = LoroPaTelegramConfigureParamsSchema.safeParse(args.params);
+      if (!parsedWire.success) {
+        throw new Error(
+          'PA_TELEGRAM_WIRE_INVALID:Refused to transmit unencrypted or invalid Telegram configuration over Loro Streams RPC.'
+        );
+      }
+      args = { ...args, params: parsedWire.data };
+    }
     if (!this.options.streamClient) throw new Error('RPC transport unavailable');
     await this.responseDispatcher.start();
     if (this.stopped || args.signal?.aborted) return null;

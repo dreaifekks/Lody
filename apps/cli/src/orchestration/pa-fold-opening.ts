@@ -212,6 +212,7 @@ function buildIdentitySection(paSessionId: SessionId, budget: number): string {
       'Your Loro conversation continues uninterrupted across fold rollovers; this opening replaces the underlying ACP context.',
       'Full-duplex protocol:',
       '- Use `lody_pa_say({ parts, replyTo?, react?, end? })` to deliver concise user-facing message bubbles (and optional emoji reaction / quote target). Everything outside `lody_pa_say` (thoughts, tool calls, scratch text) folds into the collapsed work summary.',
+      '- [tg:<id>] marks external Telegram. Use `replyTo: "tg:<id>"`, `react` from Telegram’s 73-emoji whitelist, or `sticker: "<file_id>"` with or without parts.',
       '- Keep an IM bubble rhythm: split replies into multiple short 1–3 sentence strings inside `parts: ["...", "..."]` instead of one large wall of text.',
       '- Speak while working on longer tasks: for multi-step searches, cross-file investigations, or longer reasoning, do not stay silent until turn end — open with a brief `lody_pa_say` acknowledging takeover or initial direction, interleave concise `lody_pa_say` updates as meaningful clues, facts, or milestones emerge mid-round, and close concisely.',
       '- Mid-round user messages queue without cancelling your turn. When a tool output reports unread messages, call `lody_pa_read({})` to drain them (<= 16 KiB per page) and adapt your response.',

@@ -494,4 +494,84 @@ describe('MessageHandler PA host eligibility and switch-host boundaries', () => 
     });
     expect(upserts[1]?.contextWindowUsage).toEqual({ used: 11_000, size: 1_000_000 });
   });
+
+  it('serves pa/telegram-status with ECDH secretPublicKey and encrypts botToken into botTokenEnvelope when forwarding across LAN', async () => {
+    const hostSetup = await setupHandler(hostA);
+    const callHostPaRpc = (method: string, params: unknown) =>
+      (
+        hostSetup.handler as unknown as {
+          handlePaRpcDirect: (m: string, p: unknown) => Promise<unknown>;
+        }
+      ).handlePaRpcDirect(method, params);
+
+    const ensured = (await callHostPaRpc('pa/ensure', { hostMachineId: hostA })) as {
+      setting: WorkspaceHebi8PaSetting;
+    };
+
+    const initialStatus = (await callHostPaRpc('pa/telegram-status', {})) as {
+      type: string;
+      enabled: boolean;
+      hasBotToken: boolean;
+      secretPublicKey?: { alg: string; publicKey: string };
+    };
+    expect(initialStatus.type).toBe('pa/telegram-status');
+    expect(initialStatus.enabled).toBe(false);
+    expect(initialStatus.hasBotToken).toBe(false);
+    expect(initialStatus.secretPublicKey?.publicKey).toBeTruthy();
+
+    const nonHostSetup = await setupHandler(hostB);
+    const nonHostInternal = nonHostSetup.handler as unknown as {
+      lanWorkspace: boolean;
+      forwardPaRpcToHost: (hostId: MachineId, method: string, params: unknown) => Promise<unknown>;
+      prepareRemoteTelegramConfigureParams: (
+        hostId: MachineId,
+        rawParams: unknown
+      ) => Promise<Record<string, unknown>>;
+    };
+    nonHostInternal.lanWorkspace = true;
+    vi.spyOn(nonHostInternal, 'forwardPaRpcToHost').mockImplementation(async (_h, method, p) => {
+      return await callHostPaRpc(method, p);
+    });
+
+    const rawToken = '123456789:AAHfiqksKZ8WmR2z9X1vBcDeFgHiJkLmNoP';
+    const sealed = await nonHostInternal.prepareRemoteTelegramConfigureParams(hostA, {
+      expectedHostMachineId: ensured.setting.hostMachineId,
+      enabled: false,
+      botToken: rawToken,
+      allowedUserId: '9007199254740993',
+      mirrorMode: 'all',
+    });
+    expect(sealed.botToken).toBeUndefined();
+    expect(sealed.botTokenEnvelope).toBeDefined();
+
+    const hostInternal = hostSetup.handler as unknown as {
+      lanWorkspace: boolean;
+      cleanup: () => Promise<void>;
+    };
+    hostInternal.lanWorkspace = true;
+    try {
+      const configured = (await callHostPaRpc('pa/telegram-configure', sealed)) as {
+        type: string;
+        ok: true;
+        status: {
+          hasBotToken: boolean;
+          maskedBotToken?: string;
+          allowedUserId: string;
+          mirrorMode: string;
+          enabled: boolean;
+        };
+      };
+      expect(configured.ok).toBe(true);
+      expect(configured.status).toMatchObject({
+        hasBotToken: true,
+        maskedBotToken: '...mNoP',
+        allowedUserId: '9007199254740993',
+        mirrorMode: 'all',
+        enabled: false,
+      });
+    } finally {
+      await callHostPaRpc('pa/telegram-configure', { botToken: null, enabled: false });
+      await hostInternal.cleanup();
+    }
+  });
 });

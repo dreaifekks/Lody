@@ -6,9 +6,18 @@ import {
   PA_CONFIRM_REACTION_EMOJIS,
   classifyPaUserTurn,
   estimateTokenCount,
+  formatInvalidTelegramReactionError,
+  isCanonicalTelegramMsgId,
+  isValidRawTelegramStickerFileId,
+  isValidTelegramReactionEmoji,
+  normalizePaOutboundQuote,
+  normalizePaSayWithStickerFallback,
+  normalizeTelegramReactionEmoji,
   paFoldRolloverTurn,
+  parseCanonicalTelegramMsgId,
   splitOversizedPaSayParts,
   type MachineId,
+  type PaChannel,
   type PaDeliveryState,
   type PaLineExpandResult,
   type PaLineFoldResult,
@@ -17,6 +26,7 @@ import {
   type PaReactResult,
   type PaReplyTo,
   type PaSayPayload,
+  type PaStickerMeta,
   type SessionHistoryInput,
   type SessionId,
   type SessionMeta,
@@ -34,6 +44,7 @@ import {
   type PaPendingReactionWake,
   type PaReleasedBatch,
   type PaReleasedBatchMember,
+  type PaTelegramMessageMapping,
   type PaUnreadQueueItem,
 } from '@/lib/pa-line-store';
 import {
@@ -65,6 +76,8 @@ export interface PaIncomingUserTurn {
   text: string;
   timestamp: string;
   paReplyTo?: PaReplyTo;
+  channel?: PaChannel;
+  tgMessageId?: string;
   immediate?: boolean;
   /** True when the turn carries non-text structured blocks (images, files, code/visual refs). */
   hasAttachments?: boolean;
@@ -85,9 +98,34 @@ export interface PaReadUnreadResult {
   text: string;
 }
 
+export type PaTelegramDelivery = {
+  status: 'delivered' | 'partial' | 'unknown' | 'failed' | 'skipped';
+  unknownCount: number;
+  sentCount: number;
+  totalCount: number;
+  error?: string;
+};
+
+export interface PaTelegramRuntimePort {
+  qualifies(sessionId: SessionId, telegramOrProactive: boolean): boolean;
+  lookup(id: string): PaTelegramMessageMapping | undefined;
+  lookupSticker?(fileId: string): PaStickerMeta | undefined;
+  readonly lastInboundTgMessageId?: string;
+  startTyping(sessionId: SessionId): void;
+  stopTyping(sessionId?: SessionId): void;
+  send(
+    sessionId: SessionId,
+    turnId: string,
+    payload: PaSayPayload,
+    options?: { defaultReactTgMsgId?: string; telegramOrProactive?: boolean }
+  ): Promise<PaTelegramDelivery>;
+}
+
 export interface PaRecordSayInput {
   parts?: string[];
+  sticker?: string;
   replyTo?: string;
+  quote?: string;
   react?: string;
   end?: boolean;
 }
@@ -96,6 +134,7 @@ export interface PaRecordSayResult {
   ok: true;
   spokeId: string;
   paSay: PaSayPayload;
+  telegramDelivery?: PaTelegramDelivery;
 }
 
 export interface PaSegmentSummaryInput {
@@ -167,6 +206,8 @@ export interface PaRuntimeCallbacks {
     quote?: string;
     emoji: string;
     reactionLine: string;
+    channel?: PaChannel;
+    tgMessageId?: string;
   }) => Promise<string | boolean | null | undefined>;
   cancelPendingReactionWake?: (args: {
     sessionId: SessionId;
@@ -177,11 +218,12 @@ export interface PaRuntimeCallbacks {
 const PA_MAX_PENDING_REACTIONS = 50;
 
 function formatPaReactionLine(
-  reaction: Pick<PaPendingReaction, 'targetId' | 'quote' | 'emoji'>
+  reaction: Pick<PaPendingReaction, 'targetId' | 'quote' | 'emoji' | 'tgMessageId'>
 ): string {
   const quote = reaction.quote?.replace(/\s+/g, ' ').trim();
   const quotePart = quote ? ` ("${quote.slice(0, 120)}")` : '';
-  return `[Reaction] 用户对 ${reaction.targetId}${quotePart} 回应了 ${reaction.emoji}`;
+  const tgPrefix = reaction.tgMessageId ? `[${reaction.tgMessageId}] ` : '';
+  return `${tgPrefix}[Reaction] 用户对 ${reaction.targetId}${quotePart} 回应了 ${reaction.emoji}`;
 }
 
 type PaHeldMessage = {
@@ -189,12 +231,19 @@ type PaHeldMessage = {
   text: string;
   timestamp: string;
   paReplyTo?: PaReplyTo;
+  channel?: PaChannel;
+  tgMessageId?: string;
+  isNonHumanWake?: boolean;
   hasAttachments?: boolean;
   overridePrimaryText?: string;
 };
 
 type PaSessionState = {
   inRound: boolean;
+  roundChannel: PaChannel;
+  roundProactive: boolean;
+  roundLastTgMsgId?: string;
+  roundEndedSay: boolean;
   transferringHost: boolean;
   activeTurnId: string | null;
   activeUserTurnId: string | null;
@@ -225,7 +274,7 @@ type PaSessionState = {
   serialChain: Promise<void>;
 };
 
-const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const WHITESPACE_OR_CONTROL_RE = /[\s\p{Cc}]/u;
 export const PA_DEFAULT_CONTEXT_BUDGET = 1_000_000;
 export const PA_AUTO_FOLD_MAX_TOKENS = 250_000;
 export const PA_AUTO_FOLD_WINDOW_RATIO = 0.4;
@@ -233,6 +282,10 @@ export const PA_AUTO_FOLD_WINDOW_RATIO = 0.4;
 function createEmptySessionState(): PaSessionState {
   return {
     inRound: false,
+    roundChannel: 'lody',
+    roundProactive: false,
+    roundLastTgMsgId: undefined,
+    roundEndedSay: false,
     transferringHost: false,
     activeTurnId: null,
     activeUserTurnId: null,
@@ -278,10 +331,12 @@ export function formatSinglePaMessageForPrompt(msg: {
   text: string;
   timestamp: string;
   paReplyTo?: PaReplyTo;
+  tgMessageId?: string;
 }): string {
   const lines: string[] = [];
   const replyLine = formatReplyContext(msg.paReplyTo);
   if (replyLine) lines.push(replyLine);
+  if (msg.tgMessageId) lines.push(`[${msg.tgMessageId}]`);
   lines.push(msg.text);
   return lines.join('\n');
 }
@@ -292,6 +347,7 @@ export function formatCoalescedPaMessagesForPrompt(
     text: string;
     timestamp: string;
     paReplyTo?: PaReplyTo;
+    tgMessageId?: string;
   }[]
 ): string {
   if (messages.length === 0) return '';
@@ -352,6 +408,7 @@ function fitCodePointsToUtf8Budget(
 export class PaRuntime {
   private readonly states = new Map<SessionId, PaSessionState>();
   private readonly clock: PaRuntimeClock;
+  private telegram?: PaTelegramRuntimePort;
 
   constructor(
     private readonly options: {
@@ -363,6 +420,75 @@ export class PaRuntime {
     }
   ) {
     this.clock = options.clock ?? DEFAULT_CLOCK;
+  }
+
+  attachTelegram(port: PaTelegramRuntimePort | undefined): void {
+    this.telegram = port;
+  }
+
+  private resetRoundOrigin(state: PaSessionState, proactive = false): void {
+    state.roundChannel = 'lody';
+    state.roundProactive = proactive;
+    state.roundLastTgMsgId = undefined;
+    state.roundEndedSay = false;
+  }
+
+  private pickOrigin(src: {
+    channel?: PaChannel;
+    tgMessageId?: string;
+    isNonHumanWake?: boolean;
+  }): { channel?: PaChannel; tgMessageId?: string; isNonHumanWake?: boolean } {
+    return {
+      ...(src.channel ? { channel: src.channel } : {}),
+      ...(src.tgMessageId ? { tgMessageId: src.tgMessageId } : {}),
+      ...(src.isNonHumanWake !== undefined ? { isNonHumanWake: src.isNonHumanWake } : {}),
+    };
+  }
+
+  private syncRoundTyping(sessionId: SessionId, state: PaSessionState): void {
+    const tgOrProactive = state.roundChannel === 'telegram' || state.roundProactive;
+    if (
+      state.inRound &&
+      !state.roundEndedSay &&
+      this.telegram?.qualifies(sessionId, tgOrProactive)
+    ) {
+      this.telegram.startTyping(sessionId);
+    } else {
+      this.telegram?.stopTyping(sessionId);
+    }
+  }
+
+  refreshTelegramTyping(sessionId: SessionId): void {
+    const state = this.states.get(sessionId);
+    if (state) this.syncRoundTyping(sessionId, state);
+  }
+
+  stopRoundTyping(sessionId: SessionId, turnId?: string): void {
+    const state = this.states.get(sessionId);
+    if (!state?.inRound || (turnId && state.activeTurnId && state.activeTurnId !== turnId)) return;
+    state.roundEndedSay = true;
+    this.telegram?.stopTyping(sessionId);
+  }
+
+  private applyConsumedTurnOrigin(
+    state: PaSessionState,
+    item: {
+      userTurnId: string;
+      channel?: PaChannel;
+      tgMessageId?: string;
+      isNonHumanWake?: boolean;
+    }
+  ): void {
+    const isWake = item.isNonHumanWake === true || state.nonHumanWakeTurnIds.has(item.userTurnId);
+    if (isWake) return;
+    state.roundProactive = false;
+    const validTgId = isCanonicalTelegramMsgId(item.tgMessageId)
+      ? item.tgMessageId.trim()
+      : undefined;
+    state.roundChannel = item.channel === 'telegram' || Boolean(validTgId) ? 'telegram' : 'lody';
+    if (validTgId) {
+      state.roundLastTgMsgId = validTgId;
+    }
   }
 
   private getState(sessionId: SessionId): PaSessionState {
@@ -417,6 +543,14 @@ export class PaRuntime {
           if (!orig) continue;
           state.checkedUnreadIdentityTurnIds.add(item.userTurnId);
           const turnClass = classifyPaUserTurn(orig);
+          if (orig.inputConfig?.paChannel && !item.channel) {
+            item.channel = orig.inputConfig.paChannel;
+            dirty = true;
+          }
+          if (orig.inputConfig?.paTgMessageId && !item.tgMessageId) {
+            item.tgMessageId = orig.inputConfig.paTgMessageId;
+            dirty = true;
+          }
           if (turnClass.kind === 'system_wake' || turnClass.kind === 'continue') {
             item.isNonHumanWake = true;
             state.nonHumanWakeTurnIds.add(item.userTurnId);
@@ -610,7 +744,8 @@ export class PaRuntime {
   async recordUserReaction(
     sessionId: SessionId,
     input: PaReactParams,
-    setting: Pick<WorkspaceHebi8PaSetting, 'reactionWakeMode'>
+    setting: Pick<WorkspaceHebi8PaSetting, 'reactionWakeMode'>,
+    origin?: { channel?: PaChannel; tgMessageId?: string }
   ): Promise<PaReactResult> {
     return await this.runSerialized(sessionId, async (state) => {
       if (state.transferringHost) {
@@ -667,11 +802,18 @@ export class PaRuntime {
         await this.persistPendingReactions(state);
         return { ok: true, queued: false, woke: false };
       }
+      const tgMessageId = isCanonicalTelegramMsgId(origin?.tgMessageId)
+        ? origin.tgMessageId.trim()
+        : undefined;
+      const channel: PaChannel | undefined =
+        origin?.channel === 'telegram' || tgMessageId ? 'telegram' : origin?.channel;
       const entry: PaPendingReaction = {
         targetId,
         ...(quote ? { quote } : {}),
         emoji,
         timestamp: new Date(this.clock.now()).toISOString(),
+        ...(channel ? { channel } : {}),
+        ...(tgMessageId ? { tgMessageId } : {}),
       };
       const existingIdx = state.pendingReactions.findIndex(
         (item) => item.targetId === targetId && item.emoji === emoji
@@ -703,6 +845,8 @@ export class PaRuntime {
           ...(quote ? { quote } : {}),
           emoji,
           reactionLine,
+          ...(channel ? { channel } : {}),
+          ...(tgMessageId ? { tgMessageId } : {}),
         });
         const woke = Boolean(wakeResult);
         if (woke) {
@@ -952,8 +1096,8 @@ export class PaRuntime {
             text: turn.text,
             timestamp: turn.timestamp,
             ...(turn.paReplyTo ? { replyTo: turn.paReplyTo } : {}),
+            ...this.pickOrigin(turn),
             ...(turn.hasAttachments ? { hasAttachments: true } : {}),
-            ...(turn.isNonHumanWake !== undefined ? { isNonHumanWake: turn.isNonHumanWake } : {}),
             offset: 0,
           });
           if (turn.isNonHumanWake) {
@@ -1000,6 +1144,7 @@ export class PaRuntime {
               text: first.text,
               timestamp: first.timestamp,
               ...(first.paReplyTo ? { paReplyTo: first.paReplyTo } : {}),
+              ...this.pickOrigin(first),
               ...(first.hasAttachments ? { hasAttachments: true } : {}),
             },
           ],
@@ -1041,6 +1186,7 @@ export class PaRuntime {
               text: item.text,
               timestamp: item.timestamp,
               ...(item.paReplyTo ? { paReplyTo: item.paReplyTo } : {}),
+              ...this.pickOrigin(item),
               ...(item.hasAttachments ? { hasAttachments: true } : {}),
             });
           }
@@ -1068,6 +1214,7 @@ export class PaRuntime {
             text: item.text,
             timestamp: item.timestamp,
             ...(item.paReplyTo ? { paReplyTo: item.paReplyTo } : {}),
+            ...this.pickOrigin(item),
             ...(item.hasAttachments ? { hasAttachments: true } : {}),
           });
           addedNewHuman = true;
@@ -1134,6 +1281,8 @@ export class PaRuntime {
               text: msg.text,
               timestamp: msg.timestamp,
               ...(msg.paReplyTo ? { replyTo: msg.paReplyTo } : {}),
+              ...(msg.channel ? { channel: msg.channel } : {}),
+              ...(msg.tgMessageId ? { tgMessageId: msg.tgMessageId } : {}),
               ...(msg.hasAttachments ? { hasAttachments: true } : {}),
               isNonHumanWake: false,
               offset: 0,
@@ -1219,6 +1368,8 @@ export class PaRuntime {
               text: msg.text,
               timestamp: msg.timestamp,
               ...(msg.paReplyTo ? { replyTo: msg.paReplyTo } : {}),
+              ...(msg.channel ? { channel: msg.channel } : {}),
+              ...(msg.tgMessageId ? { tgMessageId: msg.tgMessageId } : {}),
               ...(msg.hasAttachments ? { hasAttachments: true } : {}),
               isNonHumanWake: false,
               offset: 0,
@@ -1259,6 +1410,7 @@ export class PaRuntime {
       text: msg.text,
       timestamp: msg.timestamp,
       ...(msg.paReplyTo ? { paReplyTo: msg.paReplyTo } : {}),
+      ...this.pickOrigin(msg),
       ...(msg.hasAttachments ? { hasAttachments: true } : {}),
       ...(msg.overridePrimaryText !== undefined
         ? { overridePrimaryText: msg.overridePrimaryText }
@@ -1343,6 +1495,7 @@ export class PaRuntime {
         text: member.text,
         timestamp: member.timestamp,
         ...(member.paReplyTo ? { paReplyTo: member.paReplyTo } : {}),
+        ...this.pickOrigin(member),
         ...(member.hasAttachments ? { hasAttachments: true } : {}),
         ...(member.overridePrimaryText !== undefined
           ? { overridePrimaryText: member.overridePrimaryText }
@@ -1417,6 +1570,9 @@ export class PaRuntime {
     assistantTurnId: string | null;
     rawPromptText: string;
     paReplyTo?: PaReplyTo;
+    channel?: PaChannel;
+    tgMessageId?: string;
+    isNonHumanWake?: boolean;
     freshAcpSession: boolean;
   }): Promise<{
     promptText: string;
@@ -1494,6 +1650,9 @@ export class PaRuntime {
       }
       const effectiveReplyTo = args.paReplyTo ?? batch?.replyTo;
       const replyLine = formatReplyContext(effectiveReplyTo);
+      const primaryTgMsgId =
+        batch?.members?.[0]?.tgMessageId ??
+        (isCanonicalTelegramMsgId(args.tgMessageId) ? args.tgMessageId.trim() : undefined);
 
       const pendingReactionsSnapshot = [...state.pendingReactions];
       const reactionLines = pendingReactionsSnapshot.map((reaction) =>
@@ -1516,6 +1675,9 @@ export class PaRuntime {
       }
       if (replyLine) {
         prefixSections.push(replyLine);
+      }
+      if (primaryTgMsgId && !args.userTurnId.startsWith('pa-react-')) {
+        prefixSections.push(`[${primaryTgMsgId}]`);
       }
 
       const coalescedExtraText = batch?.extraText ?? null;
@@ -1541,6 +1703,8 @@ export class PaRuntime {
             text: msg.text,
             timestamp: msg.timestamp,
             ...(msg.paReplyTo ? { replyTo: msg.paReplyTo } : {}),
+            ...(msg.channel ? { channel: msg.channel } : {}),
+            ...(msg.tgMessageId ? { tgMessageId: msg.tgMessageId } : {}),
             ...(msg.hasAttachments ? { hasAttachments: true } : {}),
             isNonHumanWake: false,
             offset: 0,
@@ -1578,6 +1742,30 @@ export class PaRuntime {
         }
 
         state.inRound = true;
+        this.resetRoundOrigin(state, true);
+        if (batch?.members?.length) {
+          for (const member of batch.members) this.applyConsumedTurnOrigin(state, member);
+          if (state.roundChannel === 'lody' && args.channel === 'telegram') {
+            state.roundChannel = 'telegram';
+            state.roundProactive = false;
+            if (primaryTgMsgId) state.roundLastTgMsgId = primaryTgMsgId;
+          }
+        } else {
+          const kind = classifyPaUserTurn({
+            id: args.userTurnId,
+            role: 'user',
+            items: [{ type: 'text', text: args.rawPromptText }],
+          }).kind;
+          const inferredWake =
+            args.isNonHumanWake ??
+            (state.nonHumanWakeTurnIds.has(args.userTurnId)
+              ? true
+              : state.knownHumanWakeTurnIds.has(args.userTurnId) ||
+                  args.userTurnId.startsWith('pa-react-')
+                ? false
+                : kind === 'system_wake' || kind === 'continue');
+          this.applyConsumedTurnOrigin(state, { ...args, isNonHumanWake: inferredWake });
+        }
         state.activeTurnId = args.assistantTurnId;
         state.activeUserTurnId = args.userTurnId;
         state.activeBatchRepresentativeId = batch ? args.userTurnId : null;
@@ -1604,6 +1792,7 @@ export class PaRuntime {
         }
       } catch (error) {
         state.inRound = false;
+        this.resetRoundOrigin(state);
         state.activeTurnId = null;
         state.activeUserTurnId = null;
         state.activeBatchRepresentativeId = null;
@@ -1624,6 +1813,8 @@ export class PaRuntime {
         }
         throw error;
       }
+
+      this.syncRoundTyping(args.sessionId, state);
 
       return {
         promptText: combinedSections.join('\n\n'),
@@ -1701,47 +1892,127 @@ export class PaRuntime {
     const normalizedParts = rawParts
       .map((part) => part.replace(/\r\n/g, '\n'))
       .filter((part) => part.trim().length > 0);
-    const replyTo = input.replyTo?.trim() || undefined;
-    const react = input.react?.trim() || undefined;
-    const end = input.end === true ? true : undefined;
-
-    if (replyTo && (CONTROL_CHAR_RE.test(replyTo) || replyTo.length > 128)) {
+    if (input.sticker !== undefined && !isValidRawTelegramStickerFileId(input.sticker)) {
+      throw new Error(
+        'PA_SAY_INVALID_STICKER:sticker must be a clean Telegram file_id <= 512 chars without whitespace or control characters'
+      );
+    }
+    const stickerFileId = input.sticker;
+    const rawReplyTo = input.replyTo?.trim() || undefined;
+    if (rawReplyTo && (WHITESPACE_OR_CONTROL_RE.test(rawReplyTo) || rawReplyTo.length > 128)) {
       throw new Error('PA_SAY_INVALID_REPLY_TO:replyTo must be a clean identifier <= 128 chars');
     }
-    if (react && (CONTROL_CHAR_RE.test(react) || react.length > 32)) {
+    let quote: string | undefined;
+    if (input.quote !== undefined) {
+      const normalizedQuote = normalizePaOutboundQuote(input.quote);
+      if (!normalizedQuote) {
+        throw new Error('PA_SAY_INVALID_QUOTE:quote must be non-empty and <= 1024 UTF-16 units');
+      }
+      quote = normalizedQuote;
+    }
+    const rawReact = input.react?.trim() || undefined;
+    if (rawReact && (WHITESPACE_OR_CONTROL_RE.test(rawReact) || rawReact.length > 32)) {
       throw new Error('PA_SAY_INVALID_REACT:react must be an emoji/short token <= 32 chars');
     }
-    if (normalizedParts.length === 0 && !react && !end) {
+    const end = input.end === true ? true : undefined;
+    if (normalizedParts.length === 0 && !stickerFileId && !rawReact && !end) {
       throw new Error(
-        'PA_SAY_EMPTY:lody_pa_say requires at least one non-blank part, react, or end=true'
+        'PA_SAY_EMPTY:lody_pa_say requires at least one non-blank part, sticker, react, or end=true'
       );
+    }
+
+    const state = this.getState(sessionId);
+    const explicitTgDigit = rawReplyTo ? parseCanonicalTelegramMsgId(rawReplyTo) : null;
+    const explicitTgReply = explicitTgDigit ? `tg:${explicitTgDigit}` : undefined;
+    const mappedReply = rawReplyTo
+      ? this.telegram?.lookup(explicitTgReply ?? rawReplyTo)
+      : undefined;
+    const tgReplyTo = explicitTgReply ?? mappedReply?.tgMessageId;
+    const replyTo = explicitTgReply ? (mappedReply?.targetId ?? explicitTgReply) : rawReplyTo;
+    const telegramOrProactive = state.inRound
+      ? state.roundChannel === 'telegram' || state.roundProactive || Boolean(tgReplyTo)
+      : Boolean(tgReplyTo);
+    const willMirror = Boolean(this.telegram?.qualifies(sessionId, telegramOrProactive));
+
+    let react = rawReact;
+    if (react && (state.roundChannel === 'telegram' || Boolean(explicitTgReply) || willMirror)) {
+      const normalizedEmoji = normalizeTelegramReactionEmoji(react);
+      if (!isValidTelegramReactionEmoji(normalizedEmoji)) {
+        throw new Error(formatInvalidTelegramReactionError(react));
+      }
+      react = normalizedEmoji;
     }
 
     const splitParts = splitOversizedPaSayParts(normalizedParts);
     const spokeId = `say_${crypto.randomBytes(4).toString('hex')}`;
-    const state = this.getState(sessionId);
     const timestampMs = Math.max(this.clock.now(), state.lastSayTimestampMs + 1);
     state.lastSayTimestampMs = timestampMs;
-    const paSay: PaSayPayload = {
+    const initialSticker: PaStickerMeta | undefined = stickerFileId
+      ? (this.telegram?.lookupSticker?.(stickerFileId) ?? { fileId: stickerFileId })
+      : undefined;
+    const normalizedSticker = normalizePaSayWithStickerFallback({
       spokeId,
       parts: splitParts,
+      ...(initialSticker ? { sticker: initialSticker } : {}),
+    });
+    const paSay: PaSayPayload = {
+      spokeId,
+      parts: normalizedSticker.parts,
       timestamp: new Date(timestampMs).toISOString(),
+      ...(normalizedSticker.sticker ? { sticker: normalizedSticker.sticker } : {}),
       ...(replyTo ? { replyTo } : {}),
+      ...(tgReplyTo ? { tgReplyTo } : {}),
+      ...(quote ? { quote } : {}),
       ...(react ? { react } : {}),
       ...(end ? { end: true } : {}),
     };
 
+    if (end) {
+      state.roundEndedSay = true;
+      this.telegram?.stopTyping(sessionId);
+    }
+
     state.roundSayCount += 1;
+    const activeTurnId = state.activeTurnId;
     await this.options.callbacks?.stampPaSayMeta?.({
       sessionId,
-      assistantTurnId: state.activeTurnId,
+      assistantTurnId: activeTurnId,
       payload: paSay,
     });
+
+    let telegramDelivery: PaTelegramDelivery | undefined;
+    if (willMirror && this.telegram && (splitParts.length > 0 || stickerFileId || react)) {
+      const beforeEmoji = paSay.sticker?.emoji;
+      const beforeSet = paSay.sticker?.setName;
+      telegramDelivery = await this.telegram.send(sessionId, activeTurnId ?? spokeId, paSay, {
+        defaultReactTgMsgId: state.roundLastTgMsgId ?? this.telegram.lastInboundTgMessageId,
+        telegramOrProactive,
+      });
+      if (
+        paSay.sticker &&
+        (paSay.sticker.emoji !== beforeEmoji || paSay.sticker.setName !== beforeSet)
+      ) {
+        const refreshed = normalizePaSayWithStickerFallback({
+          ...paSay,
+          parts: splitParts,
+        });
+        paSay.parts = refreshed.parts;
+        paSay.sticker = refreshed.sticker;
+        await this.options.callbacks
+          ?.stampPaSayMeta?.({
+            sessionId,
+            assistantTurnId: activeTurnId,
+            payload: paSay,
+          })
+          .catch(() => undefined);
+      }
+    }
 
     return {
       ok: true,
       spokeId,
       paSay,
+      ...(telegramDelivery ? { telegramDelivery } : {}),
     };
   }
 
@@ -1770,6 +2041,7 @@ export class PaRuntime {
 
       const chunks: string[] = [];
       const deliveredTurnIds: string[] = [];
+      const consumedOrigins: PaUnreadQueueItem[] = [];
       let notifiedAttachmentCount = 0;
       let consumedReactionCount = 0;
       let usedBytes = 0;
@@ -1801,7 +2073,12 @@ export class PaRuntime {
         if (entry.hasAttachments) {
           const separator = chunks.length > 0 ? '\n\n' : '';
           const replyLine = formatReplyContext(entry.replyTo);
-          const header = `[${displayedIndex + 1}] ${entry.timestamp} user (msg_id=${entry.userTurnId}, attachments_pending_next_turn)`;
+          const tgMeta = entry.tgMessageId
+            ? `, tg_msg_id=${entry.tgMessageId}`
+            : entry.channel === 'telegram'
+              ? ', channel=telegram'
+              : '';
+          const header = `[${displayedIndex + 1}] ${entry.timestamp} user (msg_id=${entry.userTurnId}${tgMeta}, attachments_pending_next_turn)`;
           const bodyText = entry.text.trim();
           const notice =
             '[Contains image/file or structured attachment(s); full payload will be delivered on the next turn]';
@@ -1824,6 +2101,7 @@ export class PaRuntime {
           );
           usedBytes += Buffer.byteLength(chunks.at(-1)!, 'utf8');
           entry.readNotified = true;
+          consumedOrigins.push(entry);
           state.seenOrConsumedTurnIds.add(entry.userTurnId);
           state.activeRoundTurnIds.add(entry.userTurnId);
           notifiedAttachmentCount += 1;
@@ -1837,7 +2115,12 @@ export class PaRuntime {
         const separator = chunks.length > 0 ? '\n\n' : '';
         const replyLine = formatReplyContext(entry.replyTo);
         const continuationTag = startOffset > 0 ? ` (continued from char ${startOffset})` : '';
-        const header = `[${displayedIndex + 1}] ${entry.timestamp} user (msg_id=${entry.userTurnId})${continuationTag}`;
+        const tgMeta = entry.tgMessageId
+          ? `, tg_msg_id=${entry.tgMessageId}`
+          : entry.channel === 'telegram'
+            ? ', channel=telegram'
+            : '';
+        const header = `[${displayedIndex + 1}] ${entry.timestamp} user (msg_id=${entry.userTurnId}${tgMeta})${continuationTag}`;
         const prefix = `${separator}${header}\n${replyLine ? `${replyLine}\n` : ''}`;
         const continuationFooter =
           '\n… [truncated at 16 KiB; call lody_pa_read again for remainder]';
@@ -1860,10 +2143,12 @@ export class PaRuntime {
           if (fitted.truncated && fitted.consumedChars > 0) {
             chunks.push(minimalPrefix + fitted.slice + continuationFooter);
             entry.offset = startOffset + fitted.consumedChars;
+            consumedOrigins.push(entry);
             state.activeRoundTurnIds.add(entry.userTurnId);
             truncated = true;
           } else {
             chunks.push(minimalPrefix + fitted.slice);
+            consumedOrigins.push(entry);
             state.unreadQueue.splice(queueIdx, 1);
             deliveredTurnIds.push(entry.userTurnId);
           }
@@ -1897,6 +2182,7 @@ export class PaRuntime {
           chunks.push(finalChunk);
           usedBytes += Buffer.byteLength(finalChunk, 'utf8');
           entry.offset = startOffset + consumed;
+          consumedOrigins.push(entry);
           state.activeRoundTurnIds.add(entry.userTurnId);
           if (entry.offset >= bodyChars.length) {
             state.unreadQueue.splice(queueIdx, 1);
@@ -1910,6 +2196,7 @@ export class PaRuntime {
         const chunk = prefix + fitted.slice;
         chunks.push(chunk);
         usedBytes += Buffer.byteLength(chunk, 'utf8');
+        consumedOrigins.push(entry);
         state.unreadQueue.splice(queueIdx, 1);
         deliveredTurnIds.push(entry.userTurnId);
         displayedIndex += 1;
@@ -1949,6 +2236,18 @@ export class PaRuntime {
           delivery: 'delivered',
           markHandled: true,
         });
+      }
+
+      let consumedHuman = false;
+      for (const item of consumedOrigins) {
+        if (item.isNonHumanWake !== true && !state.nonHumanWakeTurnIds.has(item.userTurnId)) {
+          consumedHuman = true;
+        }
+        this.applyConsumedTurnOrigin(state, item);
+      }
+      if (consumedHuman) {
+        state.roundEndedSay = false;
+        this.syncRoundTyping(sessionId, state);
       }
 
       const partialReadHead = state.unreadQueue.some(
@@ -2012,6 +2311,8 @@ export class PaRuntime {
         }
       }
       state.inRound = false;
+      this.resetRoundOrigin(state);
+      this.telegram?.stopTyping(args.sessionId);
       state.activeTurnId = null;
       state.activeUserTurnId = null;
       state.roundSayCount = 0;
@@ -2060,6 +2361,7 @@ export class PaRuntime {
             text: remainingText,
             timestamp: item.timestamp,
             ...(item.replyTo ? { paReplyTo: item.replyTo } : {}),
+            ...this.pickOrigin(item),
             ...(item.hasAttachments ? { hasAttachments: true } : {}),
             ...(item.offset > 0 && !item.hasAttachments
               ? { overridePrimaryText: remainingText }
@@ -2380,6 +2682,7 @@ export class PaRuntime {
 
   /** Clear timers on daemon teardown. */
   dispose(): void {
+    this.telegram?.stopTyping();
     for (const state of this.states.values()) {
       this.clearHoldTimer(state);
     }
