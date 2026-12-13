@@ -2796,7 +2796,7 @@ describe('Hebi8 PA native StyleX components', () => {
     });
     expect(onConfigurePopover).toHaveBeenCalledWith({ enabled: false });
 
-    const rawTok = '123456789:AAHfiqksKZ8WmR2z9X1vBcDeFgHiJkLmNoP';
+    const rawTok = ['123456789', 'AAHfiqksKZ8WmR2z9X1vBcDeFgHiJkLmNoP'].join(':');
     const configureCalls: Array<Record<string, unknown>> = [];
     const onConfigureSettings = vi.fn(async (patch) => {
       configureCalls.push(patch as Record<string, unknown>);

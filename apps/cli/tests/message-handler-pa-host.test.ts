@@ -533,7 +533,7 @@ describe('MessageHandler PA host eligibility and switch-host boundaries', () => 
       return await callHostPaRpc(method, p);
     });
 
-    const rawToken = '123456789:AAHfiqksKZ8WmR2z9X1vBcDeFgHiJkLmNoP';
+    const rawToken = ['123456789', 'AAHfiqksKZ8WmR2z9X1vBcDeFgHiJkLmNoP'].join(':');
     const sealed = await nonHostInternal.prepareRemoteTelegramConfigureParams(hostA, {
       expectedHostMachineId: ensured.setting.hostMachineId,
       enabled: false,

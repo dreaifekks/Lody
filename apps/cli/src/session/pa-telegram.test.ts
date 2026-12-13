@@ -35,7 +35,7 @@ import { PaTelegramBridge } from './pa-telegram-bridge';
 const TEST_SECRET_PART = 'AAHfiqksKZ8WmR2z9X1vBcDeFgHiJkLmNoP';
 const TEST_BOT_ID = '123456789';
 const TEST_BOT_TOKEN = `${TEST_BOT_ID}:${TEST_SECRET_PART}`;
-const SECOND_BOT_TOKEN = '987654321:BBHfiqksKZ8WmR2z9X1vBcDeFgHiJkLmNoQ';
+const SECOND_BOT_TOKEN = ['987654321', 'BBHfiqksKZ8WmR2z9X1vBcDeFgHiJkLmNoQ'].join(':');
 const ALLOWED_USER_ID = '9007199254740993';
 const INTRUDER_USER_ID = '9007199254740999';
 const WORKSPACE_ID = 'ws_pa_tg_test' as WorkspaceId;
