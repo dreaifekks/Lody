@@ -1,6 +1,36 @@
-import { setTimeout as wait } from 'node:timers/promises';
 import { z } from 'zod';
 import { redactTelegramBotToken, type PaStickerMeta } from '@lody/shared';
+
+export function withTimeoutSignal(parent: AbortSignal, ms: number) {
+  const controller = new AbortController();
+  const timer = setTimeout(
+    () =>
+      controller.abort(
+        new DOMException('The operation was aborted due to timeout', 'TimeoutError')
+      ),
+    Math.max(1, ms)
+  );
+  timer.unref?.();
+  return {
+    signal: AbortSignal.any([parent, controller.signal]),
+    clear: () => clearTimeout(timer),
+  };
+}
+
+function raceSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) {
+    void promise.catch(() => undefined);
+    return Promise.reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+  }
+  let onAbort: (() => void) | undefined;
+  const abortPromise = new Promise<never>((_, reject) => {
+    onAbort = () => reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+  return Promise.race([promise, abortPromise]).finally(() => {
+    if (onAbort) signal.removeEventListener('abort', onAbort);
+  });
+}
 
 const file = z.object({ file_id: z.string().min(1).max(512), file_size: z.number().optional() });
 const sticker = file.extend({
@@ -155,28 +185,45 @@ export class TelegramApi {
       error instanceof TelegramError && error.status === 429 ? delay : Math.min(max, delay)
     );
     if (ms > 2_147_483_647) throw new TelegramError('Telegram retry_after exceeds timer range');
-    if (this.options.sleep) return this.options.sleep(ms, signal);
-    await wait(ms, undefined, { signal });
+    if (this.options.sleep) return raceSignal(this.options.sleep(ms, signal), signal);
+    await raceSignal(
+      new Promise<void>((resolve) => {
+        const onAbort = () => clearTimeout(timer);
+        const timer = setTimeout(() => {
+          signal.removeEventListener('abort', onAbort);
+          resolve();
+        }, ms);
+        timer.unref?.();
+        signal.addEventListener('abort', onAbort, { once: true });
+      }),
+      signal
+    );
   }
 
   async call(method: string, params: object, signal: AbortSignal): Promise<unknown> {
+    const callTimeout = withTimeoutSignal(signal, method === 'getUpdates' ? 65_000 : 10_000);
+    const callSignal = callTimeout.signal;
     try {
-      signal.throwIfAborted();
-      const response = await this.fetch(`${this.base}/bot${this.token}/${method}`, {
+      callSignal.throwIfAborted();
+      const fetchPromise = this.fetch(`${this.base}/bot${this.token}/${method}`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(params),
         redirect: 'error',
-        signal: AbortSignal.any([
-          signal,
-          AbortSignal.timeout(method === 'getUpdates' ? 65_000 : 10_000),
-        ]),
+        signal: callSignal,
       });
+      void fetchPromise.then(
+        (res) => {
+          if (callSignal.aborted) void res.body?.cancel().catch(() => undefined);
+        },
+        () => undefined
+      );
+      const response = await raceSignal(fetchPromise, callSignal);
       if (method === 'getUpdates' && response.status === 409) {
         void response.body?.cancel().catch(() => undefined);
         throw new TelegramError('Telegram getUpdates conflict', 409);
       }
-      const answer = decode(await response.text(), this.token);
+      const answer = decode(await raceSignal(response.text(), callSignal), this.token);
       if (!response.ok || !answer?.ok) {
         const status = answer?.error_code ?? response.status;
         throw new TelegramError(
@@ -190,6 +237,8 @@ export class TelegramApi {
     } catch (error) {
       if (error instanceof TelegramError) throw error;
       throw new TelegramError(this.safe(error));
+    } finally {
+      callTimeout.clear();
     }
   }
 

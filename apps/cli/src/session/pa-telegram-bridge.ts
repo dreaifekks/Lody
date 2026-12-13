@@ -50,6 +50,7 @@ import {
   sentSchema,
   stickerMeta,
   updatesSchema,
+  withTimeoutSignal,
   type TelegramApiOptions,
   type TelegramImage,
   type TelegramUpdate,
@@ -97,6 +98,8 @@ type ActiveRun = {
 };
 
 const SIX_DAYS_MS = 6 * 86_400_000;
+const DELIVERY_BUDGET_MS = 30_000;
+const REACTION_BUDGET_MS = 5_000;
 const INLINE_STICKER_PREVIEW_LIMIT = 192 * 1024;
 const CONFLICT_409_MESSAGE =
   'Telegram 409 Conflict: another active poller is using this bot token; polling paused. Ensure each workspace uses a dedicated bot token, then re-save to resume.';
@@ -806,12 +809,18 @@ export class PaTelegramBridge implements PaTelegramRuntimePort {
     say: PaSayPayload,
     defaultReactTgMsgId?: string
   ): Promise<TelegramDelivery> {
-    const deadline = Date.now() + 30_000;
-    const signal = AbortSignal.any([run.controller.signal, AbortSignal.timeout(30_000)]);
-    const request = (method: string, params: Record<string, unknown>) => {
-      signal.throwIfAborted();
+    const deadline = Date.now() + DELIVERY_BUDGET_MS;
+    const deliveryTimeout = withTimeoutSignal(run.controller.signal, DELIVERY_BUDGET_MS);
+    const signal = deliveryTimeout.signal;
+    const request = (
+      method: string,
+      params: Record<string, unknown>,
+      reqSignal = signal,
+      reqDeadline = deadline
+    ) => {
+      reqSignal.throwIfAborted();
       if (this.run !== run) throw new Error('PA Telegram bridge retired');
-      return run.api.deliver(method, { chat_id: run.chatId, ...params }, signal, deadline);
+      return run.api.deliver(method, { chat_id: run.chatId, ...params }, reqSignal, reqDeadline);
     };
     const resolveTgInt = (target?: string) => {
       const rawTg = target
@@ -893,21 +902,32 @@ export class PaTelegramBridge implements PaTelegramRuntimePort {
     try {
       if (say.react) {
         if (reactionId) {
+          const reactBudgetMs = Math.max(1, Math.min(REACTION_BUDGET_MS, deadline - Date.now()));
+          const reactDeadline = Math.min(deadline, Date.now() + reactBudgetMs);
+          const reactTimeout = withTimeoutSignal(signal, reactBudgetMs);
           try {
-            await request('setMessageReaction', {
-              message_id: reactionId,
-              reaction: [{ type: 'emoji', emoji: normalizeTelegramReactionEmoji(say.react) }],
-            });
+            await request(
+              'setMessageReaction',
+              {
+                message_id: reactionId,
+                reaction: [{ type: 'emoji', emoji: normalizeTelegramReactionEmoji(say.react) }],
+              },
+              reactTimeout.signal,
+              reactDeadline
+            );
             sentCount += 1;
           } catch (failure) {
             if (
               signal.aborted ||
               this.run !== run ||
-              (failure instanceof TelegramError && (failure.permanent || failure.conflict))
+              (failure instanceof TelegramError &&
+                (failure.permanent || failure.conflict || failure.status === 429))
             ) {
               throw failure;
             }
             error = this.lastError = run.api.safe(failure);
+          } finally {
+            reactTimeout.clear();
           }
         } else {
           error = 'No Telegram reaction target';
@@ -937,6 +957,8 @@ export class PaTelegramBridge implements PaTelegramRuntimePort {
         (unknownCount
           ? 'Delivery unknown. Telegram may have accepted this message; do not blindly resend. '
           : '') + run.api.safe(failure);
+    } finally {
+      deliveryTimeout.clear();
     }
 
     return {

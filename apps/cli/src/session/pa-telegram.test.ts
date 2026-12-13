@@ -1444,4 +1444,291 @@ describe('TelegramApi & PaTelegramBridge edge adapter with local Mock Telegram H
       runtime.dispose();
     }
   });
+
+  it('isolates slow 9.5s 503 and hung setMessageReaction calls within a 5s sub-timeout via fake timers while preserving stop/401/409/429 aborts', async () => {
+    vi.useFakeTimers();
+    const store = new PaLineStore(() => path.join(tmpDir, 'ws-react-budget'));
+    const setting: WorkspaceHebi8PaSetting = {
+      v: 1,
+      paSessionId: PA_SESSION_ID,
+      hostMachineId: HOST_MACHINE_ID,
+      legacyBoardsMode: 'readonly',
+      holdMs: 0,
+    };
+    const runtime = new PaRuntime({
+      workspaceId: WORKSPACE_ID,
+      hostMachineId: HOST_MACHINE_ID,
+      lineStore: store,
+    });
+
+    await store.writeTelegramState(WORKSPACE_ID, {
+      v: 1,
+      botId: TEST_BOT_ID,
+      allowedUserId: ALLOWED_USER_ID,
+      offset: '10',
+      lastUpdateReceivedAt: new Date().toISOString(),
+      lastInboundTgMessageId: 'tg:901',
+      mappings: {
+        'tg:901': {
+          tgMessageId: 'tg:901',
+          turnId: 'u-tg-901',
+          targetId: 'u-tg-901',
+          from: 'user',
+          quote: '预算隔离测试',
+          timestamp: new Date().toISOString(),
+        },
+      },
+    });
+
+    type ReactionMode = 'slow_503' | 'retry_503' | 'hang' | '429' | '409' | '401';
+    let reactionMode: ReactionMode = 'slow_503';
+    const outboundMethods: string[] = [];
+    let nextSentMsgId = 1000;
+
+    const jsonResponse = (body: string, status = 200) =>
+      new Response(body, { status, headers: { 'content-type': 'application/json' } });
+
+    const customFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      const method = url.match(/\/bot[^/]+\/([^/?#]+)/)?.[1] ?? '';
+      if (method === 'getUpdates') {
+        await new Promise<void>((resolve) => {
+          if (init?.signal?.aborted) {
+            resolve();
+            return;
+          }
+          init?.signal?.addEventListener('abort', () => resolve(), { once: true });
+        });
+        return jsonResponse('{"ok":true,"result":[]}');
+      }
+      if (method === 'sendChatAction') {
+        return jsonResponse('{"ok":true,"result":true}');
+      }
+      outboundMethods.push(method);
+      if (method === 'setMessageReaction') {
+        if (reactionMode === 'slow_503') {
+          await new Promise<void>((resolve) => {
+            setTimeout(resolve, 9_500);
+          });
+          return jsonResponse(
+            `{"ok":false,"error_code":503,"description":"Service Unavailable ${TEST_BOT_TOKEN}"}`,
+            503
+          );
+        }
+        if (reactionMode === 'retry_503') {
+          await new Promise<void>((resolve) => {
+            setTimeout(resolve, 2_000);
+          });
+          return jsonResponse('{"ok":false,"error_code":503,"description":"Slow 503"}', 503);
+        }
+        if (reactionMode === 'hang') {
+          return await new Promise<Response>(() => undefined);
+        }
+        if (reactionMode === '429') {
+          return jsonResponse(
+            '{"ok":false,"error_code":429,"description":"Too Many Requests","parameters":{"retry_after":10}}',
+            429
+          );
+        }
+        if (reactionMode === '409') {
+          return jsonResponse('{"ok":false,"error_code":409,"description":"Conflict"}', 409);
+        }
+        return jsonResponse('{"ok":false,"error_code":401,"description":"Unauthorized"}', 401);
+      }
+      if (method === 'sendMessage') {
+        nextSentMsgId += 1;
+        return jsonResponse(`{"ok":true,"result":{"message_id":${nextSentMsgId}}}`);
+      }
+      if (method === 'sendSticker') {
+        nextSentMsgId += 1;
+        return jsonResponse(
+          `{"ok":true,"result":{"message_id":${nextSentMsgId},"sticker":{"file_id":"CAAC_OK","emoji":"🐍","set_name":"HebiPack"}}}`
+        );
+      }
+      return jsonResponse('{"ok":false}', 404);
+    };
+
+    const bridge = new PaTelegramBridge({
+      workspaceId: WORKSPACE_ID,
+      machineId: HOST_MACHINE_ID,
+      userId: 'user-owner',
+      lineStore: store,
+      runtime,
+      fetchImpl: customFetch,
+      typingMs: 60_000,
+      liveSetting: async () => setting,
+      resolveAgent: async () => ({ cliType: 'builtin', agentType: 'codex' }),
+      recordReceipt: async () => undefined,
+      signInput: async () => undefined,
+      keepImage: async () => ({}) as never,
+      flush: async () => undefined,
+      dispatch: () => undefined,
+      backend: async () =>
+        ({
+          readTurn: async () => ({ state: 'missing' }),
+          appendUserTurn: async () => undefined,
+          publishUserTurnActivation: async () => undefined,
+          getMetaState: async () => undefined,
+          readHistory: async () => [],
+        }) as never,
+    });
+
+    try {
+      await bridge.configure(setting, {
+        enabled: true,
+        botToken: TEST_BOT_TOKEN,
+        allowedUserId: ALLOWED_USER_ID,
+      });
+
+      await runtime.beginRound({
+        sessionId: PA_SESSION_ID,
+        userTurnId: 'u-tg-901',
+        assistantTurnId: 'a-budget-1',
+        rawPromptText: '预算隔离测试',
+        channel: 'telegram',
+        tgMessageId: 'tg:901',
+        freshAcpSession: false,
+      });
+
+      outboundMethods.length = 0;
+      reactionMode = 'slow_503';
+      const slow503Promise = runtime.recordSay(PA_SESSION_ID, {
+        parts: ['慢 9.5s 503 反应不耗尽正文预算'],
+        sticker: 'CAAC_SLOW_503',
+        replyTo: 'tg:901',
+        react: '👍',
+      });
+      await vi.advanceTimersByTimeAsync(5_000);
+      const slow503Res = await slow503Promise;
+      expect(slow503Res.telegramDelivery).toMatchObject({
+        status: 'partial',
+        sentCount: 2,
+        totalCount: 3,
+        unknownCount: 0,
+      });
+      expect(outboundMethods).toEqual(['setMessageReaction', 'sendMessage', 'sendSticker']);
+      await vi.advanceTimersByTimeAsync(5_000);
+
+      outboundMethods.length = 0;
+      reactionMode = 'retry_503';
+      const retry503Promise = runtime.recordSay(PA_SESSION_ID, {
+        parts: ['多次 2s 503 叠加退避同样受 5s 子预算约束'],
+        sticker: 'CAAC_RETRY_503',
+        replyTo: 'tg:901',
+        react: '👌',
+      });
+      await vi.advanceTimersByTimeAsync(5_000);
+      const retry503Res = await retry503Promise;
+      expect(retry503Res.telegramDelivery).toMatchObject({
+        status: 'partial',
+        sentCount: 2,
+        totalCount: 3,
+        unknownCount: 0,
+      });
+      expect(outboundMethods.filter((m) => m === 'sendMessage')).toHaveLength(1);
+      expect(outboundMethods.filter((m) => m === 'sendSticker')).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(3_000);
+
+      outboundMethods.length = 0;
+      reactionMode = 'hang';
+      const hungPromise = runtime.recordSay(PA_SESSION_ID, {
+        parts: ['永久挂起反应在 5s 内降级并照发正文与贴纸'],
+        sticker: 'CAAC_HUNG',
+        replyTo: 'tg:901',
+        react: '❤',
+      });
+      await vi.advanceTimersByTimeAsync(5_000);
+      const hungRes = await hungPromise;
+      expect(hungRes.telegramDelivery).toMatchObject({
+        status: 'partial',
+        sentCount: 2,
+        totalCount: 3,
+        unknownCount: 0,
+      });
+      expect(outboundMethods).toEqual(['setMessageReaction', 'sendMessage', 'sendSticker']);
+
+      outboundMethods.length = 0;
+      reactionMode = '429';
+      const rateLimitedRes = await runtime.recordSay(PA_SESSION_ID, {
+        parts: ['全局 429 仍中断不盲发'],
+        sticker: 'CAAC_429',
+        replyTo: 'tg:901',
+        react: '👍',
+      });
+      expect(rateLimitedRes.telegramDelivery).toMatchObject({
+        status: 'failed',
+        sentCount: 0,
+        totalCount: 3,
+      });
+      expect(outboundMethods).toEqual(['setMessageReaction']);
+      await vi.advanceTimersByTimeAsync(11_000);
+
+      outboundMethods.length = 0;
+      reactionMode = '409';
+      const conflictPromise = runtime.recordSay(PA_SESSION_ID, {
+        parts: ['409 冲突仍中断不盲发'],
+        sticker: 'CAAC_409',
+        replyTo: 'tg:901',
+        react: '👍',
+      });
+      await vi.advanceTimersByTimeAsync(3_500);
+      const conflictRes = await conflictPromise;
+      expect(conflictRes.telegramDelivery).toMatchObject({
+        status: 'failed',
+        sentCount: 0,
+        totalCount: 3,
+      });
+      expect(outboundMethods).toEqual([
+        'setMessageReaction',
+        'setMessageReaction',
+        'setMessageReaction',
+      ]);
+
+      outboundMethods.length = 0;
+      reactionMode = '401';
+      const unauthorizedRes = await runtime.recordSay(PA_SESSION_ID, {
+        parts: ['401 永久错误仍停机并中断'],
+        sticker: 'CAAC_401',
+        replyTo: 'tg:901',
+        react: '👍',
+      });
+      expect(unauthorizedRes.telegramDelivery).toMatchObject({
+        status: 'failed',
+        sentCount: 0,
+        totalCount: 3,
+      });
+      expect(outboundMethods).toEqual(['setMessageReaction']);
+      expect(bridge.status().running).toBe(false);
+
+      await bridge.configure(setting, {
+        enabled: true,
+        botToken: TEST_BOT_TOKEN,
+        allowedUserId: ALLOWED_USER_ID,
+      });
+      outboundMethods.length = 0;
+      reactionMode = 'hang';
+      const stopCancelPromise = runtime.recordSay(PA_SESSION_ID, {
+        parts: ['stop 取消时立即中断不发后续正文'],
+        sticker: 'CAAC_STOP',
+        replyTo: 'tg:901',
+        react: '👍',
+      });
+      await vi.advanceTimersByTimeAsync(1_000);
+      const disposePromise = bridge.dispose();
+      const stopCancelRes = await stopCancelPromise;
+      await disposePromise;
+      expect(stopCancelRes.telegramDelivery).toMatchObject({
+        status: 'failed',
+        sentCount: 0,
+        totalCount: 3,
+      });
+      expect(outboundMethods).toEqual(['setMessageReaction']);
+
+      await runtime.finishRound({ sessionId: PA_SESSION_ID, cancelled: false });
+    } finally {
+      vi.useRealTimers();
+      await bridge.dispose();
+      runtime.dispose();
+    }
+  });
 });
