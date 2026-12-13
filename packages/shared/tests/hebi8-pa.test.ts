@@ -1909,16 +1909,50 @@ describe('Hebi8 PA shared contracts & cross-client backward compatibility', () =
       prompt: 'hi',
       paChannel: 'telegram',
       paTgMessageId: 'tg:9007199254740993',
+      paReplyTo: { targetId: 'tg:99', from: 'pa', quote: 'earlier' },
       paSticker: sticker,
     });
-    const cfgB = normalizeSessionTurnInputConfig({
+    const cfgAOtherReply = normalizeSessionTurnInputConfig({
+      cliType: 'builtin',
+      agentType: 'codex',
+      prompt: 'hi',
+      paChannel: 'telegram',
+      paTgMessageId: 'tg:9007199254740993',
+      paReplyTo: { targetId: 'tg:100', from: 'pa', quote: 'different' },
+      paSticker: sticker,
+    });
+    const cfgBaseline = normalizeSessionTurnInputConfig({
+      cliType: 'builtin',
+      agentType: 'codex',
+      prompt: 'hi',
+    });
+    const cfgLodyPlain = normalizeSessionTurnInputConfig({
       cliType: 'builtin',
       agentType: 'codex',
       prompt: 'hi',
       paChannel: 'lody',
     });
+    const cfgLodyWithReply = normalizeSessionTurnInputConfig({
+      cliType: 'builtin',
+      agentType: 'codex',
+      prompt: 'hi',
+      paReplyTo: { targetId: 'say_12ab34cd:0', from: 'pa', quote: '桌面引用' },
+    });
+    const cfgLodyExplicitChannelWithReply = normalizeSessionTurnInputConfig({
+      cliType: 'builtin',
+      agentType: 'codex',
+      prompt: 'hi',
+      paChannel: 'lody',
+      paReplyTo: { targetId: 'say_12ab34cd:0', from: 'pa', quote: '桌面引用' },
+    });
     expect(cfgA?.paChannel).toBe('telegram');
     expect(cfgA?.paTgMessageId).toBe('tg:9007199254740993');
-    expect(queuedInputEvidence(cfgA)).not.toBe(queuedInputEvidence(cfgB));
+    expect(queuedInputEvidence(cfgA)).not.toBe(queuedInputEvidence(cfgBaseline));
+    expect(queuedInputEvidence(cfgA)).not.toBe(queuedInputEvidence(cfgAOtherReply));
+    expect(queuedInputEvidence(cfgLodyPlain)).toBe(queuedInputEvidence(cfgBaseline));
+    expect(queuedInputEvidence(cfgLodyWithReply)).toBe(queuedInputEvidence(cfgBaseline));
+    expect(queuedInputEvidence(cfgLodyExplicitChannelWithReply)).toBe(
+      queuedInputEvidence(cfgBaseline)
+    );
   });
 });

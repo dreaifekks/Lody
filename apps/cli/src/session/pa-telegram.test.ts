@@ -983,4 +983,465 @@ describe('TelegramApi & PaTelegramBridge edge adapter with local Mock Telegram H
       runtimeB.dispose();
     }
   });
+
+  it('retries flush() when turn is already ready in memory before advancing offset, and deduplicates redelivered message_reaction wakes', async () => {
+    const store = new PaLineStore(() => path.join(tmpDir, 'ws-retry'));
+    const turns = new Map<string, SessionHistoryInput>();
+    let metaState: SessionMeta = { id: PA_SESSION_ID, machineId: HOST_MACHINE_ID } as SessionMeta;
+    const dispatched: SessionId[] = [];
+    const wakeCalls: string[] = [];
+    let flushAttempts = 0;
+    let failFlushUntilAttempt = 2;
+
+    const setting: WorkspaceHebi8PaSetting = {
+      v: 1,
+      paSessionId: PA_SESSION_ID,
+      hostMachineId: HOST_MACHINE_ID,
+      legacyBoardsMode: 'readonly',
+      holdMs: 0,
+      reactionWakeMode: 'confirm_only',
+    };
+
+    const doFlush = async () => {
+      flushAttempts += 1;
+      if (flushAttempts <= failFlushUntilAttempt) {
+        throw new Error(`disk flush failed #${flushAttempts}`);
+      }
+    };
+
+    const runtime = new PaRuntime({
+      workspaceId: WORKSPACE_ID,
+      hostMachineId: HOST_MACHINE_ID,
+      lineStore: store,
+      callbacks: {
+        readUserTurnState: async ({ userTurnId }) => {
+          const existing = turns.get(userTurnId);
+          return existing
+            ? { status: existing.status ?? 'pending', paDelivery: existing.paDelivery }
+            : undefined;
+        },
+        applyUserReaction: async () => undefined,
+        wakeFromReaction: async ({ reactionLine, channel, tgMessageId, wakeTurnId }) => {
+          const turnId = wakeTurnId ?? 'pa-react-fallback';
+          wakeCalls.push(turnId);
+          if (!turns.has(turnId)) {
+            turns.set(turnId, {
+              id: turnId,
+              role: 'user',
+              timestamp: '2026-12-13T08:00:00.000Z',
+              status: 'pending',
+              paDelivery: 'delivered',
+              items: [{ type: 'text', text: reactionLine }],
+              fileDiff: [],
+              inputConfig: {
+                cliType: 'builtin',
+                agentType: 'codex',
+                prompt: reactionLine,
+                ...(channel ? { paChannel: channel } : {}),
+                ...(tgMessageId ? { paTgMessageId: tgMessageId } : {}),
+                _paImmediate: true,
+              },
+            });
+            metaState = { ...metaState, latestUserMsgId: turnId } as SessionMeta;
+          }
+          await doFlush();
+          return turnId;
+        },
+      },
+    });
+
+    const pollOffsets: string[] = [];
+    let phase: 'msg' | 'react_inner_fail' | 'react_outer_fail' | 'idle' = 'msg';
+    let releaseIdlePoll: (() => void) | null = null;
+    let resolvePhaseAdvanced: (() => void) | null = null;
+
+    mockServer.setHandler(async (req, res, rec) => {
+      if (rec.apiMethod === 'getUpdates') {
+        const offset = rec.rawBody.match(/"offset":(\d+)/)?.[1] ?? '';
+        pollOffsets.push(offset);
+        if (phase === 'msg') {
+          if (offset === '0') {
+            res.writeHead(200, { 'content-type': 'application/json' });
+            res.end(
+              `{"ok":true,"result":[{"update_id":700,"message":{"message_id":301,"from":{"id":${ALLOWED_USER_ID}},"chat":{"id":${ALLOWED_USER_ID},"type":"private"},"text":"retry flush test"}}]}`
+            );
+            return;
+          }
+          phase = 'idle';
+          resolvePhaseAdvanced?.();
+        }
+        if (phase === 'react_inner_fail') {
+          if (offset === '701') {
+            res.writeHead(200, { 'content-type': 'application/json' });
+            res.end(
+              `{"ok":true,"result":[{"update_id":701,"message_reaction":{"message_id":301,"user":{"id":${ALLOWED_USER_ID}},"chat":{"id":${ALLOWED_USER_ID},"type":"private"},"old_reaction":[],"new_reaction":[{"type":"emoji","emoji":"👍"}]}}]}`
+            );
+            return;
+          }
+          phase = 'idle';
+          resolvePhaseAdvanced?.();
+        }
+        if (phase === 'react_outer_fail') {
+          if (offset === '702') {
+            res.writeHead(200, { 'content-type': 'application/json' });
+            res.end(
+              `{"ok":true,"result":[{"update_id":702,"message_reaction":{"message_id":301,"user":{"id":${ALLOWED_USER_ID}},"chat":{"id":${ALLOWED_USER_ID},"type":"private"},"old_reaction":[],"new_reaction":[{"type":"emoji","emoji":"👌"}]}}]}`
+            );
+            return;
+          }
+          phase = 'idle';
+          resolvePhaseAdvanced?.();
+        }
+        await new Promise<void>((resolve) => {
+          releaseIdlePoll = resolve;
+          req.on('close', () => resolve());
+        });
+        if (!res.writableEnded) {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end('{"ok":true,"result":[]}');
+        }
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' }).end('{"ok":true,"result":true}');
+    });
+
+    let appendCount = 0;
+    const bridge = new PaTelegramBridge({
+      workspaceId: WORKSPACE_ID,
+      machineId: HOST_MACHINE_ID,
+      userId: 'user-owner',
+      lineStore: store,
+      runtime,
+      apiBaseUrl: mockServer.baseUrl,
+      sleep: async () => undefined,
+      liveSetting: async () => setting,
+      resolveAgent: async () => ({ cliType: 'builtin', agentType: 'codex' }),
+      recordReceipt: async () => undefined,
+      signInput: async () => undefined,
+      keepImage: async () => ({}) as never,
+      flush: doFlush,
+      dispatch: (sid) => {
+        dispatched.push(sid);
+      },
+      backend: async () => ({
+        readTurn: async (id) =>
+          turns.has(id)
+            ? { state: 'ready' as const, turn: turns.get(id)! as never }
+            : { state: 'missing' as const },
+        appendUserTurn: async (turn) => {
+          appendCount += 1;
+          turns.set(turn.id, turn);
+          metaState = { ...metaState, latestUserMsgId: turn.id } as SessionMeta;
+        },
+        publishUserTurnActivation: async (id) => {
+          metaState = { ...metaState, latestUserMsgId: id } as SessionMeta;
+        },
+        getMetaState: async () => metaState,
+        readHistory: async () => [...turns.values()] as never,
+      }),
+    });
+
+    try {
+      const msgSettled = new Promise<void>((resolve) => {
+        resolvePhaseAdvanced = resolve;
+      });
+      await bridge.configure(setting, {
+        enabled: true,
+        botToken: TEST_BOT_TOKEN,
+        allowedUserId: ALLOWED_USER_ID,
+      });
+      await msgSettled;
+
+      expect(appendCount).toBe(1);
+      expect(flushAttempts).toBe(3);
+      expect(dispatched).toEqual([PA_SESSION_ID]);
+      expect(pollOffsets.slice(0, 4)).toEqual(['0', '0', '0', '701']);
+      expect((await store.readTelegramState(WORKSPACE_ID)).offset).toBe('701');
+
+      flushAttempts = 0;
+      failFlushUntilAttempt = 1;
+      const reactInnerSettled = new Promise<void>((resolve) => {
+        resolvePhaseAdvanced = resolve;
+      });
+      phase = 'react_inner_fail';
+      releaseIdlePoll?.();
+      await reactInnerSettled;
+
+      const reactTurnsAfterInner = [...turns.values()].filter((t) => t.id.startsWith('pa-react-'));
+      expect(reactTurnsAfterInner).toHaveLength(1);
+      expect(wakeCalls).toHaveLength(2);
+      expect(wakeCalls[0]).toBe(wakeCalls[1]);
+      expect((await store.readTelegramState(WORKSPACE_ID)).offset).toBe('702');
+
+      await runtime.beginRound({
+        sessionId: PA_SESSION_ID,
+        userTurnId: reactTurnsAfterInner[0]!.id,
+        assistantTurnId: 'a-react-1',
+        rawPromptText: '[tg:301] [Reaction]',
+        channel: 'telegram',
+        tgMessageId: 'tg:301',
+        freshAcpSession: false,
+      });
+      await runtime.finishRound({ sessionId: PA_SESSION_ID, cancelled: false });
+
+      wakeCalls.length = 0;
+      flushAttempts = 0;
+      let customAttempt = 0;
+      failFlushUntilAttempt = 0;
+      const bridgeOpts = (bridge as unknown as { options: { flush: () => Promise<void> } }).options;
+      bridgeOpts.flush = async () => {
+        customAttempt += 1;
+        if (customAttempt === 1) {
+          throw new Error('bridge post-reaction flush failed');
+        }
+      };
+
+      const reactOuterSettled = new Promise<void>((resolve) => {
+        resolvePhaseAdvanced = resolve;
+      });
+      phase = 'react_outer_fail';
+      releaseIdlePoll?.();
+      await reactOuterSettled;
+
+      const reactTurnsAfterOuter = [...turns.values()].filter((t) => t.id.startsWith('pa-react-'));
+      expect(reactTurnsAfterOuter).toHaveLength(2);
+      expect(wakeCalls).toHaveLength(1);
+      expect(customAttempt).toBe(2);
+      expect((await store.readTelegramState(WORKSPACE_ID)).offset).toBe('703');
+    } finally {
+      releaseIdlePoll?.();
+      await bridge.dispose();
+      runtime.dispose();
+    }
+  });
+
+  it('prevents false Telegram mirroring on TG->Lody mixed HoldMS batches and Lody UUID replyTo under tg_and_proactive, and isolates setMessageReaction 500 errors', async () => {
+    const store = new PaLineStore(() => path.join(tmpDir, 'ws-mirror-500'));
+    const setting: WorkspaceHebi8PaSetting = {
+      v: 1,
+      paSessionId: PA_SESSION_ID,
+      hostMachineId: HOST_MACHINE_ID,
+      legacyBoardsMode: 'readonly',
+      holdMs: 3000,
+    };
+    const runtime = new PaRuntime({
+      workspaceId: WORKSPACE_ID,
+      hostMachineId: HOST_MACHINE_ID,
+      lineStore: store,
+    });
+
+    await store.writeTelegramState(WORKSPACE_ID, {
+      v: 1,
+      botId: TEST_BOT_ID,
+      allowedUserId: ALLOWED_USER_ID,
+      offset: '10',
+      lastUpdateReceivedAt: new Date().toISOString(),
+      mappings: {
+        'tg:201': {
+          tgMessageId: 'tg:201',
+          turnId: 'u-tg-201',
+          targetId: 'u-tg-201',
+          from: 'user',
+          quote: '之前从 TG 发来的消息',
+          timestamp: '2026-12-13T07:00:00.000Z',
+        },
+      },
+    });
+
+    const outboundCalls: Array<{ method: string; body: Record<string, unknown> }> = [];
+    let releasePoll: (() => void) | null = null;
+    mockServer.setHandler(async (req, res, rec) => {
+      if (rec.apiMethod === 'getUpdates') {
+        await new Promise<void>((resolve) => {
+          releasePoll = resolve;
+          req.on('close', () => resolve());
+        });
+        if (!res.writableEnded) {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end('{"ok":true,"result":[]}');
+        }
+        return;
+      }
+      if (rec.apiMethod === 'setMessageReaction') {
+        outboundCalls.push({ method: 'setMessageReaction', body: rec.jsonBody ?? {} });
+        res.writeHead(500, { 'content-type': 'application/json' });
+        res.end(
+          `{"ok":false,"error_code":500,"description":"Internal Server Error ${TEST_BOT_TOKEN}"}`
+        );
+        return;
+      }
+      if (rec.apiMethod === 'sendMessage') {
+        outboundCalls.push({ method: 'sendMessage', body: rec.jsonBody ?? {} });
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end('{"ok":true,"result":{"message_id":801}}');
+        return;
+      }
+      if (rec.apiMethod === 'sendSticker') {
+        outboundCalls.push({ method: 'sendSticker', body: rec.jsonBody ?? {} });
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          '{"ok":true,"result":{"message_id":802,"sticker":{"file_id":"CAAC500","emoji":"🐍","set_name":"HebiPack"}}}'
+        );
+        return;
+      }
+      if (rec.apiMethod === 'sendChatAction') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end('{"ok":true,"result":true}');
+        return;
+      }
+      res.writeHead(404).end();
+    });
+
+    const bridge = new PaTelegramBridge({
+      workspaceId: WORKSPACE_ID,
+      machineId: HOST_MACHINE_ID,
+      userId: 'user-owner',
+      lineStore: store,
+      runtime,
+      apiBaseUrl: mockServer.baseUrl,
+      sleep: async () => undefined,
+      liveSetting: async () => setting,
+      resolveAgent: async () => ({ cliType: 'builtin', agentType: 'codex' }),
+      recordReceipt: async () => undefined,
+      signInput: async () => undefined,
+      keepImage: async () => ({}) as never,
+      flush: async () => undefined,
+      dispatch: () => undefined,
+      backend: async () =>
+        ({
+          readTurn: async () => ({ state: 'missing' }),
+          appendUserTurn: async () => undefined,
+          publishUserTurnActivation: async () => undefined,
+          getMetaState: async () => undefined,
+          readHistory: async () => [],
+        }) as never,
+    });
+
+    try {
+      await bridge.configure(setting, {
+        enabled: true,
+        botToken: TEST_BOT_TOKEN,
+        allowedUserId: ALLOWED_USER_ID,
+        mirrorMode: 'tg_and_proactive',
+      });
+      await mockServer.waitForNthMethod('getUpdates', 1);
+
+      await runtime.ingestUserTurn(
+        PA_SESSION_ID,
+        {
+          userTurnId: 'u-tg-201',
+          text: '我在手机上问一句',
+          timestamp: '2026-12-13T07:10:00.000Z',
+          channel: 'telegram',
+          tgMessageId: 'tg:201',
+        },
+        setting
+      );
+      await runtime.ingestUserTurn(
+        PA_SESSION_ID,
+        {
+          userTurnId: 'u-lody-202',
+          text: '算了回到桌面继续说',
+          timestamp: '2026-12-13T07:10:01.000Z',
+          channel: 'lody',
+        },
+        setting
+      );
+      const flushedMix = await runtime.flushHold(PA_SESSION_ID);
+      expect(flushedMix.representativeTurnId).toBe('u-tg-201');
+
+      await runtime.beginRound({
+        sessionId: PA_SESSION_ID,
+        userTurnId: 'u-tg-201',
+        assistantTurnId: 'a-mix-1',
+        rawPromptText: '我在手机上问一句',
+        channel: 'telegram',
+        tgMessageId: 'tg:201',
+        freshAcpSession: false,
+      });
+      await runtime.confirmRoundDispatched(PA_SESSION_ID, 'u-tg-201');
+
+      const mixSay = await runtime.recordSay(PA_SESSION_ID, {
+        parts: ['混合批次以桌面收尾，只发桌面'],
+      });
+      expect(mixSay.telegramDelivery).toBeUndefined();
+      expect(outboundCalls).toHaveLength(0);
+
+      const uuidReplySay = await runtime.recordSay(PA_SESSION_ID, {
+        parts: ['桌面引用历史 TG 对应的 Lody UUID'],
+        replyTo: 'u-tg-201',
+      });
+      expect(uuidReplySay.telegramDelivery).toBeUndefined();
+      expect(uuidReplySay.paSay.replyTo).toBe('u-tg-201');
+      expect(uuidReplySay.paSay.tgReplyTo).toBeUndefined();
+      expect(outboundCalls).toHaveLength(0);
+      await runtime.finishRound({ sessionId: PA_SESSION_ID, cancelled: false });
+
+      await runtime.ingestUserTurn(
+        PA_SESSION_ID,
+        {
+          userTurnId: 'u-lody-301',
+          text: '桌面先发一句',
+          timestamp: '2026-12-13T07:20:00.000Z',
+          channel: 'lody',
+        },
+        setting
+      );
+      await runtime.ingestUserTurn(
+        PA_SESSION_ID,
+        {
+          userTurnId: 'u-tg-302',
+          text: '切到手机补一句',
+          timestamp: '2026-12-13T07:20:01.000Z',
+          channel: 'telegram',
+          tgMessageId: 'tg:302',
+        },
+        setting
+      );
+      const flushedLodyToTg = await runtime.flushHold(PA_SESSION_ID);
+      expect(flushedLodyToTg.representativeTurnId).toBe('u-lody-301');
+
+      await runtime.beginRound({
+        sessionId: PA_SESSION_ID,
+        userTurnId: 'u-lody-301',
+        assistantTurnId: 'a-mix-2',
+        rawPromptText: '桌面先发一句',
+        channel: 'lody',
+        freshAcpSession: false,
+      });
+      await runtime.confirmRoundDispatched(PA_SESSION_ID, 'u-lody-301');
+
+      const partial500Say = await runtime.recordSay(PA_SESSION_ID, {
+        parts: ['反应接口 500 但正文与贴纸照常送达'],
+        sticker: 'CAAC500',
+        replyTo: 'u-tg-201',
+        react: '👍',
+        end: true,
+      });
+      expect(partial500Say.paSay.tgReplyTo).toBe('tg:201');
+      expect(partial500Say.telegramDelivery).toMatchObject({
+        status: 'partial',
+        sentCount: 2,
+        totalCount: 3,
+        unknownCount: 0,
+      });
+      expect(partial500Say.telegramDelivery?.error).toContain('500');
+      expect(partial500Say.telegramDelivery?.error).not.toContain(TEST_BOT_TOKEN);
+      expect(outboundCalls.filter((c) => c.method === 'setMessageReaction').length).toBe(3);
+      const sentMsg = outboundCalls.find((c) => c.method === 'sendMessage');
+      expect(sentMsg?.body).toMatchObject({
+        text: '反应接口 500 但正文与贴纸照常送达',
+        reply_parameters: {
+          message_id: 201,
+          allow_sending_without_reply: true,
+        },
+      });
+      expect(outboundCalls.filter((c) => c.method === 'sendSticker')).toHaveLength(1);
+      await runtime.finishRound({ sessionId: PA_SESSION_ID, cancelled: false });
+    } finally {
+      releasePoll?.();
+      await bridge.dispose();
+      runtime.dispose();
+    }
+  });
 });

@@ -574,4 +574,94 @@ describe('MessageHandler PA host eligibility and switch-host boundaries', () => 
       await hostInternal.cleanup();
     }
   });
+
+  it('reuses deterministic wakeTurnId in MessageHandler wakeFromReaction when turn already exists after flush retry', async () => {
+    const setup = await setupHandler(hostA);
+    const storedTurns = new Map<string, Record<string, unknown>>();
+    let metaState: Record<string, unknown> = { id: paSessionId, machineId: hostA };
+    let flushCalls = 0;
+    let failFirstFlush = true;
+
+    (setup.repo as unknown as { flush?: () => Promise<void> }).flush = async () => {
+      flushCalls += 1;
+      if (failFirstFlush) {
+        failFirstFlush = false;
+        throw new Error('simulated repo.flush failure');
+      }
+    };
+
+    const publishUserTurnActivation = vi.fn(async (turnId: string) => {
+      metaState = { ...metaState, latestUserMsgId: turnId };
+    });
+    const appendUserTurn = vi.fn(async (turn: Record<string, unknown>) => {
+      storedTurns.set(String(turn.id), turn);
+    });
+    const recordHumanInputReceipt = vi.fn();
+
+    const internal = setup.handler as unknown as {
+      paRuntime: {
+        options: {
+          callbacks: {
+            wakeFromReaction: (args: {
+              sessionId: SessionId;
+              targetId: string;
+              emoji: string;
+              reactionLine: string;
+              channel?: 'lody' | 'telegram';
+              tgMessageId?: string;
+              wakeTurnId?: string;
+            }) => Promise<string | boolean>;
+          };
+        };
+      };
+      workspaceDocument: {
+        getOrCreateSessionDoc: ReturnType<typeof vi.fn>;
+      };
+      getSessionBackend: (doc: unknown) => Promise<unknown>;
+      resolveDefaultAgentConfigForMachine: () => Promise<{ cliType: string; agentType: string }>;
+      cleanup: () => Promise<void>;
+    };
+
+    internal.workspaceDocument.getOrCreateSessionDoc = vi.fn(async () => ({
+      recordHumanInputReceipt,
+    }));
+    internal.resolveDefaultAgentConfigForMachine = async () => ({
+      cliType: 'builtin',
+      agentType: 'codex',
+    });
+    internal.getSessionBackend = async () => ({
+      readTurn: async (id: string) =>
+        storedTurns.has(id) ? { state: 'ready', turn: storedTurns.get(id) } : { state: 'missing' },
+      appendUserTurn,
+      publishUserTurnActivation,
+      getMetaState: async () => metaState,
+    });
+
+    try {
+      const wakeArgs = {
+        sessionId: paSessionId,
+        targetId: 'say_1234',
+        emoji: '👍',
+        reactionLine: '[tg:501] [Reaction] 用户对 say_1234 回应了 👍',
+        channel: 'telegram' as const,
+        tgMessageId: 'tg:501',
+        wakeTurnId: 'pa-react-11111111-2222-5333-8444-555555555555',
+      };
+
+      await expect(internal.paRuntime.options.callbacks.wakeFromReaction(wakeArgs)).rejects.toThrow(
+        /simulated repo\.flush failure/
+      );
+      expect(appendUserTurn).toHaveBeenCalledTimes(1);
+      expect(storedTurns.size).toBe(1);
+
+      const retried = await internal.paRuntime.options.callbacks.wakeFromReaction(wakeArgs);
+      expect(retried).toBe(wakeArgs.wakeTurnId);
+      expect(appendUserTurn).toHaveBeenCalledTimes(1);
+      expect(storedTurns.size).toBe(1);
+      expect(publishUserTurnActivation).toHaveBeenCalledWith(wakeArgs.wakeTurnId);
+      expect(flushCalls).toBe(2);
+    } finally {
+      await internal.cleanup();
+    }
+  });
 });

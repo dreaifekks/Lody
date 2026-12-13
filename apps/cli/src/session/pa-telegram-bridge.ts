@@ -497,11 +497,7 @@ export class PaTelegramBridge implements PaTelegramRuntimePort {
         }
         failures = 0;
       } catch (error) {
-        if (
-          !signal.aborted &&
-          error instanceof TelegramError &&
-          (error.httpStatus === 409 || error.status === 409)
-        ) {
+        if (!signal.aborted && error instanceof TelegramError && error.conflict) {
           this.paused = true;
           this.conflict = true;
           this.lastError = CONFLICT_409_MESSAGE;
@@ -577,6 +573,19 @@ export class PaTelegramBridge implements PaTelegramRuntimePort {
       for (const emoji of new Set([...oldSet, ...newSet])) {
         if (oldSet.has(emoji) === newSet.has(emoji)) continue;
         this.assertActive(run);
+        const active = newSet.has(emoji);
+        const wakeTurnId = active
+          ? `pa-react-${deriveDeterministicPaUuid(
+              JSON.stringify([
+                'lody:pa-tg-react-wake:v1',
+                this.options.workspaceId,
+                run.botId,
+                run.chatId,
+                u.update_id,
+                emoji,
+              ])
+            )}`
+          : undefined;
         await this.options.runtime.recordUserReaction(
           sessionId,
           {
@@ -584,10 +593,14 @@ export class PaTelegramBridge implements PaTelegramRuntimePort {
             targetId: mapped.targetId,
             quote: mapped.quote,
             emoji,
-            active: newSet.has(emoji),
+            active,
           },
           run.setting,
-          { channel: 'telegram', tgMessageId }
+          {
+            channel: 'telegram',
+            tgMessageId,
+            ...(wakeTurnId ? { wakeTurnId } : {}),
+          }
         );
         changed = true;
       }
@@ -625,7 +638,6 @@ export class PaTelegramBridge implements PaTelegramRuntimePort {
         ) {
           this.assertActive(run);
           await backend.publishUserTurnActivation(userTurnId);
-          await this.options.flush();
         }
       }
     } else if (existing.state === 'missing') {
@@ -701,11 +713,12 @@ export class PaTelegramBridge implements PaTelegramRuntimePort {
       await this.options.recordReceipt(sessionId, userTurnId, signal);
       this.assertActive(run);
       await backend.appendUserTurn(turn);
-      await this.options.flush();
     } else {
       throw new Error('Telegram session history unavailable');
     }
 
+    this.assertActive(run);
+    await this.options.flush();
     this.assertActive(run);
     this.options.dispatch(sessionId);
     const persistedSticker = turn.inputConfig?.paSticker;
@@ -887,7 +900,11 @@ export class PaTelegramBridge implements PaTelegramRuntimePort {
             });
             sentCount += 1;
           } catch (failure) {
-            if (!(failure instanceof TelegramError && failure.reactionRejected) || signal.aborted) {
+            if (
+              signal.aborted ||
+              this.run !== run ||
+              (failure instanceof TelegramError && (failure.permanent || failure.conflict))
+            ) {
               throw failure;
             }
             error = this.lastError = run.api.safe(failure);

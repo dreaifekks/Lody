@@ -105,6 +105,9 @@ export class TelegramError extends Error {
   get permanent() {
     return this.status === 401 || this.status === 404;
   }
+  get conflict() {
+    return this.httpStatus === 409 || this.status === 409;
+  }
 }
 
 export interface TelegramApiOptions {

@@ -777,14 +777,20 @@ export const queuedInputEvidence = (config: unknown): string | undefined => {
     inputBlocks,
     mcpServerIds: input.mcpServerIds?.length ? input.mcpServerIds : undefined,
   });
-  const evidence = {
-    ...chosen,
-    _lodyAutomation: input._lodyAutomation,
-    ...(input.paChannel !== undefined ? { paChannel: input.paChannel } : {}),
-    ...(input.paTgMessageId !== undefined ? { paTgMessageId: input.paTgMessageId } : {}),
-    ...(input.paReplyTo !== undefined ? { paReplyTo: input.paReplyTo } : {}),
-    ...(input.paSticker !== undefined ? { paSticker: input.paSticker } : {}),
-  };
+  const isTelegramInbound =
+    input.paChannel === 'telegram' ||
+    input.paTgMessageId !== undefined ||
+    input.paSticker !== undefined;
+  const evidence = isTelegramInbound
+    ? {
+        ...chosen,
+        _lodyAutomation: input._lodyAutomation,
+        ...(input.paChannel !== undefined ? { paChannel: input.paChannel } : {}),
+        ...(input.paTgMessageId !== undefined ? { paTgMessageId: input.paTgMessageId } : {}),
+        ...(input.paReplyTo !== undefined ? { paReplyTo: input.paReplyTo } : {}),
+        ...(input.paSticker !== undefined ? { paSticker: input.paSticker } : {}),
+      }
+    : { ...chosen, _lodyAutomation: input._lodyAutomation };
   return JSON.stringify(sortedJson(JSON.parse(JSON.stringify(evidence))));
 };
 

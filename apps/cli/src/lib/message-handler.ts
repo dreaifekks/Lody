@@ -56,10 +56,12 @@ import {
   deriveDeterministicPaSessionId,
   formatPaSettingForSchemaVersion,
   getMachineFlockAgentConfigs,
+  getPendingUserTurnActivationId,
   getWorkspaceFlockDocId,
   getWorkspaceHebi8PaSetting,
   isEligiblePaHostMachine,
   isMachineDocRoomId,
+  isMissingHistoryUserTurn,
   isPaFoldTurnId,
   isSessionDocRoomId,
   listWorkspaceProjects,
@@ -4066,7 +4068,7 @@ export class MessageHandler {
             active,
           });
         },
-        wakeFromReaction: async ({ sessionId, reactionLine, channel, tgMessageId }) => {
+        wakeFromReaction: async ({ sessionId, reactionLine, channel, tgMessageId, wakeTurnId }) => {
           const row = await this.workspaceDocument.repo.getDocMeta(getSessionRoomId(sessionId));
           const meta = row?.meta as SessionMeta | undefined;
           const defaults =
@@ -4078,7 +4080,40 @@ export class MessageHandler {
           }
           const doc = await this.workspaceDocument.getOrCreateSessionDoc(sessionId);
           const backend = await this.getSessionBackend(doc);
-          const turnId = `pa-react-${uuidV4()}`;
+          const requestedWakeId = wakeTurnId?.trim() || undefined;
+          const turnId = requestedWakeId ?? `pa-react-${uuidV4()}`;
+          if (requestedWakeId) {
+            const existing = await backend.readTurn(turnId);
+            if (existing.state === 'ready') {
+              const existingTurn = existing.turn as SessionHistoryInput;
+              if (existingTurn.role !== 'user') return false;
+              if (resolveSessionHistoryStatus(existingTurn) === 'pending') {
+                const metaState = await backend.getMetaState();
+                if (
+                  metaState &&
+                  !getPendingUserTurnActivationId(metaState) &&
+                  metaState.latestUserMsgId !== turnId &&
+                  metaState.processingUserMsgId !== turnId &&
+                  metaState.lastHandledUserMsgId !== turnId &&
+                  metaState.settledActivationUserMsgId !== turnId &&
+                  !isMissingHistoryUserTurn(metaState, turnId)
+                ) {
+                  await backend.publishUserTurnActivation(turnId);
+                }
+              }
+              if (typeof this.workspaceDocument.repo.flush === 'function') {
+                await this.workspaceDocument.repo.flush();
+              }
+              if (this.paRuntime.isInRound(sessionId)) {
+                void this.sessionDispatchWatcher?.enqueuePaMidRoundHistoryScan(sessionId, doc);
+              }
+              void this.sessionDispatchWatcher?.enqueueSessionCheck(sessionId);
+              return turnId;
+            }
+            if (existing.state !== 'missing') {
+              return false;
+            }
+          }
           const nowMs = getServerNow();
           const timestamp = new Date(nowMs).toISOString();
           const inputConfig = normalizeSessionTurnInputConfig({
@@ -4107,6 +4142,9 @@ export class MessageHandler {
           await this.workspaceDocument.repo.upsertDocMeta(getSessionRoomId(sessionId), {
             lastMessageAt: nowMs,
           } satisfies Partial<SessionMeta>);
+          if (typeof this.workspaceDocument.repo.flush === 'function') {
+            await this.workspaceDocument.repo.flush();
+          }
           if (this.paRuntime.isInRound(sessionId)) {
             void this.sessionDispatchWatcher?.enqueuePaMidRoundHistoryScan(sessionId, doc);
           }

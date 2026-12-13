@@ -208,6 +208,7 @@ export interface PaRuntimeCallbacks {
     reactionLine: string;
     channel?: PaChannel;
     tgMessageId?: string;
+    wakeTurnId?: string;
   }) => Promise<string | boolean | null | undefined>;
   cancelPendingReactionWake?: (args: {
     sessionId: SessionId;
@@ -267,6 +268,7 @@ type PaSessionState = {
   releasedBatches: Map<string, PaReleasedBatch>;
   pendingReactions: PaPendingReaction[];
   pendingReactionWakes: PaPendingReactionWake[];
+  wokenReactionTurnIds: Set<string>;
   canceledReactionWakeTurnIds: Set<string>;
   /** Prepared 6-section opening text to inject at the start of the next fresh ACP round. */
   pendingOpeningText: string | null;
@@ -308,6 +310,7 @@ function createEmptySessionState(): PaSessionState {
     releasedBatches: new Map(),
     pendingReactions: [],
     pendingReactionWakes: [],
+    wokenReactionTurnIds: new Set(),
     canceledReactionWakeTurnIds: new Set(),
     pendingOpeningText: null,
     serialChain: Promise.resolve(),
@@ -745,7 +748,7 @@ export class PaRuntime {
     sessionId: SessionId,
     input: PaReactParams,
     setting: Pick<WorkspaceHebi8PaSetting, 'reactionWakeMode'>,
-    origin?: { channel?: PaChannel; tgMessageId?: string }
+    origin?: { channel?: PaChannel; tgMessageId?: string; wakeTurnId?: string }
   ): Promise<PaReactResult> {
     return await this.runSerialized(sessionId, async (state) => {
       if (state.transferringHost) {
@@ -779,6 +782,7 @@ export class PaRuntime {
                 state.activeRoundTurnIds.has(wake.wakeTurnId));
             if (!wakeRunningInActiveRound) {
               state.canceledReactionWakeTurnIds.add(wake.wakeTurnId);
+              state.wokenReactionTurnIds.delete(wake.wakeTurnId);
               state.seenOrConsumedTurnIds.delete(wake.wakeTurnId);
               await this.stripCanceledWakeFromPendingBatchesLocked(
                 sessionId,
@@ -807,6 +811,29 @@ export class PaRuntime {
         : undefined;
       const channel: PaChannel | undefined =
         origin?.channel === 'telegram' || tgMessageId ? 'telegram' : origin?.channel;
+      const requestedWakeTurnId = origin?.wakeTurnId?.trim() || undefined;
+      const existingWakeState = requestedWakeTurnId
+        ? await this.options.callbacks?.readUserTurnState?.({
+            sessionId,
+            userTurnId: requestedWakeTurnId,
+          })
+        : undefined;
+      if (
+        requestedWakeTurnId &&
+        (state.wokenReactionTurnIds.has(requestedWakeTurnId) ||
+          state.pendingReactionWakes.some((item) => item.wakeTurnId === requestedWakeTurnId) ||
+          state.seenOrConsumedTurnIds.has(requestedWakeTurnId) ||
+          (existingWakeState && existingWakeState.status !== 'pending'))
+      ) {
+        const filtered = state.pendingReactions.filter(
+          (item) => !(item.targetId === targetId && item.emoji === emoji)
+        );
+        if (filtered.length !== state.pendingReactions.length) {
+          state.pendingReactions = filtered;
+          await this.persistPendingReactions(state);
+        }
+        return { ok: true, queued: false, woke: true };
+      }
       const entry: PaPendingReaction = {
         targetId,
         ...(quote ? { quote } : {}),
@@ -834,7 +861,7 @@ export class PaRuntime {
         state.holdingBatch.length === 0 &&
         state.releasedBatches.size === 0;
       const shouldWake =
-        canWakeNow &&
+        (canWakeNow || existingWakeState?.status === 'pending') &&
         (wakeMode === 'always' ||
           (wakeMode === 'confirm_only' && PA_CONFIRM_REACTION_EMOJIS.has(emoji)));
       if (shouldWake && this.options.callbacks?.wakeFromReaction) {
@@ -847,14 +874,28 @@ export class PaRuntime {
           reactionLine,
           ...(channel ? { channel } : {}),
           ...(tgMessageId ? { tgMessageId } : {}),
+          ...(requestedWakeTurnId ? { wakeTurnId: requestedWakeTurnId } : {}),
         });
         const woke = Boolean(wakeResult);
         if (woke) {
           state.pendingReactions = state.pendingReactions.filter(
             (item) => !(item.targetId === targetId && item.emoji === emoji)
           );
-          if (typeof wakeResult === 'string' && wakeResult.trim().length > 0) {
-            const wakeTurnId = wakeResult.trim();
+          const resolvedWakeTurnId =
+            typeof wakeResult === 'string' && wakeResult.trim().length > 0
+              ? wakeResult.trim()
+              : requestedWakeTurnId;
+          const rememberWokenId = (id: string | undefined) => {
+            if (!id) return;
+            if (state.wokenReactionTurnIds.size >= 512 && !state.wokenReactionTurnIds.has(id)) {
+              const oldest = state.wokenReactionTurnIds.values().next().value;
+              if (oldest !== undefined) state.wokenReactionTurnIds.delete(oldest);
+            }
+            state.wokenReactionTurnIds.add(id);
+          };
+          rememberWokenId(requestedWakeTurnId);
+          rememberWokenId(resolvedWakeTurnId);
+          if (resolvedWakeTurnId) {
             state.pendingReactionWakes = [
               ...state.pendingReactionWakes.filter(
                 (item) => !(item.targetId === targetId && item.emoji === emoji)
@@ -862,7 +903,7 @@ export class PaRuntime {
               {
                 targetId,
                 emoji,
-                wakeTurnId,
+                wakeTurnId: resolvedWakeTurnId,
                 timestamp: entry.timestamp,
               },
             ];
@@ -1509,6 +1550,7 @@ export class PaRuntime {
           text: turn.text,
           timestamp: turn.timestamp,
           ...(turn.paReplyTo ? { paReplyTo: turn.paReplyTo } : {}),
+          ...this.pickOrigin(turn),
           ...(turn.hasAttachments ? { hasAttachments: true } : {}),
         });
       }
@@ -1535,6 +1577,10 @@ export class PaRuntime {
           text,
           timestamp: entry.timestamp ?? new Date(this.clock.now()).toISOString(),
           ...(entry.paReplyTo ? { paReplyTo: entry.paReplyTo } : {}),
+          ...(entry.inputConfig?.paChannel ? { channel: entry.inputConfig.paChannel } : {}),
+          ...(entry.inputConfig?.paTgMessageId
+            ? { tgMessageId: entry.inputConfig.paTgMessageId }
+            : {}),
         });
       }
     }
@@ -1745,11 +1791,6 @@ export class PaRuntime {
         this.resetRoundOrigin(state, true);
         if (batch?.members?.length) {
           for (const member of batch.members) this.applyConsumedTurnOrigin(state, member);
-          if (state.roundChannel === 'lody' && args.channel === 'telegram') {
-            state.roundChannel = 'telegram';
-            state.roundProactive = false;
-            if (primaryTgMsgId) state.roundLastTgMsgId = primaryTgMsgId;
-          }
         } else {
           const kind = classifyPaUserTurn({
             id: args.userTurnId,
@@ -1927,12 +1968,12 @@ export class PaRuntime {
     const mappedReply = rawReplyTo
       ? this.telegram?.lookup(explicitTgReply ?? rawReplyTo)
       : undefined;
-    const tgReplyTo = explicitTgReply ?? mappedReply?.tgMessageId;
     const replyTo = explicitTgReply ? (mappedReply?.targetId ?? explicitTgReply) : rawReplyTo;
     const telegramOrProactive = state.inRound
-      ? state.roundChannel === 'telegram' || state.roundProactive || Boolean(tgReplyTo)
-      : Boolean(tgReplyTo);
+      ? state.roundChannel === 'telegram' || state.roundProactive || Boolean(explicitTgReply)
+      : Boolean(explicitTgReply);
     const willMirror = Boolean(this.telegram?.qualifies(sessionId, telegramOrProactive));
+    const tgReplyTo = explicitTgReply ?? (willMirror ? mappedReply?.tgMessageId : undefined);
 
     let react = rawReact;
     if (react && (state.roundChannel === 'telegram' || Boolean(explicitTgReply) || willMirror)) {
