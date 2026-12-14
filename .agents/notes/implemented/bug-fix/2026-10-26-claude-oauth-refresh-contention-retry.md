@@ -67,9 +67,8 @@ id `confirm_<uuid>`; it never streams a `tool_use` or `tool_result` for it. The
 adapter recorded that id as a foreground tool call, so when nobody answered a
 scheduled run (Lody cancels the question after 20 minutes) and Claude finished
 the turn, the adapter failed it with "Claude ended the turn without returning
-results for tool calls: confirm_…". Fork patch
-`patches/submodules/acp-extension-claude/0003-confirm-with-user-not-a-tool-call.patch`
-treats these ids like `SandboxNetworkAccess`, another permission-only callback.
+results for tool calls: confirm_…". As of v0.121.0 the upstream Claude adapter excludes these questions
+from incomplete V1 tools and uses elicitation for V2. The fork dropped patch 0003.
 The flag itself comes from the provider; scheduled prompts that read security
 material can still trigger it.
 
@@ -105,6 +104,6 @@ material can still trigger it.
 - `acp-error-classification.test.ts`: contention is not auth; disk-full and
   sign-in texts do not match.
 - Adapter `incomplete-tools.test.ts`: an unanswered `confirm_` question no
-  longer fails the turn (fails without the patch).
+  longer fails the turn with the upstream adapter.
 - Not verified on a real machine; the next contention on homenucserver will show
   "lost the OAuth refresh race" warnings in the daemon log.

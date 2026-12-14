@@ -66,6 +66,8 @@ import { ArchiveScopeMenu, WebArchiveScreen } from './web-archive-screen';
 import {
   getMachineFlockLocalProjects,
   getSessionLaunchConfigLegacyFields,
+  remoteRepoKey,
+  resolveProjectRepoLabel,
   type MachineId,
   type PrStatus,
   type SessionId,
@@ -656,13 +658,14 @@ function sessionMatchesArchiveQuery(
   >
 ): boolean {
   if (!query) return true;
+  const project = session.project;
+  const repoLabel = resolveProjectRepoLabel(project, session.repoFullName) ?? '';
   const haystacks: string[] = [
     sessionTitle(session),
-    session.repoFullName ?? '',
+    repoLabel,
     session.branchName ?? '',
     session.userId ?? '',
   ];
-  const project = session.project;
   if (project?.kind === 'local') {
     const key = `local:${session.machineId}:${project.localProjectId}`;
     const localLabel = localProjectLabelByKey.get(key);
@@ -700,7 +703,7 @@ export function groupSessionsForArchive({
     ];
   }
 
-  const groups = new Map<string, SessionMeta[]>();
+  const groups = new Map<string, { label: string; sessions: SessionMeta[] }>();
   const localGroups = new Map<string, SessionMeta[]>();
   const noRepoSessions: SessionMeta[] = [];
 
@@ -714,13 +717,15 @@ export function groupSessionsForArchive({
       continue;
     }
 
-    const repoFullName = session.repoFullName?.trim();
-    if (repoFullName) {
-      const existing = groups.get(repoFullName);
+    const repoLabel = resolveProjectRepoLabel(project, session.repoFullName);
+    if (repoLabel) {
+      const groupKey =
+        project?.kind === 'gitlab' ? remoteRepoKey(project.remoteRepo) : `github:${repoLabel}`;
+      const existing = groups.get(groupKey);
       if (existing) {
-        existing.push(session);
+        existing.sessions.push(session);
       } else {
-        groups.set(repoFullName, [session]);
+        groups.set(groupKey, { label: repoLabel, sessions: [session] });
       }
     } else {
       noRepoSessions.push(session);
@@ -749,17 +754,16 @@ export function groupSessionsForArchive({
     });
   }
 
-  const sortedRepoNames = [...groups.keys()].sort((a, b) => a.localeCompare(b));
-  for (const repoFullName of sortedRepoNames) {
-    const repoSessions = groups.get(repoFullName);
-    if (repoSessions) {
-      result.push({
-        key: repoFullName,
-        kind: 'repo',
-        label: repoFullName,
-        sessions: sortArchivedSessions(repoSessions, sortMode),
-      });
-    }
+  const sortedRepoEntries = [...groups.entries()].sort(([, a], [, b]) =>
+    a.label.localeCompare(b.label)
+  );
+  for (const [groupKey, group] of sortedRepoEntries) {
+    result.push({
+      key: groupKey,
+      kind: 'repo',
+      label: group.label,
+      sessions: sortArchivedSessions(group.sessions, sortMode),
+    });
   }
 
   if (noRepoSessions.length > 0) {

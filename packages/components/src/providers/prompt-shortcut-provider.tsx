@@ -27,6 +27,13 @@ import {
   registerPromptShortcutDatabase,
 } from '@/lib/prompt-shortcut-storage';
 import { useResolvedWorkspaceScope } from '@/hooks/use-resolved-workspace-scope';
+import { getIpcServices } from '@/lib/electron-ipc-client';
+
+/** Whether a legacy store exists, so replaying it never creates an empty one. */
+async function databaseExists(name: string) {
+  const list = await globalThis.indexedDB?.databases?.().catch(() => undefined);
+  return list ? list.some((entry) => entry.name === name) : true;
+}
 
 const Context = createContext<{
   runtime: PromptShortcutRuntime | null;
@@ -115,6 +122,8 @@ export function PromptShortcutProvider({
   const cloud = platform.capabilities.has('cloudAccount');
   const encrypted = workspaceRuntime?.contentMode === 'e2ee';
   const streamsContent = workspaceRuntime?.streamsContent;
+  // The runtime's own verdict, so Shortcuts never take a different path than its rooms.
+  const nativeEngine = workspaceRuntime?.nativeEngine === true;
   const localDataScope = workspaceRuntime?.localDataScope;
   const waitForContentAdmission = workspaceRuntime?.waitForContentAdmission;
   const workspaceGrantProvider = workspaceRuntime?.getWorkspaceStreamsGrant;
@@ -223,6 +232,7 @@ export function PromptShortcutProvider({
         throw new Error('Shortcut identity changed');
     };
     const restartOwnIndex = () => void ownIndex?.start();
+    const replayAbort = new AbortController();
     const webSocketAuth =
       workspaceWebSocketAuth ??
       (workspaceGrantProvider
@@ -253,11 +263,15 @@ export function PromptShortcutProvider({
       // mention textarea imports usePromptShortcuts), so loro-repo and the
       // shortcut Streams stack load only once a workspace/user pair actually
       // needs the shortcut store.
-      const [{ LoroRepo }, { IndexedDBStorageAdaptor }, shortcuts] = await Promise.all([
-        import('loro-repo'),
-        import('loro-repo/storage/indexeddb'),
-        import('@lody/shared/prompt-shortcuts'),
-      ]);
+      const desktop = !!getIpcServices()?.nativeWorkspaceMeta;
+      const [{ LoroRepo }, { IndexedDBStorageAdaptor }, shortcuts, native, nativeMeta] =
+        await Promise.all([
+          import('loro-repo'),
+          import('loro-repo/storage/indexeddb'),
+          import('@lody/shared/prompt-shortcuts'),
+          desktop ? import('@/lib/prompt-shortcut-native') : undefined,
+          desktop ? import('./native-workspace-meta') : undefined,
+        ]);
       const {
         createSingleUserShortcutPublication,
         getSingleUserShortcutGrant,
@@ -267,49 +281,50 @@ export function PromptShortcutProvider({
         SingleUserShortcutDirectory,
       } = shortcuts;
       check();
-      repo = await LoroRepo.create({
-        storageAdapter: new IndexedDBStorageAdaptor({
-          dbName: databaseName,
-        }),
-      });
-      check();
+      if (nativeEngine && native) {
+        repo = await native.openNativeShortcutRepo(workspaceId);
+        check();
+        if (await databaseExists(databaseName)) {
+          const legacy = new IndexedDBStorageAdaptor({ dbName: databaseName });
+          try {
+            await native.replayLegacyShortcuts({
+              workspaceId,
+              databaseName,
+              storage: legacy,
+              signal: replayAbort.signal,
+            });
+          } finally {
+            if (replayAbort.signal.aborted) await legacy.close().catch(() => {});
+            else replayAbort.signal.addEventListener('abort', () => void legacy.close());
+          }
+          check();
+        }
+      } else {
+        repo = await LoroRepo.create({
+          storageAdapter: new IndexedDBStorageAdaptor({
+            dbName: databaseName,
+          }),
+        });
+        check();
+        if (native && nativeMeta) {
+          nativeMeta.markLegacyReplicaUse(native.legacyShortcutReplicaName(databaseName));
+          // A failed merge keeps the file; the next open merges it again.
+          await native
+            .mergeShortcutHandoff(repo, workspaceId)
+            .catch((error: unknown) =>
+              console.warn('Failed to merge the Prompt Shortcut write-back', error)
+            );
+          check();
+        }
+      }
       const store = await LocalShortcutStore.open({ repo, workspaceId, userId });
-      const sync = cloudSyncEnabled
-        ? new PromptShortcutSync({
-            content: encrypted ? streamsContent! : { mode: 'plaintext' },
-            canWrite: () => !encrypted || current.current.shortcutRole?.get() === 'write',
-            repo,
-            workspaceId,
-            authPoolKey: loroStreamsWebSocketAuthPoolKey(workspaceId, wsAuthPoolAccountId),
-            webSocketEnabled: streamsWebSocketEnabled,
-            webSocketAuth,
-            now: Date.now,
-            grant: async (resource, write, force) => {
-              check();
-              if (encrypted && write && current.current.shortcutRole?.get() !== 'write')
-                throw new Error('e2ee_shortcuts_read_only');
-              if (resource.kind !== 'workspace-index' && resource.kind !== 'workspace-body') {
-                throw new Error(
-                  encrypted ? 'e2ee_shortcut_legacy_forbidden' : 'shortcut_legacy_forbidden'
-                );
-              }
-              const getWorkspaceGrant = current.current.getWorkspaceStreamsGrant;
-              if (!getWorkspaceGrant) {
-                throw new Error('Workspace Streams grant provider unavailable');
-              }
-              const result = await getWorkspaceGrant({
-                write,
-                forceRefresh: force,
-              });
-              check();
-              return {
-                ...result,
-                expiresIn: 300,
-                streamId: getShortcutResourceStreamId(resource),
-              };
-            },
-          })
-        : undefined;
+      const nativeRemote =
+        nativeEngine && native && cloudSyncEnabled
+          ? native.nativeShortcutRemote(
+              workspaceId,
+              () => !encrypted || current.current.shortcutRole?.get() === 'write'
+            )
+          : undefined;
       const lanSync = gateway
         ? new PromptShortcutSync({
             content: { mode: 'plaintext' },
@@ -326,23 +341,61 @@ export function PromptShortcutProvider({
         check();
         return lanSync!.acquire(resource, write);
       };
+      const sync =
+        !nativeEngine && cloudSyncEnabled
+          ? new PromptShortcutSync({
+              content: encrypted ? streamsContent! : { mode: 'plaintext' },
+              canWrite: () => !encrypted || current.current.shortcutRole?.get() === 'write',
+              repo,
+              workspaceId,
+              authPoolKey: loroStreamsWebSocketAuthPoolKey(workspaceId, wsAuthPoolAccountId),
+              webSocketEnabled: streamsWebSocketEnabled,
+              webSocketAuth,
+              now: Date.now,
+              grant: async (resource, write, force) => {
+                check();
+                if (encrypted && write && current.current.shortcutRole?.get() !== 'write')
+                  throw new Error('e2ee_shortcuts_read_only');
+                if (resource.kind !== 'workspace-index' && resource.kind !== 'workspace-body') {
+                  throw new Error(
+                    encrypted ? 'e2ee_shortcut_legacy_forbidden' : 'shortcut_legacy_forbidden'
+                  );
+                }
+                const getWorkspaceGrant = current.current.getWorkspaceStreamsGrant;
+                if (!getWorkspaceGrant) {
+                  throw new Error('Workspace Streams grant provider unavailable');
+                }
+                const result = await getWorkspaceGrant({
+                  write,
+                  forceRefresh: force,
+                });
+                check();
+                return {
+                  ...result,
+                  expiresIn: 300,
+                  streamId: getShortcutResourceStreamId(resource),
+                };
+              },
+            })
+          : undefined;
       owned = new PromptShortcutRuntime(
         store,
-        sync
-          ? {
-              canWrite: () => !encrypted || current.current.shortcutRole?.get() === 'write',
-              acquire: (resource, write) => {
-                check();
-                return sync.acquire(resource, write);
-              },
-              dispose: () => sync.dispose(),
-            }
-          : lanSync
-            ? createSingleUserShortcutPublication({
-                acquire: lanAcquire,
-                dispose: () => lanSync.dispose(),
-              })
-            : undefined,
+        nativeRemote ??
+          (sync
+            ? {
+                canWrite: () => !encrypted || current.current.shortcutRole?.get() === 'write',
+                acquire: (resource, write) => {
+                  check();
+                  return sync.acquire(resource, write);
+                },
+                dispose: () => sync.dispose(),
+              }
+            : lanSync
+              ? createSingleUserShortcutPublication({
+                  acquire: lanAcquire,
+                  dispose: () => lanSync.dispose(),
+                })
+              : undefined),
         cloud
       );
       check();
@@ -373,6 +426,7 @@ export function PromptShortcutProvider({
       if (closing) return closing;
       disposed = true;
       window.removeEventListener('online', restartOwnIndex);
+      replayAbort.abort();
       setInstance((value) => (value?.runtime === owned ? null : value));
       closing = opening.then(async () => {
         const results = await Promise.allSettled([ownIndex?.dispose(), owned?.dispose()]);
@@ -411,6 +465,7 @@ export function PromptShortcutProvider({
     streamsContent,
     localDataScope,
     waitForContentAdmission,
+    nativeEngine,
   ]);
 
   useEffect(() => {

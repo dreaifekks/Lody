@@ -1,8 +1,18 @@
 import { isSensitiveAcpConfigOptionId } from './acp-config-option-sensitivity';
+import { readPluginAnnotations } from './plugins/annotations';
 import { isMagpieGatewayUrl, normalizeMagpieGateway } from './magpie-import';
 import { MemoryAssociationSchema, type MemoryAssociation } from './memory-provider';
+import { normalizeRemoteRepoRef } from './git-host';
 import type { RateLimit } from 'acp-extension-core';
-import { CodexAuthProfileSchema, assertManagedCodexProfileConfig } from './codex-auth-profile';
+import { CodexAuthProfileSchema } from './codex-auth-profile';
+import {
+  AgentAccountProfileSchema,
+  assertManagedAgentAccountProfileConfig,
+  encodeAgentAccountProfileConfig,
+  hasManagedAccountProfile,
+  stripManagedProfileLegacyGuards,
+  isAgentAccountKind,
+} from './agent-account-profile';
 import {
   ANTIGRAVITY_AGENT_TYPE,
   ANTIGRAVITY_YOLO_MODE_ID,
@@ -49,7 +59,11 @@ import {
   mcpConnectionFingerprint,
   type McpMachineReadiness,
 } from './mcp-readiness';
-import type { WorkspaceMcpServerMeta } from './workspace-mcp';
+import {
+  normalizeMcpDefaultSelection,
+  type McpDefaultSelection,
+  type WorkspaceMcpServerMeta,
+} from './workspace-mcp';
 
 export const MACHINE_FLOCK_DOC_STREAM_SEGMENT = 'mf';
 
@@ -128,12 +142,14 @@ export type AgentConfigListSummary = Pick<
   'id' | 'machineId' | 'name' | 'description' | 'cliType' | 'agentType' | 'brandId'
 >;
 
-export type ProviderSetupStatus =
-  | 'queued'
-  | 'preparing-runtime'
-  | 'verifying'
-  | 'awaiting-auth'
-  | 'failed';
+export const PROVIDER_SETUP_STATUSES = [
+  'queued',
+  'preparing-runtime',
+  'verifying',
+  'awaiting-auth',
+  'failed',
+] as const;
+export type ProviderSetupStatus = (typeof PROVIDER_SETUP_STATUSES)[number];
 
 export type ProviderSetupFailureCode =
   | 'runtime-unavailable'
@@ -297,6 +313,8 @@ export type MachineFlockRateLimitKey =
 export type MachineFlockBuiltinAgentOptOutKey = ['builtinAgentOptOut', ManagedBuiltinAgentType];
 /** Credential-free MCP observation by this machine's owner; see `mcp-readiness.ts`. */
 export type MachineFlockMcpReadinessKey = ['mcpReadiness', McpServerId];
+/** This machine's default MCP server selection; absent inherits workspace defaults. */
+export type MachineFlockMcpDefaultKey = ['mcpDefault'];
 /** @deprecated Compatibility read/cleanup only. New writers must not store launch config per session. */
 export type MachineFlockSessionLaunchConfigKey = ['sessionLaunchConfig', SessionId];
 
@@ -319,6 +337,7 @@ export type MachineFlockKey =
   | MachineFlockRateLimitKey
   | MachineFlockBuiltinAgentOptOutKey
   | MachineFlockMcpReadinessKey
+  | MachineFlockMcpDefaultKey
   | MachineFlockSessionLaunchConfigKey;
 
 export type ParsedMachineFlockKey =
@@ -394,6 +413,7 @@ export type ParsedMachineFlockKey =
       agentType: ManagedBuiltinAgentType;
     }
   | { kind: 'mcpReadiness'; key: MachineFlockMcpReadinessKey; mcpServerId: McpServerId }
+  | { kind: 'mcpDefault'; key: MachineFlockMcpDefaultKey }
   | {
       kind: 'sessionLaunchConfig';
       key: MachineFlockSessionLaunchConfigKey;
@@ -477,6 +497,7 @@ export const machineFlockKeys = {
     'mcpReadiness',
     mcpServerId,
   ],
+  mcpDefault: (): MachineFlockMcpDefaultKey => ['mcpDefault'],
   /** @deprecated Compatibility read/cleanup only. New writers must not store launch config per session. */
   sessionLaunchConfig: (sessionId: SessionId): MachineFlockSessionLaunchConfigKey => [
     'sessionLaunchConfig',
@@ -697,6 +718,10 @@ export const parseMachineFlockKey = (
     return { kind: 'mcpReadiness', key: machineFlockKeys.mcpReadiness(mcpServerId), mcpServerId };
   }
 
+  if (key.length === 1 && key[0] === 'mcpDefault') {
+    return { kind: 'mcpDefault', key: machineFlockKeys.mcpDefault() };
+  }
+
   if (key.length === 2 && key[0] === 'sessionLaunchConfig' && isNonEmptyString(key[1])) {
     const sessionId = key[1] as SessionId;
     return {
@@ -736,6 +761,7 @@ export type MachineFlockRow =
   | { key: MachineFlockRateLimitKey; value: RateLimit }
   | { key: MachineFlockBuiltinAgentOptOutKey; value: BuiltinAgentOptOut }
   | { key: MachineFlockMcpReadinessKey; value: McpMachineReadiness }
+  | { key: MachineFlockMcpDefaultKey; value: McpDefaultSelection }
   | { key: MachineFlockSessionLaunchConfigKey; value: SessionLaunchConfig };
 
 export type MachineFlockRowId = string & { __brand: 'MachineFlockRowId' };
@@ -784,6 +810,7 @@ export type MachineFlockRowFamily =
   | 'rateLimit'
   | 'builtinAgentOptOut'
   | 'mcpReadiness'
+  | 'mcpDefault'
   | 'sessionLaunchConfig';
 
 const MACHINE_FLOCK_ROW_FAMILY_PREFIXES: Record<MachineFlockRowFamily, readonly unknown[]> = {
@@ -805,6 +832,7 @@ const MACHINE_FLOCK_ROW_FAMILY_PREFIXES: Record<MachineFlockRowFamily, readonly 
   rateLimit: ['rateLimit'],
   builtinAgentOptOut: ['builtinAgentOptOut'],
   mcpReadiness: ['mcpReadiness'],
+  mcpDefault: ['mcpDefault'],
   sessionLaunchConfig: ['sessionLaunchConfig'],
 };
 
@@ -923,11 +951,6 @@ const isMachineFlockBuiltinAgentOptOutRow = (
   row: MachineFlockRow
 ): row is Extract<MachineFlockRow, { key: MachineFlockBuiltinAgentOptOutKey }> =>
   row.key[0] === 'builtinAgentOptOut';
-
-const isMachineFlockSessionLaunchConfigRow = (
-  row: MachineFlockRow
-): row is Extract<MachineFlockRow, { key: MachineFlockSessionLaunchConfigKey }> =>
-  row.key[0] === 'sessionLaunchConfig';
 
 export function getMachineFlockLocalProjects(
   rows: MachineFlockRowMap
@@ -1358,15 +1381,23 @@ export function deleteAgentConfigFromFlock(
   return true;
 }
 
-export function getMachineFlockSessionLaunchConfig(
-  rows: MachineFlockRowMap,
-  sessionId: SessionId
-): SessionLaunchConfig | undefined {
-  const row = rows[serializeMachineFlockKey(machineFlockKeys.sessionLaunchConfig(sessionId))];
-  if (!row || !isMachineFlockSessionLaunchConfigRow(row)) {
-    return undefined;
+export function clearProviderRateLimitsFromFlock(
+  flock: MachineFlockWritableFlock,
+  agentConfigId: AgentConfigId,
+  nowMs: number
+): boolean {
+  const rows = readMachineFlockRowsFromFlock(flock, {
+    families: ['rateLimit'],
+  });
+  const rateLimitKeys = getProviderRateLimitKeys(rows, agentConfigId);
+  if (rateLimitKeys.length === 0) {
+    return false;
   }
-  return row.value;
+  for (const rateLimitKey of rateLimitKeys) {
+    flock.delete(rateLimitKey, nowMs);
+  }
+  flock.commit();
+  return true;
 }
 
 export function buildSessionLaunchConfig(
@@ -1379,6 +1410,12 @@ export function buildSessionLaunchConfig(
   if (input.magpieGatewayUrl !== undefined)
     config.magpieGatewayUrl = normalizeMagpieGateway(input.magpieGatewayUrl);
   if (input.codexAuth) config.codexAuth = CodexAuthProfileSchema.parse(input.codexAuth);
+  if (input.accountProfile) {
+    config.accountProfile = AgentAccountProfileSchema.parse(input.accountProfile);
+  }
+  if (input.profileSharedAssets === true && hasManagedAccountProfile(config)) {
+    config.profileSharedAssets = true;
+  }
   if (input.customAcp) {
     config.customAcp = input.customAcp;
   }
@@ -1395,21 +1432,6 @@ export function buildSessionLaunchConfig(
     config.worktreeCleanup = input.worktreeCleanup;
   }
   return Object.keys(config).length > 0 ? config : undefined;
-}
-
-export function mergeSessionLaunchConfig(
-  primary: SessionLaunchConfig | undefined,
-  fallback: SessionLaunchConfig | undefined
-): SessionLaunchConfig | undefined {
-  return buildSessionLaunchConfig({
-    codexAuth: primary?.codexAuth ?? fallback?.codexAuth,
-    magpieGatewayUrl: primary?.magpieGatewayUrl ?? fallback?.magpieGatewayUrl,
-    customAcp: primary?.customAcp ?? fallback?.customAcp,
-    runtimeOverrides: primary?.runtimeOverrides ?? fallback?.runtimeOverrides,
-    env: primary?.env ?? fallback?.env,
-    worktreeSetup: primary?.worktreeSetup ?? fallback?.worktreeSetup,
-    worktreeCleanup: primary?.worktreeCleanup ?? fallback?.worktreeCleanup,
-  });
 }
 
 export function getSessionLaunchConfigLegacyFields(
@@ -1475,11 +1497,11 @@ export function writeMachineFlockRowToFlock(
   }
   const persisted =
     normalized.key[0] === 'agentConfig'
-      ? encodeCodexProfileConfig(normalized.value as AgentConfigMeta)
+      ? encodeAgentAccountProfileConfig(normalized.value as AgentConfigMeta)
       : normalized.key[0] === 'providerSetup'
         ? {
             ...(normalized.value as ProviderSetupTask),
-            config: encodeCodexProfileConfig((normalized.value as ProviderSetupTask).config),
+            config: encodeAgentAccountProfileConfig((normalized.value as ProviderSetupTask).config),
           }
         : normalized.value;
   flock.set(normalized.key, persisted, nowMs);
@@ -1538,8 +1560,6 @@ export function writeAcpModelConfigOptionsToFlock(
     ) {
       continue;
     }
-    // Current selections are session state, not a distinct static shape.
-    // Reuse an already observed same-runtime shape even on a model's first answer.
     const content = JSON.stringify(stored);
     const baseId = sharedShape ?? getAcpConfigOptionsShapeId(stored);
     let shapeId = baseId;
@@ -1705,6 +1725,10 @@ export function parseMachineFlockRow(
       const result = McpMachineReadinessSchema.safeParse(value);
       return result.success ? { key: parsedKey.key, value: result.data } : undefined;
     }
+    case 'mcpDefault': {
+      const preference = normalizeMcpDefaultSelection(value);
+      return preference ? { key: parsedKey.key, value: preference } : undefined;
+    }
     case 'acpModelCapability':
       return isAcpModelCapabilities(value) ? { key: parsedKey.key, value } : undefined;
     case 'acpModelConfigOptions':
@@ -1800,6 +1824,18 @@ const normalizeSessionLaunchConfig = (value: unknown): SessionLaunchConfig | und
     const profile = CodexAuthProfileSchema.safeParse(value.codexAuth);
     if (!profile.success) return undefined;
     config.codexAuth = profile.data;
+  }
+  if (!isMissing(value.accountProfile)) {
+    if (config.codexAuth) return undefined;
+    const profile = AgentAccountProfileSchema.safeParse(value.accountProfile);
+    if (!profile.success) return undefined;
+    config.accountProfile = profile.data;
+  }
+  if (!isMissing(value.profileSharedAssets)) {
+    if (typeof value.profileSharedAssets !== 'boolean') return undefined;
+    if (value.profileSharedAssets === true && hasManagedAccountProfile(config)) {
+      config.profileSharedAssets = true;
+    }
   }
   if (!isMissing(value.magpieGatewayUrl)) {
     if (!isMagpieGatewayUrl(value.magpieGatewayUrl)) return undefined;
@@ -2008,6 +2044,7 @@ const normalizeLocalProjectMeta = (value: unknown): LocalProjectMeta | undefined
   const project: LocalProjectMeta = {
     id: value.id as LocalProjectId,
     name: value.name,
+    annotations: readPluginAnnotations(value.annotations),
     rootPath: value.rootPath,
     createdAtMs: value.createdAtMs,
   };
@@ -2023,12 +2060,15 @@ const normalizeLocalProjectMeta = (value: unknown): LocalProjectMeta | undefined
   if (typeof value.standaloneVisible === 'boolean') {
     project.standaloneVisible = value.standaloneVisible;
   }
-  // A malformed remote is dropped rather than rejecting the project.
   if (
     typeof value.githubRepoFullName === 'string' &&
     /^[\w.-]+\/[\w.-]+$/.test(value.githubRepoFullName)
   ) {
     project.githubRepoFullName = value.githubRepoFullName;
+  }
+  const normalizedRemoteRepo = normalizeRemoteRepoRef(value.remoteRepo);
+  if (normalizedRemoteRepo) {
+    project.remoteRepo = normalizedRemoteRepo;
   }
   if (typeof value.git === 'boolean') {
     project.git = value.git;
@@ -2110,7 +2150,7 @@ const normalizeAgentConfigMeta = (value: unknown): AgentConfigMeta | undefined =
     return undefined;
   }
 
-  const config = {
+  let config = {
     id: value.id as AgentConfigId,
     machineId: value.machineId as MachineId,
     name: value.name,
@@ -2156,6 +2196,8 @@ const normalizeAgentConfigMeta = (value: unknown): AgentConfigMeta | undefined =
     if (typeof value.brandId !== 'string') return undefined;
     config.brandId = value.brandId as AgentConfigMeta['brandId'];
   }
+  if (value.needsReview === true) config.needsReview = true;
+  if (isAgentAccountKind(value.accountKind)) config.accountKind = value.accountKind;
   if (!isMissing(value.sessionDefaults)) {
     const sessionDefaults = normalizeAgentSessionDefaults(value.sessionDefaults);
     if (sessionDefaults) config.sessionDefaults = sessionDefaults;
@@ -2165,13 +2207,26 @@ const normalizeAgentConfigMeta = (value: unknown): AgentConfigMeta | undefined =
     const profile = CodexAuthProfileSchema.safeParse(value.codexAuth);
     if (!profile.success) return undefined;
     config.codexAuth = profile.data;
+  }
+
+  if (!isMissing(value.accountProfile)) {
+    if (config.codexAuth) return undefined;
+    const profile = AgentAccountProfileSchema.safeParse(value.accountProfile);
+    if (!profile.success) return undefined;
+    config.accountProfile = profile.data;
+  }
+
+  if (!isMissing(value.profileSharedAssets)) {
+    if (typeof value.profileSharedAssets !== 'boolean') return undefined;
+    if (value.profileSharedAssets === true && hasManagedAccountProfile(config)) {
+      config.profileSharedAssets = true;
+    }
+  }
+
+  if (hasManagedAccountProfile(config)) {
+    config = stripManagedProfileLegacyGuards(config);
     try {
-      if (
-        config.runtimeOverrides?.codexPath === CODEX_PROFILE_LEGACY_LAUNCH_GUARD &&
-        Object.keys(config.runtimeOverrides).length === 1
-      )
-        delete config.runtimeOverrides;
-      assertManagedCodexProfileConfig(config);
+      assertManagedAgentAccountProfileConfig(config);
     } catch {
       return undefined;
     }
@@ -2181,11 +2236,7 @@ const normalizeAgentConfigMeta = (value: unknown): AgentConfigMeta | undefined =
 };
 
 const isProviderSetupStatus = (value: unknown): value is ProviderSetupStatus =>
-  value === 'queued' ||
-  value === 'preparing-runtime' ||
-  value === 'verifying' ||
-  value === 'awaiting-auth' ||
-  value === 'failed';
+  (PROVIDER_SETUP_STATUSES as readonly unknown[]).includes(value);
 
 const isProviderSetupFailureCode = (value: unknown): value is ProviderSetupFailureCode =>
   value === 'runtime-unavailable' ||
@@ -2494,8 +2545,6 @@ export function writeSorbetStoreMirrorToFlock(
   return changed;
 }
 
-import { encodeCodexProfileConfig, CODEX_PROFILE_LEGACY_LAUNCH_GUARD } from './codex-auth-profile';
-
 export function getMachineFlockMemories(
   rows: MachineFlockRowMap,
   machineId: MachineId
@@ -2561,4 +2610,17 @@ export function writeMcpReadinessToFlock(
   flock.set(machineFlockKeys.mcpReadiness(mcpServerId), value, nowMs);
   flock.commit();
   return true;
+}
+
+const isMcpDefaultRow = (
+  row: MachineFlockRow | undefined
+): row is { key: MachineFlockMcpDefaultKey; value: McpDefaultSelection } =>
+  row?.key[0] === 'mcpDefault';
+
+/** This machine's own default MCP selection, or undefined when inheriting workspace defaults. */
+export function getMachineFlockMcpDefault(
+  rows: MachineFlockRowMap
+): McpDefaultSelection | undefined {
+  const row = rows[serializeMachineFlockKey(machineFlockKeys.mcpDefault())];
+  return isMcpDefaultRow(row) ? row.value : undefined;
 }

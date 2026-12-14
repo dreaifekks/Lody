@@ -1,3 +1,4 @@
+import { LocalGitHubSettings } from './local-github-settings';
 import {
   useGithubWorkspaceQuery,
   useGithubWorkspaceMutation,
@@ -21,7 +22,12 @@ import { toast } from '@/lib/toast';
 import { useSettingsDataCache, type SettingsWorkspaceRepoWithStatus } from './settings-data-cache';
 import { MobileIntegrationsSettings } from '@/components/mobile/mobile-integrations-settings';
 import { GitHubSettingsView } from './github-settings-view';
-import { LocalGitHubSettings } from './local-github-settings';
+import { GitLabIntegrationPanel } from './machine-git-hosts';
+import { SettingsLineTabs } from './settings-line-tabs';
+import { settingsSurface as surface } from './surface';
+import { useInSettingsPane } from './settings-page-header';
+import { settingsRecordsCard } from './compact-layout';
+import { getGitHostPresentation } from '@/lib/git-host-presentation';
 import { isElectronRenderer } from '@/lib/electron';
 import { openExternalUrl } from '@/lib/native-browser';
 import { getPersonalGitHubAuthorizationUrl } from '@/components/settings/github-personal-authorization';
@@ -105,6 +111,20 @@ const styles = stylex.create({
     alignSelf: { default: 'flex-start', '@media (min-width: 40rem)': 'auto' },
   },
   authorizeIcon: { width: '14px', height: '14px' },
+  integrationsShell: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[4],
+    minWidth: 0,
+  },
+  tabIcon: { width: '14px', height: '14px', flexShrink: 0 },
+  localGitHubNote: {
+    margin: 0,
+    padding: space[4],
+    fontSize: '13px',
+    lineHeight: 1.5,
+    color: colors.secondaryLabel,
+  },
 });
 
 export type GitHubPersonalIdentityAuthorizationState = 'missing' | 'authorized' | 'expired';
@@ -210,18 +230,65 @@ export function GitHubPersonalIdentitySettingsCard({
   );
 }
 
-/**
- * 集成设置组件
- * 用于管理第三方服务集成，如 GitHub App，支持移动端响应式布局
- */
+type GitIntegrationProviderTab = 'github' | 'gitlab';
+
 export function IntegrationsSettingsComponent() {
-  // Registry-level gating already hides the GitHub tab without either
-  // capability; safety net for deep links.
+  const { t } = useTranslation();
+  const inSettingsPane = useInSettingsPane();
+  const localGitHub = useAppCapability('localGitHubCredential');
   const githubIntegrationAvailable = useAppCapability('githubIntegration');
-  const localGitHubCredentialAvailable = useAppCapability('localGitHubCredential');
-  if (githubIntegrationAvailable) return <CloudIntegrationsSettings />;
-  if (localGitHubCredentialAvailable) return <LocalGitHubSettings />;
-  return null;
+  const [activeProvider, setActiveProvider] = useState<GitIntegrationProviderTab>(() =>
+    githubIntegrationAvailable || localGitHub ? 'github' : 'gitlab'
+  );
+
+  const GitHubBrandIcon = getGitHostPresentation('github').BrandIcon;
+  const GitLabBrandIcon = getGitHostPresentation('gitlab').BrandIcon;
+
+  const tabs = useMemo(
+    () => [
+      {
+        id: 'github' as const,
+        label: 'GitHub',
+        leading: <GitHubBrandIcon {...stylex.props(styles.tabIcon)} aria-hidden="true" />,
+      },
+      {
+        id: 'gitlab' as const,
+        label: 'GitLab',
+        leading: <GitLabBrandIcon {...stylex.props(styles.tabIcon)} aria-hidden="true" />,
+      },
+    ],
+    [GitHubBrandIcon, GitLabBrandIcon]
+  );
+
+  return (
+    <div {...stylex.props(inSettingsPane && surface.container, styles.integrationsShell)}>
+      <SettingsLineTabs
+        tabs={tabs}
+        current={activeProvider}
+        onChange={setActiveProvider}
+        ruled
+        label={t('settings.subpages.gitIntegrations', 'Git integrations')}
+      />
+      {activeProvider === 'github' ? (
+        githubIntegrationAvailable ? (
+          <CloudIntegrationsSettings />
+        ) : localGitHub ? (
+          <LocalGitHubSettings />
+        ) : (
+          <section {...stylex.props(settingsRecordsCard)}>
+            <p {...stylex.props(styles.localGitHubNote)}>
+              {t(
+                'settings.integrations.github.localModeNote',
+                'In local mode, GitHub repositories use your machine’s local Git and gh CLI credentials automatically. GitHub App cloud syncing is not required.'
+              )}
+            </p>
+          </section>
+        )
+      ) : (
+        <GitLabIntegrationPanel />
+      )}
+    </div>
+  );
 }
 
 function CloudIntegrationsSettings() {
@@ -503,6 +570,7 @@ function CloudIntegrationsSettings() {
 
   return (
     <GitHubSettingsView
+      embedded
       installationNotice={
         <GitHubInstallationNotice
           needsAuthorization={

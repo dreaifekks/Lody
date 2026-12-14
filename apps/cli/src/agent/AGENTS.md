@@ -6,7 +6,7 @@ Read [README](README.md), context/acp-protocol.md and context/acp-agent-edit-evi
 ## `agent-client.ts`
 
 - Consume Core extensions via `agentCapabilities._meta.lody`, session `_meta.lody`, and
-  `_lody/...`. Provider compatibility stays in `lody-acp-extension.ts` and `antigravity-*.ts`; consumers stay neutral.
+  `_lody/...`. Provider compatibility stays in `drivers/extensions/lody-extensions.ts` and `antigravity-*.ts`; consumers stay neutral.
 - Grok Always Approve uses `allow_once`, never lasting grants; pending calls drain through
   the durable permission flow on accepted config changes. Questions remain interactive.
 - Builtin Grok must default `clientCapabilities.terminal` to false.
@@ -39,13 +39,19 @@ Read [README](README.md), context/acp-protocol.md and context/acp-agent-edit-evi
 
 ## Launch and runtimes
 
+- Mutate custom Sorbet Provider definitions through the shared service. Close only the requesting connector, never its descendant tree.
+
 - `acp-runner.ts`: spawn + initialize + `newSession`/`loadSession` go through
   `acp-session-start-gate.ts` (default 2, `LODY_MAX_CONCURRENT_ACP_SESSION_STARTS`). Never bypass
   that gate.
-- Builtins use `setting.ts`'s `resolveACPProcessLaunchAsync()`. [Codex profiles](../../../../specs/codex-account-profiles.md)
-  forbid upstream keys in shared/child env. Process records delay deletion, never
-  restrict same-profile concurrency.
-  Catalog scans skip unreadable profiles with one warning per file; selected-account validation stays strict.
+- Builtins use `setting.ts`'s `resolveACPProcessLaunchAsync()`, and isolated profiles use
+  `managed-profile.ts` ([contract](README.md#managed-account-profiles),
+  [Codex](../../../../specs/codex-account-profiles.md),
+  [agents](../../../../specs/agent-account-profiles.md)). Forbid upstream keys, allow
+  in-place re-auth, keep leaf homes real directories, canonicalize `CLAUDE_CONFIG_DIR`,
+  isolate MiniMax (`MINIMAX_DATA_DIR`, NUL guard), exclude Antigravity/Kimi per ToS,
+  keep liveness-guarded two-file leases (never restrict concurrency), and fail closed on
+  logout or missing bound refs. Catalog scans skip unreadable profiles once; selected validation stays strict.
 - DeepSeek Harness is unmanaged: no download/prefetch/override/auth; retain npx argv
   for recovery. On Windows use npm JS, not cmd.exe; keep npm/forwarder/DSH/Job children
   windowless with stdio/env/containment intact. Verify pinned Node in child cwd, without
@@ -96,7 +102,9 @@ Read [README](README.md), context/acp-protocol.md and context/acp-agent-edit-evi
   options and defaults within one serialized-byte budget before progress publication.
 
 - Use initialize auth methods for sign-in, record them on the Provider capability row
-  and let readers select. Machine RPC accepts only persisted Provider configId. Freeze
+  and let readers select. INVARIANT: every `@sorbetai/control` consumer evaluates `sorbet-oauth-flows.ts` first; see its
+  header comment ([decision](../../../../.agents/notes/implemented/feature/2026-11-02-sorbet-acp-authentication.md)).
+- Machine RPC accepts only persisted Provider configId. Freeze
   machine/CLI/agent/launch/env/runtime before spawn or refresh; replies cannot replace it.
 
 ## Capabilities and titles
@@ -115,6 +123,10 @@ Read [README](README.md), context/acp-protocol.md and context/acp-agent-edit-evi
   Isolated generation accepts absent phases, prefers final answers, discards commentary/
   pre-prompt text and sanitizes output. Follow [title rules](README.md#session-titles).
 
+- On-demand `session/generate-title` always runs an isolated scratch ACP session over recent
+  history (even for providers with built-in initial titles), forwards `userExplicitEnv`,
+  strips thinking/internal instructions, redacts tokens, never writes `SessionMeta` or
+  touches `SessionManager`, and never falls back to raw history text on failure.
 - NEVER derive a git ref from prompt text: refs reach the remote and no filter proves a
   prompt secret-free. Worktree sessions keep their allocated ref unless the agent renames it.
 

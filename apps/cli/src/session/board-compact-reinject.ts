@@ -1,4 +1,4 @@
-import type { ContentBlock } from '@agentclientprotocol/sdk';
+import type { ContentBlock } from '@/agent/drivers/protocol-driver';
 import {
   LODY_MAX_CHAIN_DEPTH,
   resolveSessionExecutionInputBlocks,

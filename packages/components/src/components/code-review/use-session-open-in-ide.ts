@@ -108,6 +108,7 @@ export function useSessionOpenInIde(
     if (!session || !canOpenSessionFolder || !session.isWorktree) return null;
     return resolveSessionWorkspacePath({
       sessionId: session.id,
+      project: session.project,
       ownerSessionId: session.parentSessionId,
       isWorktree: true,
       dotlodyPath: machineDotlodyPath,

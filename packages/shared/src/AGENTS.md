@@ -3,8 +3,7 @@
 - New quote spans require `messageQuotes` v1 on the target machine. Execution
   includes the full snapshot as ordinary ACP text, independently of Agent identity.
 
-- The package barrel (`index.ts`) only re-exports and declares types. Put runtime code in a
-  module it re-exports, as `loro-streams-routing.ts` does: a bundle that imports a binding the
+- `index.ts` only re-exports and declares types. Keep runtime code in re-exported modules, as `loro-streams-routing.ts` does: a bundle that imports a binding the
   barrel defines reaches every module the barrel re-exports, and each daemon process then
   evaluates their Zod schemas ([decision](../../../.agents/notes/implemented/architecture/2026-11-21-daemon-memory-footprint.md)).
 
@@ -64,10 +63,10 @@ Parent contracts apply. Before changing MCP catalog serialization, also read
   follow-up. CLI senders of an encrypted workspace use only its signed channel and never
   the plaintext Machine RPC token.
 
-Encrypted Roost owners advertise `e2eeRoostHistory: 1`. Use signed feature requests for
-`session/history-read` and `session/history-write`. Writes admit `accept_input` and
-`accept_input_and_dispatch` with `{sessionId, operation, payload: {entry}}`; the user
-entry carries its signed `e2eeIntent`. Read grants cannot authorize either write.
+Encrypted Roost syncs directly over `lody-ec` (`LSCE v2` `roost-update`, updates only),
+gated by `e2eeRoostStreams` v1; encrypted `session/history-read` and
+`session/history-write` RPCs are removed. User entries (`entry.e2eeIntent`) and
+permission responses (`outcome.e2eeIntent`, kind `4`) verify at execution.
 
 ## Code Collab
 
@@ -85,10 +84,10 @@ entry carries its signed `e2eeIntent`. Read grants cannot authorize either write
 
 ## Workspace MCP / Roles
 
-- Catalog/defaults: workspace Flock; selections: turns. Missing project rows inherit
-  workspace defaults; `[]` disables all. Resolve defaults only at authoring; no machine
-  bindings. Preserve `mcpServerIds: []`; send the driving turn's selection to ACP,
-  never reread history.
+- Catalog/project defaults: workspace Flock; machine defaults: Machine Flock `mcpDefault`;
+  selections: turns. Defaults resolve at authoring in order project > machine > workspace,
+  where `[]` disables all; catalog connections stay unbound to machines. Preserve
+  `mcpServerIds: []`; send the driving turn's selection to ACP, never reread history.
 - MCP/Role catalog writes resolve on local Flock durability, followed by explicit
   upload. Settings neither await nor report upload; its failure never fails or rolls
   back a durable write. CLI reports its sync result. See
@@ -118,13 +117,42 @@ entry carries its signed `e2eeIntent`. Read grants cannot authorize either write
   Alias or unaliased Agent family is unique per Role/machine; menus pin every target; pins
   fail without fallback; freeze at acceptance. Schedules preserve explicit `mcpServerIds`
   including `[]`. [Memory](../../../specs/agent-role-memory.md).
+- `resolveSessionAcpTargetId` never returns `pendingAcpFork` (prevents resume/archive hijacking parent threads); use `resolveForkableAcpOrigin` for native fork and `resolveSessionAcpIdentity` for dispatch mode.
+- Agent-switch contracts: `isAgentIdentityDifferent` intentionally tolerates omitted `agentConfigId` on `candidate`, whereas `areConcreteAgentIdentitiesEqual` is symmetric and trims IDs; every switch-boundary check (replay, fork, edit-and-resend, UI) uses `isAgentSwitchedEntry`. Cross-provider replay stays bounded in memory (`O(1)` retained turns and collected paths), strips `thought` blocks and raw tool/terminal bodies while leaving message prose unredacted (matching conversation export), escapes leading `/command` lines, and downgrades `resume` across `agent_switched` notices. `AgentSwitchedMeta.notSubmittedAcpSessionIds` remains mutable `string[]` for Immer sharing `AgentSwitchedMetaSchema`'s 32-entry cap, and `pendingAgentSwitchHandover` parses forward-compatibly via `resolvePendingAgentSwitchHandover`.
 
-## Message schemas and ACP history (`message-schemas.ts`, `acp/history-apply.ts`)
+## Today headless ops (`today-outline-ops.ts`, `today-types.ts`, `session-link.ts`)
 
-- Wire schemas are strict with `.brand()` ids; keep transport DTOs separate from durable
-  history. ACP extensions retain declared `_meta`/keys; execution config selects declared fields.
-- Apply tool updates as sparse per-toolCallId patches; present content/locations replace
-  previous lists; dedupe replays. Keep one canonical terminal output block merged by overlap
-  in place. Plan/tool status advances monotonically (`null` = no info); retain first `recordedAtMs`.
-- Parse `<thinking>`/`<proposed_plan>` only on standalone lines without cross-block pairing.
-  Prefer explicit fields over best-effort per-provider `rawOutput` quirks.
+- Traverse `outline.getAllNodes()`, never `getSnapshot().visible`, so folded subtrees stay visible and guarded by `recursive`.
+- `hydrateTodayText` skips fenced code and rejects foreign-workspace links; `editTodayOutlineNode` blocks mention drops unless `allowDropMentions` is true.
+- `buildTodayLink` and `parseTodayLink` enforce canonical `userId` and `TodayFocus` encoding.
+
+## Session relations and unread
+
+- Keep `SessionMeta.parentSessionId` (workspace containment for Tabs/Side Chats),
+  `openedBySessionId` (immutable creation provenance, never overwritten on reparent
+  or detach), and `parentConversationId` (`SessionId | null | undefined`, mutable
+  logical parent) strictly separate.
+- Preserve tri-state `null` versus `undefined` across every reader, normalizer, and
+  writer: `parentConversationId: null` means detached standalone (never falling back
+  to `openedBySessionId`), and `unreadMessageAt: null` means quiet Agent-consumed
+  session (never falling back to `lastMessageAt`); normalize through
+  `resolveSessionLogicalParentId` and `normalizeUnreadMessageAt`.
+- `session-relations.ts` is the sole authority for relation traversal and validation:
+  `resolveSessionTreeParentId` enforces containment precedence (`parentSessionId`
+  over logical parent), `validateSetParentConversation` and
+  `filterValidParentConversationCandidates` reject child Tabs, archived targets,
+  self-parenting, and cycles, and `collectSessionArchiveTargets` /
+  `collectSessionTreeTargets` drive operation-target discovery.
+- `_lodyStandaloneCreate: true` on `SessionTurnInputConfig` applies to the initial
+  created turn only and is never inherited onto follow-up turns.
+  `LodyOperationItemSchema` enforces `standalone: true` XOR `assistantTurnId`.
+- `computeActivityWatermarkPatch` in `status-view/meta.ts` is the sole monotonic
+  patch planner for `lastMessageAt`, `unreadMessageAt`, `settledAt`, and
+  `snoozedUntil`.
+
+## ACP history application
+
+Before changing ACP history application or its provider payload consumers, read
+[the ACP contracts](acp/AGENTS.md).
+
+See [agent-domain contracts](agent-domain/AGENTS.md) for the protocol-neutral subpath.

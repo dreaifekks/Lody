@@ -87,6 +87,7 @@ export function SessionFileScope({
   const isLocalMachine = Boolean(localMachineId) && session.machineId === localMachineId;
   const workspacePath = resolveSessionWorkspacePath({
     sessionId,
+    project: session.project,
     ownerSessionId: session.parentSessionId,
     isWorktree: session.isWorktree,
     dotlodyPath: resolveMachineDotlodyPath(machineFlockRows, isLocalMachine ? localHomeDir : null),

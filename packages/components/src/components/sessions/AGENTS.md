@@ -8,9 +8,9 @@ Read [README](README.md) and these rules.
 - One `SessionTabBar` gates traffic-light insets on `!useElectronFullscreen()`.
   Hide IDE/share pills below `SESSION_PAGE_HEADER_PILLS_MIN_WIDTH_PX`, retaining `⋯`.
 - Tabs share `TAB_PILL_*_CLASS`, never `--tab-active`/`--tab-inactive`.
-- One tab slot orders waiting > background > working > unread > agent icon.
+- One tab slot orders waiting > background > working > unseen failed > unread > agent icon.
   Test `isWaiting` first; `backgroundTaskState: background` shows the calm breathing ring.
-  `sessionHasUnreadMessages` excludes closed/archived output.
+  `sessionHasUnreadMessages` and `hasUnseenFailedLatestTurn` excludes closed/archived output.
 - `?tab` owns selection, never mirrored state. Shared closure may select a neighbour
   or draft. Close writes only `isTabClosed`; reopen clears it without unarchiving.
 - Read [Cmd/Ctrl+W rules](../../lib/commands/AGENTS.md).
@@ -19,15 +19,20 @@ Read [README](README.md) and these rules.
 
 ## Opener provenance
 
-- Keep `openedBySessionId` (precise opener) distinct from `openedByRowSessionId`
-  (row). `buildSidebarOpenerRowResolver` walks `parentSessionId` to root using
-  `allActiveSessions`, never visible rows; `parentSessionId` children stay out of
-  `sessionListAtom`.
+- Keep `openedBySessionId` / `openerRootSessionId` (immutable creation provenance)
+  distinct from `parentConversationId` / `openedByRowSessionId` (mutable logical parent
+  row, where `null` detaches without falling back). `resolveSidebarLogicalParentRowId`
+  and `resolveSidebarOpenerProvenanceRootId` live in `lib/session-opened-by-tree.ts`;
+  `buildSidebarOpenerRowResolver` walks `parentSessionId` to root using sidebar
+  `allActiveSessions`, never visible rows. Preserve the precise opener and independent
+  child workspace; `parentSessionId` children stay out of `sessionListAtom` rows.
 
 ## [Shell](../../../../../.agents/docs/sessions-side-panel.md)
 
 - File/diff/browser/PR viewers are closeable right-panel tabs, never conversation
   splits. `sidePanelTabs` owns order/close fallback.
+  Registry, stacking-context (`desktopPanelShell`), and detached-window invariants live in
+  [side-panel/AGENTS.md](side-panel/AGENTS.md).
 - Side Chats are durable children using `childSessionPlacement: 'side-panel'`.
   They roll into the parent row, have no top/sidebar row and mount lazily.
   Only tab close deletes them.
@@ -44,13 +49,7 @@ Read [README](README.md) and these rules.
   cannot open private LAN; only the address bar may.
 - Preload one bounded frame after live confirmation. Require atomic moves, no
   polling and cleanup that remains safe after Browser takeover.
-- Static HTML requires policy-owned `srcdoc`. Scripts follow
-  `getExecutableHtmlPreviewSupport()` plus `scriptsOptedIn` via
-  `useManagedPreviewFrame` only (see sessions-browser.md); else use
-  navigation-stripped HTML with an empty sandbox.
-  The only other executable frame is the consented desktop direct preview in
-  `local-html-preview.tsx` (same doc).
-  Paged HTML may open from disk after consent. Never preview partial text; static frames die with their tab.
+- Static HTML uses policy-owned `srcdoc`; scripts follow `getExecutableHtmlPreviewSupport()` plus `scriptsOptedIn` via `useManagedPreviewFrame`, or consented desktop `local-html-preview.tsx` (see sessions-browser.md). Never preview partial text; frames die with their tab.
 - Encrypted remote controls require protected host features/verified write role,
   never ordinary proofs. Disclose plaintext tunnel bytes.
 - Comments use `runtime.writer.mutatePreviewVisualComments`, never `setState`.
@@ -63,6 +62,14 @@ Read [README](README.md) and these rules.
   error/React stacks. Read receipts require `isVisible`, foreground and interaction.
 - `useSessionActions` checks current Repo metadata for all affected
   targets, including contained/opened sessions, before effects.
+- `RenameSessionDialog` and `ParentConversationPickerHost` mount zero hooks or active-list
+  subscriptions when closed (`target == null`). `RenameSessionDialog` keeps AI title
+  regeneration draft-only until explicit Save, treats unknown presence as non-offline,
+  and fences/cancels in-flight generation on edit, dismiss, or target switch.
+  `ParentConversationPickerDialog` computes cycles over `allActiveSessionsAtom`, filters
+  displayed candidates through `useVisibleSessionMetas` (never leaking private or read-only
+  sessions), captures `useModalContainer()` for mobile Vaul drawers, and closes on runtime
+  switch or unmount. `CurrentSessionRelationsChip` hides `Parent…` when `readOnly` is true.
 - Read-only sessions require authoritative root grants matching the current Meta machine. Mount only the independent reader, preserving preferences, Markdown and references. Never expose machine controls or management. [Boundary](../../../../../specs/session-access.md).
 - Window-top headers use shared drag regions, exempting controls.
 - Retain question drafts through navigation/IME Enter and show failures.
@@ -73,6 +80,7 @@ Read [README](README.md) and these rules.
   selectors; never recompute in composers.
 - Rendering belongs mainly in `../ai-gui/view.tsx`. Conversation `VList` scrolls
   vertically only; wide content owns its scroller.
+- Optimistic forks live in `optimisticForkRegistryAtom` (`use-optimistic-session-fork.ts`): wait on both `docReady` and `metaReady`, abort Send Gate on unmount, and mint fresh IDs on worktree-saga retries.
 
 ## [Run config](../../../../../.agents/docs/sessions-run-config.md)
 
@@ -90,6 +98,7 @@ Read [README](README.md) and these rules.
   runtime config; explicit execution freezes a non-Plan mode.
 - Only `AgentRoleDetailPane` shows pins; `AgentRoleEditorDialog` edits.
   Narrow `ComposerAgentRolePanel` rows put agent/model on the second line.
+- Mid-session agent switching flows through `useSessionAgentSwitch` and `ComposerAgentState`, scopes Role drafts per switch target, clears staged switches on scheduled send, resolves base identity (`pendingSends > mq > history > SessionMeta`), locks `queuedEdit` to its agent/commands, and derives `forkBlockedByAgentSwitch` in `useSessionDocSyncState`.
 
 ## [Dispatch](../../../../../.agents/docs/sessions-live-status.md)
 

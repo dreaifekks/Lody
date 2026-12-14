@@ -78,7 +78,9 @@ rows; Tab navigation retains both the root and exact Tab ids.
 
 `session-machine-info.tsx` shows a monitor icon and machine name on desktop,
 or a compact icon button on mobile. Tap/click (also hover on desktop) opens its
-owner, device and connection details. A machine-only info bar has no raised
+owner, device, connection, and (when online/awake with fresh presence telemetry,
+subscribed lazily while open) CPU, memory, and available disk usage details via
+`MachineResourceSummary`. A machine-only info bar has no raised
 background. The
 [draft Spec](../../../../../specs/composer-machine-owner.md) and
 [decision note](../../../../../.agents/notes/implemented/feature/2026-10-11-composer-machine-info-card.md)
@@ -96,7 +98,7 @@ with the full access description in its accessible name/title.
 | `session-goal-banner.tsx`, `session-goal-control.ts`                         | Goal actions reused by the goal chip                                                                 |
 | `session-plan-bar.tsx`, `session-tasklist-mapping.ts`                        | Plan/tasklist presentation                                                                           |
 | `scheduled-tasks-panel.tsx`                                                  | Scheduled task list reused by the schedule chip                                                      |
-| `session-usage-popover.tsx`                                                  | Context and subscription usage ([display contract](../../../../../specs/session-usage-indicator.md)) |
+| `session-usage-popover.tsx`                                                  | Context and subscription usage ([display note](../../../../../.agents/notes/implemented/bug-fix/2026-10-01-five-hour-usage-indicator.md)) |
 | `pull-request-badge.tsx`, `pr-merge-button.tsx`, `pr-merge-method.ts`        | PR identity and merge split-button                                                                   |
 | `pr-tab-container.tsx`, `pr-tab-view.tsx`, `pr-tab-target.ts`                | PR side-panel tab and target resolution (any GitHub PR, session-isolated)                            |
 | `create-pr-prompt.ts`, `session-pr-prompts.ts`, `session-pr-agent-action.ts` | Agent prompts behind Create PR / Fix CI / Resolve Conflicts                                          |

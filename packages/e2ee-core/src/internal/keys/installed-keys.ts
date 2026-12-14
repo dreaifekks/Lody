@@ -1,9 +1,10 @@
-import { Context, Effect, Exit, HashMap, Layer, Option, Result, Schema, Semaphore } from 'effect';
+import { Context, Effect, Exit, HashMap, Layer, Result, Schema, Semaphore } from 'effect';
 import * as Bytes from '../foundation/bytes';
 import { bytesEqual } from '../foundation/cbor';
 import { copyEpochKeyBytes, disposeEpochKey } from '../foundation/epoch-key';
 import { keyId } from '../foundation/identifiers';
 import { epochHistoryPacket, type LedgerView } from '../ledger';
+import { activeDevice } from '../ledger/policy';
 import { internalViewState } from '../ledger/replay';
 import { VerifiedLedger, type VerifiedLedgerError } from '../ledger/verified-ledger';
 import { makeAdmissionGate, own, ownIdentity } from '../lifecycle';
@@ -48,7 +49,9 @@ export class InstalledKeyError extends Schema.TaggedError<InstalledKeyError>()(
 ) {}
 const fail = (reason: InstalledKeyError['reason']) => new InstalledKeyError({ reason });
 const fromLedger = (error: VerifiedLedgerError) =>
-  fail(error.reason === 'source' ? 'unauthorized' : error.reason);
+  fail(
+    error.reason === 'source' || error.reason === 'upgrade-required' ? 'unauthorized' : error.reason
+  );
 const fromStore = (error: LocalStoreError) =>
   fail(error.reason === 'corrupt' ? 'corrupt' : error.reason === 'closed' ? 'closed' : 'storage');
 
@@ -62,7 +65,7 @@ const validBlob = (blob: unknown): blob is Uint8Array =>
 
 /**
  * Seal and open installed-key blobs for this workspace and device. The body is
- * `purpose ‖ genesis ‖ device ‖ epoch ‖ commitment ‖ key`, protected as a whole
+ * `purpose ‖ genesis ‖ deviceId ‖ epoch ‖ commitment ‖ key`, protected as a whole
  * by {@link KeyProtector}; both directions check the commitment against the
  * newest verified ledger view before and after the native call, and wipe every
  * plaintext buffer once the native call settled. `guard` fails when the owner
@@ -74,7 +77,10 @@ export const makeInstalledKeySealer = Effect.fnUntraced(function* (
   guard: Effect.Effect<void, InstalledKeyError> = Effect.void
 ) {
   const anchor = (yield* WorkspaceScope).genesis;
-  const recipient = ownIdentity(yield* DeviceIdentity).signer.publicKey;
+  const identity = ownIdentity(yield* DeviceIdentity);
+  const recipient = yield* Effect.fromResult(
+    Result.mapError(Bytes.deviceId(identity.ledgerSigner?.deviceId), () => fail('invalid-input'))
+  );
   const ledger = yield* VerifiedLedger;
   const protector = own(yield* KeyProtector);
   const expected = Effect.fnUntraced(function* (epoch: number) {
@@ -237,14 +243,19 @@ export class InstalledEpochKeys extends Context.Service<
           damaged = existing.success;
         } else if (existing.failure.reason !== 'missing-key') return yield* existing.failure;
         const blob = yield* seal(epoch, key);
-        // A replacement must independently open and match the verified epoch commitment.
-        yield* openOwned(epoch, blob);
+        if (damaged) {
+          // A replacement must independently open and match the verified epoch commitment before replacing.
+          yield* openOwned(epoch, blob);
+        }
         yield* gate.guard;
         yield* (
           damaged ? store.replace(epoch, damaged, blob) : store.insertIfAbsent(epoch, blob)
         ).pipe(Effect.mapError(fromStore));
         // Concurrent originals still win; success requires the actual stored key.
-        yield* openOwned(epoch, yield* load(epoch));
+        const stored = yield* load(epoch);
+        if (!damaged || !bytesEqual(stored, blob)) {
+          yield* openOwned(epoch, stored);
+        }
         return undefined;
       });
 
@@ -267,14 +278,14 @@ export class InstalledEpochKeys extends Context.Service<
 }
 
 /** Commitment for `epoch` if `recipient` is an active member device at `view`. */
-function eligibleCommitment(view: LedgerView, recipient: Bytes.SigningPublicKey, epoch: number) {
+function eligibleCommitment(view: LedgerView, recipient: Bytes.DeviceId, epoch: number) {
   return Result.gen(function* () {
     const packet = yield* Result.mapError(epochHistoryPacket(view, epoch), () =>
       fail('unauthorized')
     );
     const state = internalViewState(view);
     if (!state) return yield* Result.fail(fail('unauthorized'));
-    const device = Option.getOrUndefined(HashMap.get(state.devices, keyId(recipient.toBytes())));
+    const device = activeDevice(state, keyId(recipient.toBytes()));
     if (!device || !HashMap.has(state.members, keyId(device.membershipId.toBytes())))
       return yield* Result.fail(fail('unauthorized'));
     return packet.commitment;
@@ -438,7 +449,8 @@ export class InstalledEpochHistory extends Context.Service<
       });
       const recover = (
         view: LedgerView,
-        minimum = Math.min(1, internalViewState(view)?.epoch.number ?? 1)
+        minimum = Math.min(1, internalViewState(view)?.epoch.number ?? 1),
+        cacheGeneration?: CacheGeneration
       ) =>
         Effect.acquireUseRelease(
           newestInstalled(view, minimum),
@@ -448,8 +460,10 @@ export class InstalledEpochHistory extends Context.Service<
               (keys) =>
                 Effect.gen(function* () {
                   for (const [epoch, key] of keys) {
-                    yield* current();
-                    yield* installed.saveAndReload(epoch, key);
+                    const checked = yield* current();
+                    if (epoch !== startEpoch) yield* installed.saveAndReload(epoch, key);
+                    if (cacheGeneration !== undefined)
+                      cache.put(cacheGeneration, checked, epoch, key);
                   }
                   return [...keys.keys()];
                 }),
@@ -508,7 +522,17 @@ export class InstalledEpochHistory extends Context.Service<
                   const latestState = internalViewState(latestView);
                   if (!latestState || epoch > latestState.epoch.number) return yield* retry.failure;
                   const recoveredGeneration = cache.syncView(latestView);
-                  yield* recover(latestView, epoch + 1);
+                  yield* recover(latestView, epoch + 1, recoveredGeneration);
+                  const recoveredHit = cache.get(epoch);
+                  if (
+                    recoveredHit &&
+                    recoveredGeneration === cache.generation() &&
+                    !gate.isClosed()
+                  ) {
+                    return yield* Effect.fromResult(
+                      Result.mapError(Bytes.epochKey(recoveredHit), () => fail('invalid-input'))
+                    );
+                  }
                   return yield* readAndFinalize(recoveredGeneration, latestView, epoch);
                 })
               );

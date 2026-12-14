@@ -99,6 +99,7 @@ export type AgentRoleFormProps = {
   expandedInstanceId: AgentRoleInstanceId | null;
   onExpandedInstanceChange: (instanceId: AgentRoleInstanceId | null) => void;
   onAddInstance: () => void;
+  onAddAgent?: (machineId: MachineId) => void;
   /** The memory picker for an instance: identities imported on its machine. */
   renderMemory?: (instance: AgentRoleFormInstance) => ReactNode;
   errors: readonly AgentRoleFormError[];
@@ -136,6 +137,7 @@ export function AgentRoleForm({
   expandedInstanceId,
   onExpandedInstanceChange,
   onAddInstance,
+  onAddAgent,
   renderMemory,
   errors,
   submitting = false,
@@ -312,6 +314,7 @@ export function AgentRoleForm({
                     </div>
                     {expanded ? (
                       <InstanceEditor
+                        onAddAgent={onAddAgent}
                         instance={instance}
                         siblings={value.instances}
                         agentFamilyOf={agentFamilyOf}
@@ -359,6 +362,7 @@ export function AgentRoleForm({
  * belonged to the old one.
  */
 function InstanceEditor({
+  onAddAgent,
   instance,
   siblings,
   agentFamilyOf,
@@ -367,6 +371,7 @@ function InstanceEditor({
   onChange,
   memory,
 }: {
+  onAddAgent?: AgentRoleFormProps['onAddAgent'];
   instance: AgentRoleFormInstance;
   siblings: readonly AgentRoleFormInstance[];
   agentFamilyOf: AgentRoleFormProps['agentFamilyOf'];
@@ -468,7 +473,21 @@ function InstanceEditor({
         </Field>
       </div>
       {instance.machineId && agentConfigs.length === 0 ? (
-        <FormMessage tone="warning">{t('settings.agentRoles.form.noAgentConfigs')}</FormMessage>
+        <>
+          <FormMessage tone="warning">{t('settings.agentRoles.form.noAgentConfigs')}</FormMessage>
+          {onAddAgent ? (
+            <Button
+              type="button"
+              size="small"
+              variant="secondary"
+              onClick={() => onAddAgent(instance.machineId!)}
+            >
+              {t('settings.agentRoles.form.addAgentOnMachine', {
+                machine: machines.find((m) => m.machineId === instance.machineId)?.label,
+              })}
+            </Button>
+          ) : null}
+        </>
       ) : null}
       <Field
         label={t('settings.agentRoles.form.alias')}
@@ -598,7 +617,9 @@ function ValueSelect({
       ariaLabel={label}
       value={value}
       options={options}
-      onChange={onChange}
+      onChange={(value) => {
+        if (value !== null) onChange(value);
+      }}
       searchPlaceholder={
         searchPlaceholder ?? t('settings.agent.dialog.optionSearchPlaceholder', 'Search options')
       }

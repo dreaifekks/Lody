@@ -61,21 +61,23 @@ rules in src/{agent,commands,session,mcp,orchestration,preview,lib}.
   paths or ACP cwd. Derive separators from the stored host path, never process.platform;
   cross-machine dotlodyPath must retain its spelling.
   See the [path decision](../../.agents/notes/implemented/bug-fix/2026-09-14-lody-data-dir-path-root.md).
+- Launch local CLI tests with a disposable `HOME`. Fixtures that touch installation state
+  must inject a temporary directory and reject any resolved path outside it before disk I/O.
+  For default-path behavior, mock `os.homedir()` directly instead of stubbing only `HOME`.
 
 ## Coding rules
 
 - Prefer Effect v4 for new/refactored CLI code; follow the [Effect guide](../../.agents/docs/cli-effect-ts.md).
 - Processes use `@lody/shared/node/process` (wiring: `src/platform/process-options`);
   [rules](../../packages/shared/src/node/AGENTS.md), enforced by `check:cli-process-boundary`.
-- Strict tsconfig, no `any` or non-null assertions, Zod at every foreign boundary:
-  context/cli-type-safety.md.
+- Strict tsconfig, no `any` or non-null assertions, Zod at every foreign boundary.
 - Shared start/probe/load promises share only in-flight attempts or successes; a failure must not be
   cached until restart. An unprovable local fact degrades its own action instead of blocking unrelated
   work, and every user-path wait is bounded ([rules](../../.agents/docs/failure-containment.md#rules)).
 - After a remote prompt arrives, only correctness-critical setup may block before ACP
-  `agent.prompt`; never await notifications, analytics, or UI summaries
-  (context/cli-prompt-hot-path.md).
-- Startup order/timing traces: context/cli-startup.md.
+  `agent.prompt`; never await notifications, analytics, or UI summaries.
+- Startup order and timing traces live under `startup.*` spans in `src/commands/start.ts` and
+  `src/lib/lody-fleet.ts`.
 - Daemon logs always retain debug in a 20 MB rotation window. Move per-token/tick logs
   to trace (LODY_LOG_TRACE=1) only if failures remain diagnosable; retain failing/slow
   branches at debug. See the [logging decision](../../.agents/notes/implemented/architecture/2026-09-16-daemon-log-volume.md).
@@ -83,11 +85,13 @@ rules in src/{agent,commands,session,mcp,orchestration,preview,lib}.
 - File logs use `createFileTransport`; a raw `DailyRotateFile` makes a full disk crash the daemon.
 - A sync confirmation that fails on timeout waits ≥ `SYNC_CONFIRMATION_TIMEOUT_MS` (30s); waits
   that continue on timeout may be shorter.
-- Read context/local-agent-ownership.md before changing local ports/sockets, daemon PID state,
-  Electron/daemon startup, Supervisor retries, or Worker shutdown; health probes are observation
-  only and never authorize PID killing.
-- Read context/terminal-output-lifecycle.md before changing ACP terminal notification handling or
-  history compaction.
+- Read [commands lifecycle](src/commands/AGENTS.md#process-and-daemon-lifecycle) and
+  [failure containment](../../.agents/docs/failure-containment.md) before changing local
+  ports/sockets, daemon PID state, Electron/daemon startup, Supervisor retries, or Worker shutdown;
+  health probes are observation only and never authorize PID killing.
+- Read [ACP rules](src/lib/acp/AGENTS.md) and
+  [session-data rules](../../packages/shared/src/session-data/AGENTS.md) before changing ACP
+  terminal notification handling or history compaction.
 
 ## Cross-entry agent contracts
 

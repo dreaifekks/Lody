@@ -88,7 +88,13 @@ vi.mock('@/orchestration/operation-store', async (importOriginal) => {
     ...actual,
     LodyOperationStore: class {
       get inbox() {
-        return mocks.operationInbox();
+        return (
+          mocks.operationInbox() ?? {
+            unreadCompleted: () => ({ members: [], total: 0 }),
+            acknowledgeOperation: () => false,
+            acknowledgeReadAssistantTurns: () => [],
+          }
+        );
       }
       findMatchingRetry = mocks.findMatchingRetry;
       accept = mocks.accept;

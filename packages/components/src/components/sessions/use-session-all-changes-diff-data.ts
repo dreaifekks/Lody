@@ -50,6 +50,7 @@ export function useSessionAllChangesDiffData({
   fileProviderPending = false,
   enabled = true,
   scope = 'branch',
+  refreshToken = 0,
   viewport,
 }: {
   sessionId: SessionId;
@@ -60,6 +61,7 @@ export function useSessionAllChangesDiffData({
   fileProviderPending?: boolean;
   enabled?: boolean;
   scope?: CodeCollabAllChangesScope;
+  refreshToken?: number;
   viewport?: Omit<Parameters<typeof useDiffViewport>[0], 'active' | 'paths'>;
 }): {
   cacheKey: string | null;
@@ -88,12 +90,21 @@ export function useSessionAllChangesDiffData({
   );
 
   const [reloadSeq, setReloadSeq] = useState(0);
+  const [providerChangeSeq, setProviderChangeSeq] = useState(0);
   const reload = useCallback(() => setReloadSeq((value) => value + 1), []);
   const nextBatchRevisionRef = useRef(0);
+  useEffect(() => {
+    if (!enabled || !fileProvider?.subscribeChangedFiles) return undefined;
+    return fileProvider.subscribeChangedFiles(() => {
+      setProviderChangeSeq((value) => value + 1);
+    });
+  }, [enabled, fileProvider]);
   const [batch, setBatch] = useState<{
     revision: number;
     reloadSeq: number;
     sessionId: SessionId;
+    refreshToken: number;
+    providerChangeSeq: number;
     provider: SessionFileProvider;
     pathsKey: string;
     scope: CodeCollabAllChangesScope;
@@ -121,6 +132,7 @@ export function useSessionAllChangesDiffData({
     paths: normalizedPaths,
     priorityPath: viewport?.priorityPath ?? focusPath ?? null,
     scrollContainer: viewport?.scrollContainer ?? null,
+    isPathOpen: viewport?.isPathOpen,
   });
   const deferredData = useSessionConversationDiffData({
     sessionId,
@@ -189,6 +201,8 @@ export function useSessionAllChangesDiffData({
           sessionId,
           provider: fileProvider,
           reloadSeq,
+          refreshToken,
+          providerChangeSeq,
           pathsKey: normalizedPathsKey,
           scope,
           inline,
@@ -299,16 +313,32 @@ export function useSessionAllChangesDiffData({
       cancelled = true;
       controller?.abort();
     };
-    // Refetch when the session, provider (file-index/list changed → D4), path set or
-    // the comparison scope changes.
+    // Refetch when the session, provider, its changed-file revision advances, the caller bumps
+    // refreshToken, path set changes, or the comparison scope changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [enabled, fileProvider, normalizedPathsKey, scope, reloadSeq, sessionId]);
+  }, [
+    enabled,
+    fileProvider,
+    normalizedPathsKey,
+    scope,
+    reloadSeq,
+    refreshToken,
+    providerChangeSeq,
+  ]);
 
+  const activeLoadPaths = viewport ? batchViewport.loadPaths : (loadFilePaths ?? normalizedPaths);
   const hasAllResolved = useMemo(
     () => normalizedPaths.every((path) => Boolean(resolvedByPath[path])),
     [normalizedPaths, resolvedByPath]
   );
-  const isPanelLoading = normalizedPaths.length > 0 && !isDiffUnavailable && !hasAllResolved;
+  const hasAllActiveResolved = useMemo(
+    () => currentBatch !== null && activeLoadPaths.every((path) => Boolean(resolvedByPath[path])),
+    [activeLoadPaths, currentBatch, resolvedByPath]
+  );
+  const isPanelLoading =
+    normalizedPaths.length > 0 &&
+    !isDiffUnavailable &&
+    (viewport || loadFilePaths ? !hasAllActiveResolved : !hasAllResolved);
   const unavailableMessage = currentBatch?.unavailableMessage ?? null;
   const batchReady =
     currentBatch !== null &&
@@ -334,6 +364,8 @@ export function useSessionAllChangesDiffData({
       enabled &&
       (currentBatch === null ||
         currentBatch.reloadSeq !== reloadSeq ||
+        currentBatch.refreshToken !== refreshToken ||
+        currentBatch.providerChangeSeq !== providerChangeSeq ||
         currentBatch.pathsKey !== normalizedPathsKey),
   };
 }

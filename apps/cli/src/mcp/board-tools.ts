@@ -35,7 +35,7 @@ import { getSessionCommandEnvironment } from '@/lib/session-command-environment'
 import { listAliveSessionMetas } from '@/lib/command-runtime';
 import { resolveContainedUploadPath } from '@/lib/session-file-attachments';
 import { extractVisibleTurnText } from '@/orchestration/board-fold-opening';
-import { createSessionBackend } from '@/session/session-backend';
+import { openSessionReadPort } from '@/session/session-backend';
 import type { createSessionToolRegistrar } from './session-tool-router';
 import type { McpSessionContext } from './lody-mcp-server';
 
@@ -396,14 +396,14 @@ export function registerBoardTools(
             } else {
               const charOffset =
                 'charOffset' in input && input.charOffset !== undefined ? input.charOffset : 0;
-              const coordinatorDoc = await manager.getOrCreateSessionDoc(
-                board.coordinatorSessionId
+              const backend = await openSessionReadPort(
+                manager,
+                board.coordinatorSessionId,
+                coordinatorMeta
               );
-              const backend = await createSessionBackend(coordinatorDoc, coordinatorMeta);
-              const historyCount = await backend.readHistoryCount();
               const rangeIds: string[] = [];
-              if (node.meta.turnRange.turnCount > 0 && historyCount > 0) {
-                const directory = await backend.readHistoryDirectory(0, historyCount);
+              if (node.meta.turnRange.turnCount > 0) {
+                const directory = await backend.readHistoryDirectory(0, Number.MAX_SAFE_INTEGER);
                 let startIdx = -1;
                 let endIdx = -1;
                 for (let idx = 0; idx < directory.length; idx++) {

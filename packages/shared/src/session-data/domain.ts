@@ -167,6 +167,8 @@ export type SessionHistoryMetadata = SessionDirectoryScalars &
 export const SESSION_DIRECTORY_INPUT_CONFIG_KEYS = [
   'chainDepth',
   '_lodyDeliveryKind',
+  '_lodyStandaloneCreate',
+  'agentConfigId',
   'agentRoleId',
   'agentRoleRevision',
   'agentRoleSnapshot',

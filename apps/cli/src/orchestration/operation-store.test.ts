@@ -1477,7 +1477,7 @@ describe('LodyOperationStore', () => {
             status: 'succeeded' as const,
             target: { sessionId: `target-${index}` as SessionId, userTurnId: `turn-${index}` },
             assistantTurnId: `assistant:turn-${index}`,
-            output: previewOutput(text, 8 * 1024, {
+            output: previewOutput(text, 16 * 1024, {
               sessionId: `target-${index}`,
               turnId: `assistant:turn-${index}`,
             }),
@@ -1494,7 +1494,7 @@ describe('LodyOperationStore', () => {
           throw new Error('expected preview');
         const original = Array.from(outputs[index] ?? '');
         const { from, to } = item.output.omitted;
-        expect(Buffer.byteLength(item.output.text, 'utf8')).toBeLessThan(8 * 1024);
+        expect(Buffer.byteLength(item.output.text, 'utf8')).toBeLessThan(16 * 1024);
         expect(item.output).toMatchObject({
           totalChars: original.length,
           continue: {
@@ -1775,7 +1775,7 @@ describe('Board report transactions', () => {
       const pending = store.inbox.pending(scope.workspaceId);
       expect(pending).toHaveLength(1);
       const batch = store.inbox.prepare(pending[0]!.input, 'owner', pending[0]!.intentId)!;
-      expect(batch).toMatchObject({ memberCount: 2, chainDepth: 3 });
+      expect(batch).toMatchObject({ memberCount: 2, chainDepth: 2 });
       const fresh = { ...input, inputId: 'fresh-human' };
       expect(store.inbox.accept(fresh)).toBe(true);
       const humanBatch = store.inbox.prepare(fresh, 'owner')!;

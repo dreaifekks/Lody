@@ -2,17 +2,23 @@
 vi.mock('@/lib/desktop-window', () => ({ desktopWindowId: () => '' }));
 // The security-code card links to public docs; the route never opens it here.
 vi.mock('@/lib/native-browser', () => ({ openExternalUrl: async () => true }));
+import { addPhonePromptOffered } from '../src/lib/e2ee-add-phone-prompt';
 import { unexpectedE2eeWorkspaceOperation } from './fixtures/e2ee-workspaces';
+import { approverHost, NOW } from './e2ee-account-pairing-test-helpers';
+import { ForceDesktopLayoutProvider } from '../src/hooks/use-mobile';
 import { act, createElement, Fragment, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import vector from '../../e2ee-core/test/ledger-v1-vector.json';
+import { ledgerVector as vector, roleChangeRecords } from './e2ee-ledger-vector';
 import {
   Bytes,
+  RECORD_SIGNATURE_CONTEXT,
+  encodeCbor,
   exportVerifiedState,
   hashRecordBytes,
   verifyLedger,
 } from '@lody/e2ee-core/protocol';
+import { testDevice } from '../../e2ee-core/test/ledger-devices';
 import type {
   PlatformE2eeWorkspaces,
   E2eeRuntimeLedgerView,
@@ -140,10 +146,7 @@ vi.mock('@/components/pages/e2ee-ledger-audit', () => ({
   E2eeLedgerAudit: ({ workspaceId }: { workspaceId: string }) =>
     fixture.showTools ? createElement('aside', { 'data-audit': workspaceId }) : null,
 }));
-import {
-  saveE2eeGenesisPin,
-  readObservedLedgerCheckpoint,
-} from '../src/lib/e2ee-workspace-storage';
+import { saveE2eeGenesisPin, readObservedLedgerTip } from '../src/lib/e2ee-workspace-storage';
 import { Route } from '../src/routes/workspace/e2ee/$workspaceId';
 import { E2eeWorkspaceConsole } from '../src/components/pages/e2ee-workspace-console';
 import { writePreferredWorkspaceSlug } from '../src/lib/workspace';
@@ -156,9 +159,27 @@ import { capturePage } from '../../e2ee-client/src/runtime-input';
   globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }
 ).IS_REACT_ACT_ENVIRONMENT = true;
 const workspaceId = 'workspace-native';
-const raw =
-  '82860158208a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c58200202020202020202020202020202020202020202020202020202020202020202500303030303030303030303030303030358200404040404040404040404040404040404040404040404040404040404040404582005050505050505050505050505050505050505050505050505050505050505055840116dc6d18360ac4d1020a255f4c4589f2bd533b045db20794f431079f298523ab37223a4d861f55ca506abb41876e2aefada1ee6931e9ca7e89c6a6235901a03';
-const bytes = new Uint8Array(raw.match(/../g)!.map((value) => Number.parseInt(value, 16)));
+// A synthetic v2 genesis: the creator's key bundle and composite control signature.
+const bytes = (() => {
+  const fill = (size: number, value: number) => new Uint8Array(size).fill(value);
+  const owner = testDevice(1);
+  const body = [
+    2,
+    1,
+    [
+      owner.bundle.controlPublicKey,
+      owner.bundle.signingPublicKey,
+      owner.bundle.encryptionPublicKey,
+      owner.bundle.transportPublicKey,
+    ],
+    fill(32, 2),
+    fill(16, 3),
+    fill(32, 5),
+  ];
+  const bodyBytes = Result.getOrThrow(encodeCbor(body));
+  return Result.getOrThrow(encodeCbor([body, owner.control(RECORD_SIGNATURE_CONTEXT, bodyBytes)]));
+})();
+const raw = Array.from(bytes, (value) => value.toString(16).padStart(2, '0')).join('');
 const hash = hashRecordBytes(bytes);
 const genesisHash = Array.from(hash.toBytes(), (value) => value.toString(16).padStart(2, '0')).join(
   ''
@@ -802,9 +823,17 @@ it.each(['automatic', 'scanned'] as const)(
         return joined;
       },
       close: async () => {},
-      requestAccountPairing: async () => {
+      // Pairing again draws a fresh requester-shown code.
+      requestAccountPairing: async (input: { expiresAt?: number }) => {
         requests += 1;
-        throw new Error('e2ee_network');
+        return {
+          lookupId: 'c3'.repeat(16),
+          direction: 'requester-shows',
+          pairingString: '50M6-HA79-55MT-KTHA-DANE-PAVB-NF38',
+          expiresAt: input.expiresAt,
+          status: 'waiting',
+          workspaces: [{ workspaceId, name: 'Protected', state: 'pending' }],
+        };
       },
       accountPairingRequest: async () => null,
       cancelAccountPairing: async () => {},
@@ -890,6 +919,7 @@ it.each(['automatic', 'scanned'] as const)(
       expect(container.textContent).not.toContain('e2ee.auto.revoked.title');
       expect(container.textContent).not.toContain('e2ee.auto.syncing.title');
       expect(container.textContent).toContain('e2ee.auto.waiting.title');
+      expect(requests).toBe(1);
     } finally {
       automatic.disposeAutomaticPairing();
     }
@@ -1183,6 +1213,7 @@ it('opens the workspace by itself once account pairing joins this device to it, 
   expect(fixture.navigation).toEqual([
     { to: '/$workspaceName/chat', params: { workspaceName: 'protected-home' } },
   ]);
+  expect(addPhonePromptOffered(localStorage, 'account', workspaceId)).toBe(true);
 });
 
 // The host records a join even when its best-effort key round failed, so joined
@@ -1313,7 +1344,7 @@ it.each(['held-native-round', 'late-key-notification'])(
           workspaceName: 'Protected',
           deviceName: 'Synthetic phone',
           expiresAt: Date.now() + 600_000,
-          comparisonCode: '528193',
+          pairingString: '50M6-HA79-55MT-KTHA-DANE-PAVB-NF38',
           phase: installed ? 'joined' : 'syncing',
         };
       },
@@ -1587,9 +1618,10 @@ it.each(['account', 'workspace'] as const)(
   }
 );
 
-// Frozen, independently signed synthetic vector: member admission then Owner promotion.
-function roleLedger(length: 1 | 2 | 3): E2eeRuntimeLedgerView {
-  const records = vector.records.slice(0, length);
+// Genuine v2 records on the vector's genesis and declaration: member admission, then promotion.
+const roleRecords = await roleChangeRecords();
+function roleLedger(length: 2 | 3 | 4): E2eeRuntimeLedgerView {
+  const records = roleRecords.slice(0, length);
   const headHash = records.at(-1)!.hash;
   const view = Result.getOrThrow(
     verifyLedger({
@@ -1620,9 +1652,9 @@ function roleLedger(length: 1 | 2 | 3): E2eeRuntimeLedgerView {
   };
 }
 
-function roleChangePort(initialLength: 1 | 2 = 2) {
+function roleChangePort(initialLength: 2 | 3 = 3) {
   let current = roleLedger(initialLength);
-  const promoted = roleLedger(3);
+  const promoted = roleLedger(4);
   const drain = Promise.withResolvers<void>();
   let readers = 0;
   fixture.port = displayPort(async () => [] as never);
@@ -1680,8 +1712,8 @@ const renderedRoles = () =>
   container.querySelector('[data-member-roles]')?.getAttribute('data-member-roles');
 
 function liveLedgerPort() {
-  const f = roleChangePort(1);
-  let local = roleLedger(1);
+  const f = roleChangePort(2);
+  let local = roleLedger(2);
   let remote = local;
   let changed!: (head: E2eeWorkspaceLedgerHead) => void;
   let failed!: (error: unknown) => void;
@@ -1696,7 +1728,7 @@ function liveLedgerPort() {
       expect(page.recordsHex).toEqual(
         remote.recordsHex.slice(page.startIndex, page.checkpoint.length)
       );
-      local = roleLedger(page.checkpoint.length as 1 | 2 | 3);
+      local = roleLedger(page.checkpoint.length as 2 | 3 | 4);
       return local.status;
     },
   });
@@ -1722,7 +1754,7 @@ function liveLedgerPort() {
       subscribed = false;
     };
   };
-  const notify = (length: 1 | 2 | 3) => {
+  const notify = (length: 2 | 3 | 4) => {
     remote = roleLedger(length);
     changed({
       workspaceId,
@@ -1741,7 +1773,7 @@ function liveLedgerPort() {
     },
     subscribed: () => subscribed,
     local: () => local,
-    nativeAdvance: (length: 1 | 2 | 3) => {
+    nativeAdvance: (length: 2 | 3 | 4) => {
       local = roleLedger(length);
     },
   };
@@ -1754,12 +1786,12 @@ it('publishes a native-ingested hint without fetching or ingesting the same suff
   try {
     await act(async () => root.render(createElement(Component)));
     const before = ingest.mock.calls.length;
-    f.nativeAdvance(2);
-    await act(async () => f.notify(2));
+    f.nativeAdvance(3);
+    await act(async () => f.notify(3));
     expect(renderedRoles()).toBe('member,owner');
     expect(f.requests).toHaveLength(1);
     expect(ingest.mock.calls).toHaveLength(before);
-    await act(async () => f.notify(1));
+    await act(async () => f.notify(2));
     expect(renderedRoles()).toBe('member,owner');
     expect(f.requests).toHaveLength(1);
   } finally {
@@ -1775,17 +1807,17 @@ it('updates remote ledger changes from suffixes, skips unchanged hints and unsub
     await act(async () => root.render(createElement(Component)));
     expect(f.subscribed()).toBe(true);
     expect(renderedRoles()).toBe('owner');
-    await act(async () => f.notify(1));
-    expect(f.requests).toEqual([roleLedger(1).status.position]);
     await act(async () => f.notify(2));
+    expect(f.requests).toEqual([roleLedger(2).status.position]);
+    await act(async () => f.notify(3));
     expect(renderedRoles()).toBe('member,owner');
-    await act(async () => f.notify(2));
-    expect(f.requests).toEqual([roleLedger(1).status.position, roleLedger(1).status.position]);
+    await act(async () => f.notify(3));
+    expect(f.requests).toEqual([roleLedger(2).status.position, roleLedger(2).status.position]);
     expect(f.readers()).toBe(1);
     await act(async () => root.unmount());
     expect(f.subscribed()).toBe(false);
-    await act(async () => f.notify(3));
-    expect(f.local().status.length).toBe(2);
+    await act(async () => f.notify(4));
+    expect(f.local().status.length).toBe(3);
   } finally {
     await act(async () => root.unmount());
     await act(async () => f.drain.resolve());
@@ -1799,11 +1831,11 @@ it('coalesces updates during a suffix read and catches the next head from the ne
     await act(async () => root.render(createElement(Component)));
     const pending = Promise.withResolvers<E2eeWorkspaceHistoryPage>();
     f.hold(pending.promise);
-    await act(async () => f.notify(2));
+    await act(async () => f.notify(3));
     const second = f.page();
     await act(async () => {
-      f.notify(3);
-      f.notify(3);
+      f.notify(4);
+      f.notify(4);
     });
     expect(renderedRoles()).toBe('owner');
     expect(f.requests).toHaveLength(2);
@@ -1811,9 +1843,9 @@ it('coalesces updates during a suffix read and catches the next head from the ne
     await act(async () => pending.resolve(second));
     expect(renderedRoles()).toBe('admin,owner');
     expect(f.requests).toEqual([
-      roleLedger(1).status.position,
-      roleLedger(1).status.position,
       roleLedger(2).status.position,
+      roleLedger(2).status.position,
+      roleLedger(3).status.position,
     ]);
     expect(f.readers()).toBe(1);
   } finally {
@@ -1832,12 +1864,12 @@ it('keeps verified evidence usable on subscription failure and discards a read a
     expect(fixture.management).toBeDefined();
     const pending = Promise.withResolvers<E2eeWorkspaceHistoryPage>();
     f.hold(pending.promise);
-    await act(async () => f.notify(2));
+    await act(async () => f.notify(3));
     const page = f.page();
     await act(async () => root.unmount());
     expect(f.subscribed()).toBe(false);
     await act(async () => pending.resolve(page));
-    expect(f.local().status.length).toBe(1);
+    expect(f.local().status.length).toBe(2);
   } finally {
     await act(async () => root.unmount());
     await act(async () => f.drain.resolve());
@@ -1850,17 +1882,17 @@ it('never publishes an invalid ledger export received after a live hint', async 
   const read = runtime.ledgerView;
   runtime.ledgerView = async (id) => {
     const view = await read(id);
-    return view.status.length === 1 ? view : { ...view, stateHex: '00' };
+    return view.status.length === 2 ? view : { ...view, stateHex: '00' };
   };
   const Component = Route.options.component as () => ReturnType<typeof createElement>;
   try {
     await act(async () => root.render(createElement(Component)));
-    const checkpoint = readObservedLedgerCheckpoint(localStorage, 'account', workspaceId);
-    await act(async () => f.notify(2));
+    const checkpoint = readObservedLedgerTip(localStorage, 'account', workspaceId);
+    await act(async () => f.notify(3));
     expect(renderedRoles()).toBe('owner');
     expect(fixture.management).toBeUndefined();
     expect(container.querySelector('[data-control-state]')?.textContent).toBe('failed');
-    expect(readObservedLedgerCheckpoint(localStorage, 'account', workspaceId)).toEqual(checkpoint);
+    expect(readObservedLedgerTip(localStorage, 'account', workspaceId)).toEqual(checkpoint);
     expect(f.readers()).toBe(1);
   } finally {
     await act(async () => root.unmount());
@@ -1869,10 +1901,10 @@ it('never publishes an invalid ledger export received after a live hint', async 
 });
 
 it('publishes admitted members immediately without retiring the control reader', async () => {
-  const f = roleChangePort(1);
+  const f = roleChangePort(2);
   fixture.realTeam = true;
   let admitted = false;
-  const approved = roleLedger(2);
+  const approved = roleLedger(3);
   f.port.memberProfiles = async () => ({
     workspaceId,
     profiles: admitted
@@ -1903,7 +1935,7 @@ it('publishes admitted members immediately without retiring the control reader',
       admitted = true;
       return { admitted: true, keyPending: true };
     },
-    ledgerView: async () => (admitted ? approved : roleLedger(1)),
+    ledgerView: async () => (admitted ? approved : roleLedger(2)),
     rejectMemberJoin: async () => ({ state: 'rejected' }),
     revokeMemberInvitation: async () => ({ revoked: true }),
   });
@@ -1958,8 +1990,8 @@ it.each(['unavailable', 'invalid-state'] as const)(
     const Component = Route.options.component as () => ReturnType<typeof createElement>;
     try {
       await act(async () => root.render(createElement(Component)));
-      const checkpoint = readObservedLedgerCheckpoint(localStorage, 'account', workspaceId);
-      expect(checkpoint?.length).toBe(2);
+      const checkpoint = readObservedLedgerTip(localStorage, 'account', workspaceId);
+      expect(checkpoint?.length).toBe(3);
       rejectRead = true;
       await act(async () => {
         await expect(fixture.management!.setRole('0b'.repeat(16), 'admin')).rejects.toThrow(
@@ -1970,9 +2002,7 @@ it.each(['unavailable', 'invalid-state'] as const)(
       expect(container.querySelector('[data-control-state]')?.textContent).toBe('failed');
       expect(fixture.management).toBeUndefined();
       expect(renderedRoles()).toBe('member,owner');
-      expect(readObservedLedgerCheckpoint(localStorage, 'account', workspaceId)).toEqual(
-        checkpoint
-      );
+      expect(readObservedLedgerTip(localStorage, 'account', workspaceId)).toEqual(checkpoint);
     } finally {
       await act(async () => root.unmount());
       await act(async () => f.drain.resolve());
@@ -2016,8 +2046,8 @@ it.each(['same-owner', 'account-change', 'workspace-change'] as const)(
         else fixture.workspaceId = 'other-workspace';
         f.drain.resolve();
         runtime.ledgerView = async () => ({
-          ...roleLedger(2),
-          status: { ...roleLedger(2).status, workspaceId: fixture.workspaceId },
+          ...roleLedger(3),
+          status: { ...roleLedger(3).status, workspaceId: fixture.workspaceId },
         });
         await act(async () => root.render(createElement(Component)));
       }
@@ -2034,7 +2064,7 @@ it.each(['same-owner', 'account-change', 'workspace-change'] as const)(
   }
 );
 
-it('opened from Settings keeps the running workspace, closes instead of navigating and releases its reader', async () => {
+it('inside Settings keeps the running workspace, never navigates and releases its reader', async () => {
   const cleared: unknown[] = [];
   const previousClear = fixture.clear;
   fixture.clear = (value: unknown) => {
@@ -2079,26 +2109,15 @@ it('opened from Settings keeps the running workspace, closes instead of navigati
       ingestLedgerRecords: async () => local.status,
     },
   };
-  let closed = 0;
   try {
     await act(async () => {
-      root.render(
-        createElement(E2eeWorkspaceConsole, {
-          workspaceId,
-          presentation: 'modal',
-          onClose: () => {
-            closed += 1;
-          },
-        })
-      );
+      root.render(createElement(E2eeWorkspaceConsole, { workspaceId, presentation: 'encryption' }));
     });
     for (let tick = 0; tick < 10; tick++) await act(async () => {});
     expect(container.textContent).toContain('1');
     expect(leases.has(workspaceId)).toBe(true);
-    // The Settings dialog sits over an open workspace: it must not clear that context.
+    // Settings sits over an open workspace: it must not clear that context.
     expect(cleared).toEqual([]);
-    await act(async () => (container.querySelector('[data-back]') as HTMLButtonElement).click());
-    expect(closed).toBe(1);
     expect(fixture.navigation).toEqual([]);
     await act(async () => root.render(createElement('div')));
     for (let tick = 0; tick < 10; tick++) await act(async () => {});
@@ -2107,6 +2126,111 @@ it('opened from Settings keeps the running workspace, closes instead of navigati
     fixture.clear = previousClear;
   }
 });
+
+it('adds a phone from the Encryption page and stays in Settings', async () => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] });
+  vi.setSystemTime(NOW);
+  try {
+    const host = approverHost();
+    fixture.port = displayPort(async () => [] as never);
+    fixture.port.runtime = {
+      ...host.runtime,
+      account: async () => ({ userId: 'account', source: 'offline' }),
+      recordCreated: async () => {},
+      open: async () => local.status,
+      close: async () => {},
+      readIdentity: async () => ({ workspaceId, genesisHash }),
+      status: async () => local.status,
+      ledgerView: async () => local,
+      ingestLedgerRecords: async () => local.status,
+    };
+    const settle = async () => {
+      for (let tick = 0; tick < 10; tick++) await act(async () => {});
+    };
+    const click = async (id: string) => {
+      const button = document.querySelector<HTMLElement>(`[data-testid="${id}"]`);
+      if (!button) throw new Error(`missing ${id}`);
+      await act(async () => button.click());
+      await settle();
+    };
+    await act(async () =>
+      root.render(
+        createElement(
+          ForceDesktopLayoutProvider,
+          null,
+          createElement(E2eeWorkspaceConsole, { workspaceId, presentation: 'encryption' })
+        )
+      )
+    );
+    await settle();
+    await click('e2ee-add-phone');
+    await act(async () => vi.advanceTimersByTime(3000));
+    await settle();
+    expect(host.approved).toEqual([]);
+    await click('e2ee-add-phone-allow');
+    expect(host.approved).toEqual([['w1', 'w2']]);
+    expect(fixture.navigation).toEqual([]);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it.each([
+  { blocked: false, tab: undefined, target: 'encryption' },
+  { blocked: false, tab: 'recovery', target: 'encryption', section: 'recovery' },
+  { blocked: false, tab: 'members', target: 'people' },
+  // The workspace itself sent the person here: going back would loop.
+  { blocked: true, tab: undefined, target: null },
+  // Waiting for the newest key, it still opens with an older one; with none it does not.
+  { blocked: false, tab: undefined, target: 'encryption', keys: { writeEpoch: 0 } },
+  { blocked: false, tab: undefined, target: null, keys: { writeEpoch: null } },
+] as const)(
+  'sends a workspace that opens from the full-screen page to its settings ($tab, blocked: $blocked, $keys)',
+  async ({ blocked, tab, target, ...rest }) => {
+    fixture.workspaces = {
+      status: 'ready',
+      activeWorkspaceId: workspaceId,
+      workspaces: [{ id: workspaceId, slug: 'protected-home', name: 'Protected', role: 'member' }],
+    };
+    fixture.port = displayPort(async () => [] as never);
+    const status = {
+      ...local.status,
+      hasDeviceCredential: true,
+      ...('keys' in rest ? { hasCurrentKey: false, ...rest.keys } : {}),
+    };
+    fixture.port.runtime = {
+      open: async () => status,
+      status: async () => status,
+      ledgerView: async () => ({ ...local, status }),
+      ingestLedgerRecords: async () => status,
+      recordCreated: async () => {},
+      close: async () => {},
+    } as unknown as NonNullable<PlatformE2eeWorkspaces['runtime']>;
+    await act(async () =>
+      root.render(
+        createElement(E2eeWorkspaceConsole, {
+          workspaceId,
+          presentation: 'page',
+          blocked,
+          ...(tab ? { initialTab: tab } : {}),
+        })
+      )
+    );
+    for (let tick = 0; tick < 10; tick++) await act(async () => {});
+    expect(container.querySelector('[data-control-state]')?.textContent).toBe('1');
+    expect(fixture.navigation).toMatchObject(
+      target
+        ? [
+            {
+              to: `/$workspaceName/settings/${target}`,
+              params: { workspaceName: 'protected-home' },
+              ...('section' in rest ? { search: { section: rest.section } } : {}),
+            },
+          ]
+        : []
+    );
+  }
+);
 
 it('renders automatic pairing before public describe/history settle and retries empty mailbox after Instant QR join', async () => {
   vi.useFakeTimers();
@@ -2154,7 +2278,7 @@ it('renders automatic pairing before public describe/history settle and retries 
           workspaceId,
           workspaceName: 'Protected',
           deviceName: 'Phone',
-          comparisonCode: null,
+          pairingString: null,
           expiresAt: Date.now() + 600_000,
           phase: 'preparing',
         }),

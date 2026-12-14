@@ -38,8 +38,11 @@ import {
 import {
   deriveLocationsFromRawInput,
   deriveLocationsFromToolCallContent,
+  mergeTerminalOutputSnapshot as mergeBoundedTerminalOutputSnapshot,
   stripToolCallContentForHistory,
   truncateToolTextForHistory,
+  truncateUtf8Tail,
+  utf8Head,
 } from './tool-call-history';
 import {
   parseLodyTaskMeta,
@@ -289,7 +292,6 @@ const getToolCallActivityKind = (
  * separate (and larger) limit.
  */
 export const MAX_STORED_TERMINAL_OUTPUT_BYTES = 1024;
-const utf8Encoder = new TextEncoder();
 
 const defaultCreateId = (): string => {
   const maybeCrypto = (globalThis as unknown as { crypto?: { randomUUID?: () => string } }).crypto;
@@ -306,40 +308,13 @@ const canAppendAssistantDeltas = (
 
 /**
  * Keep a valid UTF-8 tail without splitting a Unicode code point.
- *
- * `TextEncoder` is used rather than `String#length`: Loro stores strings as
- * UTF-8 and emoji/CJK text otherwise makes the apparent 1 KiB bound false.
+ * Loro stores strings as UTF-8, so emoji/CJK text is bounded in UTF-8 bytes.
  */
 export const truncateTerminalOutputForHistory = (
   output: string
 ): { output: string; didTruncate: boolean } => {
-  if (
-    output.length <= MAX_STORED_TERMINAL_OUTPUT_BYTES &&
-    utf8Encoder.encode(output).byteLength <= MAX_STORED_TERMINAL_OUTPUT_BYTES
-  ) {
-    return { output, didTruncate: false };
-  }
-
-  let start = output.length;
-  let bytes = 0;
-  while (start > 0) {
-    const previous = output.charCodeAt(start - 1);
-    const beforePrevious = start >= 2 ? output.charCodeAt(start - 2) : 0;
-    const codePointStart =
-      previous >= 0xdc00 &&
-      previous <= 0xdfff &&
-      beforePrevious >= 0xd800 &&
-      beforePrevious <= 0xdbff
-        ? start - 2
-        : start - 1;
-    const codePoint = output.slice(codePointStart, start);
-    const codePointBytes = utf8Encoder.encode(codePoint).byteLength;
-    if (bytes + codePointBytes > MAX_STORED_TERMINAL_OUTPUT_BYTES) break;
-    bytes += codePointBytes;
-    start = codePointStart;
-  }
-
-  return { output: output.slice(start), didTruncate: true };
+  const result = truncateUtf8Tail(output, MAX_STORED_TERMINAL_OUTPUT_BYTES);
+  return { output: result.text, didTruncate: result.truncated };
 };
 
 /** Normalize all streams of one tool call into one shared combined 1 KiB tail. */
@@ -396,28 +371,6 @@ const normalizeTerminalOutputsForHistory = (
 export const MAX_STORED_TERMINAL_COMMAND_BYTES = 1024;
 const TERMINAL_COMMAND_TRUNCATION_MARKER = '…';
 const TERMINAL_COMMAND_TRUNCATION_MARKER_BYTES = 3;
-
-/**
- * The longest head of `value` within `maxBytes` UTF-8 bytes that does not split
- * a code point. Counts in place so a multi-megabyte string is never encoded.
- */
-const utf8Head = (value: string, maxBytes: number): { end: number; bytes: number } => {
-  let end = 0;
-  let bytes = 0;
-  while (end < value.length) {
-    const unit = value.charCodeAt(end);
-    const isPair =
-      unit >= 0xd800 &&
-      unit <= 0xdbff &&
-      end + 1 < value.length &&
-      (value.charCodeAt(end + 1) & 0xfc00) === 0xdc00;
-    const width = unit < 0x80 ? 1 : unit < 0x800 ? 2 : isPair ? 4 : 3;
-    if (bytes + width > maxBytes) break;
-    bytes += width;
-    end += isPair ? 2 : 1;
-  }
-  return { end, bytes };
-};
 
 /** Keep the head of a command and its args within one shared 1 KiB budget. */
 export const truncateTerminalCommandForHistory = <
@@ -906,33 +859,12 @@ const compactAdjacentTextAndThought = (items: MessageContent[]): MessageContent[
   return compacted;
 };
 
-function mergeTerminalOutputSnapshot(current: string, incoming: string): string {
-  if (!incoming) return current;
-  if (!current) return incoming;
-
-  if (incoming.startsWith(current)) {
-    return current + incoming.slice(current.length);
-  }
-
-  if (incoming === current) {
-    return current;
-  }
-
-  if (shouldDedupeChunk(incoming) && current.endsWith(incoming)) {
-    return current;
-  }
-
-  const maxWindow = 4096;
-  const minOverlap = 24;
-  const maxOverlap = Math.min(current.length, incoming.length, maxWindow);
-  for (let overlap = maxOverlap; overlap >= minOverlap; overlap--) {
-    if (current.slice(-overlap) === incoming.slice(0, overlap)) {
-      return current + incoming.slice(overlap);
-    }
-  }
-
-  return incoming;
-}
+const mergeTerminalOutputSnapshot = (current: string, incoming: string): string =>
+  mergeBoundedTerminalOutputSnapshot(current, incoming, {
+    maxWindow: 4096,
+    minOverlap: 24,
+    shouldDedupeSuffix: shouldDedupeChunk,
+  });
 
 export type AgentHistoryTextAppend = {
   turnId: string;
@@ -1189,12 +1121,65 @@ const mergeToolCallMessage = (
         ? incoming.schedulingTimeZone
         : prev.schedulingTimeZone,
     recordedAtMs: prev.recordedAtMs ?? incoming.recordedAtMs,
+    ...(prev.startedAtMs !== undefined || incoming.startedAtMs !== undefined
+      ? { startedAtMs: prev.startedAtMs ?? incoming.startedAtMs }
+      : {}),
+    ...(prev.endedAtMs !== undefined || incoming.endedAtMs !== undefined
+      ? { endedAtMs: prev.endedAtMs ?? incoming.endedAtMs }
+      : {}),
     toolName: incoming.toolName ?? prev.toolName,
     ...(prev.backgroundTaskId !== undefined || incoming.backgroundTaskId !== undefined
       ? { backgroundTaskId: prev.backgroundTaskId ?? incoming.backgroundTaskId }
       : {}),
     ...(mergedMeta !== undefined ? { _meta: mergedMeta } : {}),
     activityKind: incoming.activityKind !== undefined ? incoming.activityKind : prev.activityKind,
+  };
+};
+
+const isTerminalToolStatus = (status: ToolCallMessage['status'] | undefined): boolean =>
+  status === 'completed' || status === 'failed';
+
+/**
+ * Latch live wall-clock execution bounds on a tool call without contaminating
+ * offline external-history imports or counting pre-approval `pending` waits.
+ */
+const stampLiveToolCallTiming = (
+  prev: ToolCallMessage | undefined,
+  current: ToolCallMessage,
+  nowMs: number | undefined
+): ToolCallMessage => {
+  if (nowMs === undefined || !Number.isFinite(nowMs)) {
+    return current;
+  }
+  const status = current.status || 'pending';
+  const unresolvedPermission = Boolean(
+    current.permissionRequest && current.permissionRequest.outcome === undefined
+  );
+  let startedAtMs = prev?.startedAtMs ?? current.startedAtMs;
+  let endedAtMs = prev?.endedAtMs ?? current.endedAtMs;
+
+  if (status === 'in_progress' && !unresolvedPermission && startedAtMs === undefined) {
+    startedAtMs = nowMs;
+  } else if (isTerminalToolStatus(status)) {
+    if (startedAtMs === undefined) {
+      startedAtMs = nowMs;
+    }
+    if (!isTerminalToolStatus(prev?.status) || endedAtMs === undefined) {
+      endedAtMs = Math.max(startedAtMs, nowMs);
+    }
+  }
+
+  if (endedAtMs !== undefined && startedAtMs !== undefined && endedAtMs < startedAtMs) {
+    endedAtMs = startedAtMs;
+  }
+
+  if (startedAtMs === current.startedAtMs && endedAtMs === current.endedAtMs) {
+    return current;
+  }
+  return {
+    ...current,
+    ...(startedAtMs !== undefined ? { startedAtMs } : {}),
+    ...(endedAtMs !== undefined ? { endedAtMs } : {}),
   };
 };
 
@@ -1582,50 +1567,12 @@ const buildToolCallMessageForHistory = (
         timestamp: resolvedTimestamp,
       }
     : null;
-  const updateMeta = (update as ToolCallUpdateWithMeta)._meta;
-  const paSayBaseMeta =
-    previousTool?._meta !== undefined || updateMeta !== undefined
-      ? {
-          ...(previousTool?._meta && typeof previousTool._meta === 'object'
-            ? previousTool._meta
-            : {}),
-          ...(updateMeta && typeof updateMeta === 'object' ? updateMeta : {}),
-          ...((previousTool?._meta &&
-            typeof previousTool._meta === 'object' &&
-            'lody' in previousTool._meta) ||
-          (updateMeta && typeof updateMeta === 'object' && 'lody' in updateMeta)
-            ? {
-                lody: {
-                  ...(previousTool?._meta &&
-                  typeof previousTool._meta === 'object' &&
-                  'lody' in previousTool._meta &&
-                  previousTool._meta.lody &&
-                  typeof previousTool._meta.lody === 'object'
-                    ? (previousTool._meta.lody as Record<string, unknown>)
-                    : {}),
-                  ...(updateMeta &&
-                  typeof updateMeta === 'object' &&
-                  'lody' in updateMeta &&
-                  updateMeta.lody &&
-                  typeof updateMeta.lody === 'object'
-                    ? (updateMeta.lody as Record<string, unknown>)
-                    : {}),
-                },
-              }
-            : {}),
-        }
-      : undefined;
+  // The provider's raw metadata can contain whole file bodies. Keep only the PA projection.
   const paSayMeta = stampedPaSay
-    ? stampPaSayOntoMeta(paSayBaseMeta, stampedPaSay)
+    ? stampPaSayOntoMeta(undefined, stampedPaSay)
     : isPaSay
-      ? {
-          ...(paSayBaseMeta ?? {}),
-          lody: {
-            ...(asRecordOrUndefined(paSayBaseMeta?.lody) ?? {}),
-            paSayTimestamp: firstSeenPaSayTs ?? new Date(paSayFirstSeenMs).toISOString(),
-          },
-        }
-      : (updateMeta ?? previousTool?._meta);
+      ? { lody: { paSayTimestamp: firstSeenPaSayTs ?? new Date(paSayFirstSeenMs).toISOString() } }
+      : undefined;
   return {
     type: 'tool_call',
     toolCallId: update.toolCallId,
@@ -1716,7 +1663,7 @@ export const buildMessageContentFromNotification = (
               isLatest: true,
             },
           ];
-        case 'file':
+        default:
           return [];
       }
     case 'plan_removed':
@@ -1746,6 +1693,11 @@ export type ApplyNotificationOnHistoryOptions = {
   createId?: () => string;
   now?: () => string;
   targetAssistantEntryId?: string;
+  /**
+   * Stamp write-once `startedAtMs` / `endedAtMs` on live streaming tool calls.
+   * Disabled by default so offline external-history replay stays deterministic.
+   */
+  stampToolTimings?: boolean;
 };
 
 /**
@@ -1761,6 +1713,7 @@ class NotificationOnHistoryApplier {
   private readonly createId: () => string;
   private readonly now: () => string;
   private readonly targetAssistantEntryId: string | undefined;
+  private readonly stampToolTimings: boolean;
 
   private readonly parsedItemsByEntryIndex: Array<MessageContent[] | null>;
   private readonly toolCallEntryIndexById = new Map<string, number | null>();
@@ -1779,6 +1732,7 @@ class NotificationOnHistoryApplier {
     this.createId = options.createId ?? defaultCreateId;
     this.now = options.now ?? (() => new Date().toISOString());
     this.targetAssistantEntryId = options.targetAssistantEntryId;
+    this.stampToolTimings = options.stampToolTimings === true;
     this.parsedItemsByEntryIndex = Array.from({ length: history.length }, () => null);
   }
 
@@ -2011,8 +1965,12 @@ class NotificationOnHistoryApplier {
         const previous = run.items[index];
         const tool = previous?.type === 'tool_call' ? previous : undefined;
         const incoming = this.stampSchedulingToolCall(buildToolCallMessageForHistory(update, tool));
+        const merged = this.applyLiveToolTiming(
+          tool,
+          tool ? mergeToolCallMessage(tool, incoming, update.content != null) : incoming
+        );
         const content: Extract<SubagentRunItem, { type: 'tool_call' }> = {
-          ...(tool ? mergeToolCallMessage(tool, incoming, update.content != null) : incoming),
+          ...merged,
           ...(identity.nativeTurnId !== undefined ? { nativeTurnId: identity.nativeTurnId } : {}),
           ...(identity.messageId !== undefined ? { messageId: identity.messageId } : {}),
         };
@@ -2373,6 +2331,14 @@ class NotificationOnHistoryApplier {
     this.changed = true;
   }
 
+  private applyLiveToolTiming(
+    prev: ToolCallMessage | undefined,
+    current: ToolCallMessage
+  ): ToolCallMessage {
+    if (!this.stampToolTimings) return current;
+    return stampLiveToolCallTiming(prev, current, Date.parse(this.now()));
+  }
+
   private upsertToolCall(entryIndex: number, incoming: ToolCallMessage, replaceContent = false) {
     const entry = this.history[entryIndex];
     if (!entry) return;
@@ -2383,12 +2349,15 @@ class NotificationOnHistoryApplier {
     );
     if (toolIndex >= 0) {
       const prevTool = items[toolIndex] as ToolCallMessage;
-      items[toolIndex] = mergeToolCallMessage(prevTool, incoming, replaceContent);
+      items[toolIndex] = this.applyLiveToolTiming(
+        prevTool,
+        mergeToolCallMessage(prevTool, incoming, replaceContent)
+      );
       this.changed = true;
       return;
     }
 
-    items.push({
+    const inserted = this.applyLiveToolTiming(undefined, {
       ...incoming,
       ...(incoming.title ? { title: truncateToolTitleForHistory(incoming.title) } : {}),
       status: incoming.status || 'pending',
@@ -2398,6 +2367,7 @@ class NotificationOnHistoryApplier {
           })
         : undefined,
     });
+    items.push(inserted);
     this.changed = true;
   }
 
@@ -2581,6 +2551,7 @@ export type ApplyMessageContentsBatchOptions = {
   now?: () => string;
   targetAssistantEntryId?: string;
   model?: ModelInfo;
+  stampToolTimings?: boolean;
 };
 
 export const applyMessageContentsBatch = (
@@ -2770,9 +2741,12 @@ export const applyMessageContentsBatch = (
     );
     if (toolIndex >= 0) {
       const prevTool = state.items[toolIndex] as ToolCallMessage;
-      state.items[toolIndex] = mergeToolCallMessage(prevTool, incoming);
+      const merged = mergeToolCallMessage(prevTool, incoming);
+      state.items[toolIndex] = options.stampToolTimings
+        ? stampLiveToolCallTiming(prevTool, merged, Date.parse(now()))
+        : merged;
     } else {
-      state.items.push({
+      const inserted: ToolCallMessage = {
         ...incoming,
         ...(incoming.title ? { title: truncateToolTitleForHistory(incoming.title) } : {}),
         status: incoming.status || 'pending',
@@ -2781,7 +2755,12 @@ export const applyMessageContentsBatch = (
               kind: (incoming.kind ?? undefined) as ToolKind | null | undefined,
             })
           : undefined,
-      });
+      };
+      state.items.push(
+        options.stampToolTimings
+          ? stampLiveToolCallTiming(undefined, inserted, Date.parse(now()))
+          : inserted
+      );
     }
     state.dirty = true;
   };

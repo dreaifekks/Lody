@@ -11,6 +11,7 @@ import type { PublicBrowserService } from '../services/public-browser-service'
 import type { StorageGuard } from '../services/storage-guard'
 import type { TerminalRelay } from '../services/terminal-relay'
 import type { WindowBadgeService } from '../services/window-badge-service'
+import type { AppServerRuntime } from '../services/app-server-runtime'
 
 export type IpcServiceDeps = {
   appIconService: ReturnType<typeof createElectronAppIconService>
@@ -26,6 +27,7 @@ export type IpcServiceDeps = {
   globalShortcutsService: GlobalShortcutsService
   /** `null` on the cloud platform, which has accounts instead of LANs. */
   lanHubStore: LanHubStore | null
+  appServerRuntime?: AppServerRuntime
   getMainWindow: () => BrowserWindow | null
   completeOnboarding: (window: BrowserWindow) => void
   restartOnboarding: (window: BrowserWindow) => void

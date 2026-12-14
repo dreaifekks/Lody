@@ -185,7 +185,6 @@ describe('fileIndexScanWorker', () => {
         maxRawTextBytes: 1024 * 1024,
         entryBudget: 1000,
       });
-      expect(result.status).toBe('ok');
       if (result.kind !== 'full-state' || result.status !== 'ok')
         throw new Error('Missing group state');
       expect(result.allChanges).toMatchObject({
@@ -219,18 +218,18 @@ describe('fileIndexScanWorker', () => {
         fileIndexScanWorker({
           kind: 'full-state',
           workspaceRoot,
-          preferredBaseBranch: 'refs/heads/main',
+          allChanges: { scope: 'branch', baseBranch: 'refs/heads/main' },
           maxRawTextBytes: 1024 * 1024,
           entryBudget: 1000,
         });
       const before = await scan();
-      expect(before.status).toBe('ok');
-      if (before.status !== 'ok') throw new Error('Expected Git scan');
+      if (before.kind !== 'full-state' || before.status !== 'ok')
+        throw new Error('Expected Git scan');
       expect(before.allChanges).toEqual({ 'avatar.txt': { diff: [1, 0] } });
       await git(workspaceRoot, ['update-ref', 'refs/remotes/origin/main', 'HEAD']);
       const merged = await scan();
-      expect(merged.status).toBe('ok');
-      if (merged.status !== 'ok') throw new Error('Expected merged scan');
+      if (merged.kind !== 'full-state' || merged.status !== 'ok')
+        throw new Error('Expected merged scan');
       expect(merged.allChanges).toEqual({});
       expect(merged.fileIndex['avatar.txt']).toBe(true);
     });
@@ -272,7 +271,8 @@ describe('fileIndexScanWorker', () => {
       };
 
       const result = await scan([]);
-      if (result.status !== 'ok') throw new Error('Expected Git scan');
+      if (result.kind !== 'full-state' || result.status !== 'ok')
+        throw new Error('Expected Git scan');
       expect(Object.fromEntries(result.fileTreeEntries)).toEqual(folded);
       expect(result.fileIndex).toMatchObject({
         notes: { kind: 'lazy', ignored: true },
@@ -287,7 +287,8 @@ describe('fileIndexScanWorker', () => {
 
       // `src` is not ignored and `gone` does not exist: neither is read.
       const restored = await scan(['notes/demoday', 'notes', 'src', 'gone']);
-      if (restored.status !== 'ok') throw new Error('Expected Git scan');
+      if (restored.kind !== 'full-state' || restored.status !== 'ok')
+        throw new Error('Expected Git scan');
       expect(Object.fromEntries(restored.fileTreeEntries)).toEqual({
         ...folded,
         'notes/demoday': { kind: 'lazy', ignored: true },
@@ -432,6 +433,7 @@ describe('fileIndexScanWorker', () => {
         entryBudget: 1000,
         recursive: false,
       });
+      if (result.kind !== 'scan') throw new Error('Expected directory scan result');
       const rootPaths = result.entries.map(([file]) => file);
       expect(rootPaths).toEqual(expect.arrayContaining(['README.md', 'src', 'forced.log']));
       expect(Object.fromEntries(result.entries)).toMatchObject({
@@ -448,6 +450,7 @@ describe('fileIndexScanWorker', () => {
         entryBudget: 1000,
         recursive: false,
       });
+      if (nested.kind !== 'scan') throw new Error('Expected nested directory scan result');
       // Rules from the repository root apply to a subdirectory scan.
       expect(Object.fromEntries(nested.entries)).toEqual({
         'src/app.ts': true,
@@ -521,6 +524,7 @@ describe('fileIndexScanWorker', () => {
         entryBudget: 1000,
         recursive: true,
       });
+      if (result.kind !== 'scan') throw new Error('Expected recursive directory scan result');
       const paths = result.entries.map(([file]) => file);
       expect(paths).toEqual(expect.arrayContaining(['README.md', 'src', 'src/app.ts']));
       // The ignored directory stays visible, but none of its children is walked.
@@ -588,9 +592,10 @@ describe('fileIndexScanWorker', () => {
         entryBudget: 1000,
         recursive: true,
       });
+      if (result.kind !== 'scan') throw new Error('Expected recursive directory scan result');
 
       expect(new Map(result.entries)).toEqual(
-        new Map([
+        new Map<string, unknown>([
           ['src', { kind: 'lazy' }],
           ['src/app.ts', true],
           ['src/new.ts', true],

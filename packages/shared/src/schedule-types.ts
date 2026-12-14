@@ -256,7 +256,7 @@ export const ScheduleRegistryRowSchema = ScheduleDefinitionSchema.pick({
   definitionFingerprint: z.string().regex(/^[a-f0-9]{64}$/),
   agentConfigId: z.string().min(1),
   agentRoleId: z.string().min(1).optional(),
-  projectKind: z.enum(['local', 'github']).optional(),
+  projectKind: z.enum(['local', 'github', 'gitlab']).optional(),
   projectKey: z.string().min(1).optional(),
 });
 export type ScheduleRegistryRow = z.infer<typeof ScheduleRegistryRowSchema>;
@@ -298,6 +298,13 @@ export function validateSchedulePrompt(prompt: string): void {
   if (!prompt.trim() || new TextEncoder().encode(prompt).length > SCHEDULE_PROMPT_MAX_BYTES) {
     throw new Error('Schedule prompt must contain text and be at most 32 KiB');
   }
+}
+
+export function isWorkspaceServicePrincipalForWorkspace(
+  userId: string,
+  workspaceId: string
+): boolean {
+  return workspaceId.length > 0 && userId === `svc_ws_${workspaceId}`;
 }
 
 export function scheduleUsesElevatedPermissions(

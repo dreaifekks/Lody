@@ -1,8 +1,8 @@
 import os from 'os';
 import type { ChildProcess } from 'node:child_process';
-import * as acp from '@agentclientprotocol/sdk';
+
 import { z } from 'zod';
-import { ndJsonStream } from '@agentclientprotocol/sdk';
+import { ndJsonStream, ACP_V1_PROTOCOL_VERSION } from '@/agent/drivers/protocol-driver';
 import {
   LODY_EXTENSION_METHODS,
   type LodyVoiceEventNotification,
@@ -23,9 +23,11 @@ import { spawnAcpProcess, terminateAcpProcessTree } from '@/agent/acp-runner';
 import { withAcpSessionStartSlot } from '@/agent/acp-session-start-gate';
 import { getCodexProfileStore, type ResolvedCodexProfile } from '@/agent/codex-profile-store';
 import {
-  codexProfileSpawnEnvironment,
-  registerCodexProfileProcess,
-} from '@/agent/codex-profile-runtime';
+  prepareProfileSpawn,
+  wrapCodexProfile,
+  type PreparedProfileLaunch,
+} from './managed-profile';
+import { connectV1WireDriver, type V1WireConnection } from './drivers/v1/v1-driver';
 import { getLoginShellEnvLegacy } from '@/agent/login-shell-env';
 import {
   mergeACPProcessEnv,
@@ -68,7 +70,7 @@ type VoiceCall = {
 type VoiceHostProcess = {
   configId: AgentConfigId;
   process: ChildProcess;
-  connection: acp.ClientSideConnection;
+  connection: V1WireConnection;
   calls: Set<string>;
   /** Requests in flight that have no call yet: a start, or a voice list. */
   leases: number;
@@ -464,33 +466,28 @@ export class VoiceHost {
       { label: 'codex-voice', logger: this.deps.logger, abortSignal: signal },
       async () => {
         signal.throwIfAborted();
-        const releaseProfile =
-          codexProfile?.profile.mode === 'chatgpt'
-            ? await registerCodexProfileProcess(codexProfile)
-            : undefined;
-        let closeBroker: (() => Promise<void>) | undefined;
+        let prepared: PreparedProfileLaunch | undefined;
         const release = async () => {
-          await closeBroker?.();
-          await releaseProfile?.();
+          await prepared?.release();
         };
         let child: ChildProcess;
         try {
-          const prepared = codexProfile
-            ? await codexProfileSpawnEnvironment({ profile: codexProfile }, env)
-            : { env, close: undefined };
-          closeBroker = prepared.close;
-          if (releaseProfile) prepared.env.LODY_CODEX_PROCESS_TOKEN = releaseProfile.token;
+          if (codexProfile)
+            prepared = await prepareProfileSpawn(wrapCodexProfile(codexProfile), env, {
+              mode: 'acp',
+              logger: this.deps.logger,
+            });
           signal.throwIfAborted();
           child = spawnAcpProcess({
             cliType: config.cliType,
             agentType: config.agentType,
             workdir: os.tmpdir(),
-            env: prepared.env,
+            env: prepared?.env ?? env,
             command: launch.command,
-            args: launch.args,
+            args: [...(prepared?.prependArgs ?? []), ...launch.args],
           });
+          prepared?.recordSpawnedPid(child.pid);
         } catch (error) {
-          await releaseProfile?.abandonBeforeSpawn();
           await release();
           throw error;
         }
@@ -511,7 +508,7 @@ export class VoiceHost {
         const host: VoiceHostProcess = {
           configId,
           process: child,
-          connection: null as unknown as acp.ClientSideConnection,
+          connection: null as unknown as V1WireConnection,
           calls: new Set(),
           leases: 0,
           modes: [],
@@ -536,26 +533,23 @@ export class VoiceHost {
             if (call) this.closeCall(call, 'agent exited');
           }
         });
-        const client: acp.Client = {
-          requestPermission: async () => ({ outcome: { outcome: 'cancelled' } }),
-          sessionUpdate: async () => {},
-          extNotification: async (method, params) => {
-            if (method.replace(/^_/, '') === VOICE_EVENT_METHOD) {
-              this.handleVoiceEvent(params as LodyVoiceEventNotification);
-            }
-          },
-          extMethod: async () => ({}),
-        };
-        host.connection = new acp.ClientSideConnection(
-          () => client,
+        host.connection = connectV1WireDriver(
           ndJsonStream(
             createStdinWritableStream(child.stdin),
             createStdoutReadableStream(child.stdout)
-          )
+          ),
+          {
+            requestPermission: async () => ({ outcome: { outcome: 'cancelled' } }),
+            sessionUpdate: async () => {},
+            onExtensionNotification: async (method, params) => {
+              if (method.replace(/^_/, '') === VOICE_EVENT_METHOD)
+                this.handleVoiceEvent(params as LodyVoiceEventNotification);
+            },
+          }
         );
         try {
           const init = await host.connection.initialize({
-            protocolVersion: acp.PROTOCOL_VERSION,
+            protocolVersion: ACP_V1_PROTOCOL_VERSION,
             clientCapabilities: {
               terminal: false,
               fs: { readTextFile: false, writeTextFile: false },

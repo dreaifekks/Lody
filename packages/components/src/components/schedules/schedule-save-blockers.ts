@@ -1,4 +1,5 @@
 import type { AgentRunRef } from '@/components/shared/agent-run-ref';
+import { machineSupportsManagedCloudSchedules } from '@/lib/cloud-machines';
 import type { TFunction } from 'i18next';
 import {
   machineSupportsScheduleAgentRoles,
@@ -26,6 +27,8 @@ export type ScheduleSaveContext = {
   agentRoleProblem?: ScheduleAgentRoleProblem | null;
   agentConfig: AgentConfigMeta | null | undefined;
   machine: (MachineMeta & MachineLegacyMetaFields) | undefined;
+  machineIsReadyCloudMachine?: boolean;
+  machineIsCloudMachine?: boolean;
   /** `null` is a deliberate chat-only schedule, not an unfinished form. */
   project: ProjectRef | null;
   /** Local projects available on the agent's machine. */
@@ -117,7 +120,11 @@ export function collectScheduleSaveIssues(
             'The selected machine is unavailable. Start Lody on it and wait for it to sync, or choose another Agent.'
           )
         );
-      else if (context.userId && machine.ownerUserId !== context.userId)
+      else if (
+        context.userId &&
+        machine.ownerUserId !== context.userId &&
+        !context.machineIsReadyCloudMachine
+      )
         push(
           'machine',
           'invalid',
@@ -137,6 +144,15 @@ export function collectScheduleSaveIssues(
             'schedules.roleUpgrade',
             'Update the target machine’s CLI to run schedules as an Agent Role.'
           )
+        );
+      else if (
+        (context.machineIsReadyCloudMachine || context.machineIsCloudMachine) &&
+        !machineSupportsManagedCloudSchedules(machine)
+      )
+        push(
+          'machine',
+          'invalid',
+          t('cloudMachines.schedules.upgrade', 'Update this Cloud Machine to use schedules.')
         );
     }
   }

@@ -26,8 +26,88 @@ import type {
 } from '@agentclientprotocol/sdk';
 
 import { AgentClient, AgentSteerNotDeliveredError } from '../src/agent/agent-client';
+import { assembleV1SessionPorts, type V1WireConnection } from '../src/agent/drivers/v1/v1-driver';
+import { upliftV1NegotiatedCapabilities } from '../src/agent/drivers/v1/v1-uplift-mapper';
+import type { AcknowledgedSteerCapability } from '../src/agent/acknowledged-steer';
 import { loadEnv } from '../src/utils/const';
 import type { Logger } from '../src/utils/logger';
+
+function attachV1TestTransport(
+  client: AgentClient,
+  stub: Record<string, unknown>,
+  options?: {
+    supportsClose?: boolean;
+    acknowledgedSteer?: AcknowledgedSteerCapability | null;
+  }
+) {
+  const connection = {
+    protocolVersion: 1 as const,
+    signal: new AbortController().signal,
+    closed: new Promise<void>(() => {}),
+    close: () => {},
+    rawRequest: stub.request ?? (async () => ({})),
+    request: stub.request ?? (async () => ({})),
+    rawNotify: async () => {},
+    initialize: async () => ({ protocolVersion: 1, agentCapabilities: {} }),
+    authenticate: async () => ({}),
+    logout: async () => ({}),
+    newSession: async () => ({ sessionId: 'acp-test' }),
+    loadSession: async () => ({}),
+    resumeSession: async () => ({}),
+    forkSession: async () => ({ sessionId: 'acp-test' }),
+    listSessions: async () => ({ sessions: [] }),
+    closeSession: stub.closeSession
+      ? (params: unknown) => (stub.closeSession as (p: unknown) => Promise<unknown>)(params)
+      : async () => ({}),
+    deleteSession: async () => ({}),
+    setSessionConfigOption: stub.setSessionConfigOption
+      ? (params: unknown) =>
+          (stub.setSessionConfigOption as (p: unknown) => Promise<unknown>)(params)
+      : async () => ({}),
+    setSessionMode: stub.setSessionMode ?? (async () => ({})),
+    prompt: stub.prompt ?? (async () => ({ stopReason: 'end_turn' })),
+    cancel: stub.cancel ?? (async () => {}),
+  } as unknown as V1WireConnection;
+
+  const supportsClose = options?.supportsClose ?? false;
+  const acknowledgedSteer = options?.acknowledgedSteer ?? null;
+  const capabilities = upliftV1NegotiatedCapabilities({
+    initResponse: {
+      protocolVersion: 1,
+      agentCapabilities: {
+        sessionCapabilities: supportsClose ? { close: {} } : {},
+      },
+    },
+    lodyCapabilities: {},
+    hasAcknowledgedSteer: acknowledgedSteer !== null,
+  });
+  const ports = assembleV1SessionPorts({
+    connection,
+    capabilities,
+    lodyCapabilities: {},
+  });
+
+  // @ts-expect-error - inject a focused V1 transport at the boundary
+  client.transport = {
+    kind: 'v1',
+    connection,
+    ports,
+    capabilities,
+    lodyCapabilities: {},
+    agentInfo: stub.agentInfo,
+    authMethods: [],
+    supportsHttpMcp: stub.http === true,
+    supportsLoadSession: false,
+    supportsResume: false,
+    supportsClose,
+    supportsDelete: false,
+    supportsFork: false,
+    supportsForkAtTurn: false,
+    supportsAdditionalDirectories: false,
+    acknowledgedSteer,
+    closeListener: () => {},
+  };
+}
 
 const createSilentLogger = (): Logger => ({
   info: () => {},
@@ -210,8 +290,9 @@ describe('AgentClient plan mode permission restoration', () => {
         cliType: 'registry',
         agentType: 'antigravity-acp',
       });
-      // @ts-expect-error - set by the initialize response of agy's ACP server
-      agy.agentInfo = { name: 'Antigravity ACP Server', version: '1.5.9' };
+      attachV1TestTransport(agy, {
+        agentInfo: { name: 'Antigravity ACP Server', version: '1.5.9' },
+      });
       const { client: codex } = createTestClient(ids);
 
       // @ts-expect-error - exercising private config builder for a focused regression test
@@ -225,10 +306,11 @@ describe('AgentClient plan mode permission restoration', () => {
 
       mcpHttp.endpoint = { url: 'http://127.0.0.1:9/mcp', token: 'synthetic-token' };
       try {
-        for (const client of [agy, codex]) {
-          // @ts-expect-error - set by an initialize response advertising HTTP MCP
-          client.supportsHttpMcp = true;
-        }
+        attachV1TestTransport(agy, {
+          http: true,
+          agentInfo: { name: 'Antigravity ACP Server', version: '1.5.29' },
+        });
+        attachV1TestTransport(codex, { http: true });
         // @ts-expect-error - exercising private config builder for a focused regression test
         const [agyHttp] = agy.buildBuiltinMcpServers('/tmp/lody-session');
         expect(agyHttp.headers).toContainEqual({ name: 'x-lody-mcp-compact-tools', value: '1' });
@@ -255,8 +337,9 @@ describe('AgentClient plan mode permission restoration', () => {
           cliType: 'registry',
           agentType: 'antigravity-acp',
         });
-        // @ts-expect-error - set by the initialize response of agy's ACP server
-        agy.agentInfo = { name: 'Antigravity ACP Server', version: '1.5.14' };
+        attachV1TestTransport(agy, {
+          agentInfo: { name: 'Antigravity ACP Server', version: '1.5.14' },
+        });
         // @ts-expect-error - set by the Antigravity ACP wrapper
         agy.agentMcpCapabilities = { http: true };
 
@@ -385,8 +468,7 @@ describe('AgentClient plan mode permission restoration', () => {
     it('does not treat current_mode_update as Codex plan-mode control state', async () => {
       const { client } = createTestClient();
       const setSessionModeSpy = vi.fn(async () => ({}));
-      // @ts-expect-error - accessing private field for test setup
-      client.connection = { setSessionMode: setSessionModeSpy };
+      attachV1TestTransport(client, { setSessionMode: setSessionModeSpy });
 
       await client.setSessionMode('acp-test' as ACPSessionId, 'default');
       setSessionModeSpy.mockClear();
@@ -400,8 +482,7 @@ describe('AgentClient plan mode permission restoration', () => {
     it('does not restore mode when agent transitions between non-plan modes', async () => {
       const { client } = createTestClient();
       const setSessionModeSpy = vi.fn(async () => ({}));
-      // @ts-expect-error - accessing private field for test setup
-      client.connection = { setSessionMode: setSessionModeSpy };
+      attachV1TestTransport(client, { setSessionMode: setSessionModeSpy });
 
       // User selects default mode
       await client.setSessionMode('acp-test' as ACPSessionId, 'default');
@@ -417,8 +498,7 @@ describe('AgentClient plan mode permission restoration', () => {
     it('does not restore mode when agent exits plan to the same mode user selected', async () => {
       const { client } = createTestClient();
       const setSessionModeSpy = vi.fn(async () => ({}));
-      // @ts-expect-error - accessing private field for test setup
-      client.connection = { setSessionMode: setSessionModeSpy };
+      attachV1TestTransport(client, { setSessionMode: setSessionModeSpy });
 
       // User selects acceptEdits mode
       await client.setSessionMode('acp-test' as ACPSessionId, 'acceptEdits');
@@ -437,8 +517,7 @@ describe('AgentClient plan mode permission restoration', () => {
     it('keeps plan mode separate from session/set_mode permission routing', async () => {
       const { client } = createTestClient();
       const setSessionModeSpy = vi.fn(async () => ({}));
-      // @ts-expect-error - accessing private field for test setup
-      client.connection = { setSessionMode: setSessionModeSpy };
+      attachV1TestTransport(client, { setSessionMode: setSessionModeSpy });
 
       // User selects default mode
       await client.setSessionMode('acp-test' as ACPSessionId, 'default');
@@ -459,8 +538,7 @@ describe('AgentClient plan mode permission restoration', () => {
     it('does not track user-selected mode for auto-restore', async () => {
       const { client } = createTestClient();
       const setSessionModeSpy = vi.fn(async () => ({}));
-      // @ts-expect-error - accessing private field for test setup
-      client.connection = { setSessionMode: setSessionModeSpy };
+      attachV1TestTransport(client, { setSessionMode: setSessionModeSpy });
 
       await client.setSessionMode('acp-test' as ACPSessionId, 'acceptEdits');
       await client.setSessionMode('acp-test' as ACPSessionId, 'default');
@@ -525,8 +603,7 @@ describe('AgentClient plan mode permission restoration', () => {
           })
         );
         const raw = Promise.withResolvers<PromptResponse>();
-        // @ts-expect-error - focused transport-boundary setup
-        client.connection = { prompt: () => raw.promise, cancel: async () => {} };
+        attachV1TestTransport(client, { prompt: () => raw.promise, cancel: async () => {} });
         const controller = new AbortController();
         const local = client.prompt('acp-test' as ACPSessionId, [], {
           signal: controller.signal,
@@ -583,16 +660,19 @@ describe('AgentClient plan mode permission restoration', () => {
           }
           return original.promise;
         };
-        // @ts-expect-error - focused transport-boundary setup
-        client.connection = { prompt: sendPrompt };
-        // @ts-expect-error - focused capability-negotiation setup
-        client.acknowledgedSteerCapability = {
-          transport: 'prompt',
-          promptMetaNamespace: 'claudeCode',
-          appliedNotificationMethod: 'claude/steerApplied',
-          upstreamTurn: 'handoff',
-          configPolicy: 'apply',
-        };
+        attachV1TestTransport(
+          client,
+          { prompt: sendPrompt },
+          {
+            acknowledgedSteer: {
+              transport: 'prompt',
+              promptMetaNamespace: 'claudeCode',
+              appliedNotificationMethod: 'claude/steerApplied',
+              upstreamTurn: 'handoff',
+              configPolicy: 'apply',
+            },
+          }
+        );
         const initial = client.prompt('acp-test' as ACPSessionId, []);
         const steer = client.steerPrompt('acp-test' as ACPSessionId, []);
         const application = client.extNotification?.('_claude/steerApplied', {
@@ -631,16 +711,19 @@ describe('AgentClient plan mode permission restoration', () => {
     it('holds the steer application notification until its ownership lease is released', async () => {
       const { client, onUpdateMessage } = createTestClient({ agentType: 'claude' });
       const prompt = vi.fn(() => new Promise(() => {}));
-      // @ts-expect-error - focused protocol-boundary setup
-      client.connection = { prompt };
-      // @ts-expect-error - focused capability-negotiation setup
-      client.acknowledgedSteerCapability = {
-        transport: 'prompt',
-        promptMetaNamespace: 'claudeCode',
-        appliedNotificationMethod: 'claude/steerApplied',
-        upstreamTurn: 'handoff',
-        configPolicy: 'apply',
-      };
+      attachV1TestTransport(
+        client,
+        { prompt },
+        {
+          acknowledgedSteer: {
+            transport: 'prompt',
+            promptMetaNamespace: 'claudeCode',
+            appliedNotificationMethod: 'claude/steerApplied',
+            upstreamTurn: 'handoff',
+            configPolicy: 'apply',
+          },
+        }
+      );
 
       const steerRun = client.steerPrompt('acp-test' as ACPSessionId, [
         { type: 'text', text: 'guide' },
@@ -686,18 +769,21 @@ describe('AgentClient plan mode permission restoration', () => {
     ) => {
       const { client } = createTestClient({ agentType: 'codex' });
       const requestSpy = vi.fn(request);
-      // @ts-expect-error - focused protocol-boundary setup
-      client.connection = { request: requestSpy };
       // @ts-expect-error - focused session-identity setup
       client.acpSessionId = 'acp-test' as ACPSessionId;
-      // @ts-expect-error - focused capability-negotiation setup
-      client.acknowledgedSteerCapability = {
-        transport: 'request',
-        requestMethod: '_session/steering',
-        appliedNotificationMethod: 'codex/steerApplied',
-        upstreamTurn: 'same',
-        configPolicy: 'active',
-      };
+      attachV1TestTransport(
+        client,
+        { request: requestSpy },
+        {
+          acknowledgedSteer: {
+            transport: 'request',
+            requestMethod: '_session/steering',
+            appliedNotificationMethod: 'codex/steerApplied',
+            upstreamTurn: 'same',
+            configPolicy: 'active',
+          },
+        }
+      );
       // @ts-expect-error - the steer rides the turn's own prompt completion
       client.activePromptCompletion = {
         sessionId: 'acp-test' as ACPSessionId,
@@ -1035,10 +1121,7 @@ describe('AgentClient plan mode permission restoration', () => {
       const { client } = createTestClient({ cliType: 'builtin', agentType: 'claude' });
       const closeSessionSpy = vi.fn(async () => ({}));
 
-      // @ts-expect-error - accessing private field for test setup
-      client.connection = { closeSession: closeSessionSpy };
-      // @ts-expect-error - accessing private field for test setup
-      client.supportsClose = true;
+      attachV1TestTransport(client, { closeSession: closeSessionSpy }, { supportsClose: true });
 
       await expect(client.closeSession('acp-test' as ACPSessionId)).resolves.toBe(true);
       expect(closeSessionSpy).toHaveBeenCalledWith({ sessionId: 'acp-test' });
@@ -1048,10 +1131,7 @@ describe('AgentClient plan mode permission restoration', () => {
       const { client } = createTestClient({ cliType: 'builtin', agentType: 'claude' });
       const closeSessionSpy = vi.fn(async () => ({}));
 
-      // @ts-expect-error - accessing private field for test setup
-      client.connection = { closeSession: closeSessionSpy };
-      // @ts-expect-error - accessing private field for test setup
-      client.supportsClose = false;
+      attachV1TestTransport(client, { closeSession: closeSessionSpy }, { supportsClose: false });
 
       await expect(client.closeSession('acp-test' as ACPSessionId)).resolves.toBe(false);
       expect(closeSessionSpy).not.toHaveBeenCalled();
@@ -1066,11 +1146,10 @@ describe('AgentClient plan mode permission restoration', () => {
         configOptions: [],
       }));
 
-      // @ts-expect-error - accessing private field for test setup
-      client.connection = {
+      attachV1TestTransport(client, {
         unstable_setSessionModel: unstableSetSessionModelSpy,
         setSessionConfigOption: setSessionConfigOptionSpy,
-      };
+      });
       // @ts-expect-error - accessing private field for test setup
       client.configOptions = [
         {
@@ -1101,11 +1180,10 @@ describe('AgentClient plan mode permission restoration', () => {
         configOptions: [],
       }));
 
-      // @ts-expect-error - accessing private field for test setup
-      client.connection = {
+      attachV1TestTransport(client, {
         setSessionMode: setSessionModeSpy,
         setSessionConfigOption: setSessionConfigOptionSpy,
-      };
+      });
       // @ts-expect-error - accessing private field for test setup
       client.configOptions = [
         {
@@ -1135,11 +1213,10 @@ describe('AgentClient plan mode permission restoration', () => {
         configOptions: [],
       }));
 
-      // @ts-expect-error - accessing private field for test setup
-      client.connection = {
+      attachV1TestTransport(client, {
         setSessionMode: setSessionModeSpy,
         setSessionConfigOption: setSessionConfigOptionSpy,
-      };
+      });
       // @ts-expect-error - accessing private field for test setup
       client.configOptions = [
         {
@@ -1170,11 +1247,10 @@ describe('AgentClient plan mode permission restoration', () => {
         configOptions: [],
       }));
 
-      // @ts-expect-error - accessing private field for test setup
-      client.connection = {
+      attachV1TestTransport(client, {
         unstable_setSessionModel: unstableSetSessionModelSpy,
         setSessionConfigOption: setSessionConfigOptionSpy,
-      };
+      });
       // @ts-expect-error - accessing private field for test setup
       client.configOptions = [
         {
@@ -1201,8 +1277,7 @@ describe('AgentClient plan mode permission restoration', () => {
       const { client } = createTestClient({ cliType: 'registry', agentType: 'grok' });
       const requestSpy = vi.fn(async () => ({}));
 
-      // @ts-expect-error - accessing private field for test setup
-      client.connection = { request: requestSpy };
+      attachV1TestTransport(client, { request: requestSpy });
       // @ts-expect-error - accessing private field for test setup
       client.legacySessionModelState = {
         currentModelId: 'grok-4.5',
@@ -1231,11 +1306,10 @@ describe('AgentClient plan mode permission restoration', () => {
       });
       const requestSpy = vi.fn(async () => ({}));
 
-      // @ts-expect-error - accessing private field for test setup
-      client.connection = {
+      attachV1TestTransport(client, {
         request: requestSpy,
         setSessionConfigOption: setSessionConfigOptionSpy,
-      };
+      });
       // @ts-expect-error - accessing private field for test setup
       client.configOptions = [
         {
@@ -1264,8 +1338,7 @@ describe('AgentClient plan mode permission restoration', () => {
 
     it('rejects model changes when the session advertises no switching surface', async () => {
       const { client } = createTestClient({ cliType: 'custom', agentType: 'modeless' });
-      // @ts-expect-error - accessing private field for test setup
-      client.connection = { request: vi.fn() };
+      attachV1TestTransport(client, { request: vi.fn() });
 
       await expect(
         client.unstable_setSessionModel('acp-test' as ACPSessionId, 'unknown')
@@ -1279,10 +1352,9 @@ describe('AgentClient plan mode permission restoration', () => {
         configOptions: [],
       }));
 
-      // @ts-expect-error - accessing private field for test setup
-      client.connection = {
+      attachV1TestTransport(client, {
         setSessionConfigOption: setSessionConfigOptionSpy,
-      };
+      });
 
       await client.setSessionConfigOption('acp-test' as ACPSessionId, 'fast-mode', true);
 
@@ -1780,8 +1852,7 @@ describe('builtin Antigravity end-turn token accounting', () => {
     const { client, onUsageUpdate } = createTestClient({ agentType: 'antigravity' });
     const rows = new Map<string, unknown>();
     onUsageUpdate.mockImplementation((u, id) => rows.set(id, u));
-    // @ts-expect-error - synthetic protocol connection
-    client.connection = { prompt: async () => response };
+    attachV1TestTransport(client, { prompt: async () => response });
     client.currentModel = { modelId: 'gemini-4-hydrogen', name: 'Hydrogen' };
     await client.prompt('acp-test' as ACPSessionId, []);
     client.currentModel = { modelId: 'gemini-4-carbon', name: 'Carbon' };
@@ -1818,8 +1889,7 @@ describe('builtin Antigravity end-turn token accounting', () => {
     const pending = new Promise((resolve) => {
       finish = resolve;
     });
-    // @ts-expect-error - synthetic protocol connection
-    client.connection = { prompt: () => pending, cancel: async () => {} };
+    attachV1TestTransport(client, { prompt: () => pending, cancel: async () => {} });
     client.currentModel = { modelId: 'gemini-4-hydrogen', name: 'Hydrogen' };
     const controller = new AbortController();
     const prompt = client.prompt('acp-test' as ACPSessionId, [], { signal: controller.signal });
@@ -1845,8 +1915,7 @@ describe('builtin Antigravity end-turn token accounting', () => {
     const { client, onUsageUpdate } = createTestClient({ agentType: 'antigravity' });
     const rows: unknown[] = [];
     onUsageUpdate.mockImplementation((u) => rows.push(u));
-    // @ts-expect-error - synthetic protocol connection
-    client.connection = { prompt: async () => value };
+    attachV1TestTransport(client, { prompt: async () => value });
     client.currentModel = { modelId: 'gemini-4-hydrogen', name: 'Hydrogen' };
     expect(await client.prompt('acp-test' as ACPSessionId, [])).toBe(value);
     expect(rows).toEqual([]);
@@ -1858,13 +1927,12 @@ describe('Antigravity context capacity in usage records', () => {
     const { client, onUsageUpdate } = createTestClient({ agentType: 'antigravity' });
     const rows: unknown[] = [];
     onUsageUpdate.mockImplementation((u) => rows.push(u));
-    // @ts-expect-error - synthetic protocol connection
-    client.connection = {
+    attachV1TestTransport(client, {
       prompt: async () => ({
         stopReason: 'end_turn',
         usage: { inputTokens: 100, outputTokens: 5 },
       }),
-    };
+    });
     client.currentModel = { modelId: 'gemini-4-hydrogen', name: 'Hydrogen' };
     for (const context of [
       { size: 1048576, used: 0 },

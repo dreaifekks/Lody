@@ -1,35 +1,8 @@
 import { protocol, session } from 'electron'
-import { LocalFileResources } from './local-file-resource'
-import {
-  HTML_PREVIEW_SCHEME,
-  isHtmlPreviewPermissionRequester,
-  LocalHtmlPreviewSites
-} from './local-html-preview'
-
 import { LAN_HUB_SCHEME_PRIVILEGES } from './lan-hub-protocol'
-
-/**
- * Another kind of resource of the scheme, under a host of its own. It is added
- * by the module that owns it once the application loads: what the entry
- * reaches before that stays free of business imports.
- */
-type ResourceHost = {
-  respond(request: Request): Promise<Response>
-  releaseOwner(owner: number): void
-}
-const resourceHosts = new Map<string, ResourceHost>()
-export function addResourceHost(host: string, resources: ResourceHost) {
-  resourceHosts.set(host, resources)
-}
-
-// A renderer's resources end together, whichever kind they are.
-export const localFileResources = new (class extends LocalFileResources {
-  override releaseOwner(owner: number) {
-    super.releaseOwner(owner)
-    for (const resources of resourceHosts.values()) resources.releaseOwner(owner)
-  }
-})()
-export const localHtmlPreviewSites = new LocalHtmlPreviewSites()
+export { addResourceHost } from './document-resource-owner'
+import { resourceHosts, localFileResources, localHtmlPreviewSites } from './document-resource-owner'
+import { HTML_PREVIEW_SCHEME, isHtmlPreviewPermissionRequester } from './local-html-preview'
 
 export function registerLocalFileResourceScheme() {
   // Electron accepts a single registration call, so every custom scheme of the

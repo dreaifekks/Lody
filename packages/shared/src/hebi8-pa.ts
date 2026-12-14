@@ -11,7 +11,7 @@ import {
 import { matchAgentSurfaceToolCall } from './lody-agent-tools';
 import { parseAskUserQuestionPermissionMeta } from './acp/ask-user-question';
 import { readMessageAuthor } from './message-author';
-import { RpcSecretEnvelopeSchema, RpcSecretPublicKeySchema } from './rpc-secret';
+import { RpcSecretEnvelopeV2Schema, RpcSecretPublicKeyV2Schema } from './rpc-secret';
 
 /** Fixed display title for the workspace's singleton Hebi8 PA session. */
 export const HEBI8_PA_TITLE = 'Hebi8' as const;
@@ -2903,7 +2903,7 @@ export const PaTelegramStatusSchema = z
     conflict: z.boolean().optional(),
     lastError: z.string().max(500).optional(),
     updatedAt: z.string().max(64).optional(),
-    secretPublicKey: RpcSecretPublicKeySchema.optional(),
+    secretPublicKey: RpcSecretPublicKeyV2Schema.optional(),
   })
   .strict();
 export type PaTelegramStatus = z.infer<typeof PaTelegramStatusSchema>;
@@ -2918,7 +2918,7 @@ export const PaTelegramConfigureParamsSchema = z
     expectedHostMachineId: z.string().trim().min(1).max(256).optional(),
     enabled: z.boolean().optional(),
     botToken: z.string().max(512).nullable().optional(),
-    botTokenEnvelope: RpcSecretEnvelopeSchema.optional(),
+    botTokenEnvelope: RpcSecretEnvelopeV2Schema.optional(),
     allowedUserId: z.string().max(64).nullable().optional(),
     mirrorMode: PaTelegramMirrorModeSchema.optional(),
   })

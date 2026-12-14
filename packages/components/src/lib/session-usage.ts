@@ -144,7 +144,10 @@ export function canShowSubscriptionRateLimits({
 }: {
   cliType: AgentConfigCliType;
   agentType: string;
-  config?: Pick<AgentConfigMeta, 'brandId' | 'env' | 'codexAuth' | 'magpieGatewayUrl'> | null;
+  config?: Pick<
+    AgentConfigMeta,
+    'brandId' | 'env' | 'codexAuth' | 'accountProfile' | 'magpieGatewayUrl'
+  > | null;
   capability?: AcpCapabilityCacheEntry['rateLimits'];
 }): boolean {
   // Persisted registry Antigravity keeps its display eligibility while old capability

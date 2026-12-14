@@ -1,7 +1,7 @@
 import { runCommandTextLegacy } from '@lody/shared/node/process';
 import { resolveSessionAcpTargetId, type AgentConfigMeta, type SessionMeta } from '@lody/shared';
 import { toShared } from '@/platform/process-options';
-import { codexProfileEnvironment } from './codex-profile-runtime';
+import { buildProfileEnvironment, wrapCodexProfile } from './managed-profile';
 import { getCodexProfileStore } from './codex-profile-store';
 import { getLoginShellEnvLegacy } from './login-shell-env';
 import { mergeLoginShellEnv, resolveBuiltinCodexExecutable } from './setting';
@@ -42,7 +42,7 @@ export async function setCodexThreadArchived(input: {
     {
       command,
       args: [input.archived ? 'archive' : 'unarchive', input.threadId],
-      env: profile ? codexProfileEnvironment(profile, env) : env,
+      env: profile ? buildProfileEnvironment(wrapCodexProfile(profile), env) : env,
       timeout: CODEX_ARCHIVE_TIMEOUT_MS,
       check: 'exit-0',
     },

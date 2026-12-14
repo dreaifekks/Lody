@@ -1,5 +1,5 @@
 import type { LoroDoc } from 'loro-crdt';
-import { antigravitySupportsContextCompaction } from '@/agent/antigravity-acp-stream';
+import { antigravitySupportsContextCompaction } from '@/agent/drivers/v1/quirks/antigravity-acp-stream';
 import { getSharedBoardLineStore } from '@/lib/board-line-store';
 import { listAliveSessionMetas } from '@/lib/command-runtime';
 import { getLodyDataDir } from '@lody/shared/node/installation-profile';

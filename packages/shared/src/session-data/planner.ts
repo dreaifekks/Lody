@@ -1,5 +1,6 @@
 import { isSessionGoalActive, resolveLatestSessionGoalFromHistory } from '../goal';
 import { enrichAgentMessageAuthorModel, readMessageAuthor } from '../message-author';
+import { isAgentSwitchedEntry } from '../session-agent-switch';
 import type { PermissionOutcome } from '../message';
 import {
   isSessionRolloverRenewEntry,
@@ -236,6 +237,7 @@ export function resolveEditableTail<T extends EditableTailTurn>(
       continue;
     }
     if (entry.role === 'user') return null;
+    if (isAgentSwitchedEntry(entry)) return null;
     if (entry.role !== 'assistant') continue;
     if (entry.finished !== true || typeof entry.acpTurnId !== 'string' || !entry.acpTurnId) {
       return null;

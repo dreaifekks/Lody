@@ -19,13 +19,14 @@ Root/CLI rules apply; `specs/session-orchestration.md` owns behavior.
   `FiberMap` fibers with Effect Clock timeout and bounded concurrency so slow
   syncs never block unrelated reconciliation; retries arm bounded backoff and
   recheck the fixed user Turn id first.
-- Successful item completion copies visible assistant text into an 8 KiB `output` preview,
-  bounded to keep completions <=64 KiB while preserving per-output/aggregate omissions.
-  Previews name omitted ranges and the history read; Session history keeps the strict
-  preview shape ([previews](README.md#output-previews)).
-- Operation files stay account-private (0700/0600 on Unix). Create Operations freeze
-  effective dispatch config at acceptance; recovery never re-reads mutable requester
-  defaults, and full content stays in target history.
+- Successful item completion copies visible assistant text into an 8,000-token (48 KiB cap)
+  `output` preview; the store bounds completions to 128 KiB and keeps the synced history copy
+  at 8 KiB per item in the legacy strict shape ([previews](README.md#output-previews)).
+- Operation files hold prompts and assistant output; keep them account-private
+  (0700/0600 on Unix).
+- Create Operations freeze each target's effective dispatch config at
+  acceptance; recovery must not re-read mutable requester history defaults.
+  Full content stays in the target Session history.
 - Accepted Operations freeze `requesterUserId`, `sourceTurnId` and notification origins; `requesterSessionId` names
   its source. Recovery uses that user for attribution/authorization and the current owner
   Machine credential to execute. Completion preserves userId. Matching includes both ids, kind,
@@ -57,7 +58,8 @@ Root/CLI rules apply; `specs/session-orchestration.md` owns behavior.
   exploration and concrete traces whenever scheduling semantics change.
 - Receipts coalesce into one intent when idle, unpaused and released; busy Sessions wait
   for normal release. Claim requires a wakeable result and freezes all available members.
-  Later arrivals wait; pause, empty queues and duplicates cannot wake.
+  Later arrivals wait; pause, empty queues and duplicates cannot wake. Read acknowledgement
+  consumes only unclaimed rows (`claim IS NULL`), keeping claimed batches and `operations` intact.
 - Automatic batches deeper than `LODY_MAX_CHAIN_DEPTH` keep their results queued and
   are reported to the human once ([chain cap](README.md#chain-depth-cap)).
 - The Inbox continuation prompt and `batchPreview` header only describe the delegated
@@ -115,4 +117,7 @@ Root/CLI rules apply; `specs/session-orchestration.md` owns behavior.
   Session/Turn quotas. Preserve the bypass in both MCP-process materialization
   and daemon recovery replay; otherwise quota rejection degrades into a false
   `TARGET_TIMEOUT`.
+- `standalone: true` create Operations persist terminal item state into `items_json` inside
+  `OperationStore.finish` once target input is durable, skip Inbox wake-ups, and settle
+  `operation_progress` cards at `'created'` rather than `'succeeded'`.
 - Tests use injected clocks and explicit reconciliation/idle barriers.

@@ -3,7 +3,7 @@ import type {
   ContentBlock,
   SessionConfigOption,
   SessionConfigSelectGroup,
-} from '@agentclientprotocol/sdk';
+} from '@/agent/drivers/protocol-driver';
 import {
   formatBtwModelLabel,
   pickBtwFastConfigOptions,
@@ -24,7 +24,7 @@ import { normalizeConfigOptions } from '@/agent/acp-capabilities';
 import { readLegacySessionModelState } from '@/agent/acp-capability-normalization';
 import { shutdownLocalAcpAgent, startLocalAcpAgent } from '@/agent/acp-runner';
 import type { AgentClient } from '@/agent/agent-client';
-import type { CodexProfileExecution } from '@/agent/codex-profile-runtime';
+import type { wrapCodexProfile } from '@/agent/managed-profile';
 import { extractTextFromAgentResponse } from '@/agent/response-utils';
 import { formatErrorMessage } from '@/utils/format-error';
 import type { Logger } from '@/utils/logger';
@@ -46,7 +46,7 @@ export type BtwSessionLaunchTarget = {
   readonly customAcp?: CustomAcpLaunchSpec;
   readonly runtimeOverrides?: BuiltinRuntimeOverrides;
   readonly magpieGatewayUrl?: string;
-  readonly codexProfile?: CodexProfileExecution;
+  readonly codexProfile?: ReturnType<typeof wrapCodexProfile>;
   readonly env?: NodeJS.ProcessEnv;
   readonly userExplicitEnv?: Record<string, string>;
   readonly sessionWorkdir?: string | null;
@@ -1084,7 +1084,7 @@ export class BtwService {
           customAcp: target.customAcp,
           runtimeOverrides: target.runtimeOverrides,
           magpieGatewayUrl: target.magpieGatewayUrl,
-          codexProfile: target.codexProfile,
+          managedProfile: target.codexProfile,
           workdir: isolation.workdir,
           env: isolation.env,
           userExplicitEnv: target.userExplicitEnv,

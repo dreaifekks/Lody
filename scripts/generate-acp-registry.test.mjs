@@ -65,7 +65,9 @@ void describe('ACP registry icon generation', () => {
     const prolog = '<?xml version="1.0" standalone="no"?>';
     assert.equal(validateRegistryIconSvg(prolog + doctype + SAFE_SVG, 'qoder'), SAFE_SVG + '\n');
     assert.throws(() => validateRegistryIconSvg(doctype.replace('>', ' []>') + SAFE_SVG, 'custom'));
-    assert.throws(() => validateRegistryIconSvg(doctype.replace('svg11.dtd', 'other.dtd') + SAFE_SVG, 'custom'));
+    assert.throws(() =>
+      validateRegistryIconSvg(doctype.replace('svg11.dtd', 'other.dtd') + SAFE_SVG, 'custom')
+    );
   });
 
   void it('strips a benign XML declaration from registry SVGs', () => {
@@ -77,17 +79,23 @@ void describe('ACP registry icon generation', () => {
 });
 
 void it('excludes builtin duplicates without reintroducing local Kimi fallbacks', () => {
-  const agents = ['antigravity-acp', 'devin', 'dimcode', 'kimi', 'kimi-code', 'third-party'].map(
-    (id) => ({
-      id,
-      name: id,
-      version: '1.0.0',
-      distribution: { npx: { package: `${id}@1.0.0` } },
-    })
-  );
+  const agents = [
+    'antigravity-acp',
+    'devin',
+    'dimcode',
+    'kimi',
+    'kimi-code',
+    'minimax-code',
+    'third-party',
+  ].map((id) => ({
+    id,
+    name: id,
+    version: '1.0.0',
+    distribution: { npx: { package: `${id}@1.0.0` } },
+  }));
   const ids = normalizeRegistryAgents(agents).map(({ id }) => id);
   assert.ok(ids.includes('third-party'));
-  for (const id of ['antigravity-acp', 'devin', 'dimcode', 'kimi', 'kimi-code'])
+  for (const id of ['antigravity-acp', 'devin', 'dimcode', 'kimi', 'kimi-code', 'minimax-code'])
     assert.ok(!ids.includes(id));
   const fallbackIds = normalizeRegistryAgents([]).map(({ id }) => id);
   assert.ok(!fallbackIds.includes('kimi'));

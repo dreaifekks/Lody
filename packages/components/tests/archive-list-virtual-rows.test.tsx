@@ -35,7 +35,12 @@ vi.mock('@lody/platform/react', () => ({
 vi.mock('@tanstack/react-router', () => ({ useRouter: () => ({ navigate: () => {} }) }));
 vi.mock('@/hooks/use-visible-session-metas', () => ({
   useMySessionScope: () => ({ currentUserId: 'owner', ownedMachineIds: new Set() }),
-  useVisibleArchivedSessionMetas: () => ({ archivedSessions: fixture.sessions, historyOnlySessionIds: new Set(), visibleMachineIds: new Set(fixture.sessions.map((session) => session.machineId)), visibleLocalProjectKeys: new Set() }),
+  useVisibleArchivedSessionMetas: () => ({
+    archivedSessions: fixture.sessions,
+    historyOnlySessionIds: new Set(),
+    visibleMachineIds: new Set(fixture.sessions.map((session) => session.machineId)),
+    visibleLocalProjectKeys: new Set(),
+  }),
 }));
 vi.mock('@/hooks/use-session-actions', () => ({
   useSessionActions: () => ({
@@ -48,7 +53,12 @@ vi.mock('@/hooks/useOrganization', () => ({
   useOrganization: () => ({ activeOrganization: null }),
 }));
 vi.mock('@/hooks/use-workspace-members', () => ({
-  useWorkspaceMembers: () => ({ members: [], isMultiMember: false, isLoading: false, error: false }),
+  useWorkspaceMembers: () => ({
+    members: [],
+    isMultiMember: false,
+    isLoading: false,
+    error: false,
+  }),
 }));
 vi.mock('@/hooks/use-mobile', () => ({ useIsMobile: () => fixture.mobile }));
 vi.mock('@/hooks/use-machine-flock-rows', () => ({
@@ -65,7 +75,7 @@ vi.mock('@/atoms', async () => {
 vi.mock('@/atoms/agents', async () => {
   const { atom } = await import('jotai');
   const empty = atom(null);
-  return { getAgentMetaByIdAtomFamily: () => empty };
+  return { workflowCatalogAtom: empty, getAgentMetaByIdAtomFamily: () => empty };
 });
 vi.mock('@/atoms/machines', async () => {
   const { atom } = await import('jotai');
@@ -390,7 +400,9 @@ describe('ArchiveListWindow virtualization', () => {
           new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true })
         );
       });
-      expect(document.activeElement?.getAttribute('data-id')).toBe('archive-more:acme/repo-0');
+      expect(document.activeElement?.getAttribute('data-id')).toBe(
+        'archive-more:github:acme/repo-0'
+      );
       await act(async () => (document.activeElement as HTMLElement).click());
       expect(host.querySelector('[data-archive-list="virtualized"]')).not.toBeNull();
       expect(document.activeElement?.getAttribute('data-id')).toBe('archive-session:chat-0-10');

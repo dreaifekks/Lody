@@ -16,6 +16,7 @@ const EXCLUDED_REMOTE_REGISTRY_AGENT_IDS = new Set([
   'dimcode',
   'kimi',
   'kimi-code',
+  'minimax-code',
 ]);
 const OFFICIAL_NPM_REGISTRY = 'https://registry.npmjs.org/';
 const SVG_11_DOCTYPE =
@@ -28,6 +29,7 @@ const EXTRA_REMOTE_REGISTRY_ICON_IDS = [
   'devin',
   'dimcode',
   'kimi',
+  'minimax-code',
 ];
 const LOCAL_ONLY_REGISTRY_ICON_IDS = ['reasonix'];
 const INTERACTIVE_CLAUDE_ACP_VERSION = '0.1.5';

@@ -26,10 +26,11 @@ const HEARTBEAT_MS = 120_000;
 
 function createHandler(liveActivityHeartbeatMs: number | undefined) {
   let running = true;
+  let title = 'Fix the build';
   const meta = () => ({
     id: sessionId,
     userId: 'owner',
-    title: 'Fix the build',
+    title,
     createdAt: 1_000,
     ...(running
       ? { status: { type: 'running' }, lastRunningSeen: Date.now() }
@@ -84,6 +85,9 @@ function createHandler(liveActivityHeartbeatMs: number | undefined) {
     sync,
     syncLiveActivitySummary,
     runningCount,
+    rename: () => {
+      title = 'Rebuild';
+    },
     stop: () => {
       running = false;
     },
@@ -116,9 +120,10 @@ describe('MessageHandler Live Activity heartbeat', () => {
   });
 
   it('keeps one beat per user however often the summary changes', async () => {
-    const { sync, syncLiveActivitySummary } = createHandler(HEARTBEAT_MS);
+    const { sync, syncLiveActivitySummary, rename } = createHandler(HEARTBEAT_MS);
     await sync();
     await vi.advanceTimersByTimeAsync(HEARTBEAT_MS / 2);
+    rename();
     await sync();
     expect(syncLiveActivitySummary).toHaveBeenCalledTimes(2);
     // The beat restarted with the second summary.

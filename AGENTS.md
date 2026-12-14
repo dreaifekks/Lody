@@ -16,6 +16,8 @@ Search notes before reversing decisions. Topic triggers also bind outside caller
   policy also reads [e2ee-machine-sharing](packages/e2ee-machine-sharing/AGENTS.md).
 - Loro Streams stream IDs, buckets or token scopes: read
   [Loro Streams UserSpace](.agents/docs/loro-streams-user-space.md).
+- Workspace Meta, named local Flocks, or their sync and import/export paths:
+  read the [native engine switch rules](packages/shared/src/node/AGENTS.md#native-engine-switch-and-the-legacy-path).
 - History, quotes, steer, queued input, delegation and MCP/Role catalogs/UI:
   [shared](packages/shared/AGENTS.md). MCP acceptance/replies: [CLI MCP](apps/cli/src/mcp/AGENTS.md).
 - Automations, including external checks and cross-session control: read
@@ -96,6 +98,8 @@ and update changed facts in the [charter ledger](.agents/notes/proposed/architec
 - Use `package.json` engines and packageManager (Node-API 10+): [runtime floor](.agents/notes/implemented/bug-fix/2026-10-22-node-security-runtime-floor.md).
   Run `pnpm install` except in nested checkouts; standalone work uses a separate clone.
   `pnpm start:local` and root `pnpm build` use local desktop composition.
+- A PR changing a desktop flow a journey covers names those features on an `E2E:`
+  body line ([selection](e2e/README.md#pr-journey-selection)).
 - Before commit run `pnpm check` and `pnpm format`. If tests are skipped, report
   type/build/static checks. Manifest changes update `pnpm-lock.yaml`.
 - Root packages share `.oxfmtrc.json`; callers declare Oxfmt in their own devDependencies.

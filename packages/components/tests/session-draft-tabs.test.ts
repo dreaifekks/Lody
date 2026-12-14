@@ -268,6 +268,63 @@ describe('session draft tabs', () => {
     );
     expect(readStoredLastActiveTabState('session-1')?.sidePanel.split).toBeNull();
   });
+
+  it('normalizes persisted side-panel invariants: deduplicates singletons, rejects non-splittable splits, and drops dangling activeTabId', () => {
+    installWindowStorage();
+
+    localStorage.setItem(
+      'lody:last-active-tab:session-2',
+      JSON.stringify({
+        sessionTabId: 'session-2',
+        viewerTab: null,
+        sidePanel: {
+          open: true,
+          instances: [
+            { id: 'files:dup', kind: 'files' },
+            { id: 'files', kind: 'files' },
+            { id: 'browser:a', kind: 'browser' },
+            { id: 'browser:b', kind: 'browser' },
+            { id: 'ios-simulator:17', kind: 'ios-simulator' },
+            { id: 'ios-simulator:18', kind: 'ios-simulator' },
+          ],
+          tabOrder: ['file:src/index.ts', 'browser:b', 'browser:b', 'files'],
+          activeTabId: 'browser:missing',
+          split: ['browser:a', 'browser:b'],
+        },
+      })
+    );
+
+    const sanitized = readStoredLastActiveTabState('session-2' as SessionId);
+    expect(sanitized?.sidePanel.instances).toEqual([
+      { id: 'files', kind: 'files' },
+      { id: 'browser:a', kind: 'browser' },
+      { id: 'browser:b', kind: 'browser' },
+      { id: 'ios-simulator:17', kind: 'ios-simulator' },
+      { id: 'ios-simulator:18', kind: 'ios-simulator' },
+    ]);
+    expect(sanitized?.sidePanel.tabOrder).toEqual(['file:src/index.ts', 'browser:b', 'files']);
+    expect(sanitized?.sidePanel.split).toBeNull();
+    expect(sanitized?.sidePanel.activeTabId).toBeNull();
+
+    // Preserves valid multi-simulator splits and viewer/side-session active IDs.
+    writeStoredLastActiveTabState('session-2' as SessionId, {
+      sessionTabId: 'session-2',
+      viewerTab: null,
+      sidePanel: {
+        open: true,
+        instances: [
+          { id: 'ios-simulator:17', kind: 'ios-simulator' },
+          { id: 'ios-simulator:18', kind: 'ios-simulator' },
+        ],
+        tabOrder: ['ios-simulator:18', 'ios-simulator:17'],
+        activeTabId: 'file:src/index.ts',
+        split: ['ios-simulator:18', 'ios-simulator:17'],
+      },
+    });
+    const valid = readStoredLastActiveTabState('session-2' as SessionId);
+    expect(valid?.sidePanel.split).toEqual(['ios-simulator:18', 'ios-simulator:17']);
+    expect(valid?.sidePanel.activeTabId).toBe('file:src/index.ts');
+  });
 });
 
 it('restores a file tab with its thread owner on the coordinator page', () => {
@@ -302,7 +359,13 @@ it('persists the Board side panel of a coordinator page', () => {
   });
 
   expect(readStoredLastActiveTabState('session-1')?.sidePanel).toEqual({
-    ...sidePanel,
+    open: true,
+    instances: [
+      { id: 'board', kind: 'board' },
+      { id: 'files', kind: 'files' },
+    ],
+    activeTabId: 'board',
+    tabOrder: ['board', 'files'],
     split: null,
   });
 });

@@ -12,8 +12,32 @@ been removed.
 `machine/sorbet-control` is available to shared members only in ordinary
 workspaces whose target advertises `sorbetRemoteRpc`. It accepts the closed
 Sorbet management DTO set, not arbitrary method names. A prepare/execute
-handshake seals both DTO and result to one-time ECDH keys before they enter the
+handshake seals both DTO and result to one-time `rpc-secret` keys before they enter the
 shared streams. Encrypted workspaces continue using the owner-verified E2EE path.
+
+### `rpc-secret`
+
+`rpc-secret` seals Machine RPC secrets that must not sit in plaintext in retained
+streams, using an `@lody/e2ee-core/protocol` X-Wing sealed box
+(`XWING-HPKE-CHACHA20POLY1305`; wire labels `rpc-secret-*-v2`). The P-256 v1 format
+is removed and has no fallback; the layout is documented in
+`packages/shared/src/rpc-secret.ts`.
+
+- A daemon advertises `rpcSecretV2` in `MachineMeta.protocolCapabilities`. A client
+  calls `requireRpcSecretPeer` before any feature that needs it; a daemon without the
+  capability, or a runtime without the X-Wing WebAssembly module, fails with
+  `rpc_secret_peer_unsupported` ("Update Lody on that machine") and nothing is sent.
+- Caller-generated `responseKey`s are X-Wing keys. Daemon-generated keys (Sorbet
+  `prepare`, ACP authentication `start`) are requested with `rpcSecretVersion: 2`; a
+  daemon refuses either request without it.
+- Encrypted workspaces carry `rpc-secret` only inside `machine/acp-interaction`, whose
+  schemas accept v2 alone (`e2eeAcpInteraction` v2); both sides refuse v1. The other
+  flows are ordinary-workspace only: `machine/sorbet-control`,
+  `session/automation-control`, `ios-simulator/control` and
+  `android-emulator/control` viewer URLs, and ACP authorization codes and
+  authentication input.
+- The automation and preview `responseKey` is part of the intent the hosted backend
+  signs, so the hosted backend must accept v2 keys before clients send them.
 
 ## File responsibilities
 
@@ -39,7 +63,8 @@ retained; further overload is logged and left to the caller's timeout/recovery.
 No overload result proves the outcome of an earlier duplicate dispatched write.
 
 The plaintext client repeats a request append after a gateway 502/503/504 only
-for the pure reads `machine/status` and `machine/ping`, using the shared short
+for the pure reads `machine/status`, `machine/ping`, `machine/preview-control`,
+and `session/preview-status`, using the shared short
 backoff in `@lody/shared/transient-gateway` while the request deadline allows.
 Every other method fails at once: a 502/504 can follow an append that was
 delivered, and the plaintext server does not deduplicate requests. The backoff
@@ -155,10 +180,13 @@ Stable shard selection exists for the same kind of reason: a randomly picked
 write shard re-runs the cross-origin CORS preflight on every append, while a
 stable one reuses the warm connection and the cached preflight.
 
-### Foreground input receipt recovery
+### Foreground input and control receipt recovery
 
 The browser dispatcher also renews a response read when an appended
-`accept_input`/`accept_input_and_dispatch` has no response after two seconds.
+`accept_input`/`accept_input_and_dispatch`, `machine/preview-control`,
+`machine/automation-control`, or `session/preview-status` has no response after
+two seconds, and exposes `wake()` so visibility-wake and `online` events can
+proactively abort half-open live reads without dropping pending calls or offsets.
 The shared live-mode policy moves SSE to long-poll; a stalled long-poll connection
 is renewed too. One timer covers overlapping inputs and each pending input gets
 one renewal. Normal replies, request deadlines, owner cancellation and dispatcher

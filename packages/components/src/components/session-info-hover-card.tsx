@@ -33,7 +33,7 @@ import type { PrStatus, SessionHistoryBackendKind, SessionPullRequestCiState } f
 import { writeTextToClipboard } from '@/lib/clipboard';
 import { CachedAvatarImg } from '@/components/cached-avatar-img';
 
-import { PR_STATUS_META } from '@/components/sessions/pull-request-badge';
+import { resolveGitHostPresentationFromUrl } from '@/lib/git-host-presentation';
 import { summarizePrCiRuns, type PrCiRun } from '@/components/sessions/session-info-chips';
 import { GitHubOwnerIcon, type SidebarRowKind } from '@/components/sidebar-row-shared';
 import { WorktreeIcon } from '@/components/icons/worktree-icon';
@@ -45,7 +45,7 @@ import { getSessionSharingDescription, getSessionSharingLabel } from '@/componen
 /**
  * A richer replacement for the old Tooltip-based session info card. This is a
  * hover card, not a tooltip: it stays open when the cursor moves from the row
- * INTO the card (open/close grace timers), so its contents can be interactive —
+ * INTO the card (PreviewCard’s safe-polygon hover handling), so its contents can be interactive —
  * the branch is copyable and the PR opens on click.
  *
  * `SessionInfoCard` is the standalone presentational surface (rendered directly
@@ -433,7 +433,12 @@ export function SessionInfoCard({
     typeof deletedLines === 'number' &&
     (addedLines !== 0 || deletedLines !== 0);
 
-  const prMeta = prStatus ? (PR_STATUS_META[prStatus] ?? PR_STATUS_META.open) : null;
+  const prPresentation = prStatus ? resolveGitHostPresentationFromUrl(prUrl) : null;
+  const prMeta = prStatus && prPresentation ? prPresentation.getStatusVisual(prStatus) : null;
+  const prRefLabel =
+    prPresentation && typeof prNumber === 'number'
+      ? prPresentation.formatNumber(prNumber)
+      : (prPresentation?.shortLabel ?? 'PR');
   const PrIcon = prMeta?.icon;
   const canOpenPr = Boolean(onOpenPullRequest || prUrl);
   const openPr = useCallback(() => {
@@ -630,14 +635,14 @@ export function SessionInfoCard({
                   type="button"
                   onClick={canOpenPr ? openPr : undefined}
                   disabled={!canOpenPr}
-                  aria-label={`${t('sessions.pr.openTab', 'Open pull request')}${
-                    typeof prNumber === 'number' ? ` #${prNumber}` : ''
-                  }`}
+                  aria-label={`${
+                    prPresentation?.kind === 'gitlab'
+                      ? t('sessions.pr.openMr', 'Open merge request')
+                      : t('sessions.pr.openTab', 'Open pull request')
+                  }${typeof prNumber === 'number' ? ` ${prRefLabel}` : ''}`}
                   {...stylex.props(styles.action, styles.fixed, !canOpenPr && styles.actionStatic)}
                 >
-                  <span {...stylex.props(styles.prNumber)}>
-                    {typeof prNumber === 'number' ? `#${prNumber}` : 'PR'}
-                  </span>
+                  <span {...stylex.props(styles.prNumber)}>{prRefLabel}</span>
                   <span>{t(prMeta.labelKey, prMeta.labelFallback)}</span>
                 </button>
                 {hasCi ? (
@@ -659,6 +664,7 @@ export function SessionInfoCard({
 }
 
 export type SessionInfoHoverCardProps = Omit<SessionInfoCardProps, 'now'> & {
+  extraContent?: ReactNode;
   /** The trigger (a sidebar row). Hovering it opens the card. */
   children: ReactNode;
   /** Skip the hover card entirely (e.g. on touch devices with no hover). */
@@ -727,6 +733,7 @@ function suppressCardsUntilPointerMoves(x: number, y: number) {
  * beside it (see {@link SidebarHoverCard}).
  */
 export function SessionInfoHoverCard({
+  extraContent,
   children,
   disabled,
   menuOpen,
@@ -737,7 +744,12 @@ export function SessionInfoHoverCard({
     <SidebarHoverCard
       disabled={disabled}
       menuOpen={menuOpen}
-      content={<SessionInfoCardWithNow {...cardProps} now={now} />}
+      content={
+        <>
+          <SessionInfoCardWithNow {...cardProps} now={now} />
+          {extraContent}
+        </>
+      }
     >
       {children}
     </SidebarHoverCard>
@@ -772,17 +784,8 @@ export function SidebarHoverCard({
   // True while this card is one step of a run down the list: it appears and
   // leaves in place instead of fading, so the pointer reads one card moving.
   const [inRun, setInRun] = useState(false);
-  const anchorRef = useRef<HTMLDivElement>(null);
   const openRef = useRef(false);
-  const closeTimer = useRef<number | null>(null);
   const openTimer = useRef<number | null>(null);
-
-  const clearClose = useCallback(() => {
-    if (closeTimer.current) {
-      window.clearTimeout(closeTimer.current);
-      closeTimer.current = null;
-    }
-  }, []);
 
   const clearOpen = useCallback(() => {
     if (openTimer.current) {
@@ -792,7 +795,6 @@ export function SidebarHoverCard({
   }, []);
 
   const closeSelf = useCallback(() => {
-    clearClose();
     clearOpen();
     setInRun(false);
     // Only a card that was actually shown counts as an interaction (keeps the warm
@@ -800,7 +802,7 @@ export function SidebarHoverCard({
     if (openRef.current) lastCardInteractionAt = performance.now();
     openRef.current = false;
     setOpen(false);
-  }, [clearClose, clearOpen]);
+  }, [clearOpen]);
 
   // Another card opening takes over: this one leaves at once, with no fade.
   const handOff = useCallback(() => {
@@ -813,7 +815,6 @@ export function SidebarHoverCard({
   // of a run down the list and appears in place; only the first one fades in.
   const openNow = useCallback(
     (warm: boolean) => {
-      clearClose();
       clearOpen();
       if (activeClose && activeClose !== handOff) activeClose();
       activeClose = handOff;
@@ -822,12 +823,11 @@ export function SidebarHoverCard({
       setInRun(warm);
       setOpen(true);
     },
-    [clearClose, clearOpen, handOff]
+    [clearOpen, handOff]
   );
 
   // Hover intent: instant while warm, otherwise wait out the warmup delay.
   const requestOpen = useCallback(() => {
-    clearClose();
     if (menuOpen || openRef.current || pressSuppression) return;
     const warm = performance.now() - lastCardInteractionAt < WARM_WINDOW_MS;
     if (warm) {
@@ -836,15 +836,7 @@ export function SidebarHoverCard({
     }
     clearOpen();
     openTimer.current = window.setTimeout(() => openNow(false), WARMUP_DELAY_MS);
-  }, [clearClose, clearOpen, menuOpen, openNow]);
-
-  // Leaving cancels a pending warmup (so the card never appears after the cursor
-  // is gone) and schedules the close grace for an already-open card.
-  const scheduleClose = useCallback(() => {
-    clearOpen();
-    clearClose();
-    closeTimer.current = window.setTimeout(closeSelf, CLOSE_DELAY_MS);
-  }, [clearOpen, clearClose, closeSelf]);
+  }, [clearOpen, menuOpen, openNow]);
 
   const handlePointerDown = useCallback(
     (event: ReactPointerEvent) => {
@@ -866,11 +858,10 @@ export function SidebarHoverCard({
 
   useEffect(
     () => () => {
-      clearClose();
       clearOpen();
       if (activeClose === handOff) activeClose = null;
     },
-    [clearClose, clearOpen, handOff]
+    [clearOpen, handOff]
   );
 
   if (disabled) return <>{children}</>;
@@ -880,26 +871,28 @@ export function SidebarHoverCard({
       open={open && !menuOpen}
       onOpenChange={(next) => {
         if (!next) closeSelf();
+        else if (!menuOpen && !pressSuppression) {
+          openNow(performance.now() - lastCardInteractionAt < WARM_WINDOW_MS);
+        }
       }}
     >
-      <div
-        ref={anchorRef}
+      <PreviewCard.Trigger
+        render={<div />}
+        delay={WARMUP_DELAY_MS}
+        closeDelay={CLOSE_DELAY_MS}
         className={triggerClassName}
         onPointerEnter={requestOpen}
-        onPointerLeave={scheduleClose}
+        onPointerLeave={clearOpen}
         onPointerDown={handlePointerDown}
       >
         {children}
-      </div>
+      </PreviewCard.Trigger>
       {!menuOpen && (
         <PreviewCard.Content
-          anchor={anchorRef}
           side="right"
           align="start"
           sideOffset={6}
           collisionPadding={12}
-          onPointerEnter={clearClose}
-          onPointerLeave={scheduleClose}
           noAnimation={inRun}
           className={stylex.props(styles.size).className}
         >

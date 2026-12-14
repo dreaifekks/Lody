@@ -819,3 +819,4 @@ describe('project placement in the sidebar', () => {
     ]);
   });
 });
+

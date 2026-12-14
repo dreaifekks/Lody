@@ -79,6 +79,13 @@ the workspace switcher of the sidebar. The name of a LAN and the route slug
 derived from it belong to the installation: two machines may call the same LAN
 differently.
 
+A LAN uses its fixed Streams gateway for Workspace Meta and Flock documents.
+The daemon selects this path from fleet membership and the desktop selects it
+from the workspace gateway. Enabling native Workspace Meta on the same machine
+leaves these workspaces on their existing Loro replicas. When the desktop reads
+the catalog, its native write-back check still applies to each ordinary local
+workspace before a renderer can open it.
+
 Session history reads use the bound local command environment's workspace, user
 and registered-machine ownership checks, including other members. Hosted Session
 sharing grants do not replace that LAN authorization.

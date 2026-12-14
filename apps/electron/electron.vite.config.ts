@@ -21,6 +21,14 @@ import { bootShellPlugin } from '../../packages/components/vite-boot-shell'
 import { defineBuildStamp } from '../../scripts/lan-build-stamp.mjs'
 import { preservePdfWorkerExports } from '../../packages/components/vite-pdf-worker'
 
+const electronWorkspaceDeps = Object.keys(
+  (
+    JSON.parse(fs.readFileSync(resolve(__dirname, 'package.json'), 'utf8')) as {
+      dependencies?: Record<string, string>
+    }
+  ).dependencies ?? {}
+).filter((dep) => dep.startsWith('@lody/'))
+
 function getGitCommitHash(): string {
   try {
     return execSync('git rev-parse HEAD').toString().trim().slice(0, 8)
@@ -96,7 +104,8 @@ export default defineConfig((context) => {
         lib: {
           entry: {
             index: resolve(__dirname, 'src/main/index.ts'),
-            'native-storage-smoke': resolve(__dirname, 'src/main/native-storage-smoke.mts')
+            'native-storage-smoke': resolve(__dirname, 'src/main/native-storage-smoke.mts'),
+            'app-server-bridge': resolve(__dirname, 'src/main/app-server-bridge.ts')
           }
         },
         externalizeDeps: {
@@ -106,11 +115,11 @@ export default defineConfig((context) => {
             '@devframes/agentic',
             '@devframes/hub',
             '@devframes/json-render',
-            '@lody/cli-supervisor',
+            ...electronWorkspaceDeps,
             '@lody/cloud-api',
             '@lody/loro-streams-rpc',
             '@lody/platform',
-            '@lody/shared',
+            '@lody/platform',
             'devframe',
             'effect'
           ]
@@ -123,7 +132,7 @@ export default defineConfig((context) => {
       define: viteEnvDefine,
       build: {
         externalizeDeps: {
-          exclude: ['@lody/shared']
+          exclude: ['@lody/shared', ...electronWorkspaceDeps]
         }
       }
     },
@@ -186,6 +195,9 @@ export default defineConfig((context) => {
           output: {
             onlyExplicitManualChunks: true,
             manualChunks(id) {
+              if (id.replaceAll('\\', '/').includes('/node_modules/decimal.js-light/')) {
+                return 'decimal'
+              }
               // Keep the Pele diagram runtime in one guarded chunk.
               // Rejected: letting Rollup freely hoist these deps can mix
               // diagram-only runtime into ordinary renderer chunks.
@@ -198,7 +210,10 @@ export default defineConfig((context) => {
         }
       },
       plugins: [
-        stylex.vite(componentsStylexOptions),
+        stylex.vite({
+          ...componentsStylexOptions,
+          cssInjectionTarget: (fileName: string) => /(^|\/)main(?:-[^/]+)?\.css$/.test(fileName)
+        }),
         loroCrdtWasmUrlWorkaround(),
         react(),
         wasm(),

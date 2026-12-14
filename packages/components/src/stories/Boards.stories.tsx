@@ -519,7 +519,7 @@ function Composer({ sessionId, placeholder }: { sessionId: SessionId; placeholde
           <DesktopRunConfigMenu
             agentSelection={null}
             fallbackAgent={{ cliType: 'builtin', agentType: 'claude' }}
-            agentLocked
+            agentLockMode="locked"
             modelOptions={[
               { value: 'opus', label: 'Opus 5.5' },
               { value: 'sonnet', label: 'Sonnet' },

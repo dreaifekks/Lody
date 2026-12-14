@@ -26,6 +26,7 @@ import {
   getWorkspaceFlockDocId,
   isLoroRepoDocDeleted,
   SESSION_CANCEL_NO_ACTIVE_TURN_ERROR,
+  type AgentConfigId,
   writeWorkspaceAgentRoleToFlock,
   writeWorkspaceMcpServerToFlock,
   type McpServerId,
@@ -60,6 +61,9 @@ import {
 } from '../src/lib/cli-platform';
 import { LoroDocumentManager } from '../src/lib/loro/doc';
 import { upsertMachineLocalProject } from '../src/lib/local-project-meta';
+import * as commandRuntime from '../src/lib/command-runtime';
+import { MachineAgentStore } from '../src/lib/machine-agent-store';
+import { AgentConfigControlOperationSchema } from '@lody/shared';
 import { WorkspaceSyncUnavailableError } from '../src/lib/command-runtime';
 import { makeLocalWorkspaceCatalog } from '../src/lib/local-workspace-catalog';
 import type { Logger } from '../src/utils/logger';
@@ -107,6 +111,7 @@ describe('local platform zero-cloud integration', () => {
     const trapUrl = `http://127.0.0.1:${address.port}`;
     process.env.LODY_PLATFORM = 'local';
     process.env.LODY_DATA_DIR = path.join(tempDir, '.lody-oss');
+    delete process.env.LODY_NATIVE_WORKSPACE_META;
     process.env.LODY_AUTH_URL = trapUrl;
     process.env.LODY_AUTH_SITE_URL = trapUrl;
     process.env.LODY_SERVER_URL = trapUrl;
@@ -686,11 +691,9 @@ describe('local platform zero-cloud integration', () => {
       expect(deniedUser.allowed).toBe(false);
       await expect(
         runWithSessionCommandEnvironment(environment, () =>
-          executeDaemonSessionTool(
-            { ...context, workspaceId: 'wrong-workspace' },
-            'lody_catalog',
-            { action: 'agent_roles' }
-          )
+          executeDaemonSessionTool({ ...context, workspaceId: 'wrong-workspace' }, 'lody_catalog', {
+            action: 'agent_roles',
+          })
         )
       ).rejects.toThrow('scope mismatch');
       await expect(
@@ -939,6 +942,7 @@ describe('local platform zero-cloud integration', () => {
     const peerId = 'peer-state-server' as MachineId;
     const userId = 'local:peer-state';
     const manager = await LoroDocumentManager.create(workspaceId, userId, createSilentLogger());
+    let serverConfigId: string | undefined;
     const askedPeer: Array<{ method: string; sessionId: SessionId }> = [];
     const cancelRequests: Array<{ sessionId: SessionId; turnId: string | undefined }> = [];
     let peerAnswer: { success: boolean; error?: string } = { success: true };
@@ -951,6 +955,7 @@ describe('local platform zero-cloud integration', () => {
       await manager.repo.upsertDocMeta(getMachineRoomId(peerId), {
         id: peerId,
         name: 'Server',
+        protocolCapabilities: { machineAgentConfig: 1 },
         ownerUserId: userId,
       } as Parameters<typeof manager.repo.upsertDocMeta>[1]);
       const sessionId = await manager.createSession(machineId, 'custom', 'claude');
@@ -993,6 +998,10 @@ describe('local platform zero-cloud integration', () => {
             isOnline: async () => true,
             withClient: async (_target, fn) =>
               await fn({
+                requestMachineAgentConfig: async () => ({
+                  ok: true,
+                  configs: [{ id: serverConfigId, env: {} }],
+                }),
                 requestSessionDispatchTurn: async (options: { sessionId: SessionId }) => {
                   askedPeer.push({ method: 'session/dispatch-turn', sessionId: options.sessionId });
                   return null;
@@ -1068,7 +1077,12 @@ describe('local platform zero-cloud integration', () => {
       const syncFlock = manager.syncFlockDocOrThrow.bind(manager);
       vi.spyOn(manager, 'syncFlockDocOrThrow').mockImplementation(async (id, options) => {
         if (id === peerFlockDocId && !(await manager.hasAgentConfig('custom', 'claude', peerId)))
-          await manager.createAgentConfig('custom', 'claude', peerId, 'Server agent');
+          serverConfigId = await manager.createAgentConfig(
+            'custom',
+            'claude',
+            peerId,
+            'Server agent'
+          );
         await syncFlock(id, options);
       });
       expect(await run({ command: 'agent-config-show', selector: 'Server agent' })).toMatchObject({
@@ -1151,9 +1165,9 @@ describe('local platform zero-cloud integration', () => {
       expect(
         payload(await call('lody_session_status_many', { sessionIds: [sessionId] })).items
       ).toEqual([expect.objectContaining({ sessionId, ok: true })]);
-      expect(
-        payload(await call('lody_catalog', { action: 'agent_configs' })).items
-      ).toEqual([expect.objectContaining({ id: configId, machineId })]);
+      expect(payload(await call('lody_catalog', { action: 'agent_configs' })).items).toEqual([
+        expect.objectContaining({ id: configId, machineId }),
+      ]);
       expect(payload(await call('lody_catalog', { action: 'machines' })).items).toEqual([
         expect.objectContaining({ id: machineId, name: 'Desk' }),
       ]);
@@ -1202,10 +1216,9 @@ describe('local platform zero-cloud integration', () => {
       await manager.registerMachine(machineId, {
         id: machineId,
         name: 'Desk',
+        protocolCapabilities: { machineAgentConfig: 1 },
         ownerUserId: userId,
       });
-      const configId = await manager.createAgentConfig('custom', 'claude', machineId, 'Synthetic');
-      await manager.repo.flush();
       const environment = createLocalSessionCommandEnvironment({
         manager,
         workspaceId,
@@ -1213,6 +1226,7 @@ describe('local platform zero-cloud integration', () => {
         machineName: 'Desk',
         userId,
         host: {
+          readActiveTurnId: () => undefined,
           readInvocation: (id) =>
             invocationActive
               ? {
@@ -1246,6 +1260,29 @@ describe('local platform zero-cloud integration', () => {
           .filter((turn) => turn.role === 'user')
           .map((turn) => turn.items);
 
+      const store = new MachineAgentStore({
+        file: path.join(tempDir, 'agents.json'),
+        importsSharedAgents: true,
+        machineId,
+        now: () => 1000,
+      });
+      manager.attachMachineAgentStore(store);
+      await manager.migrateMachineAgents([]);
+      vi.spyOn(commandRuntime, 'localMachineRpc').mockImplementation(async (request) => {
+        if (request.method !== 'machine/agent-config' || request.machineId !== machineId)
+          throw new Error('unexpected machine request');
+        const outcome = store.control(AgentConfigControlOperationSchema.parse(request.params));
+        await manager.publishMachineAgents();
+        return { type: 'machine/agent-config', action: 'operation', outcome };
+      });
+      const configId = (
+        await run({
+          command: 'agent-config-create',
+          agentType: 'claude',
+          name: 'Synthetic',
+          env: {},
+        })
+      ).agentConfigId as AgentConfigId;
       const created = await run({ command: 'create', prompt: 'Start here.', title: 'Terminal' });
       const sessionId = created.sessionId as SessionId;
       expect(created).toMatchObject({ machineId, agentConfigId: configId, workspaceId });
@@ -1304,7 +1341,6 @@ describe('local platform zero-cloud integration', () => {
       const deleted = await manager.repo.getDocMeta(getSessionRoomId(sessionId));
       expect(deleted && isLoroRepoDocDeleted(deleted)).toBe(true);
 
-      // Agent configs and MCP servers are catalog edits on the same replica.
       const second = await run({
         command: 'agent-config-create',
         agentType: 'codex',
@@ -1318,11 +1354,14 @@ describe('local platform zero-cloud integration', () => {
         env: { set: { NEW: '2' }, unset: ['OLD'] },
         description: { value: 'Edited' },
       });
-      expect(
-        await run({ command: 'agent-config-show', selector: 'Renamed config', showSecrets: true })
-      ).toMatchObject({
-        agentConfig: { name: 'Renamed config', description: 'Edited', env: { NEW: '2' } },
-      });
+      await expect(
+        run({ command: 'agent-config-show', selector: 'Renamed config', showSecrets: true })
+      ).rejects.toThrow('cannot be shown');
+      expect(await run({ command: 'agent-config-show', selector: 'Renamed config' })).toMatchObject(
+        {
+          agentConfig: { name: 'Renamed config', description: 'Edited', envKeys: ['NEW'] },
+        }
+      );
       await run({ command: 'agent-config-delete', selector: 'Renamed config' });
       await expect(
         run({ command: 'agent-config-show', selector: 'Renamed config' })
@@ -1439,6 +1478,7 @@ describe('local platform zero-cloud integration', () => {
 
       expect(cloudConnectionAttempts).toBe(0);
     } finally {
+      vi.restoreAllMocks();
       vi.unstubAllGlobals();
       await manager.cleanUp({ fast: true, preserveSessionStatus: true });
     }

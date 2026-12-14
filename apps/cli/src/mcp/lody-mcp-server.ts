@@ -1,3 +1,5 @@
+import { openMachineAgentRows } from '@/lib/machine-agent-rows';
+import { MACHINE_CATALOG_RETRY_GUIDANCE } from '@/commands/session-catalog-read';
 import { loadWorkspaceAgentRoleCatalog } from '@/lib/agent-role-create';
 
 import { registerBoardTools } from './board-tools';
@@ -10,6 +12,14 @@ import {
   normalizeMcpServerIdSelection,
   type McpServerId,
 } from '@lody/shared';
+import { probeWorkdirGitStatus } from '@/lib/git/probe-workdir-git';
+import {
+  acknowledgeFinishedOperation,
+  acknowledgeOnHistoryRead,
+  attachUnreadInboxNotice,
+  readUnreadOperationsByTarget,
+  type McpInboxStoreAccess,
+} from './mcp-inbox-surface';
 import { canReadSessionForCliRequester } from '@/lib/cloud-cli-port';
 import { LODY_AUTH_URL } from '@/utils/const';
 import { isContainedSession, type ScheduleCommand } from '@lody/shared';
@@ -26,14 +36,21 @@ import {
 } from './tool-help';
 import { CATALOG_COLLAPSE_KEY, HELP_SECTION_KEY } from './tool-signature';
 import { resolveSessionPullRequests } from '@lody/shared';
-import { turnNotificationAudience } from '@/lib/notifications/turn-notification-audience';
+import {
+  resolveEffectiveTurnAudience,
+  turnNotificationAudience,
+} from '@/lib/notifications/turn-notification-audience';
 import { registerAgentRoleTools } from './agent-role-tools';
 import { proposeAgentRole } from '@/lib/agent-role-proposal';
 import { batchPage } from '@/orchestration/inbox/batch-page';
-import { isSessionCollaborationStopped } from '@lody/shared';
+import {
+  isSessionCollaborationStopped,
+  resolveSessionLogicalParentId,
+  resolveSessionRootConversationId,
+  validateSetParentConversation,
+} from '@lody/shared';
 import {
   assertMachineFlockCacheSufficient,
-  MACHINE_CATALOG_RETRY_GUIDANCE,
   type MachineFlockFreshness,
 } from '@/commands/session-catalog-read';
 import { getMachineRoomId } from '@lody/shared';
@@ -48,6 +65,7 @@ import { createCommandAttachmentTransfer } from '@/lib/cloud-cli-port';
 import {
   enrichAgentMessageAuthorModel,
   snapshotAgentRole,
+  formatExternalMessageAuthorName,
   readMessageAuthor,
   type AgentMessageAuthor,
 } from '@lody/shared';
@@ -55,7 +73,7 @@ import {
   resolveSessionMessageAuthor,
   resolveSessionModelDisplayName,
 } from '@/session/message-author';
-import { resolveSessionLinkId } from '@lody/shared/session-link';
+
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomUUID } from 'node:crypto';
 import path from 'path';
@@ -148,9 +166,10 @@ import {
   WorkspaceSyncUnavailableError,
   classifyLocalDaemonIpcError,
 } from '@/lib/command-runtime';
+import { resolveAppServerRoute, withAppServerPipeClient } from '@/lib/app-server-pipe-client';
 import { FlockSyncUnavailableError } from '@/lib/loro/flock-sync-errors';
 import { listMergedAgentConfigs } from '@/lib/agent-config-machine-flock';
-import type { LoroDocumentManager, SessionDocument } from '@/lib/loro/doc';
+import type { LoroDocumentManager } from '@/lib/loro/doc';
 import { readMachineLocalProjects } from '@/lib/local-project-meta';
 import { listWorkspaceGitHubRepositoriesForCliToken } from '@/lib/workspace';
 import { listLocalGitHubRepositories } from '@/lib/lan/lan-github-repos';
@@ -206,16 +225,31 @@ import {
 } from './schedule-tools';
 import { registerAgentRoleWriteTools } from './agent-role-tools';
 import { createAgentConfigWrites } from './agent-config-writes';
+import {
+  createTodayEditActions,
+  createTodayMembersCatalogAction,
+  createTodayReadActions,
+  type RunTodayMcpContext,
+} from './today-tools';
 import { registerAutomationTools } from './automation-tools';
 import { LODY_SKILL_INSTRUCTIONS, registerLodySkills } from './skills/server';
-import { truncateSessionHistoryText as truncateUtf8HeadTail } from '@/mcp/session-history-page';
+import {
+  truncateSessionHistoryText as truncateUtf8HeadTail,
+  type SessionHistoryPageResponse,
+} from '@/mcp/session-history-page';
 import {
   buildSessionHistoryForReader,
+  formatSessionHistoryCompact,
   readSessionHistoryTurn,
+  type SessionHistoryTurnRead,
 } from '@/mcp/session-history-handler';
 import type { SessionWithdrawInputResponse } from '@lody/shared/local-machine-rpc';
 import { buildChainDepthNotice } from '@/orchestration/coordinator-model';
-import { createSessionBackend } from '@/session/session-backend';
+import {
+  createSessionBackend,
+  openSessionReadPort,
+  type SessionReadPort,
+} from '@/session/session-backend';
 import { version as cliVersion } from '@/pkg';
 import {
   configureWorkspaceMcpServer,
@@ -287,6 +321,8 @@ const SESSION_STATUS_MANY_TOOL_NAME = 'lody_session_status_many';
 const SESSION_HISTORY_TOOL_NAME = 'lody_session_history';
 const OPERATION_TOOL_NAME = 'lody_operation';
 const CATALOG_TOOL_NAME = 'lody_catalog';
+const TODAY_TOOL_NAME = 'lody_today';
+const TODAY_EDIT_TOOL_NAME = 'lody_today_edit';
 const SESSION_MANAGE_TOOL_NAME = 'lody_session_manage';
 const OPERATION_CANCEL_TOOL_NAME = 'lody_operation_cancel';
 const SESSION_FILE_MAX_SIZE_MB = Math.floor(SESSION_FILE_MAX_SIZE_BYTES / (1024 * 1024));
@@ -305,6 +341,8 @@ const MAX_MCP_SESSION_LIST_LIMIT = 100;
 const DEFAULT_MCP_SESSION_HISTORY_LIMIT = 10;
 const MAX_MCP_SESSION_HISTORY_LIMIT = 50;
 const MAX_MCP_SESSION_HISTORY_BYTES = 128 * 1024;
+const DEFAULT_MCP_SESSION_HISTORY_TOKENS = 8_000;
+const MAX_MCP_SESSION_HISTORY_TOKENS = 32_000;
 const MAX_MCP_SESSION_TITLE_CHARS = 200;
 // File uploads stream up to 100 MB through the CLI to R2 — minutes on a slow
 // uplink. A 30s cap would abort the MCP call while the upload keeps running,
@@ -577,7 +615,7 @@ const InputAttachmentPathsSchema = z
   .max(SESSION_FILE_MAX_COUNT)
   .optional()
   .describe(
-    'Caller-machine files inside its Session workspace; absolute/relative paths. Uploaded as target input.'
+    'Caller-machine files; absolute or session-workspace-relative paths. Uploaded as target input.'
   );
 const SessionCreateCommandInputShape = {
   attachments: InputAttachmentPathsSchema,
@@ -651,6 +689,20 @@ const SessionCreateCommandInputShape = {
     .describe(
       'Target agent config ID, unique name, or ID prefix; required if ambiguous, ignored with agentRoleId. Defaults above.'
     ),
+  standalone: z
+    .boolean()
+    .optional()
+    .describe(
+      'true: create an independent top-level conversation (parentConversationId=null) without waiting for a completion receipt back to this conversation. Forbidden with useCurrentSessionAsParent=true or parentConversationId.'
+    ),
+  parentConversationId: z
+    .string()
+    .trim()
+    .min(1)
+    .optional()
+    .describe(
+      'Optional existing conversation ID, @mention, URI, or prefix to nest this sub-conversation under instead of the current conversation. Forbidden with useCurrentSessionAsParent=true or standalone=true.'
+    ),
   ...SessionRunConfigInputShape,
 };
 
@@ -674,15 +726,43 @@ const SessionCreateLegacyEnvelopeShape = {
     .describe('Wait timeout in seconds, up to one hour.'),
 };
 
+const findCreatePlacementConflict = (value: {
+  standalone?: boolean;
+  parentConversationId?: string | null;
+  useCurrentSessionAsParent?: boolean;
+}): { field: 'standalone' | 'parentConversationId'; message: string } | undefined => {
+  if (value.standalone === true && value.useCurrentSessionAsParent === true) {
+    return {
+      field: 'standalone',
+      message: 'standalone cannot be combined with useCurrentSessionAsParent=true',
+    };
+  }
+  if (value.standalone === true && value.parentConversationId !== undefined) {
+    return {
+      field: 'parentConversationId',
+      message: 'parentConversationId cannot be combined with standalone=true',
+    };
+  }
+  if (value.parentConversationId !== undefined && value.useCurrentSessionAsParent === true) {
+    return {
+      field: 'parentConversationId',
+      message: 'parentConversationId cannot be combined with useCurrentSessionAsParent=true',
+    };
+  }
+  return undefined;
+};
+
 const sessionCreateCommandSchemas = [
   // Parent creation is a distinct schema branch, so clients can discover that
-  // workContext is forbidden before sending a multi-kilobyte prompt.
+  // workContext/standalone/parentConversationId are forbidden before sending a prompt.
   z
     .object({
       ...SessionCreateCommandInputShape,
       ...SessionCreateAsyncEnvelopeShape,
       useCurrentSessionAsParent: z.literal(true),
       workContext: z.never().optional(),
+      standalone: z.never().optional(),
+      parentConversationId: z.never().optional(),
     })
     .strict(),
   z
@@ -699,6 +779,8 @@ const sessionCreateCommandSchemas = [
       ...SessionCreateLegacyEnvelopeShape,
       useCurrentSessionAsParent: z.literal(true),
       workContext: z.never().optional(),
+      standalone: z.never().optional(),
+      parentConversationId: z.never().optional(),
     })
     .strict(),
   z
@@ -707,6 +789,7 @@ const sessionCreateCommandSchemas = [
       ...SessionCreateLegacyEnvelopeShape,
       useCurrentSessionAsParent: z.literal(false).optional(),
       workContext: SessionWorkContextInputSchema.optional(),
+      standalone: z.never().optional(),
     })
     .strict(),
 ] as const;
@@ -795,6 +878,14 @@ const SessionCreateToolInputSchema = z
         path: ['prompt'],
         message: 'Text or attachments are required',
       });
+    const placementConflict = findCreatePlacementConflict(value);
+    if (placementConflict) {
+      ctx.addIssue({
+        code: 'custom',
+        path: [placementConflict.field],
+        message: placementConflict.message,
+      });
+    }
     const result = SessionCreateRuntimeInputSchema.safeParse(value);
     if (result.success) return;
     for (const issue of result.error.issues) {
@@ -805,9 +896,17 @@ const SessionCreateToolInputSchema = z
 const MAX_CHAT_QUOTES = 3;
 const MAX_QUOTE_CHARS = 2_000;
 
+const ChatDeliveryModeInputSchema = z
+  .enum(['queue', 'steer'])
+  .optional()
+  .describe(
+    'queue (default): safely wait behind any active turn without interrupting it. steer: redirect a busy target active turn immediately when supported.'
+  );
+
 const SessionChatToolInputSchema = z
   .object({
     mcpServerIds: McpServerIdsInputSchema,
+    deliveryMode: ChatDeliveryModeInputSchema,
     operationId: LodyOperationIdSchema.optional().describe(
       'Caller-chosen durable Operation id. Required unless using the temporary wait=true compatibility adapter.'
     ),
@@ -897,6 +996,8 @@ const SessionCreateBatchItemShape = {
   agentRoleInstanceId: SessionCreateCommandInputShape.agentRoleInstanceId,
   machineId: SessionCreateCommandInputShape.machineId,
   agentConfigId: SessionCreateCommandInputShape.agentConfigId,
+  standalone: SessionCreateCommandInputShape.standalone,
+  parentConversationId: SessionCreateCommandInputShape.parentConversationId,
   ...SessionRunConfigInputShape,
   label: z
     .string()
@@ -913,6 +1014,8 @@ const SessionCreateBatchItemSchema = z.xor([
       ...SessionCreateBatchItemShape,
       useCurrentSessionAsParent: z.literal(true),
       workContext: z.never().optional(),
+      standalone: z.never().optional(),
+      parentConversationId: z.never().optional(),
     })
     .strict(),
   z
@@ -937,6 +1040,8 @@ const SessionCreateBatchItemWithInheritedParentSchema = z.xor([
       ...SessionCreateBatchItemShape,
       useCurrentSessionAsParent: z.literal(true).optional(),
       workContext: z.never().optional(),
+      standalone: z.never().optional(),
+      parentConversationId: z.never().optional(),
     })
     .strict(),
 ]);
@@ -952,6 +1057,7 @@ const SessionCreateBatchItemWithInheritedWorkContextSchema = z
 const SessionChatBatchItemSchema = z
   .object({
     mcpServerIds: McpServerIdsInputSchema,
+    deliveryMode: ChatDeliveryModeInputSchema,
     sessionId: z.string().trim().min(1).optional(),
     prompt: z.string().trim().min(1).optional(),
     label: z.string().trim().min(1).max(128).optional(),
@@ -984,6 +1090,8 @@ const SessionCreateManyRuntimeInputSchema = z.xor([
           ...SessionCreateBatchItemShape,
           useCurrentSessionAsParent: z.literal(true),
           workContext: z.never().optional(),
+          standalone: z.never().optional(),
+          parentConversationId: z.never().optional(),
         })
         .strict(),
       items: z
@@ -1055,6 +1163,27 @@ const SessionCreateManyToolInputSchema = z
   })
   .strict()
   .superRefine((value, ctx) => {
+    const defaultsConflict = value.defaults
+      ? findCreatePlacementConflict(value.defaults)
+      : undefined;
+    if (defaultsConflict) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['defaults', defaultsConflict.field],
+        message: defaultsConflict.message,
+      });
+    }
+    value.items.forEach((item, index) => {
+      const merged = { ...(value.defaults ?? {}), ...item };
+      const conflict = findCreatePlacementConflict(merged);
+      if (conflict) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['items', index, conflict.field],
+          message: conflict.message,
+        });
+      }
+    });
     const result = SessionCreateManyRuntimeInputSchema.safeParse(value);
     if (result.success) return;
     for (const issue of result.error.issues) {
@@ -1211,6 +1340,51 @@ const OperationToolInputSchema = z
     )
   );
 
+const SessionSettleToolInputSchema = z
+  .object({
+    sessionId: z
+      .string()
+      .trim()
+      .min(1)
+      .optional()
+      .describe(
+        'Target session ID, @mention, URI, prefix, or current. Omit both sessionId and sessionIds to settle the calling conversation.'
+      ),
+    sessionIds: z
+      .array(z.string().trim().min(1))
+      .min(1)
+      .max(MAX_MCP_COMMAND_BATCH_SIZE)
+      .refine((ids) => new Set(ids).size === ids.length, 'sessionIds must be unique')
+      .optional()
+      .describe('Batch mode: 1-20 unique conversation IDs to mark settled.'),
+  })
+  .strict()
+  .refine(
+    (input) => !(input.sessionId !== undefined && input.sessionIds !== undefined),
+    'Provide at most one of sessionId or sessionIds'
+  );
+type SessionSettleToolInput = z.infer<typeof SessionSettleToolInputSchema>;
+
+const SessionSetParentToolInputSchema = z
+  .object({
+    sessionId: z
+      .string()
+      .trim()
+      .min(1)
+      .optional()
+      .describe('Target conversation ID, @mention, URI, prefix, or current. Defaults to current.'),
+    parentConversationId: z
+      .string()
+      .trim()
+      .min(1)
+      .nullable()
+      .describe(
+        'Parent conversation ID, @mention, URI, prefix, or current to attach under, or null to detach as a standalone top-level conversation.'
+      ),
+  })
+  .strict();
+type SessionSetParentToolInput = z.infer<typeof SessionSetParentToolInputSchema>;
+
 const SessionArchiveToolInputSchema = z
   .object({
     sessionId: z.string().trim().min(1).optional(),
@@ -1324,6 +1498,14 @@ const SessionListToolInputSchema = z
       .optional()
       .describe('Board id, or current for the invoking session’s board.'),
     openedBy: z.string().trim().min(1).optional(),
+    parentConversation: z
+      .string()
+      .trim()
+      .min(1)
+      .optional()
+      .describe(
+        'Filter by current logical parent conversation ID, "current", or "none" for standalone top-level conversations.'
+      ),
     parent: z.string().trim().min(1).optional(),
     executionState: z.enum(['idle', 'busy']).optional(),
     executionContext: z
@@ -1395,7 +1577,22 @@ const SessionHistoryToolInputSchema = z
       .max(100_000)
       .optional()
       .describe(
-        'Truncate each entry text to this many characters; cut entries carry truncated and originalChars. With turnId: characters to read (default 8000).'
+        'Truncate each entry text to this many characters; cut entries carry truncated and originalChars. With turnId: exact characters to read.'
+      ),
+    maxTokens: z
+      .number()
+      .int()
+      .positive()
+      .max(MAX_MCP_SESSION_HISTORY_TOKENS)
+      .optional()
+      .describe(
+        `Estimated token budget for the response (default ${DEFAULT_MCP_SESSION_HISTORY_TOKENS}, max ${MAX_MCP_SESSION_HISTORY_TOKENS}) to avoid host tool-output truncation.`
+      ),
+    format: z
+      .enum(['json', 'compact'])
+      .optional()
+      .describe(
+        'json (default): structured JSON. compact: lightweight plain text with headers and unescaped message bodies.'
       ),
     turnId: z
       .string()
@@ -1561,6 +1758,13 @@ const getSharedOperationStore = (): LodyOperationStore => {
 const withOperationStore = <T>(fn: (store: LodyOperationStore) => T): Promise<T> =>
   runWithOperationStoreBusyRetry(() => fn(getSharedOperationStore()));
 
+const inboxStoreAccessFor = (ctx: McpSessionContext): McpInboxStoreAccess => ({
+  machineId: ctx.machineId,
+  assertOperationInboxAvailable: ctx.assertOperationInboxAvailable,
+  getOpenStore: getSharedOperationStore,
+  hasOpenStore: (storePath) => sharedOperationStores.has(storePath),
+});
+
 const assertBatchSize = (length: number, maximum: number): void => {
   if (length < 1 || length > maximum) {
     throw new LodyOperationStoreError(
@@ -1641,6 +1845,38 @@ const readActiveInvocationContext = async (
 ): Promise<SessionActiveInvocationContextResult> => {
   const daemon = getDaemonWorkspace();
   if (daemon) return daemon.readInvocation(ctx.sessionId);
+  if (!ctx.localControlSocketPath) {
+    const route = resolveAppServerRoute();
+    if (route.active) {
+      const response = await withAppServerPipeClient(
+        {
+          endpoint: route.discovery.parsedEndpoint.endpoint,
+          requestTimeoutMs: SESSION_CONTROL_TIMEOUT_MS,
+        },
+        async (client) =>
+          await client.machineRpc(
+            {
+              machineId: ctx.machineId,
+              workspaceId: ctx.workspaceId,
+              sessionId: ctx.sessionId,
+              method: 'session/get-active-invocation-context',
+              params: { sessionId: ctx.sessionId },
+            },
+            { timeoutMs: SESSION_CONTROL_TIMEOUT_MS }
+          )
+      );
+      if (!response.ok) {
+        throw new Error('machine/rpc session/get-active-invocation-context failed');
+      }
+      const invocation = SessionActiveInvocationContextResultSchema.parse(response.data);
+      if (invocation.sessionId !== ctx.sessionId) {
+        throw new Error(
+          `Active invocation context session mismatch: expected ${ctx.sessionId}, received ${invocation.sessionId}`
+        );
+      }
+      return invocation;
+    }
+  }
   const response = await Effect.runPromise(
     makeLocalControlClientAuto({ socketPath: ctx.localControlSocketPath })
       .machineRpc(
@@ -1695,12 +1931,45 @@ const pickResponse = <TType extends LocalSessionControlResponsePayload['type']>(
 const postPreviewCandidate = async (
   request: PreviewCandidateReportRequestPayload,
   localControlSocketPath?: string
-): Promise<PreviewCandidateReportResponsePayload> =>
-  pickResponse(
+): Promise<PreviewCandidateReportResponsePayload> => {
+  if (!localControlSocketPath) {
+    const route = resolveAppServerRoute();
+    if (route.active) {
+      const result = await withAppServerPipeClient(
+        {
+          endpoint: route.discovery.parsedEndpoint.endpoint,
+          requestTimeoutMs: SESSION_CONTROL_TIMEOUT_MS,
+        },
+        async (client) =>
+          await client.previewEndpointReport(
+            {
+              workspaceId: request.workspaceId,
+              sessionId: request.sessionId,
+              protocol: request.target.protocol,
+              host: request.target.host,
+              port: request.target.port,
+              ...(request.target.path !== undefined ? { path: request.target.path } : {}),
+              ...(request.source?.devServerType !== undefined
+                ? { devServerType: request.source.devServerType }
+                : {}),
+            },
+            { timeoutMs: SESSION_CONTROL_TIMEOUT_MS }
+          )
+      );
+      return {
+        type: 'session/preview-candidate-report_response',
+        sessionId: request.sessionId,
+        success: result.accepted,
+        ...(!result.accepted ? { error: 'internal_error' as const, message: result.reason } : {}),
+      };
+    }
+  }
+  return pickResponse(
     await postSessionControl(request, localControlSocketPath),
     'session/preview-candidate-report_response',
     'a preview candidate response'
   );
+};
 
 const postImageUpload = async (
   request: SessionImageUploadRequestPayload,
@@ -2014,7 +2283,9 @@ const resolveMcpSessionCreate = (
     project?.kind === 'local' &&
     instance.machineId === requester.machineId &&
     useCurrentSessionAsParent === undefined &&
-    workContext === undefined
+    workContext === undefined &&
+    input.standalone !== true &&
+    input.parentConversationId === undefined
   ) {
     useCurrentSessionAsParent = true;
   } else if (
@@ -2111,6 +2382,10 @@ const buildResolvedMcpCreateCanonicalCommand = (
   ...(resolved.input.useCurrentSessionAsParent !== undefined
     ? { useCurrentSessionAsParent: resolved.input.useCurrentSessionAsParent }
     : {}),
+  ...(resolved.input.standalone === true ? { standalone: true } : {}),
+  ...(resolved.input.parentConversationId !== undefined
+    ? { parentConversationId: resolved.input.parentConversationId }
+    : {}),
   ...(resolved.input.workContext ? { workContext: resolved.input.workContext } : {}),
   ...(deadlineSeconds !== undefined ? { deadlineSeconds } : {}),
 });
@@ -2151,6 +2426,14 @@ const buildMcpCreateOptions = (
   if (ctx.paSession === true) {
     options.useCurrentSessionAsParent = false;
   }
+  if (input.standalone === true) {
+    options.conversationPlacement = { kind: 'standalone' };
+  } else if (input.parentConversationId !== undefined) {
+    options.conversationPlacement = {
+      kind: 'subconversation',
+      parentConversationId: input.parentConversationId as SessionId,
+    };
+  }
   if (input.wait !== undefined) {
     options.wait = input.wait;
   }
@@ -2178,6 +2461,7 @@ const buildMcpCreateOptions = (
 type McpExecutionContext =
   | { kind: 'chat' }
   | { kind: 'github'; repo: string; branch?: string }
+  | { kind: 'gitlab'; repo: string; baseUrl: string; branch?: string }
   | { kind: 'local'; projectId: string; branch?: string; worktree?: true };
 
 const summarizeProjectRefForMcp = (project: ProjectRef | undefined): McpExecutionContext => {
@@ -2188,6 +2472,14 @@ const summarizeProjectRefForMcp = (project: ProjectRef | undefined): McpExecutio
     return {
       kind: 'github',
       repo: project.repoFullName,
+      ...(project.branch ? { branch: project.branch } : {}),
+    };
+  }
+  if (project.kind === 'gitlab') {
+    return {
+      kind: 'gitlab',
+      repo: project.remoteRepo.repoPath,
+      baseUrl: project.remoteRepo.baseUrl,
       ...(project.branch ? { branch: project.branch } : {}),
     };
   }
@@ -2357,18 +2649,30 @@ const REMOTE_SESSION_HISTORY_SYNC_WAIT_MS = 8_000;
  * Reads another Machine's Session doc without keeping its cloud room joined.
  * This Machine's own Sessions keep the shared cached doc that execution uses.
  */
+/**
+ * Reads one Session for MCP. An idle native Session of this machine is read
+ * from the engine without a replica, so status and history reads over many
+ * Sessions neither load nor retain their documents; otherwise the cached or
+ * opened replica (or another machine's transient read) serves it.
+ */
 const readSessionDocForMcp = async <T>(
   manager: LoroDocumentManager,
   session: SessionMeta,
   localMachineId: string,
-  read: (sessionDoc: SessionDocument) => Promise<T>,
+  read: (session: SessionReadPort) => Promise<T>,
   remoteSyncTimeoutMs: number
-): Promise<T> =>
-  session.machineId === localMachineId
-    ? await read(await manager.getOrCreateSessionDoc(session.id))
-    : await manager.readSessionDocTransiently(session.id, read, { remoteSyncTimeoutMs });
+): Promise<T> => {
+  if (session.machineId !== localMachineId)
+    return await manager.readSessionDocTransiently(
+      session.id,
+      async (sessionDoc) => await read(await createSessionBackend(sessionDoc, session)),
+      { remoteSyncTimeoutMs }
+    );
+  return await read(await openSessionReadPort(manager, session.id, session));
+};
 
 const FAILURE_DIRECTORY_SCAN_ROWS = 64;
+/** Status reads this many trailing rows: the failure scan's window plus margin. */
 const FAILURE_NOTICE_SCAN_ROWS = 16;
 
 /**
@@ -2377,7 +2681,7 @@ const FAILURE_NOTICE_SCAN_ROWS = 16;
  * notice window, never the full transcript or another Session.
  */
 const readLastTurnFailure = async (
-  backend: Awaited<ReturnType<typeof createSessionBackend>>,
+  backend: SessionReadPort,
   directory: readonly import('@lody/shared/session-data').SessionDirectoryRow[]
 ): Promise<LodyTurnFailure | undefined> => {
   const start = Math.max(0, directory.length - FAILURE_DIRECTORY_SCAN_ROWS);
@@ -2436,8 +2740,7 @@ const readSessionExecutionSnapshot = async (
     manager,
     session,
     localMachineId,
-    async (sessionDoc) => {
-      const backend = await createSessionBackend(sessionDoc, session);
+    async (backend) => {
       const [directory, queue] = await Promise.all([
         backend.history.readLatestDirectoryPage
           ? backend.history.readLatestDirectoryPage(MAX_QUEUE_LIST_ROWS).then((page) => page.rows)
@@ -2538,7 +2841,17 @@ const sessionSummaryForMcp = (
   ...(session.openedByRootSessionId
     ? { openedByRootSessionId: session.openedByRootSessionId }
     : {}),
-  ...(session.parentSessionId ? { parentSessionId: session.parentSessionId } : {}),
+  ...(session.parentSessionId
+    ? { parentSessionId: session.parentSessionId }
+    : session.parentConversationId === null
+      ? { parentConversationId: null }
+      : (() => {
+          const logicalParentId = resolveSessionLogicalParentId(session);
+          return logicalParentId ? { parentConversationId: logicalParentId } : {};
+        })()),
+  ...(typeof session.settledAt === 'number' && Number.isFinite(session.settledAt)
+    ? { settledAt: isoTimestamp(session.settledAt) }
+    : {}),
   executionContext: summarizeProjectRefForMcp(session.project),
   ...(session.branchName ? { branch: session.branchName } : {}),
   pullRequests: resolveSessionPullRequests(session)
@@ -2563,6 +2876,8 @@ const sessionListFingerprint = (
         createdBy: input.createdBy,
         boardId: input.boardId,
         openedBy: input.openedBy === 'current' ? requireCurrentSessionId(ctx) : input.openedBy,
+        parentConversation:
+          input.parentConversation === 'current' ? ctx.sessionId : input.parentConversation,
         parent: input.parent === 'current' ? requireCurrentSessionId(ctx) : input.parent,
         executionState: input.executionState,
         executionContext: input.executionContext,
@@ -2612,7 +2927,8 @@ const matchesSessionListFilters = (
   session: SessionMeta,
   input: SessionListToolInput,
   ctx: ReturnType<typeof getSessionContext>,
-  userId: string
+  userId: string,
+  sessionsById?: ReadonlyMap<SessionId, SessionMeta>
 ): boolean => {
   if (!matchesSessionDiscovery(session, input)) return false;
   if (input.boardId && session.boardId !== input.boardId) return false;
@@ -2621,6 +2937,23 @@ const matchesSessionListFilters = (
   if (input.createdBy === 'me' && session.userId !== userId) return false;
   const openedBy = input.openedBy === 'current' ? requireCurrentSessionId(ctx) : input.openedBy;
   if (openedBy && session.openedBySessionId !== openedBy) return false;
+  if (input.parentConversation !== undefined) {
+    const rawLogicalParent = session.parentSessionId
+      ? undefined
+      : resolveSessionLogicalParentId(session);
+    const canonicalizeRoot = (id: SessionId): SessionId =>
+      sessionsById ? (resolveSessionRootConversationId(id, sessionsById) ?? id) : id;
+    const logicalParent = rawLogicalParent ? canonicalizeRoot(rawLogicalParent) : undefined;
+    if (input.parentConversation === 'none') {
+      if (session.parentSessionId || logicalParent !== undefined) return false;
+    } else {
+      const rawTarget = (
+        input.parentConversation === 'current' ? ctx.sessionId : input.parentConversation
+      ) as SessionId;
+      const targetParent = canonicalizeRoot(rawTarget);
+      if (logicalParent !== targetParent) return false;
+    }
+  }
   const parent = input.parent === 'current' ? requireCurrentSessionId(ctx) : input.parent;
   if (parent && session.parentSessionId !== parent) return false;
   // `executionState` is filtered in buildSessionList after the shared
@@ -2704,12 +3037,27 @@ const buildSessionList = async (input: SessionListToolInput): Promise<unknown> =
     if (input.parent && input.parent !== 'current') {
       resolvedInput = { ...resolvedInput, parent: await sessionResolver.resolve(input.parent) };
     }
+    if (
+      input.parentConversation &&
+      input.parentConversation !== 'current' &&
+      input.parentConversation !== 'none'
+    ) {
+      resolvedInput = {
+        ...resolvedInput,
+        parentConversation: await sessionResolver.resolve(input.parentConversation),
+      };
+    }
     const presence = manager.getPresenceStates() ?? {};
     const nowMs = getServerNow();
     const viewed = collectViewedSessionIdsFromPresence(presence, nowMs);
-    const candidates = (await listAliveSessionMetas(manager))
-      .map((row) => row.meta)
-      .filter((session) => matchesSessionListFilters(session, resolvedInput, ctx, auth.userId))
+    const aliveSessions = (await listAliveSessionMetas(manager)).map((row) => row.meta);
+    const sessionsById = new Map<SessionId, SessionMeta>(
+      aliveSessions.map((session) => [session.id, session])
+    );
+    const candidates = aliveSessions
+      .filter((session) =>
+        matchesSessionListFilters(session, resolvedInput, ctx, auth.userId, sessionsById)
+      )
       .sort((left, right) => {
         const byActivity =
           Date.parse(isoTimestamp(right.lastMessageAt ?? right.createdAt)) -
@@ -2852,6 +3200,11 @@ const buildSessionStatusMany = async (input: SessionStatusManyToolInput): Promis
     const presence = manager.getPresenceStates() ?? {};
     const nowMs = getServerNow();
     const viewed = collectViewedSessionIdsFromPresence(presence, nowMs);
+    const unreadByTarget = readUnreadOperationsByTarget(inboxStoreAccessFor(ctx), {
+      workspaceId: getMcpWorkspaceId(ctx),
+      sessionId: ctx.sessionId,
+      userId: requester.userId,
+    });
     const items = await Promise.all(
       targets.map(async ({ sessionId, session, error: resolveError }) => {
         if (resolveError !== undefined) {
@@ -2889,6 +3242,7 @@ const buildSessionStatusMany = async (input: SessionStatusManyToolInput): Promis
           return { sessionId, ok: false as const, error: normalizeMcpError(error) };
         }
         const { lastTurnFailure, ...executionSnapshot } = execution;
+        const unreadCompletedOperations = unreadByTarget.get(sessionId);
         return {
           sessionId,
           ok: true as const,
@@ -2899,6 +3253,7 @@ const buildSessionStatusMany = async (input: SessionStatusManyToolInput): Promis
               executionState: execution.executionState,
             }),
             ...(lastTurnFailure ? { lastTurnFailure } : {}),
+            ...(unreadCompletedOperations?.length ? { unreadCompletedOperations } : {}),
             execution: {
               ...executionSnapshot,
               ...(liveWorking.status ? { liveStatus: liveWorking.status } : {}),
@@ -2939,7 +3294,9 @@ const buildSessionStatusMany = async (input: SessionStatusManyToolInput): Promis
   });
 };
 
-const buildSessionHistory = async (input: SessionHistoryToolInput): Promise<unknown> => {
+const buildSessionHistory = async (
+  input: SessionHistoryToolInput
+): Promise<SessionHistoryPageResponse | SessionHistoryTurnRead> => {
   const ctx = getSessionContext();
   const auth = getCliAuthContextOrThrow('mcp');
   const workspace = await resolveWorkspaceOrThrow(auth, getMcpWorkspaceId(ctx));
@@ -3007,12 +3364,11 @@ const buildSessionHistory = async (input: SessionHistoryToolInput): Promise<unkn
           'Session history is not shared with this requester.',
           false
         );
-      return await readSessionDocForMcp(
+      const result = await readSessionDocForMcp(
         manager,
         session,
         auth.machineId,
-        async (sessionDoc) => {
-          const backend = await createSessionBackend(sessionDoc, session);
+        async (backend) => {
           if (input.turnId !== undefined)
             return await readSessionHistoryTurn({
               sessionId,
@@ -3020,11 +3376,12 @@ const buildSessionHistory = async (input: SessionHistoryToolInput): Promise<unkn
               turnId: input.turnId,
               offset: input.offset,
               maxChars: input.maxChars,
+              ...(input.maxTokens !== undefined ? { maxTokens: input.maxTokens } : {}),
               maxBytes: MAX_MCP_SESSION_HISTORY_BYTES,
               verbose: input.verbose,
             });
           // Bounded business paging: `limit` counts displayable turns, the cursor is a
-          // raw position, and entries removed by the 128 KiB byte cap stay reachable.
+          // raw position, and entries removed by the token/byte cap stay reachable.
           return await buildSessionHistoryForReader({
             sessionId,
             history: backend.history,
@@ -3034,12 +3391,20 @@ const buildSessionHistory = async (input: SessionHistoryToolInput): Promise<unkn
             role: input.role,
             since: input.since,
             maxChars: input.maxChars,
+            maxTokens: input.maxTokens ?? DEFAULT_MCP_SESSION_HISTORY_TOKENS,
             maxBytes: MAX_MCP_SESSION_HISTORY_BYTES,
             verbose: input.verbose,
           });
         },
         REMOTE_SESSION_HISTORY_SYNC_WAIT_MS
       );
+      acknowledgeOnHistoryRead(
+        inboxStoreAccessFor(ctx),
+        { workspaceId: getMcpWorkspaceId(ctx), sessionId: ctx.sessionId, userId: requester.userId },
+        sessionId,
+        result
+      );
+      return result;
     })
   );
 };
@@ -3252,17 +3617,93 @@ const makeTurnMentions = (
     ? createSessionTurnMentionLookup(manager, sessionId, sourceTurnId)
     : undefined;
 
+const resolveAuthorizedCreateParentConversationId = async (args: {
+  rawParentId: string;
+  manager: LoroDocumentManager;
+  auth: AuthContext;
+  workspace: Awaited<ReturnType<typeof resolveWorkspaceOrThrow>>;
+  identity: InvocationIdentity;
+  ctx: ReturnType<typeof getSessionContext>;
+}): Promise<SessionId> => {
+  const { rawParentId, manager, auth, workspace, identity, ctx } = args;
+  const delegatedRequester = toDelegatedSessionRequester(identity);
+  const resolver = createMcpBoundSessionResolver(manager, ctx, auth, identity);
+  const resolvedId = (await resolver.resolve(rawParentId)) as SessionId;
+  let targetId = resolvedId;
+  let targetMeta = await assertSessionManagementAccess({
+    auth,
+    workspace,
+    manager,
+    sessionId: targetId,
+    delegatedRequester,
+  });
+  if (targetMeta.parentSessionId) {
+    const allSessions = await listAliveSessionMetas(manager);
+    const byId = new Map<SessionId, SessionMeta>(
+      allSessions.map((entry) => [entry.meta.id, entry.meta])
+    );
+    const rootId = resolveSessionRootConversationId(targetId, byId);
+    if (!rootId) {
+      throw new LodyOperationStoreError(
+        'COMMAND_REJECTED',
+        `Parent conversation not found: ${resolvedId}`,
+        false
+      );
+    }
+    targetId = rootId;
+    targetMeta = await assertSessionManagementAccess({
+      auth,
+      workspace,
+      manager,
+      sessionId: targetId,
+      delegatedRequester,
+    });
+  }
+  if (targetMeta.isArchived) {
+    throw new LodyOperationStoreError(
+      'COMMAND_REJECTED',
+      'Cannot attach a new conversation under an archived parent conversation.',
+      false
+    );
+  }
+  if (await isSessionCollaborationStopped(manager.repo, targetId)) {
+    throw new LodyOperationStoreError(
+      'COLLABORATION_STOPPED',
+      'Cannot attach a new conversation under a stopped conversation tree. Only the user can restore collaboration.',
+      false
+    );
+  }
+  return targetId;
+};
+
 const canonicalizeMcpCreateInput = async (
   input: SessionCreateCommandInput,
   manager: LoroDocumentManager,
   auth: AuthContext,
-  workspaceId: WorkspaceId,
+  workspace: Awaited<ReturnType<typeof resolveWorkspaceOrThrow>>,
   identity: InvocationIdentity,
   roleCatalog?: ReadonlyMap<string, AgentRole>,
   machines?: readonly MachineMeta[],
-  turnMentions?: TurnMentionLookup
+  turnMentions?: TurnMentionLookup,
+  ctx?: ReturnType<typeof getSessionContext>
 ): Promise<{ input: SessionCreateCommandInput; catalogRole?: AgentRole }> => {
+  const workspaceId = workspace.id as WorkspaceId;
   let next = input;
+  const placementConflict = findCreatePlacementConflict(next);
+  if (placementConflict) {
+    throw new LodyOperationStoreError('COMMAND_REJECTED', `${placementConflict.message}.`, false);
+  }
+  if (next.parentConversationId !== undefined && ctx) {
+    const parentConversationId = await resolveAuthorizedCreateParentConversationId({
+      rawParentId: next.parentConversationId,
+      manager,
+      auth,
+      workspace,
+      identity,
+      ctx,
+    });
+    next = { ...next, parentConversationId };
+  }
   if (next.mcpServerIds !== undefined) {
     const mcpIds = await canonicalizeExplicitMcpServerIds(manager, workspaceId, next.mcpServerIds);
     if (mcpIds) next = { ...next, mcpServerIds: mcpIds };
@@ -3524,7 +3965,13 @@ const resolveInvokingTurnContext = async (
         true
       );
     }
-    if (input.turn.role === 'user' && turnNotificationAudience(input.turn.author).kind === 'user')
+    if (
+      input.turn.role === 'user' &&
+      resolveEffectiveTurnAudience({
+        senderAudience: turnNotificationAudience(input.turn.author),
+        inputConfig: input.turn.inputConfig,
+      }).kind === 'user'
+    )
       notificationOriginTurnIds.push(source.id);
   }
   if (await isSessionCollaborationStopped(manager.repo, session.id)) {
@@ -3543,15 +3990,18 @@ const resolveInvokingTurnContext = async (
       false
     );
   }
+  // `_lodyStandaloneCreate` applies only to the initial created turn, never to
+  // later Inbox continuations of a standalone conversation.
+  const { _lodyStandaloneCreate: _standalone, ...inheritableInputConfig } = source.inputConfig;
   return {
     chainDepth,
     identity: buildInvocationIdentity(source),
     sender: source.sender,
     notificationOriginTurnIds: [...new Set(notificationOriginTurnIds)],
     frozenInputConfig: {
-      ...source.inputConfig,
-      cliType: source.inputConfig.cliType ?? session.cliType,
-      agentType: source.inputConfig.agentType ?? session.agentType,
+      ...inheritableInputConfig,
+      cliType: inheritableInputConfig.cliType ?? session.cliType,
+      agentType: inheritableInputConfig.agentType ?? session.agentType,
       chainDepth,
     },
   };
@@ -3674,7 +4124,7 @@ const readMachineAcpCapabilities = async (
   workspaceId: WorkspaceId,
   machineId: MachineId
 ): Promise<Record<string, AcpCapabilityCacheEntry>> => {
-  const handle = await manager.repo.openFlockDoc(getMachineFlockDocId(workspaceId, machineId));
+  const handle = await openMachineAgentRows(manager.repo, workspaceId, machineId);
   return getMachineFlockAcpCapabilities(
     readMachineFlockRowsFromFlock(handle.flock, {
       families: ACP_CAPABILITY_ROW_FAMILIES,
@@ -3755,8 +4205,19 @@ const buildSessionCurrentInfo = async (
   manager: LoroDocumentManager,
   workspaceId: WorkspaceId,
   session: SessionMeta,
-  knownMachineFreshness?: MachineFlockFreshness
+  knownMachineFreshness?: MachineFlockFreshness,
+  workdir?: string
 ): Promise<Record<string, unknown>> => {
+  const liveGit = await probeWorkdirGitStatus(workdir);
+  // Only fall back to recorded `session.branchName` when live git could not be observed;
+  // a live detached HEAD intentionally omits `branchName` rather than echoing a stale branch.
+  const branchName = liveGit ? liveGit.branchName : session.branchName;
+  const openPullRequests = resolveSessionPullRequests(session)
+    .filter((pr) => pr.status === 'open' || pr.status === 'draft')
+    .map((pr) => ({
+      url: pr.url,
+      status: pr.status,
+    }));
   return {
     workspaceId,
     sessionId: session.id,
@@ -3774,8 +4235,13 @@ const buildSessionCurrentInfo = async (
       knownMachineFreshness
     ),
     git: {
-      ...(session.branchName ? { branchName: session.branchName } : {}),
+      ...(branchName ? { branchName } : {}),
       ...(session.baseBranch ? { baseBranch: session.baseBranch } : {}),
+      ...(liveGit?.headCommit ? { headCommit: liveGit.headCommit } : {}),
+      ...(liveGit?.remoteBranch ? { remoteBranch: liveGit.remoteBranch } : {}),
+      ...(liveGit?.aheadCount !== undefined ? { aheadCount: liveGit.aheadCount } : {}),
+      ...(liveGit ? { dirty: liveGit.dirty, dirtyFileCount: liveGit.dirtyFileCount } : {}),
+      ...(openPullRequests.length > 0 ? { pullRequests: openPullRequests } : {}),
     },
     agent: {
       ...(session.agentConfigId ? { agentConfigId: session.agentConfigId } : {}),
@@ -3994,7 +4460,8 @@ const buildSessionCreateOptions = async (
         manager,
         workspaceId,
         currentSession,
-        currentSession.machineId === selectedMachine.id ? flockFreshness : undefined
+        currentSession.machineId === selectedMachine.id ? flockFreshness : undefined,
+        ctx.workdir
       ),
       defaultMachineId: currentSession.machineId,
       ...(defaultAgentConfigId ? { defaultAgentConfigId } : {}),
@@ -4159,11 +4626,12 @@ const startSessionCreateOperation = async (args: SessionCreateCommandInput): Pro
       args,
       manager,
       auth,
-      workspace.id as WorkspaceId,
+      workspace,
       invoking.identity,
       roleCatalog,
       machines,
-      makeTurnMentions(manager, ctx.sessionId, invoking.identity.sourceTurnId)
+      makeTurnMentions(manager, ctx.sessionId, invoking.identity.sourceTurnId),
+      ctx
     );
     args = canonicalized.input;
     const catalogRole =
@@ -4310,7 +4778,6 @@ const startSessionCreateOperation = async (args: SessionCreateCommandInput): Pro
     const inputAttachments = await prepareSessionInputAttachments({
       paths: args.attachments ?? [],
       cwd: ctx.workdir,
-      containWithin: ctx.workdir,
       workspaceId: workspace.id as WorkspaceId,
       sessionId: preallocatedSessionId,
       sourceMachineId: ctx.machineId as MachineId,
@@ -4347,7 +4814,8 @@ const startSessionCreateOperation = async (args: SessionCreateCommandInput): Pro
             inputConfig: invoking.frozenInputConfig,
             sourceTurnId: invoking.identity.sourceTurnId,
             ...boardDeliveryConfig(currentSession),
-            notificationOriginTurnIds: invoking.notificationOriginTurnIds,
+            notificationOriginTurnIds:
+              resolved.input.standalone === true ? [] : invoking.notificationOriginTurnIds,
             targetDispatchConfigs: [effectiveDispatchConfig],
           },
           initiatorChainDepth: invoking.chainDepth,
@@ -4422,6 +4890,20 @@ const startSessionCreateOperation = async (args: SessionCreateCommandInput): Pro
             materializationClaimToken
           )
         );
+        if (resolved.input.standalone === true) {
+          await finishOperationWhenEveryItemIsTerminal(
+            ctx.sessionId as SessionId,
+            args.operationId!,
+            [
+              {
+                status: 'succeeded',
+                target: pendingItem.target,
+                standalone: true,
+              },
+            ]
+          );
+          getDaemonWorkspace()?.wakeOperations?.();
+        }
       } catch (error) {
         // The Session and its input already exist. The Coordinator marks the
         // item durable from that history evidence, so a busy store must not
@@ -4473,10 +4955,8 @@ const appendQuotedMessages = async (
             manager,
             source,
             machineId as MachineId,
-            async (sessionDoc) => {
-              const read = await (
-                await createSessionBackend(sessionDoc, source)
-              ).history.readTurn(quote.messageId);
+            async (backend) => {
+              const read = await backend.history.readTurn(quote.messageId);
               return read.state === 'ready' ? read.turn : undefined;
             },
             REMOTE_SESSION_HISTORY_SYNC_WAIT_MS
@@ -4495,7 +4975,9 @@ const appendQuotedMessages = async (
           ? `human user ${author.userId}`
           : author?.kind === 'agent'
             ? `agent in Session ${author.sessionId}`
-            : turn.role;
+            : author?.kind === 'external'
+              ? formatExternalMessageAuthorName(author)
+              : turn.role;
       const title = source?.title ? ` "${source.title}"` : '';
       const body = Array.from(text).slice(0, MAX_QUOTE_CHARS).join('');
       blocks.push(
@@ -4566,6 +5048,7 @@ const startSessionChatOperation = async (args: SessionChatToolInput): Promise<un
       const canonical = {
         sessionId,
         prompt: args.prompt,
+        ...(args.deliveryMode === 'steer' ? { deliveryMode: 'steer' as const } : {}),
         ...(args.mcpServerIds !== undefined ? { mcpServerIds: args.mcpServerIds } : {}),
         ...(args.attachments?.length ? { attachments: args.attachments } : {}),
         ...(args.deadlineSeconds !== undefined ? { deadlineSeconds: args.deadlineSeconds } : {}),
@@ -4688,7 +5171,6 @@ const startSessionChatOperation = async (args: SessionChatToolInput): Promise<un
     const inputAttachments = await prepareSessionInputAttachments({
       paths: args.attachments ?? [],
       cwd: ctx.workdir,
-      containWithin: ctx.workdir,
       workspaceId: workspace.id as WorkspaceId,
       sessionId: targetSession.id,
       sourceMachineId: ctx.machineId as MachineId,
@@ -4756,7 +5238,7 @@ const startSessionChatOperation = async (args: SessionChatToolInput): Promise<un
           {
             userTurnId: pendingItem.target.userTurnId,
             chainDepth: invoking.chainDepth + 1,
-            steerActiveTurn: true,
+            deliveryMode: args.deliveryMode ?? 'queue',
             workspaceMetaPrewriteSatisfied: true,
             prevalidatedTarget: validatedTarget ?? targetSession,
           },
@@ -4937,8 +5419,8 @@ const listQueuedSessionInputs = async (
     manager,
     session,
     machineId as MachineId,
-    async (sessionDoc) => {
-      const history = (await createSessionBackend(sessionDoc, session)).history;
+    async (backend) => {
+      const history = backend.history;
       const rows = history.readLatestDirectoryPage
         ? (await history.readLatestDirectoryPage(MAX_QUEUE_LIST_ROWS)).rows
         : await (async () => {
@@ -5162,11 +5644,12 @@ const startSessionCreateManyOperation = async (
             single,
             manager,
             auth,
-            workspace.id as WorkspaceId,
+            workspace,
             invoking.identity,
             roleCatalog,
             machines,
-            turnMentions
+            turnMentions,
+            ctx
           );
           return { input: c.input, catalogRole: c.catalogRole, error: undefined };
         } catch (error) {
@@ -5447,7 +5930,11 @@ const startSessionCreateManyOperation = async (
             inputConfig: invoking.frozenInputConfig,
             sourceTurnId: invoking.identity.sourceTurnId,
             ...boardDeliveryConfig(requester),
-            notificationOriginTurnIds: invoking.notificationOriginTurnIds,
+            notificationOriginTurnIds:
+              resolvedItems.length > 0 &&
+              resolvedItems.every((item) => item.resolved?.input.standalone === true)
+                ? []
+                : invoking.notificationOriginTurnIds,
             targetDispatchConfigs,
           },
           initiatorChainDepth: invoking.chainDepth,
@@ -5522,6 +6009,14 @@ const startSessionCreateManyOperation = async (
             },
             { distinctId: auth.machineId }
           );
+          if (resolved.input.standalone === true) {
+            return {
+              status: 'succeeded',
+              ...(storedItem.label ? { label: storedItem.label } : {}),
+              target: storedItem.target,
+              standalone: true,
+            };
+          }
           return markOperationItemInputDurable(storedItem);
         } catch (error) {
           // Acceptance already committed the fixed target ids. A write failure
@@ -5539,11 +6034,31 @@ const startSessionCreateManyOperation = async (
         }
       }
     );
-    await finishOperationWhenEveryItemIsTerminal(
-      ctx.sessionId as SessionId,
-      args.operationId,
-      nextItems
-    );
+    try {
+      if (
+        nextItems.some((item) => item.status === 'succeeded' && item.standalone === true) &&
+        nextItems.some((item) => item.status === 'active')
+      ) {
+        await withOperationStore((store) =>
+          store.updateItems(ctx.sessionId as SessionId, args.operationId, nextItems)
+        );
+      }
+      await finishOperationWhenEveryItemIsTerminal(
+        ctx.sessionId as SessionId,
+        args.operationId,
+        nextItems
+      );
+      if (nextItems.some((item) => item.status === 'succeeded' && item.standalone === true)) {
+        getDaemonWorkspace()?.wakeOperations?.();
+      }
+    } catch (error) {
+      // Sessions and inputs are already materialized; the Coordinator reconciles
+      // standalone items from canonicalCommand, so a busy store must not fail the
+      // create call and invite duplicate sessions.
+      getLogger('mcp').warn(
+        `[mcp] Batch create ${args.operationId} is materialized but standalone status update hit a store error: ${formatMcpErrorMessage(error)}`
+      );
+    }
     return {
       ...(await snapshotOperation(ctx.sessionId as SessionId, args.operationId)),
       ...roleTargetSummary,
@@ -5804,7 +6319,7 @@ const startSessionChatManyOperation = async (args: SessionChatManyToolInput): Pr
               userTurnId: storedItem.target.userTurnId,
               chainDepth: invoking.chainDepth + 1,
               bypassSessionQuota: shouldBypassSessionQuota('session_chat_many'),
-              steerActiveTurn: true,
+              deliveryMode: expandedItem.deliveryMode ?? 'queue',
               workspaceMetaPrewriteSatisfied: true,
               ...(validatedTargets[index] ? { prevalidatedTarget: validatedTargets[index] } : {}),
             },
@@ -5915,11 +6430,12 @@ const SESSION_COLLABORATION_GUIDANCE = [
   'Delegated work returns its result automatically. Finish with your result in your own conversation instead of sending the same result back through a session tool. On receiving a completion, follow up only if substantive work remains; otherwise report to the user and stop.',
   'During a turn started by another Session, do not send a new chat back to that sender. REVERSE_CHAT_FORBIDDEN is not retryable; finish with your result instead.',
   `The causal delegation chain is limited to ${LODY_MAX_CHAIN_DEPTH} hops. If CHAIN_DEPTH_EXCEEDED is returned, stop delegating and report the remaining work to the user; do not retry or create another session to evade the limit.`,
+  'Use standalone=true when spawning an independent conversation whose completion receipt you do not need; after a sub-conversation finishes its delegated work, proactively mark it settled with lody_session_manage(action="settle").',
 ].join(' ');
 
 const SESSION_CHAT_EFFECTS_GUIDANCE = [
   'Environment: continues the target Session in its existing machine/directory, using compatible configuration from its previous turns. It does not copy the sender directory, permissions, worktree or transcript. Omitted mcpServerIds keeps the target selection; [] selects none. Supply enough task context. Single chat supports workspace-contained file attachments and up to three quoted messages; quotes preserve recorded authorship and unreadable quotes are marked unverified. Batch chat has neither attachments nor quotes.',
-  'Busy targets: steering can immediately change the running task, including on another machine. For example, sending "review these changes" to an agent currently editing can redirect that editing turn; it is not guaranteed to start a separate turn afterward. Agents without steering support queue the input. There is no force-queue selector here. delivery=steered means handed to the active turn, queued means waiting for a later turn, dispatched means the target was idle. These delivery states do not mean task completion. Delivery metadata is absent on retries or when uncertain; absence does not prove non-delivery.',
+  'Busy targets: deliveryMode defaults to "queue", which safely waits behind any running turn without interrupting it. Pass deliveryMode="steer" to immediately redirect an active turn when the target agent supports steering (agents without steering support still queue). delivery=steered means handed to the active turn, queued means waiting for a later turn, dispatched means the target was idle. These delivery states do not mean task completion. Delivery metadata is absent on retries or when uncertain; absence does not prove non-delivery.',
   'Lifecycle: the returned Operation snapshot acknowledges durable orchestration, not agent completion. Reuse operationId and identical input on retry. Do not resubmit accepted work under a new id. Results return automatically after a normal turn release or with a later user input; do not poll. Steered work completes with the running turn final reply. STEER_DELIVERY_UNKNOWN means the message may have been applied: inspect the target before deciding whether duplicate work is acceptable, rather than blindly retrying. Use lody_session_queue to inspect or withdraw your own not-yet-started input; withdrawal cannot undo a steer already applied. Use session_cancel for the target active turn or operation_cancel for one of your Operations.',
 ].join('\n\n');
 
@@ -6037,6 +6553,45 @@ export function buildSessionToolServer(
       if (getDaemonWorkspace()) return execute();
       try {
         const ctx = getSessionContext();
+        const timeoutMs =
+          typeof args === 'object' && args !== null && 'wait' in args && args.wait === true
+            ? DAEMON_SESSION_TOOL_WAIT_TIMEOUT_MS
+            : DAEMON_SESSION_TOOL_TIMEOUT_MS;
+        if (!ctx.localControlSocketPath) {
+          const route = resolveAppServerRoute();
+          if (route.active) {
+            const parsedArgs = z.record(z.string(), z.json()).parse(args);
+            const result = await withAppServerPipeClient(
+              {
+                endpoint: route.discovery.parsedEndpoint.endpoint,
+                requestTimeoutMs: timeoutMs,
+              },
+              async (client) =>
+                await client.sessionCallTool(
+                  {
+                    workspaceId: ctx.workspaceId,
+                    sessionId: ctx.sessionId,
+                    toolName: name,
+                    arguments: parsedArgs,
+                  },
+                  { timeoutMs }
+                )
+            );
+            const output = result.output;
+            if (
+              output &&
+              typeof output === 'object' &&
+              'content' in output &&
+              Array.isArray(output.content)
+            ) {
+              return {
+                content: output.content as CallToolResult['content'],
+                isError: !result.ok || Boolean((output as { isError?: boolean }).isError),
+              };
+            }
+            return jsonTextResult(output ?? { ok: result.ok }, !result.ok);
+          }
+        }
         const outcome = await Effect.runPromise(
           makeLocalControlClientAuto({ socketPath: ctx.localControlSocketPath })
             .machineRpc(
@@ -6052,10 +6607,7 @@ export function buildSessionToolServer(
                 },
               },
               {
-                timeoutMs:
-                  typeof args === 'object' && args !== null && 'wait' in args && args.wait === true
-                    ? DAEMON_SESSION_TOOL_WAIT_TIMEOUT_MS
-                    : DAEMON_SESSION_TOOL_TIMEOUT_MS,
+                timeoutMs,
               }
             )
             .pipe(Effect.result)
@@ -6070,17 +6622,42 @@ export function buildSessionToolServer(
         return mcpErrorResult(error);
       }
     },
-    handlers
+    handlers,
+    async (_name, result) => {
+      const ctx = mcpSessionContextStorage.getStore();
+      const userId = ctx?.frozenInvocation?.requesterUserId;
+      if (!ctx || !userId) return result;
+      return attachUnreadInboxNotice(
+        inboxStoreAccessFor(ctx),
+        { workspaceId: getMcpWorkspaceId(ctx), sessionId: ctx.sessionId, userId },
+        result
+      );
+    }
   );
+
+  const withMcpWorkspace = async <T>(
+    loggerName: string,
+    fn: (input: {
+      ctx: ReturnType<typeof getSessionContext>;
+      source: Awaited<ReturnType<typeof resolveInvokingTurnSource>>;
+      auth: ReturnType<typeof getCliAuthContextOrThrow>;
+      workspace: Awaited<ReturnType<typeof resolveWorkspaceOrThrow>>;
+      manager: LoroDocumentManager;
+    }) => Promise<T>
+  ): Promise<T> => {
+    const ctx = getSessionContext();
+    const source = await resolveInvokingTurnSource();
+    const auth = getCliAuthContextOrThrow('mcp');
+    const workspace = await resolveWorkspaceOrThrow(auth, getMcpWorkspaceId(ctx));
+    return withWorkspaceManager(auth, workspace, loggerName, (manager) =>
+      fn({ ctx, source, auth, workspace, manager })
+    );
+  };
 
   registerAgentRoleTools(
     registerSessionTool,
-    async (command) => {
-      const ctx = getSessionContext();
-      const source = await resolveInvokingTurnSource();
-      const auth = getCliAuthContextOrThrow('mcp');
-      const workspace = await resolveWorkspaceOrThrow(auth, getMcpWorkspaceId(ctx));
-      return withWorkspaceManager(auth, workspace, 'agent-role-proposal', async (manager) =>
+    (command) =>
+      withMcpWorkspace('agent-role-proposal', ({ ctx, source, auth, workspace, manager }) =>
         proposeAgentRole({
           manager,
           workspaceId: workspace.id as WorkspaceId,
@@ -6101,8 +6678,7 @@ export function buildSessionToolServer(
               throw new Error('Agent configuration does not belong to the selected machine');
           },
         })
-      );
-    },
+      ),
     mcpErrorResult
   );
 
@@ -6155,42 +6731,82 @@ export function buildSessionToolServer(
     },
   });
 
+  const runTodayMcpContext: RunTodayMcpContext = (fn) =>
+    withMcpWorkspace('mcp-today', ({ source, workspace, manager }) =>
+      fn({
+        manager,
+        workspace,
+        requesterUserId: source.userId,
+        offline: !!getSessionCommandEnvironment(),
+        origin: 'mcp:today',
+      })
+    );
+
   const catalogActions = {
-    ...discoveryCatalogActions(async (read) => {
-      const ctx = getSessionContext();
-      const source = await resolveInvokingTurnSource();
-      const auth = getCliAuthContextOrThrow('mcp');
-      const workspace = await resolveWorkspaceOrThrow(auth, getMcpWorkspaceId(ctx));
-      return withWorkspaceManager(auth, workspace, 'mcp-discovery', async (manager) =>
-        read(
-          await createResourceDiscovery({
-            manager,
-            auth,
-            workspaceId: workspace.id as WorkspaceId,
-            delegatedRequester: { userId: source.userId },
-            selectedMcpServerIds: source.inputConfig.mcpServerIds,
-            turnMentions: createSessionTurnMentionLookup(manager, ctx.sessionId, source.id),
-          })
-        )
-      );
-    }, mcpErrorResult),
+    ...discoveryCatalogActions(
+      (read) =>
+        withMcpWorkspace('mcp-discovery', async ({ ctx, source, auth, workspace, manager }) =>
+          read(
+            await createResourceDiscovery({
+              manager,
+              auth,
+              workspaceId: workspace.id as WorkspaceId,
+              delegatedRequester: { userId: source.userId },
+              selectedMcpServerIds: source.inputConfig.mcpServerIds,
+              turnMentions: createSessionTurnMentionLookup(manager, ctx.sessionId, source.id),
+            })
+          )
+        ),
+      mcpErrorResult
+    ),
     // Schedule reads use the schedule command client from this process, as before.
     schedules: scheduleCatalogAction(scheduleDeps),
+    members: createTodayMembersCatalogAction(runTodayMcpContext, mcpErrorResult),
   };
   registerSessionTool(
     CATALOG_TOOL_NAME,
     {
       summary:
-        'Read-only workspace listings: machines, projects, MCP servers, agent configs, agent Roles and Schedules.',
+        'Read-only workspace listings: machines, projects, MCP servers, agent configs, agent Roles, Schedules and members.',
       title: 'Read the Lody workspace catalog',
       description:
-        'Read-only listings of workspace resources, each an action: machines, projects, mcp_servers, agent_configs, agent_roles and schedules. agent_configs, agent_roles and schedules also read one item by id. Every list pages with nextCursor (schedules use offset). Nothing is changed.',
+        'Read-only listings of workspace resources, each an action: machines, projects, mcp_servers, agent_configs, agent_roles, schedules and members. agent_configs, agent_roles and schedules also read one item by id. Every list pages with nextCursor (schedules use offset). Nothing is changed.',
       inputSchema: actionToolInputSchema(catalogActions, ['machines']),
       actions: catalogActions,
       annotations: { readOnlyHint: true },
       executeLocally: (input) => input.action === 'schedules',
     },
     (input) => runToolAction(catalogActions, input)
+  );
+
+  const todayReadActions = createTodayReadActions(runTodayMcpContext, mcpErrorResult);
+  registerSessionTool(
+    TODAY_TOOL_NAME,
+    {
+      summary: 'Read, list, or search workspace Today outline notes (read-only).',
+      title: 'Read Lody Today notes',
+      description:
+        'Read-only access to workspace Today outline notes across members: read (one page, bounded by depth/limit), list (registered dates), and search (optional query and/or todo filter).',
+      inputSchema: actionToolInputSchema(todayReadActions, ['read', 'search']),
+      actions: todayReadActions,
+      annotations: { readOnlyHint: true },
+    },
+    (input) => runToolAction(todayReadActions, input)
+  );
+
+  const todayEditActions = createTodayEditActions(runTodayMcpContext, mcpErrorResult);
+  registerSessionTool(
+    TODAY_EDIT_TOOL_NAME,
+    {
+      summary:
+        'Add, edit, toggle to-dos, move (same page), or remove nodes in Today outline notes.',
+      title: 'Edit Lody Today notes',
+      description:
+        'Mutate workspace Today outline notes: add (single node or --outline subtree), edit (preserves newlines and protects existing mentions), todo (toggle/open/done/clear), move (same-page only), and rm (requires recursive:true for non-empty subtrees).',
+      inputSchema: actionToolInputSchema(todayEditActions, ['add', 'edit']),
+      actions: todayEditActions,
+    },
+    (input) => runToolAction(todayEditActions, input)
   );
 
   toolServer.registerTool(
@@ -6307,6 +6923,30 @@ export function buildSessionToolServer(
   registerSimulatorPreviewTool(toolServer, {
     ios: async (command) => {
       const ctx = getSessionContext();
+      if (!ctx.localControlSocketPath) {
+        const route = resolveAppServerRoute();
+        if (route.active) {
+          const response = await withAppServerPipeClient(
+            {
+              endpoint: route.discovery.parsedEndpoint.endpoint,
+              requestTimeoutMs: SESSION_CONTROL_TIMEOUT_MS,
+            },
+            async (client) =>
+              await client.machineRpc(
+                {
+                  method: 'ios-simulator/agent-control',
+                  machineId: ctx.machineId,
+                  workspaceId: ctx.workspaceId,
+                  sessionId: ctx.sessionId,
+                  params: { sessionId: ctx.sessionId, command },
+                },
+                { timeoutMs: SESSION_CONTROL_TIMEOUT_MS }
+              )
+          );
+          if (!response.ok) throw new Error('Simulator control unavailable.');
+          return response.data;
+        }
+      }
       const response = await Effect.runPromise(
         makeLocalControlClientAuto({ socketPath: ctx.localControlSocketPath }).machineRpc(
           {
@@ -6323,6 +6963,30 @@ export function buildSessionToolServer(
     },
     android: async (command) => {
       const ctx = getSessionContext();
+      if (!ctx.localControlSocketPath) {
+        const route = resolveAppServerRoute();
+        if (route.active) {
+          const response = await withAppServerPipeClient(
+            {
+              endpoint: route.discovery.parsedEndpoint.endpoint,
+              requestTimeoutMs: SESSION_CONTROL_TIMEOUT_MS,
+            },
+            async (client) =>
+              await client.machineRpc(
+                {
+                  method: 'android-emulator/agent-control',
+                  machineId: ctx.machineId,
+                  workspaceId: ctx.workspaceId,
+                  sessionId: ctx.sessionId,
+                  params: { sessionId: ctx.sessionId, command },
+                },
+                { timeoutMs: SESSION_CONTROL_TIMEOUT_MS }
+              )
+          );
+          if (!response.ok) throw new Error('Simulator control unavailable.');
+          return response.data;
+        }
+      }
       const response = await Effect.runPromise(
         makeLocalControlClientAuto({ socketPath: ctx.localControlSocketPath }).machineRpc(
           {
@@ -6411,7 +7075,7 @@ export function buildSessionToolServer(
       summary:
         'Publish local images inline or attach local files for download in this chat, when the user asks to see or share them.',
       title: 'Upload images or files to Lody conversation',
-      description: `kind=images: Use this when the user explicitly asks you to send, attach, share, or show an image, screenshot, generated visual, or other image artifact in the current Lody chat. Upload 1-${SESSION_IMAGE_MAX_COUNT} local images (PNG, JPG, JPEG, WEBP, or GIF; max 5 MB each) so they appear inline for the user. Do not use this merely to inspect an image yourself; reading an image only helps you, while this tool publishes it to the conversation. Images are added to this conversation only; no reusable URL or attachment ID is returned, and nothing is written to the workspace file area. Paths may be absolute or relative to the current session workspace, which can differ from shell cwd; resize or compress files over 5 MB before uploading. Missing, unreadable, unsupported, or oversized files are rejected with an error.\n\nkind=files: Use this when the user explicitly asks you to send, attach, share, or provide a downloadable file artifact in the current Lody chat (logs, reports, data, archives, binaries, documents, etc.). Do not use this merely because a file exists in the workspace: Lody can show ordinary workspace files through its file browser, so give a workspace-relative path when the user only needs to inspect one. Upload 1-${SESSION_FILE_MAX_COUNT} local files of any type (max ${SESSION_FILE_MAX_SIZE_MB} MB each). Each file is attached to this conversation as a downloadable attachment; the user can download it and, for plain-text files, preview it inline. No reusable URL is returned and nothing is written to the workspace file area. Paths may be absolute or relative to the current session workspace (which can differ from shell cwd) but must point inside the session workspace; files elsewhere on the host are rejected. Missing, unreadable, oversized (> ${SESSION_FILE_MAX_SIZE_MB} MB), or empty files are rejected with an error identifying which path failed and why.`,
+      description: `kind=images: Use this when the user explicitly asks you to send, attach, share, or show an image, screenshot, generated visual, or other image artifact in the current Lody chat. Upload 1-${SESSION_IMAGE_MAX_COUNT} local images (PNG, JPG, JPEG, WEBP, or GIF; max 5 MB each) so they appear inline for the user. Do not use this merely to inspect an image yourself; reading an image only helps you, while this tool publishes it to the conversation. Images are added to this conversation only; no reusable URL or attachment ID is returned, and nothing is written to the workspace file area. Paths may be absolute or relative to the current session workspace, which can differ from shell cwd; resize or compress files over 5 MB before uploading. Missing, unreadable, unsupported, or oversized files are rejected with an error.\n\nkind=files: Use this when the user explicitly asks you to send, attach, share, or provide a downloadable file artifact in the current Lody chat (logs, reports, data, archives, binaries, documents, etc.). Do not use this merely because a file exists in the workspace: Lody can show ordinary workspace files through its file browser, so give a workspace-relative path when the user only needs to inspect one. Upload 1-${SESSION_FILE_MAX_COUNT} local files of any type (max ${SESSION_FILE_MAX_SIZE_MB} MB each). Each file is attached to this conversation as a downloadable attachment; the user can download it and, for plain-text files, preview it inline. No reusable URL is returned and nothing is written to the workspace file area. Paths may be absolute or relative to the current session workspace (which can differ from shell cwd). Missing, unreadable, oversized (> ${SESSION_FILE_MAX_SIZE_MB} MB), or empty files are rejected with an error identifying which path failed and why.`,
       inputSchema: UploadToolInputSchema,
     },
     async (input) => {
@@ -6489,7 +7153,7 @@ export function buildSessionToolServer(
         'Discover this Session/worktree mode and available machine, project and agent configuration choices.',
       title: 'List session create options',
       description:
-        'Discover current Session and sparse create candidates: online machines, current/default agent config with accepted runConfig, current local project; repos require repoQuery. current.workContext: local worktree:true marks project/session worktree mode; absent means neither marks it. github uses a worktree; chat has no project. local rootPath is the original directory; current.git.branchName is the recorded session branch. Searches cap at 20; use lody_catalog actions machines, projects, agent_configs and agent_roles for paging.',
+        'Discover current Session and sparse create candidates: online machines, current/default agent config with accepted runConfig, current local project; repos require repoQuery. current.workContext: local worktree:true marks project/session worktree mode; absent means neither marks it. github uses a worktree; chat has no project. local rootPath is the original directory; current.git reports live branchName, headCommit, remoteBranch, aheadCount, dirty and open pullRequests. Searches cap at 20; use lody_catalog actions machines, projects, agent_configs and agent_roles for paging.',
       inputSchema: SessionCreateOptionsToolInputSchema,
     },
     async (args: SessionCreateOptionsToolInput) => {
@@ -6543,7 +7207,29 @@ export function buildSessionToolServer(
             throw new Error(`Session not found: ${ctx.sessionId}`);
           }
           const invoking = await resolveInvokingTurnContext(currentSession, manager, 'dispatch');
-          const roleCatalog = args.agentRoleId
+          const placementConflict = findCreatePlacementConflict(args);
+          if (placementConflict) {
+            throw new LodyOperationStoreError(
+              'COMMAND_REJECTED',
+              `${placementConflict.message}.`,
+              false
+            );
+          }
+          const canonicalArgs =
+            args.parentConversationId !== undefined
+              ? {
+                  ...args,
+                  parentConversationId: await resolveAuthorizedCreateParentConversationId({
+                    rawParentId: args.parentConversationId,
+                    manager,
+                    auth,
+                    workspace,
+                    identity: invoking.identity,
+                    ctx,
+                  }),
+                }
+              : args;
+          const roleCatalog = canonicalArgs.agentRoleId
             ? await loadWorkspaceAgentRoleCatalog(manager, workspace.id as WorkspaceId)
             : undefined;
           const roleTarget = await selectMcpAgentRoleTarget({
@@ -6556,10 +7242,12 @@ export function buildSessionToolServer(
               }),
             input: args,
             requester: currentSession,
-            role: args.agentRoleId ? roleCatalog?.get(args.agentRoleId) : undefined,
+            role: canonicalArgs.agentRoleId
+              ? roleCatalog?.get(canonicalArgs.agentRoleId)
+              : undefined,
           });
           const resolved = resolveMcpSessionCreate(
-            args,
+            canonicalArgs,
             invoking,
             currentSession,
             roleTarget,
@@ -6637,14 +7325,14 @@ export function buildSessionToolServer(
     SESSION_CHAT_TOOL_NAME,
     {
       summary:
-        'Send work to an existing conversation; may steer its active task or queue a new turn.',
+        'Send work to an existing conversation; queues behind active turns by default, or steers with deliveryMode="steer".',
       title: 'Send a prompt to a Lody session',
       description:
         'Send actionable work to another authorized Lody Session. Supply operationId; returns immediately.\n\n' +
         SESSION_CHAT_EFFECTS_GUIDANCE +
         '\n\n' +
         SESSION_COLLABORATION_GUIDANCE +
-        ' For retryable Machine catalog SYNC_UNAVAILABLE errors:' +
+        ' The following limits apply to retryable Machine catalog SYNC_UNAVAILABLE errors.' +
         MACHINE_CATALOG_RETRY_GUIDANCE,
       inputSchema: SessionChatCombinedToolInputSchema,
       sections: { batch: SESSION_CHAT_BATCH_MODE_GUIDANCE, legacy: SESSION_LEGACY_WAIT_GUIDANCE },
@@ -6811,7 +7499,14 @@ export function buildSessionToolServer(
       if (input.operationId !== undefined) {
         const args = OperationGetToolInputSchema.parse(input);
         return jsonTextResult(
-          await snapshotOperation(ctx.sessionId as SessionId, args.operationId)
+          await withOperationStore((store) => {
+            const operation = store.get(ctx.sessionId as SessionId, args.operationId);
+            const snapshot = store.snapshot(operation);
+            if (operation) {
+              acknowledgeFinishedOperation(store, operation, ctx.frozenInvocation?.requesterUserId);
+            }
+            return snapshot;
+          })
         );
       }
       if (input.batchId !== undefined) {
@@ -6876,7 +7571,7 @@ export function buildSessionToolServer(
     get: defineToolAction({
       summary: 'One asynchronous request snapshot by operationId; a snapshot, not a wait.',
       description:
-        'Read one durable Operation snapshot, including board_report events, owned by the current Session. Use the operationId returned by create/chat, including an adopted existing id. This reads state; it does not resume, resend or wait for work. OPERATION_NOT_FOUND requires checking the id and requester Session, not automatically starting duplicate work.\n\n' +
+        'Read one durable Operation snapshot, including board_report events, owned by the current Session. Use the operationId returned by create/chat, including an adopted existing id. This reads state; it does not resume, resend or wait for work. Reading a finished Operation acknowledges its unclaimed Inbox notification so it is not re-delivered on turn release; the Operation snapshot stays readable. OPERATION_NOT_FOUND requires checking the id and requester Session, not automatically starting duplicate work.\n\n' +
         OPERATION_SNAPSHOT_GUIDANCE,
       inputSchema: OperationGetToolInputSchema,
       run: (args) => readOperations(args),
@@ -6996,6 +7691,44 @@ export function buildSessionToolServer(
     },
   });
 
+  const withMcpSessionManagementContext = async <T>(
+    reasonPrefix: string,
+    fn: (context: {
+      ctx: ReturnType<typeof getSessionContext>;
+      auth: AuthContext;
+      workspace: Awaited<ReturnType<typeof resolveWorkspaceOrThrow>>;
+      manager: LoroDocumentManager;
+      identity: InvocationIdentity;
+      delegatedRequester: ReturnType<typeof toDelegatedSessionRequester>;
+      sessionResolver: ReturnType<typeof createMcpBoundSessionResolver>;
+      reason: string;
+    }) => Promise<T>,
+    options?: { syncBeforeRead?: boolean }
+  ): Promise<T> => {
+    const ctx = getSessionContext();
+    const auth = getCliAuthContextOrThrow('mcp');
+    const workspace = await resolveWorkspaceOrThrow(auth, getMcpWorkspaceId(ctx));
+    return await withWorkspaceManager(auth, workspace, 'mcp', async (manager) => {
+      const reason = `${reasonPrefix}:${ctx.sessionId}`;
+      if (options?.syncBeforeRead) {
+        await syncWorkspaceMetaForRead(manager, reason);
+      }
+      const identity = buildInvocationIdentity(await resolveInvokingTurnSource());
+      const delegatedRequester = toDelegatedSessionRequester(identity);
+      const sessionResolver = createMcpBoundSessionResolver(manager, ctx, auth, identity);
+      return await fn({
+        ctx,
+        auth,
+        workspace,
+        manager,
+        identity,
+        delegatedRequester,
+        sessionResolver,
+        reason,
+      });
+    });
+  };
+
   const archiveAction = defineToolAction({
     summary:
       'Archive selected conversations and contained Tabs; independently opened conversations are excluded.',
@@ -7004,49 +7737,46 @@ export function buildSessionToolServer(
     inputSchema: SessionArchiveToolInputSchema,
     run: async (args: SessionArchiveToolInput) => {
       try {
-        const ctx = getSessionContext();
-        const auth = getCliAuthContextOrThrow('mcp');
-        const workspace = await resolveWorkspaceOrThrow(auth, getMcpWorkspaceId(ctx));
-        return await withWorkspaceManager(auth, workspace, 'mcp', async (manager) => {
-          const identity = buildInvocationIdentity(await resolveInvokingTurnSource());
-          const delegatedRequester = toDelegatedSessionRequester(identity);
-          const sessionResolver = createMcpBoundSessionResolver(manager, ctx, auth, identity);
-          const archive = async (rawSessionId: string) => {
-            const sessionId = await sessionResolver.resolve(rawSessionId);
-            try {
-              const archivedChildSessionIds = await runSessionOperationWithSyncedMetadata(
-                manager,
-                sessionId as SessionId,
-                'archive',
-                (targetId) =>
-                  assertSessionManagementAccess({
-                    auth,
-                    workspace,
-                    manager,
-                    sessionId: targetId,
-                    delegatedRequester,
-                  })
-              );
-              return { ok: true as const, sessionId, archivedChildSessionIds };
-            } catch (error) {
-              if (formatMcpErrorMessage(error).includes('already archived')) {
-                return { ok: true as const, sessionId };
+        return await withMcpSessionManagementContext(
+          'mcp.session_archive',
+          async ({ auth, workspace, manager, delegatedRequester, sessionResolver }) => {
+            const archive = async (rawSessionId: string) => {
+              const sessionId = await sessionResolver.resolve(rawSessionId);
+              try {
+                const archivedChildSessionIds = await runSessionOperationWithSyncedMetadata(
+                  manager,
+                  sessionId as SessionId,
+                  'archive',
+                  (targetId) =>
+                    assertSessionManagementAccess({
+                      auth,
+                      workspace,
+                      manager,
+                      sessionId: targetId,
+                      delegatedRequester,
+                    })
+                );
+                return { ok: true as const, sessionId, archivedChildSessionIds };
+              } catch (error) {
+                if (formatMcpErrorMessage(error).includes('already archived')) {
+                  return { ok: true as const, sessionId };
+                }
+                throw error;
               }
-              throw error;
+            };
+            if (args.sessionId !== undefined) {
+              return jsonTextResult(await archive(args.sessionId));
             }
-          };
-          if (args.sessionId !== undefined) {
-            return jsonTextResult(await archive(args.sessionId));
+            const items = await mapWithConcurrency(args.sessionIds ?? [], 1, async (sessionId) => {
+              try {
+                return await archive(sessionId);
+              } catch (error) {
+                return { ok: false as const, sessionId, error: normalizeMcpError(error) };
+              }
+            });
+            return jsonTextResult({ items });
           }
-          const items = await mapWithConcurrency(args.sessionIds ?? [], 1, async (sessionId) => {
-            try {
-              return await archive(sessionId);
-            } catch (error) {
-              return { ok: false as const, sessionId, error: normalizeMcpError(error) };
-            }
-          });
-          return jsonTextResult({ items });
-        });
+        );
       } catch (error) {
         return mcpErrorResult(error);
       }
@@ -7066,7 +7796,7 @@ export function buildSessionToolServer(
   const linkResult = (result: SessionPullRequestLinkResult) =>
     jsonTextResult(result, 'reason' in result);
   const PR_LINK_FACTS =
-    'Acts only on the calling Session (a child Tab resolves to its owner Session). A link is intent: the PR reconciler shows the PR after its provider confirms it. Only github.com pull request URLs are supported today; other URLs return reason unsupported. Other refusals: session_archived, not_this_machine, session_not_found, limit (32 links per Session).';
+    'Acts only on the calling Session (a child Tab resolves to its owner Session). A link is intent: the PR reconciler shows the PR or MR after its provider confirms it. github.com pull request URLs and GitLab merge request URLs (gitlab.com and self-hosted instances using /-/merge_requests/<iid>) are supported; other URLs return reason unsupported. Other refusals: session_archived, not_this_machine, session_not_found, limit (32 links per Session).';
   const prLinkAction = defineToolAction({
     summary: 'Link a pull request (PR) this Session opened to it.',
     description: `Link a pull request URL to the calling Session. Use it for a PR this Session opened that is not linked yet: gh pr create links automatically only in Sessions running Lody's managed GitHub credentials, and a PR opened through a web page, an API or another tool is never linked automatically. ${PR_LINK_FACTS} Linking an already linked URL is a no-op success.`,
@@ -7110,9 +7840,205 @@ export function buildSessionToolServer(
       }
     },
   });
+  const setParentAction = defineToolAction({
+    summary: 'Attach a conversation under a parent conversation, or detach it as standalone.',
+    description:
+      'Set or clear the logical parent conversation (parentConversationId) of a non-archived root conversation. Pass parentConversationId=null to detach a sub-conversation into a standalone top-level conversation (preserving openedBySessionId provenance), or pass a target conversation ID, @mention, URI, prefix, or "current" to attach or reparent under it. Rejects cycles, archived endpoints, and shared-directory child Tabs.',
+    inputSchema: SessionSetParentToolInputSchema,
+    run: async (args: SessionSetParentToolInput) => {
+      try {
+        return await withMcpSessionManagementContext(
+          'mcp.session_set_parent',
+          async ({
+            ctx,
+            auth,
+            workspace,
+            manager,
+            delegatedRequester,
+            sessionResolver,
+            reason,
+          }) => {
+            if (await isSessionCollaborationStopped(manager.repo, ctx.sessionId as SessionId)) {
+              throw new LodyOperationStoreError(
+                'COLLABORATION_STOPPED',
+                'The user stopped this conversation tree. Only the user can restore collaboration.',
+                false
+              );
+            }
+            const sessionId = (await sessionResolver.resolve(
+              args.sessionId ?? 'current'
+            )) as SessionId;
+            await assertSessionManagementAccess({
+              auth,
+              workspace,
+              manager,
+              sessionId,
+              delegatedRequester,
+            });
+            if (await isSessionCollaborationStopped(manager.repo, sessionId)) {
+              throw new LodyOperationStoreError(
+                'COLLABORATION_STOPPED',
+                'Cannot change the parent of a conversation in a stopped conversation tree. Only the user can restore collaboration.',
+                false
+              );
+            }
+            const resolvedRawParentId =
+              args.parentConversationId === null
+                ? null
+                : ((await sessionResolver.resolve(args.parentConversationId)) as SessionId);
+            if (resolvedRawParentId !== null) {
+              await assertSessionManagementAccess({
+                auth,
+                workspace,
+                manager,
+                sessionId: resolvedRawParentId,
+                delegatedRequester,
+              });
+            }
+            const allSessions = await listAliveSessionMetas(manager);
+            const sessionsById = new Map<SessionId, SessionMeta>(
+              allSessions.map((entry) => [entry.meta.id, entry.meta])
+            );
+            const validation = validateSetParentConversation({
+              sessionId,
+              parentConversationId: resolvedRawParentId,
+              sessionsById,
+            });
+            if (!validation.ok) {
+              throw new LodyOperationStoreError(
+                'COMMAND_REJECTED',
+                validation.error.message,
+                false
+              );
+            }
+            if (validation.resolvedParentId !== null) {
+              if (validation.resolvedParentId !== resolvedRawParentId) {
+                await assertSessionManagementAccess({
+                  auth,
+                  workspace,
+                  manager,
+                  sessionId: validation.resolvedParentId,
+                  delegatedRequester,
+                });
+              }
+              if (await isSessionCollaborationStopped(manager.repo, validation.resolvedParentId)) {
+                throw new LodyOperationStoreError(
+                  'COLLABORATION_STOPPED',
+                  'Cannot attach a conversation under a stopped conversation tree. Only the user can restore collaboration.',
+                  false
+                );
+              }
+            }
+            await manager.repo.upsertDocMeta(getSessionRoomId(sessionId), {
+              parentConversationId: validation.resolvedParentId,
+            } satisfies Partial<SessionMeta>);
+            await ensureWorkspaceMetaSynced(manager, reason);
+            return jsonTextResult({
+              ok: true as const,
+              sessionId,
+              parentConversationId: validation.resolvedParentId,
+            });
+          },
+          { syncBeforeRead: true }
+        );
+      } catch (error) {
+        return mcpErrorResult(error);
+      }
+    },
+  });
+
+  const settleAction = defineToolAction({
+    summary: 'Mark one or more completed conversations as settled (moves them out of Focus).',
+    description:
+      'Mark a conversation (or 1-20 unique conversations via sessionIds) as settled in the Status view, moving finished sub-conversations out of Focus without archiving or deleting them. Omit both sessionId and sessionIds to settle the calling conversation; if a targeted conversation has an active turn on this machine, settledAt is also stamped after that turn completes. Sending a new message later automatically returns a settled conversation to Focus.',
+    inputSchema: SessionSettleToolInputSchema,
+    run: async (args: SessionSettleToolInput) => {
+      try {
+        return await withMcpSessionManagementContext(
+          'mcp.session_settle',
+          async ({ auth, workspace, manager, delegatedRequester, sessionResolver, reason }) => {
+            const seenResolvedIds = new Set<SessionId>();
+            const settleOne = async (rawSessionId: string, deduplicate: boolean) => {
+              const sessionId = (await sessionResolver.resolve(rawSessionId)) as SessionId;
+              if (deduplicate) {
+                if (seenResolvedIds.has(sessionId)) {
+                  throw new LodyOperationStoreError(
+                    'DUPLICATE_SESSION',
+                    `Duplicate session in batch: ${sessionId}`,
+                    false
+                  );
+                }
+                seenResolvedIds.add(sessionId);
+              }
+              const meta = await assertSessionManagementAccess({
+                auth,
+                workspace,
+                manager,
+                sessionId,
+                delegatedRequester,
+              });
+              if (meta.isArchived) {
+                throw new LodyOperationStoreError(
+                  'COMMAND_REJECTED',
+                  'Cannot settle an archived conversation.',
+                  false
+                );
+              }
+              if (meta.parentSessionId?.trim()) {
+                throw new LodyOperationStoreError(
+                  'COMMAND_REJECTED',
+                  'Child tabs follow their root conversation in the Status view; settle the root conversation instead.',
+                  false
+                );
+              }
+              const createdAtMs = Date.parse(meta.createdAt ?? '');
+              const settledAt = Math.max(
+                getServerNow(),
+                meta.lastMessageAt ?? 0,
+                meta.settledAt ?? 0,
+                Number.isFinite(createdAtMs) ? createdAtMs : 0
+              );
+              // Arm completion re-stamping before writing doc meta so a turn
+              // finishing concurrently cannot race past settle and bounce to Focus.
+              (
+                getSessionCommandEnvironment()?.host ?? getDaemonWorkspace()?.host
+              )?.markTurnSettleOnCompletion?.(sessionId);
+              await manager.repo.upsertDocMeta(getSessionRoomId(sessionId), {
+                settledAt,
+                snoozedUntil: undefined,
+              } satisfies Partial<SessionMeta>);
+              return { ok: true as const, sessionId, settledAt };
+            };
+            if (args.sessionIds === undefined) {
+              const result = await settleOne(args.sessionId ?? 'current', false);
+              await ensureWorkspaceMetaSynced(manager, reason);
+              return jsonTextResult(result);
+            }
+            const items = await mapWithConcurrency(args.sessionIds, 1, async (rawId) => {
+              try {
+                return await settleOne(rawId, true);
+              } catch (error) {
+                return { ok: false as const, sessionId: rawId, error: normalizeMcpError(error) };
+              }
+            });
+            if (items.some((item) => item.ok)) {
+              await ensureWorkspaceMetaSynced(manager, reason);
+            }
+            return jsonTextResult({ items });
+          },
+          { syncBeforeRead: true }
+        );
+      } catch (error) {
+        return mcpErrorResult(error);
+      }
+    },
+  });
+
   const sessionManageActions = {
     rename: renameAction,
     archive: archiveAction,
+    set_parent: setParentAction,
+    settle: settleAction,
     share: shareAction,
     pr_link: prLinkAction,
     pr_unlink: prUnlinkAction,
@@ -7122,10 +8048,10 @@ export function buildSessionToolServer(
     SESSION_MANAGE_TOOL_NAME,
     {
       summary:
-        'Manage Sessions: rename, archive, request a share link, and link, unlink or list pull requests (PR) of this Session.',
+        'Manage Sessions: rename, archive, settle, change logical parent, request a share link, and link, unlink or list pull requests (PR) of this Session.',
       title: 'Manage Lody sessions',
       description:
-        'Actions: rename (one Session or a batch), archive (one or a batch), share (a user-approved static share link), and pr_link, pr_unlink and pr_list, which link, unlink or list the pull requests (PRs, merge requests) of the calling Session only.',
+        'Actions: rename (one Session or a batch), archive (one or a batch), settle (mark one or a batch settled to move completed sub-conversations out of Focus), set_parent (attach under a parent conversation or pass null to detach as standalone), share (a user-approved static share link), and pr_link, pr_unlink and pr_list, which link, unlink or list the pull requests (PRs, merge requests) of the calling Session only.',
       inputSchema: actionToolInputSchema(sessionManageActions, ['archive']),
       actions: sessionManageActions,
       // Sharing needs this request's abort signal and the CLI account, as before.
@@ -7141,7 +8067,7 @@ export function buildSessionToolServer(
         'Find conversations by project, agent, creator, activity or execution state, with pagination.',
       title: 'List Lody sessions',
       description: [
-        'Find Session ids and summaries using server-side filters. Defaults: active (unarchived) Sessions, 20 results, maximum 100. archive=archived/any changes the archive scope; openedBy follows the precise creator relationship, while parent selects contained Tabs. A project/agent filter does not imply shared directories or inherited history.',
+        'Find Session ids and summaries using server-side filters. Defaults: active (unarchived) Sessions, 20 results, maximum 100. archive=archived/any changes the archive scope; parentConversation follows the mutable logical parent ("none" for standalone), openedBy follows the immutable creator provenance, while parent selects contained Tabs. A project/agent filter does not imply shared directories or inherited history.',
         'Results are ordered newest lastActivityAt/id first. Follow nextCursor with the same filters; do not construct cursors or reuse one for another query. Each call is a bounded observation, not a live subscription or a complete workspace dump.',
         'executionState=busy includes queued, initializing, running and permission-waiting work; idle is not proof of successful task completion. A Session whose detailed execution doc cannot be read may fall back to presence/RPC signals for this summary. Use lody_session_status_many for execution/observation details and lody_session_history for task evidence. A timeout or sparse page is not proof that another machine has no work.',
       ].join('\n\n'),
@@ -7165,7 +8091,7 @@ export function buildSessionToolServer(
         'Inspect 1-50 known, unique Session ids. Returns ordered items: {sessionId,ok,value?,error?}. Each item can fail independently; item.ok=true means the snapshot was read, not that the agent task succeeded. Use session_list to discover ids.',
         'value.summary identifies the Session/project/relationships. value.execution carries executionState, phase, activeTurnId when known, queuedTurnCount and live evidence. idle means no observed active/pending work; busy includes queued, initializing, running or waiting for permission. Neither status establishes the requested task outcome. activity can be unknown when busy without a usable daemon activity reply; do not invent progress from it.',
         'value.machine.state is online/offline/unknown. unknown means liveness is unproven, not offline. value.observation supplies quality=fresh/stale/unavailable and observedAt; the timestamp alone does not make an observation fresh. value.actions.chat is a current availability hint (allowed/forbidden/temporarily_blocked), not an authorization grant or delivery guarantee. Archived Sessions forbid chat; definite offline temporarily blocks it; unknown may still be attempted under its own deadline.',
-        'value.lastTurnFailure, when available for the newest failed user turn, includes reason, optional detail/resetAt, at and turn ids. A newer non-failed user turn clears this signal; absence is not proof of success or a complete failure history. Read the relevant target turn with session_history or inspect its Operation completion. After cancellation, an acknowledgement followed by a busy/stale snapshot is not proof the stop failed or succeeded; inspect the actual turn rather than blindly cancelling a newer one.',
+        'value.lastTurnFailure, when available for the newest failed user turn, includes reason, optional detail/resetAt, at and turn ids. A newer non-failed user turn clears this signal; absence is not proof of success or a complete failure history. value.unreadCompletedOperations lists unclaimed finished Operations from the current Session targeting this Session. Read the relevant target turn with session_history or inspect its Operation completion. After cancellation, an acknowledgement followed by a busy/stale snapshot is not proof the stop failed or succeeded; inspect the actual turn rather than blindly cancelling a newer one.',
         'This is a read-only diagnostic snapshot. Invalid, missing or unreadable targets return per-item errors without making successful siblings fail. Do not use repeated status queries as a replacement for automatic delegated-result delivery.',
       ].join('\n\n'),
       inputSchema: SessionStatusManyToolInputSchema,
@@ -7186,10 +8112,10 @@ export function buildSessionToolServer(
       title: 'Read Lody session history',
       description: [
         'Read authorized visible conversation context from an exact Session or Tab, including the source Session named in agent-origin messages. Directory sharing does not copy conversation history. Accepts bare IDs, unique ID prefixes, @mention tokens, full lody://session/<id>?workspace=<id> mentions and legacy session:// URIs; an explicit workspace must match this tool context. Reading a root does not substitute for reading a particular child Tab.',
-        `Reply: {sessionId,items,nextCursor?}. Each page is oldest-to-newest; default limit ${DEFAULT_MCP_SESSION_HISTORY_LIMIT}, maximum ${MAX_MCP_SESSION_HISTORY_LIMIT}, whole response at most 128 KiB. With default backward direction, omitted cursor selects the newest page and nextCursor reads older entries. With direction=forward, omitted cursor starts at the oldest entries. Keep Session, direction and filters consistent when continuing; cursors are opaque and direction/Session-bound.`,
+        `Reply: {sessionId,items,nextCursor?} (or plain text with format="compact"). Each page is oldest-to-newest; default limit ${DEFAULT_MCP_SESSION_HISTORY_LIMIT}, maximum ${MAX_MCP_SESSION_HISTORY_LIMIT}, bounded by maxTokens (default ${DEFAULT_MCP_SESSION_HISTORY_TOKENS}, max ${MAX_MCP_SESSION_HISTORY_TOKENS}) and at most 128 KiB. System operation_completion rows are summarized in paged mode; read raw details via lody_operation or turnId. With default backward direction, omitted cursor selects the newest page and nextCursor reads older entries. With direction=forward, omitted cursor starts at the oldest entries. Keep Session, direction and filters consistent when continuing; cursors are opaque and direction/Session-bound.`,
         'Forward reads return a resume cursor even at the current end. Cursor presence alone does not mean another page has entries; avoid polling an empty, non-advancing cursor. Retain it for a later intentional incremental read. role and since filter visible turns; limit counts displayed entries, not every underlying row.',
         'Text limits: maxChars caps each entry, not the whole transcript. truncated/originalChars or omittedBytes indicate missing text; an oversized single entry may still be truncated by the hard byte cap. Paging retrieves omitted entries, not missing text within a truncated entry; read that text with turnId.',
-        'One entry: turnId reads a single entry instead of a page, from offset (default 0) for maxChars characters (default 8000). Reply: {sessionId,item:{id,role,author?,timestamp,totalChars,offset,nextOffset?,text}}; continue with offset=nextOffset until it is absent. An assistant entry reads all of its visible text, the text an Operation output preview was cut from, so output.continue is exactly the read that returns output.omitted. Offsets and maxChars count Unicode code points. TURN_NOT_FOUND means no visible entry has that id in this Session.',
+        'One entry: turnId reads a single entry instead of a page, from offset (default 0) for maxChars characters (default 8000). Reply: {sessionId,item:{id,role,author?,timestamp,completedAt?,totalChars,offset,nextOffset?,text}}; continue with offset=nextOffset until it is absent. An assistant entry reads all of its visible text, the text an Operation output preview was cut from, so output.continue is exactly the read that returns output.omitted. Completely reading all succeeded assistant turns of an unclaimed delegated Operation acknowledges its Inbox notification. Offsets and maxChars count Unicode code points. TURN_NOT_FOUND means no visible entry has that id in this Session.',
         'Authors are compact by default: kind, name, Role, model, and the source Session/Turn of an agent-origin input. verbose=true returns the complete author record.',
         'Failure interpretation: item.isError/errorReason describes a failed target turn, not necessarily a failed history request. A successful read is not evidence the task succeeded. Missing access, unavailable sync or invalid cursors can fail the tool call; an unavailable read is not an empty transcript. Use the documented retry classification instead of searching provider-local databases or widening filesystem permissions to recover conversation context.',
       ].join('\n\n'),
@@ -7197,7 +8123,10 @@ export function buildSessionToolServer(
     },
     async (args: SessionHistoryToolInput) => {
       try {
-        return jsonTextResult(await buildSessionHistory(args));
+        const result = await buildSessionHistory(args);
+        return args.format === 'compact'
+          ? textResult(formatSessionHistoryCompact(result))
+          : jsonTextResult(result);
       } catch (error) {
         return mcpErrorResult(error);
       }

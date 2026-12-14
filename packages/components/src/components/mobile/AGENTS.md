@@ -59,9 +59,10 @@ before touching gestures.
   collapsing scrolls the toggle in from a LAYOUT effect, and its leading 16px
   slot stays EMPTY.
 - The home screen owns list scrolling; never virtualize it with `VList`.
-- `MobileChatListCard` renders the sidebar's opened-by tree
-  (`lib/session-opened-by-tree.ts`, the same two unmerged fields and the shared
-  `sidebarCollapsedOpenedBySessionsAtom`; `../AGENTS.md`) over EACH bucket.
+- `MobileChatListCard` renders the sidebar's logical parent tree
+  (`lib/session-opened-by-tree.ts`, reading `resolveSidebarRowParentId` to preserve
+  tri-state `null` detach and `normalizeUnreadMessageAt` for `unreadMessageAt`, plus
+  shared `sidebarCollapsedOpenedBySessionsAtom`; `../AGENTS.md`) over EACH bucket.
   `groupChats` first moves an opened Session into its topmost unpinned
   ancestor's bucket: the ancestor's project, or the date of the tree's freshest
   member. A bucket's project heading comes only from its own rows. Its
@@ -84,7 +85,8 @@ before touching gestures.
 
 - Keep header sheets pure. `../sessions/session-detail.tsx` derives live status
   through one `sessionLiveStatusAtomFamily` atom, never a `useAtomValue` loop;
-  unread means `lastMessageAt > lastReadAt`.
+  unread means `sessionHasUnreadMessages` (respecting
+  tri-state `unreadMessageAt`).
 
 - Conversation rows follow the shared tab order (main first, NOT time) with no
   check affordance; close buttons use the shared tab-close action. `requestPermission` is the warning-tone hand
@@ -138,9 +140,9 @@ before touching gestures.
   `description` full-width below. `workspaceJoinRequestsSlot` owns its own card
   frame: wrap it in `MobileSettingsSection noCard` plus the standard `mx-3`
   inset.
-- Mobile Settings carries the complete in-app `from` path. Nested Back opens the
-  settings list; top-level Back restores validated `from`, including Projects queries.
-  Only direct entries fall back to context-free Chat.
-
+- Settings opened from mobile home carries its full in-app path in
+  `from`. Nested Back returns to the list, a sub-page's to its parent page;
+  top-level Back restores that validated source (with the Projects
+  Local/GitHub query), else context-free Chat on direct entry.
 - Keyboard shortcuts is desktop-only: the mobile catalog hides `desktopOnly`
   tabs, and its route redirects back to the settings list.

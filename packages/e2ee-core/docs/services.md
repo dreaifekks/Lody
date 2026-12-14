@@ -25,9 +25,10 @@ an older ledger.
 | [`LedgerFeedSource`](#ledgerfeedsource)                   | Backend                | your ledger server, or `streamsLedgerFeedSource`                                                 | your sync loop → `LedgerFeed.accept`         |
 | [`KeyMailbox`](#keymailbox)                               | Backend                | your mailbox server client (HTTP, Convex, …); `referenceKeyMailbox` for tests                    | `KeyReceiver`, `KeyRepair`, `KeyDistributor` |
 | [`EpochStagingStore`](#epochstagingstore)                 | Backend                | your staging server client                                                                       | `EpochPublisher`                             |
-| [`DeviceIdentity`](#deviceidentity)                       | Platform               | your device key custody (`nativeDeviceSigner` helps)                                             | all key workflows                            |
+| [`DeviceIdentity`](#deviceidentity)                       | Platform               | your device key custody                                                                          | all key workflows                            |
 | [`KeyProtector`](#keyprotector--candidateprotector)       | Platform               | OS key protection; `KeyProtector.fromPromises` wraps native calls                                | `InstalledEpochKeys`                         |
 | [`CandidateProtector`](#keyprotector--candidateprotector) | Platform               | protection for unpublished rotation keys                                                         | `EpochPublisher`                             |
+| `LocalCryptoWork` (optional)                              | Platform               | a host whose rounds have a remote deadline, to pause it during local crypto                      | `EpochPublisher`                             |
 | [`RecoveryVaultStore`](#recoveryvaultstore)               | Backend                | your vault storage client                                                                        | `RecoveryVaults`                             |
 | [`WorkspaceScope`](#workspacescope)                       | Application            | `Layer.succeed(WorkspaceScope, { genesis })`                                                     | everything                                   |
 | [`LedgerViewSource`](#ledgerviewsource)                   | Application            | `LedgerFeed.viewSource`, or your own verified view                                               | `VerifiedLedger`                             |
@@ -66,9 +67,15 @@ write the protocol relies on for authority.
   verified view. Submission verifies the suffix and its checkpoint; unsupported adapters,
   older parents and pins before retained history use `read`. Server status never
   establishes commitment.
-- `appendCas(anchor, expected, record)` appends **only if** the log still ends
+- `appendCas(anchor, expected, record, evidence)` appends **only if** the log still ends
   at `expected`. It must never append unconditionally. Appending the same bytes
-  twice must be idempotent or rejected.
+  twice must be idempotent or rejected. `evidence` is the exact possession evidence
+  of an admission (tag 1, 4 or 14) and null for every other record
+  (`checkAdmissionEvidence`); `SubmissionJournal` keeps it with the original and
+  every retry resends both. The Streams adapter frames them with `frameLedgerAppend`.
+  After a restart, when the verified view already holds the original's hash,
+  submission compares it with the local feed's frame at that position
+  (`LedgerFeedStore.recordAt`) instead of re-reading history.
 - Failures are `LedgerLogError`. The library reads back to learn uncertain outcomes.
   Only an explicitly qualified first-attempt self-service quota refusal can release
   its unsent original; a lost response always retains the exact original for retry.
@@ -132,15 +139,15 @@ must be wiped after use.
 
 ### DeviceIdentity
 
-`{ signer, encryptionKeyPair }` for this device. `signer.sign` must return a
-valid Ed25519 signature; the library verifies every signature it receives
-before use, so a wrong signer fails instead of producing bad records. Private
-keys stay in your custody. `nativeDeviceSigner(publicKey, cryptoKey)` builds a
-signer from a WebCrypto Ed25519 key. For platforms without native curves,
+`{ signer, ledgerSigner, encryptionKeyPair }` for this device. `signer` carries
+the 32-byte Ed25519 transport public key (iroh endpoint identity), while
+`ledgerSigner` (`DeviceKeySigner`) signs ledger records, envelopes, reports and
+content using the post-quantum / P-384 key set. Private keys stay in your
+custody. For platforms without native curves,
 `importBrowserDevice` from `@lody/e2ee-core/adapters/browser-crypto` imports
-independent raw 32-byte Ed25519 seed/X25519 secret into a Scope-owned signer,
-`enc` and opaque `encryption` pair. Provide the returned device as `signer` and
-its `encryption` as `encryptionKeyPair`. Compare its derived public identities
+independent raw 32-byte Ed25519 transport and X-Wing seeds into a Scope-owned
+transport identity (`publicKey`), `enc` and opaque `encryption` pair. Provide
+the returned device as `signer` and its `encryption` as `encryptionKeyPair`. Compare its derived public identities
 with the retained, approved binding first. The caller must wipe input buffers.
 The pair works only with core HPKE in the same isolate; it cannot be exported,
 structured-cloned or passed to native WebCrypto. Close rejects new use, drains
@@ -209,10 +216,33 @@ file-access or verifier hook. The opt-in browser crypto/IDB adapters do not enab
 consumer composition still requires implementation and platform acceptance. Existing desktop
 and CLI APIs remain unchanged.
 
+The closed set has six purposes: `signature-seed` (the post-quantum signature seed),
+`transport-private-key` (the Ed25519 transport seed, formerly `signing-private-key`),
+`encryption-private-key`, `device-credential`, `installed-epoch-key` and
+`rotation-candidate`. CLIENT_IDENTITY_PURPOSES names the four identity originals an
+installation must hold before it is protected or ready: `signature-seed`,
+`transport-private-key`, `encryption-private-key` and `device-credential`. A
+`ClientCustodyBinding` carries both the Ed25519 `device` key, which the v1 ledger still
+records, and the `deviceId` derived from the three seeds (formats-v1 §3.2); the
+wrapping AAD binds `deviceId` (formats-v1 §10.1), and reopening recomputes it from
+the unwrapped seeds.
+
 Shared local-wrapping v1 bytes and all CLIENT_KEY_PURPOSES are pinned by
 [test/client-custody-vector.json](../test/client-custody-vector.json), checked with
 independent CBOR generation, the pinned DAG-CBOR codec, WebCrypto and noble.
 These are synthetic compatibility checks, not native custody or IDB acceptance.
+
+### EngineKeyringSink
+
+The local native engine connection that seals and opens this workspace's
+content with an engine-resident keyring. The adapter binds every call to one
+engine namespace and this process's own writer, and sends keys only in the
+engine's binary secret frames; it never keeps, logs or returns them.
+`installEpoch` borrows the key bytes, which the workflow wipes when the call
+settles. `installSigner` copies the platform's own device seed from custody, so
+the library never sees that private key. Every request is idempotent;
+`EngineKeyringSinkError` reports a refused or lost request, and retrying the
+whole sync is safe.
 
 ## Application ports
 
@@ -346,6 +376,8 @@ WebKit tests do not replace iOS 16.4 real-device or power-loss acceptance. There
 guarantee against user/browser eviction; loss of persistent identity protection
 must be handled by the host under the approved custody contract.
 
+`LedgerPinStore.upgradeRequired` durably records the position and hash of the record (or snapshot head) where verification stopped with `upgrade-required` (formats-v1 §4.5 authorization halt). `LedgerFeed.accept` and feed opens record it, and `VerifiedLedger.current()` then fails `upgrade-required` (even for an older verified view) until a continuous view verifies that exact record, which clears it. Every halt is kept, earlier or later: `read()` returns the earliest, and `clear(halt)` removes only that exact halt, so a halt recorded while an earlier one is being cleared stays. `ensureCurrent` refuses while any halt remains. Every read returns the persisted value, so instances over one store agree; the IndexedDB pin read's same-transaction prefetch is dropped when a `record` or `clear` starts or ends. Hosts check the halt alone on every send attempt, chunk and retry (the platform's `upgradeHalt`), never the full status. SQLite and IndexedDB keep it beside the bound pin; it is never reset from remote input.
+
 `LedgerPinStore.writeGrace` optionally stores bounded timing-only bytes with atomic compare-and-set and durable readback. SQLite and IndexedDB implement it beside their bound pins; reads return owned copies. Conflicts never mutate the row. Missing/corrupt observations or clock continuity cannot start a new grace on pinned reopen. This journal is neither key material nor ledger/write authority; omission disables retained-key grace.
 
 ## Browser custody and installation
@@ -395,7 +427,7 @@ reserved, actual encryption/ciphertext settlement finishes without an interrupti
 gap while retaining the writer and borrowed buffers. Each nonce is reserved with a monotonic count before native
 encryption outside IDB. First ciphertext wins; an unknown intent never encrypts
 again. A same-operation retained ciphertext may retry only its commit. The v1
-prefix/AAD and all five purposes use the shared fixed vector unchanged.
+prefix/AAD and all six purposes use the shared fixed vector unchanged.
 `clientKeyProtectors` adapts installed-epoch and rotation-candidate purposes.
 Web trusts served code to use private keys. Logout/close/cache cleanup preserve
 identity; explicit scoped deletion spares replacements and retains evidence.

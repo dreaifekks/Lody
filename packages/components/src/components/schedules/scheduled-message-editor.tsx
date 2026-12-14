@@ -24,6 +24,10 @@ import { userAtom } from '@/atoms';
 import { localMachineIdAtom } from '@/atoms/local-probe';
 import { useResolvedWorkspaceScope } from '@/hooks/use-resolved-workspace-scope';
 import { useResolvedMachineMeta } from '@/hooks/use-resolved-machine-meta';
+import {
+  CloudMachineScheduleAlarmError,
+  useCloudMachineScheduleAlarms,
+} from '@/hooks/use-cloud-machine-schedule-alarms';
 import { ChatComposer } from '@/components/chat/chat-composer';
 import { formatFileSize } from '@/lib/session-file-presentation';
 import { splitImageAndFileAttachments } from '@/lib/file-drop';
@@ -81,6 +85,7 @@ export function ScheduledMessageEditor({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string>();
   const [progress, setProgress] = useState<number | null>(null);
+  const { syncUpsertScheduleAlarm } = useCloudMachineScheduleAlarms();
   const fileInput = useRef<HTMLInputElement>(null);
   const [identity] = useState(() => ({
     activationId: crypto.randomUUID(),
@@ -165,28 +170,61 @@ export function ScheduledMessageEditor({
           overlapPolicy,
           retryPolicy,
         } = document.definition;
-        await saveScheduledMessage({
-          runtime,
-          actorId: user.id,
-          scheduleId,
-          ...identity,
-          create: false,
-          baseActivationId: document.definition.activationId,
-          expectedActivationId: expectedActivationId ?? document.definition.activationId,
-          expectedUpdatedAt: expectedUpdatedAt ?? document.definition.updatedAt,
-          draft: {
-            title,
-            machineId,
-            agent,
-            destination,
-            misfirePolicy,
-            overlapPolicy,
-            retryPolicy,
-            prompt: text,
-            message,
-            trigger: { kind: 'once', at },
-          },
-        });
+        const savedWorkspaceId = runtime.workspaceId;
+        const isEncrypted = runtime.contentMode === 'e2ee';
+        const nextTrigger = { kind: 'once' as const, at };
+        const nextActiveFrom = Date.parse(at);
+        const didSyncAlarm = !isEncrypted
+          ? await syncUpsertScheduleAlarm({
+              workspaceId: savedWorkspaceId,
+              isEncryptedWorkspace: false,
+              lodyMachineId: machineId,
+              machineOwnerUserId: machine?.ownerUserId,
+              scheduleId,
+              enabled: document.definition.enabled,
+              trigger: nextTrigger,
+              activeFrom: nextActiveFrom,
+            })
+          : false;
+        try {
+          await saveScheduledMessage({
+            runtime,
+            actorId: user.id,
+            scheduleId,
+            ...identity,
+            create: false,
+            baseActivationId: document.definition.activationId,
+            expectedActivationId: expectedActivationId ?? document.definition.activationId,
+            expectedUpdatedAt: expectedUpdatedAt ?? document.definition.updatedAt,
+
+            draft: {
+              title,
+              machineId,
+              agent,
+              destination,
+              misfirePolicy,
+              overlapPolicy,
+              retryPolicy,
+              prompt: text,
+              message,
+              trigger: nextTrigger,
+            },
+          });
+        } catch (saveError) {
+          if (didSyncAlarm) {
+            void syncUpsertScheduleAlarm({
+              workspaceId: savedWorkspaceId,
+              isEncryptedWorkspace: false,
+              lodyMachineId: document.definition.machineId,
+              machineOwnerUserId: machine?.ownerUserId,
+              scheduleId,
+              enabled: document.definition.enabled,
+              trigger: document.definition.trigger,
+              activeFrom: document.definition.activeFrom,
+            }).catch(() => {});
+          }
+          throw saveError;
+        }
       });
       onSaved();
     } catch (cause) {
@@ -201,7 +239,9 @@ export function ScheduledMessageEditor({
         setError(
           cause instanceof Error && cause.message === 'SCHEDULE_TIME_PASSED'
             ? t('scheduledMessage.futureTime')
-            : t('scheduledMessage.saveError')
+            : cause instanceof CloudMachineScheduleAlarmError
+              ? cause.message
+              : t('scheduledMessage.saveError')
         );
       }
     } finally {

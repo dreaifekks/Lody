@@ -51,7 +51,9 @@ vi.mock('@posthog/react', () => ({ usePostHog: () => null }));
 vi.mock('@lody/platform/react', async (importOriginal) => ({
   ...(await importOriginal<object>()),
   useAppCapability: () => false,
+  useCloudAction: () => async () => undefined,
   useCloudQuery: () => undefined,
+  useCloudQueryState: () => ({ data: undefined, error: null, retry: vi.fn() }),
   useCloudMutation: () => async () => undefined,
 }));
 vi.mock('../src/hooks/use-authenticated-convex', async (importOriginal) => ({
@@ -92,10 +94,6 @@ vi.mock('../src/hooks/use-machine-online-status', async (importOriginal) => ({
   ...(await importOriginal<object>()),
   useOnlineMachineIds: () => world.online,
 }));
-vi.mock('../src/atoms/agents', async (importOriginal) => {
-  const { atom } = await import('jotai');
-  return { ...(await importOriginal<object>()), getAllAgentConfigAtom: atom(() => world.configs) };
-});
 vi.mock('../src/hooks/use-workspace-agent-roles', () => ({
   useWorkspaceAgentRoles: () => ({ roles: world.roles, synced: true }),
   useAgentRoleAvailability: () => ({
@@ -130,6 +128,7 @@ vi.mock('../src/components/chat/chat-landing-view', async (importOriginal) => ({
   ChatLandingView: ({ footerSelector }: { footerSelector?: ReactNode }) => footerSelector ?? null,
 }));
 
+import { getRunnableAgentConfigsAtom } from '../src/atoms/agents';
 import { ChatLanding } from '../src/components/chat/chat-landing';
 import { initI18n } from '../src/i18n';
 import { writeChatLandingDefaults } from '../src/lib/chat-landing-defaults';
@@ -275,6 +274,9 @@ describe('picking a Role on the new-chat page', () => {
       config('claude-there', there, 'claude'),
       config('codex-there', there, 'codex'),
     ];
+    vi.spyOn(getRunnableAgentConfigsAtom, 'read').mockImplementation(
+      () => world.configs as AgentConfigMeta[]
+    );
     world.machines = new Map(
       (
         [
@@ -323,6 +325,7 @@ describe('picking a Role on the new-chat page', () => {
 
   afterEach(async () => {
     await act(async () => root?.unmount());
+    vi.restoreAllMocks();
     root = null;
     container?.remove();
     container = null;

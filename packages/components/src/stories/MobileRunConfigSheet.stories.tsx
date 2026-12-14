@@ -252,7 +252,7 @@ function StoryShell({
               : null
           }
           allowedMachineIds={session.machineId ? [session.machineId] : []}
-          agentLocked
+          agentLockMode="locked"
           onAgentConfigChange={fn()}
           modelOptions={modelOptions}
           selectedModelId={model}

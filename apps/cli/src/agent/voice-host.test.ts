@@ -1,6 +1,6 @@
 import { EventEmitter } from 'node:events';
 import { PassThrough, Readable, Writable } from 'node:stream';
-import * as acp from '@agentclientprotocol/sdk';
+import * as acp from '@agentclientprotocol/sdk/unstable';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AgentConfigId, AgentConfigMeta } from '@lody/shared';
 
@@ -71,7 +71,6 @@ class SilentAdapter extends EventEmitter {
  */
 class VoiceAdapter extends SilentAdapter {
   readonly received: { method: string; params: Record<string, unknown> }[] = [];
-  readonly connection: acp.AgentSideConnection;
 
   constructor(capability: Record<string, unknown>) {
     super();
@@ -79,26 +78,21 @@ class VoiceAdapter extends SilentAdapter {
       Writable.toWeb(this.stdout) as WritableStream<Uint8Array>,
       Readable.toWeb(this.stdin) as ReadableStream<Uint8Array>
     );
-    this.connection = new acp.AgentSideConnection(
-      () =>
-        ({
-          initialize: async () => ({
-            protocolVersion: acp.PROTOCOL_VERSION,
-            agentCapabilities: { _meta: { lody: { voice: capability } } },
-          }),
-          extMethod: async (method: string, params: Record<string, unknown>) => {
-            this.received.push({ method, params });
-            if (method === '_lody/voice/voices') {
-              return { voices: ['juniper', 'maple', 'cove'], defaultVoice: 'cove' };
-            }
-            if (method === '_lody/voice/start') {
-              return { voiceSessionId: `call-${this.received.length}`, sdp: 'answer' };
-            }
-            return {};
-          },
-        }) as unknown as acp.Agent,
-      stream
-    );
+    acp
+      .agent({ name: 'voice-test' })
+      .onRequest(acp.methods.agent.initialize, async ({ params }) => ({
+        protocolVersion: params.protocolVersion,
+        agentCapabilities: { _meta: { lody: { voice: capability } } },
+      }))
+      .onRequest('*', async ({ method, params }) => {
+        this.received.push({ method, params: (params ?? {}) as Record<string, unknown> });
+        if (method === '_lody/voice/voices')
+          return { voices: ['juniper', 'maple', 'cove'], defaultVoice: 'cove' };
+        if (method === '_lody/voice/start')
+          return { voiceSessionId: `call-${this.received.length}`, sdp: 'answer' };
+        return {};
+      })
+      .connect(stream);
   }
 }
 

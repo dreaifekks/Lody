@@ -1,10 +1,13 @@
 import * as fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { RequestPermissionRequest, RequestPermissionResponse } from '@agentclientprotocol/sdk';
+import type {
+  RequestPermissionRequest,
+  RequestPermissionResponse,
+} from '@/agent/drivers/protocol-driver';
 import { isAskUserQuestionPermissionRequest, type AgentConfigCliType } from '@lody/shared';
 import { runCommandTextLegacy } from '@lody/shared/node/process';
-import type { CodexProfileExecution } from '@/agent/codex-profile-runtime';
+import type { wrapCodexProfile } from '@/agent/managed-profile';
 import { toShared } from '@/platform/process-options';
 import type { TerminalManager } from '@/session/terminal-manager';
 import { formatErrorMessage } from '@/utils/format-error';
@@ -724,7 +727,7 @@ export type PrepareBtwIsolationOptions = {
   readonly readOnlyTools: boolean;
   readonly sessionWorkdir?: string | null;
   readonly baseEnv?: NodeJS.ProcessEnv;
-  readonly codexProfile?: CodexProfileExecution;
+  readonly codexProfile?: ReturnType<typeof wrapCodexProfile>;
   readonly logger: Logger;
   /** Test seam: override home directory instead of reading real `os.homedir()`. */
   readonly homeDir?: string;

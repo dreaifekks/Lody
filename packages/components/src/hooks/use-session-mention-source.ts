@@ -80,6 +80,7 @@ export function useSessionMentionSource({
     workspaceId: effectiveWorkspaceId,
     sessionId: codeCollabSessionId,
     enabled: enableCodeCollabProvider,
+    acquireFileIndex: false,
     requestedRole: codeCollabRequestedRole,
     machineId: session.machineId,
     requestedByUserId: currentUser?.id ?? session.userId,
@@ -146,6 +147,19 @@ export function useSessionMentionSource({
         localProjectId: sessionLocalFileSource.localProjectId,
         githubRepoFullName: linkedLocalGithubRepo,
         isPublic: linkedLocalGithubRepo ? isRepoPublic : undefined,
+      };
+    }
+
+    if (session.project?.kind === 'gitlab' && sessionLocalFileSource?.kind === 'session-worktree') {
+      return {
+        kind: 'github',
+        repoFullName: session.project.remoteRepo.repoPath,
+        issuePrEnabled: false,
+        localWorktree: {
+          machineId: session.machineId,
+          repoKey: sessionLocalFileSource.repoKey,
+          sessionId: sessionLocalFileSource.sessionId,
+        },
       };
     }
 

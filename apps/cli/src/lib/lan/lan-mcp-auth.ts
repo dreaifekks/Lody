@@ -1252,7 +1252,8 @@ export class LanMcpAuthentication implements McpAuthenticationPort {
             job,
             resolved.url,
             { ...baseHeaders, ...(token?.headers ?? {}) },
-            leaseSignal
+            leaseSignal,
+            'caller'
           );
           let observedRevision = token?.revision;
           if (response?.status === 401 && own && server.connection?.authentication === 'local') {
@@ -1266,7 +1267,8 @@ export class LanMcpAuthentication implements McpAuthenticationPort {
               job,
               resolved.url,
               { ...baseHeaders, ...fresh.headers },
-              leaseSignal
+              leaseSignal,
+              'caller'
             );
           }
           if (response) {

@@ -48,9 +48,8 @@ Parent rules apply; see [README](README.md).
   Prefer the active Turn's frozen audience for sender checks; read exact input history
   only when the sender is unresolved. Sender provenance does not grant user authority.
 
-- Single and batch chats pass `steerActiveTurn` to the owning daemon, locally or over
-  LAN; recovery replay never steers. Never activate a steered or existing `pending_apply`
-  turn. Uncertain delivery fails the item with `STEER_DELIVERY_UNKNOWN`, never a replay.
+- Single and batch chats default to `deliveryMode: "queue"` and steer only on `deliveryMode: "steer"`; recovery replay never steers. Never activate a steered or existing `pending_apply`
+  turn. Uncertain delivery fails with `STEER_DELIVERY_UNKNOWN`, never a replay.
   [Contract](../../../../specs/session-orchestration.md#agent-chat-to-a-busy-session).
 
 - Catalog uncertainty is retryable, not INVALID_ITEM. Agent defaults require fresh
@@ -67,6 +66,17 @@ Parent rules apply; see [README](README.md).
 - MCP defaults wait <=1s for daemon baseline; cold cache requires persisted remote
   checkpoint, else retryable rejection. Freeze ids; `[]` bypasses defaults.
 
+- Discovery shares `lib/resource-discovery.ts`: daemon caches are local-first (own/persisted Flocks stay usable; cold remote Machines degrade only their rows); Role target
+  validation requires fresh sync. Standalone CLI
+  syncs unless `--offline`. Use active Turn identity and `canReadAgentRole`;
+  explicit creation keeps its separate grant contract. Keep unavailable readable Roles,
+  three-state presence and credential allowlists.
+- MCP defaults first wait up to one second for the daemon reader's baseline. On timeout,
+  only a persisted remote checkpoint for that workspace Flock permits cached defaults;
+  business rows alone are insufficient because they can be authored locally. Without
+  evidence, return retryable `SYNC_UNAVAILABLE` before accepting an Operation. Freeze
+  accepted IDs. Explicit selections bypass defaults. Session startup keeps complete
+  local selected rows with a warning; cold missing rows fail. Waits never stop the reader.
 - Directory cursors bind resource, workspace, user and filters. Operations additionally
   bind requester Session and query only that user's machine-local rows; list replies
   contain no canonical prompt or assistant output. See
@@ -93,22 +103,42 @@ Parent rules apply; see [README](README.md).
   never a boolean.
   Contract: `specs/loro-ephemeral-presence-channel.md`;
   [cold-start rationale](README.md#machine-presence).
-- session_list defaults to 20, max 100; session_history defaults to 10, max 50/128 KiB.
-  CLI history --all remains available. List/status_many share history, queue, presence
-  and Machine RPC state. Remote Sessions use [transient reads](../lib/loro/AGENTS.md);
-  one unreadable item must not fail others. Follow [Operation rules](../orchestration/AGENTS.md).
+- `session_list` defaults to 20 (max 100) and `session_history` to 10 (max 50,
+  8,000-token default, 128 KiB cap, optional `compact` format);
+  keep the MCP surface bounded though the CLI retains `session history --all`. `session_list`
+  and `session_status_many` derive busy/idle from the same history, durable queue, presence, and
+  Machine RPC snapshot. Other Machines' Sessions use [transient reads](../lib/loro/AGENTS.md#opening-a-doc-pulls-its-stream);
+  an unreadable Session degrades only its own item.
+  Operation rules: [orchestration/AGENTS.md](../orchestration/AGENTS.md).
+- `session_history` pages through `SessionData.history.readVisiblePage`, never `getHistory()`:
+  `limit` counts displayable turns, the cursor is the raw position from the previous page, and
+  hidden/empty rows never shift it. A page reports `hasMore` from the underlying raw rows, so a
+  scan budget never claims the history ended. Session mentions expand to
+  `[@Title](lody://session/<id>?workspace=<id>)`; accept bare ids and legacy
+  `session://` URIs too. Explicit workspace must match the tool context.
+  ([contract](../../../../specs/deep-links.md))
 
-- LAN history uses the bound local machine-access check across owned members; hosted grants never replace it.
-- `session_history` uses `SessionData.history.readVisiblePage` (displayable-turn limits, raw
-  cursors, `hasMore` from raw rows); mentions accept `[@Title](lody://session/<id>?workspace=<id>)`.
-- Keep one published tool per job ([catalog size](README.md#catalog-size)): batch is a mode,
-  low-frequency families are action tools. Never mix reads into mutating families when it
-  drops `readOnlyHint`; update `lody-mcp-server.test.ts` guards on changes. Zod is the sole
-  schema; keep every field description reachable ([help](README.md#command-help)).
-- Single create/chat attachments require durable Operations and `sessionInputAttachments` on
-  the calling daemon. Resolve in the calling Session's authoritative workspace, freeze before
-  acceptance, reuse on retry; batch/legacy-wait reject attachments.
-  [Input Spec](../../../../specs/cli-session-attachments.md).
+- Keep one published tool per job ([catalog size](README.md#catalog-size)): a batch form
+  is a mode of its single tool and a low-frequency family is an action tool, each validated
+  by its own unchanged schema. Never put a read in a mutating tool's family when that drops
+  its `readOnlyHint`; a name or read-only change updates the guards in `lody-mcp-server.test.ts`.
+  Zod is the only schema for validation, catalog and help: mark legacy, batch and collapsed
+  fields with the `tool-signature.ts` keys, and keep every field description reachable
+  ([help](README.md#command-help)).
+
+- Single create/chat attachments require durable Operations and the calling daemon's
+  `sessionInputAttachments` capability. Resolve relative paths against the calling Session's
+  authoritative workspace, never the daemon cwd or target workspace. Freeze references
+  before acceptance; retries use stored references. Legacy wait and batch schemas reject
+  attachment arguments. See [input Spec](../../../../specs/cli-session-attachments.md).
 
 - The user-owned inherited `collaborationStopped` barrier rejects delegation. Agents and
   completion callbacks must never clear it; execution also fences setup and prompt dispatch.
+- `lody_session_create` enforces mutual exclusion across `standalone`, `parentConversationId`,
+  and `useCurrentSessionAsParent`, authorizes any named parent and its root via
+  `resolveSessionRootConversationId` in both async and legacy wait paths, and skips the
+  Role auto-Tab default when `standalone: true` or `parentConversationId` is set.
+  `lody_session_manage` `set_parent` and `settle` run under `withMcpSessionManagementContext`,
+  authorize target and parent/root before writing, and deduplicate batch ids after selector
+  resolution. Standing guidance stays limited to the two owner-approved sentences in
+  `lody-mcp-server.ts` ([details](README.md#hierarchy-standalone-creates-and-proactive-settle)).

@@ -43,6 +43,7 @@ const isolatedFiles = new Set([
   // The release picker awaits native jsdom frames. Shared timer fixtures can
   // retire their backing interval without clearing jsdom's private frame queue.
   'tests/lan-app-update.test.tsx',
+  'tests/sidebar-filter-menu.test.tsx',
   'tests/prompt-shortcut-form.test.tsx',
   'tests/session-access-control.test.tsx',
   'tests/session-file-binary-preview.test.tsx',
@@ -76,6 +77,11 @@ export default defineConfig({
   ],
   resolve: {
     alias: [
+      // Repository dogfood plugins import the public SDK outside this package's pnpm scope.
+      {
+        find: '@lody/plugin-sdk/client',
+        replacement: fileURLToPath(new URL('../plugin-sdk/dist/client.js', import.meta.url)),
+      },
       // Must precede the general `@/` rule: Vite matches aliases in order
       // against the raw specifier. 324 icon SVGs no test asserts on; see the
       // stub's own comment for why they are worth aliasing away.

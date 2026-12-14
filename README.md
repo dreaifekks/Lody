@@ -16,7 +16,7 @@
   |
   <a href="./.agents/docs/lan.md"><b>How LANs work</b></a>
   |
-  <a href="https://github.com/LodyAI/Lody"><b>Upstream Lody</b></a>
+  <a href="https://github.com/LodyAI/Lody/"><b>Upstream Lody</b></a>
 </p>
 
 ## What this is
@@ -154,7 +154,7 @@ npx lody session create --workspace my-team --agent-config codex \
 npx lody session list --workspace my-team
 ```
 
-See the [CLI documentation](https://lody.ai/docs/cli) for the full command reference.
+See the [CLI documentation](https://lody.ai/docs/cli/) for the full command reference.
 
 ### Let Agents coordinate work across conversations
 

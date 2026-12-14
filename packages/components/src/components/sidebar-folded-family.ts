@@ -2,7 +2,6 @@ import type { SessionSendState } from '@/lib/session-send-status';
 import { hiddenSessionHasUnread } from '@/lib/low-stimulus';
 import {
   summarizeSidebarGroupActivity,
-  withSessionSendStates,
   type SessionRowStatusFlags,
   type SidebarGroupActivity,
 } from './sidebar-row-shared';
@@ -36,7 +35,5 @@ export function foldedFamilyActivity<
             rootReadThrough
           ),
         }));
-  return summarizeSidebarGroupActivity(
-    withSessionSendStates([root, ...hidden], getSessionId, sendStates)
-  );
+  return summarizeSidebarGroupActivity([root, ...hidden], sendStates, getSessionId);
 }

@@ -60,7 +60,7 @@ import type {
 } from './preview';
 import type { ProjectSkillsResult } from './acp/skills';
 import type { IosSimulatorCommand, IosSimulatorResponse } from './ios-simulator';
-import type { RpcSecretPublicKey } from './rpc-secret';
+import type { RpcSecretPublicKeyV2 } from './rpc-secret';
 import type { SessionHistoryContentPatch } from './session-data/history-patches';
 import type { BugReportClientLog } from './bug-report';
 import type { RequestPermissionRequest, RequestPermissionResponse } from '@agentclientprotocol/sdk';
@@ -432,10 +432,12 @@ export interface MachineAcpCapabilitiesRefreshResponse {
   }>;
   /** Complete persisted entry for immediate renderer convergence after the refresh RPC. */
   capability?: AcpCapabilityCacheEntry;
-  /** Available slash commands advertised by the agent. */
+  /** Available slash commands and agent skills advertised by the agent. */
   availableCommands?: Array<{
     name: string;
     description?: string;
+    kind?: 'command' | 'skill';
+    inputHint?: string;
   }>;
   /** True when initialize succeeded but session creation requires login. */
   authRequired?: boolean;
@@ -571,9 +573,9 @@ export interface MachineAcpAuthenticationProgressMessage {
   /** The provider may return a code that must be submitted back to the CLI. */
   acceptsAuthorizationCode?: boolean;
   /** Ephemeral target-machine key used only to encrypt the one-time browser code. */
-  authorizationCodePublicKey?: RpcSecretPublicKey;
+  authorizationCodePublicKey?: RpcSecretPublicKeyV2;
   /** Ephemeral target-machine key for generic authentication interaction input. */
-  authenticationInputPublicKey?: RpcSecretPublicKey;
+  authenticationInputPublicKey?: RpcSecretPublicKeyV2;
   /** URL-mode ACP elicitation requires an explicit user action before navigation. */
   requiresAuthorizationConsent?: boolean;
   expiresInSeconds?: number;

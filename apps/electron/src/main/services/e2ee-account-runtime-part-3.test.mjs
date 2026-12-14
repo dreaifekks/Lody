@@ -10,6 +10,8 @@ import {
   Exit,
   Fiber,
   KEY_DELIVERY_RETRY_DELAYS,
+  LedgerJoinSource,
+  LedgerLogError,
   KeyMailbox,
   Layer,
   ObservedLedgerStorage,
@@ -28,6 +30,7 @@ import {
   claimCalls,
   createAccountWorkspace,
   criticalPath,
+  decodeRecord,
   deferredMember,
   derivePairingKeys,
   disposePairingKeys,
@@ -50,20 +53,23 @@ import {
   personalApprovalFixture,
   personalApprovalRequest,
   plain,
+  prepareLedgerCommand,
   randomUUID,
-  readObservedLedgerCheckpoint,
+  readObservedLedgerTip,
   readdir,
   referenceKeyMailbox,
   relaySignedOffer,
-  retainObservedLedgerCheckpoint,
+  retainObservedLedgerTip,
   rotatedTeam,
   settle,
+  signLedgerRecord,
   slowSignIn,
   slowSignInAccount,
   test,
   twoDeviceMemberJoin,
   verifyLedger
 } from './e2ee-account-runtime-test-helpers.mjs'
+import { deviceIdOf } from '@lody/e2ee-core/protocol'
 
 void test('a personal delivery retry cannot cross a same-account logout and login generation', async () => {
   let outage = true
@@ -92,31 +98,24 @@ void test('a personal delivery retry cannot cross a same-account logout and logi
   assert.deepEqual(clock.pending, [])
 })
 
-void test('a personal delivery registered before publication retires after same-account re-login', async () => {
-  const publication = { entered: deferredMember(), release: deferredMember() }
-  const f = await personalApprovalFixture({ publication })
-  const approval = f.ipc.approvePersonalJoin('team', f.session).then(
-    (value) => ({ value }),
-    (error) => ({ error })
-  )
+void test('a personal delivery registered on approval retires after same-account re-login', async () => {
+  const f = await personalApprovalFixture()
+  const approval = f.ipc.approvePersonalJoin('team', f.session)
   let delivery
   try {
-    await publication.entered.promise
     await f.keyEntered.promise
+    assert.deepEqual(plain(await approval), { admitted: true, invitationPublished: false })
     delivery = f.ipc.keyDeliveryIdle('A', 'team')
     f.identity.userId = undefined
     f.identity.generation++
     f.identity.userId = 'A'
     f.identity.generation++
-    publication.release.resolve()
-    assert.ok((await approval).error)
     f.keyGate.resolve()
     await delivery
     assert.equal(f.ipc.keyDelivery.slots.has('A\nteam'), false)
   } finally {
-    publication.release.resolve()
     f.keyGate.resolve()
-    await approval
+    await approval.catch(() => {})
     await delivery
   }
 })
@@ -644,9 +643,12 @@ void test('account-wide pairing runs from the new device request to an installed
   await assert.rejects(Effect.runPromise(newDevice.host.open(f.workspaceId)))
 
   const preview = await Effect.runPromise(approving.inspectAccountPairing(request.pairingString))
-  assert.deepEqual(preview.workspaces, [
-    { workspaceId: f.workspaceId, name: 'Synthetic encrypted workspace' }
-  ])
+  const [{ deviceId: previewedDeviceId, ...previewed }] = preview.workspaces
+  assert.equal(preview.workspaces.length, 1)
+  assert.deepEqual(previewed, {
+    workspaceId: f.workspaceId,
+    name: 'Synthetic encrypted workspace'
+  })
   assert.equal(preview.deviceName, 'Synthetic second desktop')
   const result = await Effect.runPromise(
     approving.approveAccountPairing({
@@ -663,6 +665,7 @@ void test('account-wide pairing runs from the new device request to an installed
   // The installed invitation opens the workspace with the new device's own identity.
   const opened = await Effect.runPromise(newDevice.host.open(f.workspaceId))
   assert.equal(opened.deviceKind, 'personal')
+  assert.equal(opened.deviceId, previewedDeviceId)
   const approverStatus = await Effect.runPromise(approver.host.status(f.workspaceId))
   assert.notEqual(opened.signingPublicKey, approverStatus.signingPublicKey)
   assert.equal(opened.genesisHash, genesisHash)
@@ -801,7 +804,13 @@ void test('after a failed first delivery, main retries the account-pairing key o
     const device = await Effect.runPromise(owner.custody.openDevice(genesis))
     return Context.get(
       await Effect.runPromise(
-        Layer.buildWithScope(referenceKeyMailbox(mailbox, device.publicKey), mailboxScope)
+        Layer.buildWithScope(
+          referenceKeyMailbox(
+            mailbox,
+            Result.getOrThrow(Bytes.deviceId(device.ledgerSigner.deviceId))
+          ),
+          mailboxScope
+        )
       ),
       KeyMailbox
     )
@@ -878,7 +887,7 @@ void test('after a failed first delivery, main retries the account-pairing key o
   const joined = await Effect.runPromise(newDevice.host.open(f.workspaceId))
   assert.equal(joined.hasCurrentKey, false)
   // Exactly the device the verified ledger admitted.
-  assert.equal(delivery.device, joined.signingPublicKey)
+  assert.equal(delivery.device, joined.deviceId)
 
   // Only the injected clock moves; main's own timer runs the next round.
   refusing = false
@@ -913,6 +922,166 @@ void test('after a failed first delivery, main retries the account-pairing key o
   )
 })
 
+void test('a newer request for keys already admitted receives the admission still in force', async (t) => {
+  const { f, newDevice, requester, approving, appended } = await accountPairingFixture(t)
+  const alreadyAdmitted = []
+  const approve = async (request) => {
+    const preview = await Effect.runPromise(approving.inspectAccountPairing(request.pairingString))
+    alreadyAdmitted.push(preview.workspaces[0].admitted === true)
+    return Effect.runPromise(
+      approving.approveAccountPairing({
+        pairingString: request.pairingString,
+        requestId: preview.requestId,
+        workspaceIds: [f.workspaceId]
+      })
+    )
+  }
+  const earlier = await Effect.runPromise(requester.requestAccountPairing({}))
+  assert.deepEqual((await approve(earlier)).workspaces, [
+    { workspaceId: f.workspaceId, outcome: 'admitted' }
+  ])
+  await Effect.runPromise(requester.cancelAccountPairing())
+  const newer = await Effect.runPromise(requester.requestAccountPairing({}))
+  assert.notEqual(newer.pairingString, earlier.pairingString)
+  assert.deepEqual((await approve(newer)).workspaces, [
+    { workspaceId: f.workspaceId, outcome: 'admitted' }
+  ])
+  assert.equal(appended.length, 1)
+  assert.deepEqual(alreadyAdmitted, [false, true])
+  const joined = await Effect.runPromise(requester.accountPairingRequest())
+  assert.equal(joined.status, 'joined')
+  const opened = await Effect.runPromise(newDevice.host.open(f.workspaceId))
+  assert.equal(opened.deviceKind, 'personal')
+})
+
+void test('another active device of the same member redelivers a still-valid admission after the original approver was revoked', async (t) => {
+  const { f, approver, newDevice, genesisHash, requester, approving, appended, hostFor } =
+    await accountPairingFixture(t)
+  const approveWith = async (host, request) => {
+    const preview = await Effect.runPromise(host.inspectAccountPairing(request.pairingString))
+    return Effect.runPromise(
+      host.approveAccountPairing({
+        pairingString: request.pairingString,
+        requestId: preview.requestId,
+        workspaceIds: [f.workspaceId]
+      })
+    )
+  }
+  const secondApprover = await f.open('apprvr-2')
+  const secondRequester = hostFor(secondApprover, 'account-pairing-req2.sqlite')
+  const pairSecond = await Effect.runPromise(secondRequester.requestAccountPairing({}))
+  assert.deepEqual((await approveWith(approving, pairSecond)).workspaces, [
+    { workspaceId: f.workspaceId, outcome: 'admitted' }
+  ])
+  const secondJoined = await Effect.runPromise(secondRequester.accountPairingRequest())
+  assert.equal(secondJoined.status, 'joined')
+
+  const earlier = await Effect.runPromise(requester.requestAccountPairing({}))
+  assert.deepEqual((await approveWith(approving, earlier)).workspaces, [
+    { workspaceId: f.workspaceId, outcome: 'admitted' }
+  ])
+  const appendsBeforeRevoke = appended.length
+
+  const genesis = Result.getOrThrow(Bytes.genesisHash(Buffer.from(genesisHash, 'hex')))
+  const ledger = await Effect.runPromise(approver.host.ledgerView(f.workspaceId))
+  const records = ledger.recordsHex.map((value) => Buffer.from(value, 'hex'))
+  const view = Result.getOrThrow(
+    verifyLedger({
+      anchor: genesis,
+      records,
+      checkpoint: { head: hashRecordBytes(records.at(-1)), length: records.length }
+    })
+  )
+  const firstSigner = await Effect.runPromise(approver.custody.openDevice(genesis))
+  const secondSigner = await Effect.runPromise(secondApprover.custody.openDevice(genesis))
+  const revoke = await Effect.runPromise(
+    signLedgerRecord(
+      Result.getOrThrow(
+        prepareLedgerCommand(view, Result.getOrThrow(Bytes.deviceId(secondSigner.deviceId)), {
+          _tag: 'RevokeDevice',
+          target: Result.getOrThrow(Bytes.deviceId(firstSigner.deviceId))
+        })
+      ),
+      secondSigner.ledgerSigner
+    )
+  )
+  await f.append(approver, genesisHash, Buffer.from(revoke).toString('hex'))
+
+  await Effect.runPromise(requester.cancelAccountPairing())
+  const newer = await Effect.runPromise(requester.requestAccountPairing({}))
+  assert.notEqual(newer.pairingString, earlier.pairingString)
+  const secondApproving = hostFor(secondApprover, 'account-pairing-appr2.sqlite')
+  assert.deepEqual((await approveWith(secondApproving, newer)).workspaces, [
+    { workspaceId: f.workspaceId, outcome: 'admitted' }
+  ])
+  assert.equal(appended.length, appendsBeforeRevoke)
+  const joined = await Effect.runPromise(requester.accountPairingRequest())
+  assert.equal(joined.status, 'joined')
+  const opened = await Effect.runPromise(newDevice.host.open(f.workspaceId))
+  assert.equal(opened.deviceKind, 'personal')
+})
+
+void test('an approver retrying a lost append reply publishes nothing once the new device was revoked', async (t) => {
+  const { f, approver, genesisHash, cloud, requester, approving } = await accountPairingFixture(t)
+  const genesis = Result.getOrThrow(Bytes.genesisHash(Buffer.from(genesisHash, 'hex')))
+  const append = cloud.appendRecord
+  cloud.appendRecord = (request) =>
+    Effect.flatMap(append(request), () =>
+      Effect.promise(async () => {
+        const ledger = await Effect.runPromise(approver.host.ledgerView(f.workspaceId))
+        const records = ledger.recordsHex.map((value) => Buffer.from(value, 'hex'))
+        const view = Result.getOrThrow(
+          verifyLedger({
+            anchor: genesis,
+            records,
+            checkpoint: { head: hashRecordBytes(records.at(-1)), length: records.length }
+          })
+        )
+        const admitted = Result.getOrThrow(decodeRecord(Buffer.from(request.recordHex, 'hex')))
+        const signer = await Effect.runPromise(approver.custody.openDevice(genesis))
+        const revoke = await Effect.runPromise(
+          signLedgerRecord(
+            Result.getOrThrow(
+              prepareLedgerCommand(view, Result.getOrThrow(Bytes.deviceId(signer.deviceId)), {
+                _tag: 'RevokeDevice',
+                target: Result.getOrThrow(
+                  Bytes.deviceId(deviceIdOf(admitted.body.operation.keyBundle))
+                )
+              })
+            ),
+            signer.ledgerSigner
+          )
+        )
+        await f.append(approver, genesisHash, Buffer.from(revoke).toString('hex'))
+      }).pipe(Effect.andThen(Effect.fail(new Error('synthetic lost append reply'))))
+    )
+  const published = []
+  const publish = cloud.pairingPublish
+  cloud.pairingPublish = (request) => {
+    published.push(request)
+    return publish(request)
+  }
+  const request = await Effect.runPromise(requester.requestAccountPairing({}))
+  const preview = await Effect.runPromise(approving.inspectAccountPairing(request.pairingString))
+  const approve = () =>
+    Effect.runPromiseExit(
+      approving.approveAccountPairing({
+        pairingString: request.pairingString,
+        requestId: preview.requestId,
+        workspaceIds: [f.workspaceId]
+      })
+    )
+  const notAdmitted = [{ workspaceId: f.workspaceId, outcome: 'not-admitted' }]
+  assert.deepEqual((await approve()).value?.workspaces, notAdmitted)
+  cloud.appendRecord = append
+  assert.deepEqual((await approve()).value?.workspaces, notAdmitted)
+  assert.deepEqual(
+    published.flatMap((item) => item.invitations.map((invitation) => invitation.workspaceId)),
+    []
+  )
+  assert.notEqual((await Effect.runPromise(requester.accountPairingRequest())).status, 'joined')
+})
+
 void test('an unrelated unfinished per-workspace pairing blocks only that workspace, with a clear state', async (t) => {
   const { f, approver, newDevice, genesisHash, requester, approving } =
     await accountPairingFixture(t)
@@ -940,7 +1109,7 @@ void test('an unrelated unfinished per-workspace pairing blocks only that worksp
   void genesisHash
 })
 
-void test('account pairing keeps a control-page observation made before approval when the invitation snapshot is newer', async (t) => {
+void test('account pairing keeps a control-page observation made before approval when the joined history is newer', async (t) => {
   const { f, approver, newDevice, genesisHash, requester, approving } =
     await accountPairingFixture(t)
   // The desktop opened the control page before it joined and verified the
@@ -962,14 +1131,11 @@ void test('account pairing keeps a control-page observation made before approval
     { workspaceId: f.workspaceId, genesisHash, localPin: null }
   )
   assert.equal(observed.view.length, 1)
-  assert.equal(
-    retainObservedLedgerCheckpoint(storage, newDevice.accountId, f.workspaceId, observed),
-    true
-  )
-  assert.equal(readObservedLedgerCheckpoint(storage, newDevice.accountId, f.workspaceId).length, 1)
+  assert.equal(retainObservedLedgerTip(storage, newDevice.accountId, f.workspaceId, observed), true)
+  assert.equal(readObservedLedgerTip(storage, newDevice.accountId, f.workspaceId).length, 1)
 
-  // Approval admits the desktop into a later snapshot. The join installs the
-  // endorsement and its own genesis original, but not the intervening record.
+  // Approval admits the desktop at a later position; the join installs from the
+  // complete verified history (approval v2, no snapshot invitation).
   const request = await Effect.runPromise(requester.requestAccountPairing({}))
   const preview = await Effect.runPromise(approving.inspectAccountPairing(request.pairingString))
   await Effect.runPromise(
@@ -982,19 +1148,18 @@ void test('account pairing keeps a control-page observation made before approval
   assert.equal((await Effect.runPromise(requester.accountPairingRequest())).status, 'joined')
   assert.equal((await Effect.runPromise(newDevice.host.open(f.workspaceId))).deviceKind, 'personal')
 
-  // The control page publishes that host view. The signed snapshot cannot name
-  // the earlier checkpoint, but the retained genesis original proves it; the
-  // page must not claim a rollback or fork.
+  // The control page publishes that host view; it extends the earlier observation,
+  // so the page must not claim a rollback or fork.
   const published = hostLedgerHistory(
     await Effect.runPromise(newDevice.host.ledgerView(f.workspaceId))
   )
-  assert.equal(published.view.length, 2)
-  assert.ok(published.records.length < published.view.length)
+  assert.equal(published.view.length, 3)
+  assert.equal(published.records.length, published.view.length)
   assert.equal(
-    retainObservedLedgerCheckpoint(storage, newDevice.accountId, f.workspaceId, published),
+    retainObservedLedgerTip(storage, newDevice.accountId, f.workspaceId, published),
     true
   )
-  assert.equal(readObservedLedgerCheckpoint(storage, newDevice.accountId, f.workspaceId).length, 2)
+  assert.equal(readObservedLedgerTip(storage, newDevice.accountId, f.workspaceId).length, 3)
 
   // The approved desktop still receives the current epoch key. A later key
   // round, not the control-page read, installs it.
@@ -1024,13 +1189,25 @@ void test('account pairing keeps a control-page observation made before approval
   const desktopDevice = await Effect.runPromise(newDevice.custody.openDevice(genesis))
   const approverMailbox = Context.get(
     await Effect.runPromise(
-      Layer.buildWithScope(referenceKeyMailbox(mailbox, approverDevice.publicKey), mailboxScope)
+      Layer.buildWithScope(
+        referenceKeyMailbox(
+          mailbox,
+          Result.getOrThrow(Bytes.deviceId(approverDevice.ledgerSigner.deviceId))
+        ),
+        mailboxScope
+      )
     ),
     KeyMailbox
   )
   const desktopMailbox = Context.get(
     await Effect.runPromise(
-      Layer.buildWithScope(referenceKeyMailbox(mailbox, desktopDevice.publicKey), mailboxScope)
+      Layer.buildWithScope(
+        referenceKeyMailbox(
+          mailbox,
+          Result.getOrThrow(Bytes.deviceId(desktopDevice.ledgerSigner.deviceId))
+        ),
+        mailboxScope
+      )
     ),
     KeyMailbox
   )
@@ -1045,8 +1222,7 @@ void test('account pairing keeps a control-page observation made before approval
     JSON.stringify({ genesisHash, headHash: '00'.repeat(32), length: 1 })
   )
   assert.throws(
-    () =>
-      retainObservedLedgerCheckpoint(conflicting, newDevice.accountId, f.workspaceId, published),
+    () => retainObservedLedgerTip(conflicting, newDevice.accountId, f.workspaceId, published),
     /Ledger history changed/
   )
 })
@@ -1207,9 +1383,31 @@ void test('IPC requestAccountPairing decouples preserveExisting from multi-works
     }
   }
   const submitted = []
+  const declined = []
   const desktop = await nativeAccountFixture(t)
   const client = {
     history: ({ workspaceId }) => Effect.promise(() => ledgerPage(workspaceId)),
+    joinSource: (workspaceId) =>
+      LedgerJoinSource.of({
+        readRecords: (fromIndex, limit) =>
+          Effect.promise(async () => {
+            const page = await ledgerPage(workspaceId)
+            const sliced = page.recordsHex
+              .slice(fromIndex, fromIndex + limit)
+              .map((entry) => new Uint8Array(Buffer.from(entry, 'hex')))
+            return {
+              records: sliced,
+              tip: {
+                length: page.checkpoint.length,
+                head: Result.getOrThrow(
+                  Bytes.recordHash(new Uint8Array(Buffer.from(page.checkpoint.headHash, 'hex')))
+                )
+              },
+              nextOffset: page.position
+            }
+          }),
+        readSnapshot: () => Effect.fail(new LedgerLogError({}))
+      }),
     pairingSubmit: (request) =>
       Effect.sync(() => {
         submitted.push(request)
@@ -1222,6 +1420,14 @@ void test('IPC requestAccountPairing decouples preserveExisting from multi-works
           expiresAt: request.expiresAt
         }
       }),
+    pairingRead: ({ lookupId }) =>
+      Effect.sync(() => {
+        const index = submitted.findIndex((request) => request.lookupId === lookupId)
+        return index < 0
+          ? null
+          : { ...submitted[index], requestId: `request-${index + 1}`, status: 'pending' }
+      }),
+    pairingDecline: ({ requestId }) => Effect.sync(() => void declined.push(requestId)),
     pairingClaim: () => Effect.succeed({ status: 'pending', approvals: [] })
   }
   const sender = Object.assign(new EventEmitter(), {
@@ -1278,8 +1484,10 @@ void test('IPC requestAccountPairing decouples preserveExisting from multi-works
   )
   // Cancelling with a non-matching lookupId preserves codeOne; matching lookupId cancels it.
   await ipc.cancelAccountPairing({ expectedLookupId: codeTwo.lookupId })
+  assert.deepEqual(declined, [])
   assert.equal((await ipc.accountPairingRequest(hints))?.status, 'waiting')
   await ipc.cancelAccountPairing({ expectedLookupId: codeOne.lookupId })
+  assert.equal(declined.length, 1)
   assert.equal((await ipc.accountPairingRequest(hints))?.status, 'expired')
 
   // Automatic pairing passes workspaceId explicitly and scopes to that single workspace.
@@ -1424,6 +1632,143 @@ void test(
   }
 )
 
+/** `desktop` is a joined member's desktop that holds the current key. Two members join after
+ * it: the first got its key from the approver; the second is admitted, but the approver's
+ * sends never arrive and nobody retries them. `desktop` has sent neither of them anything. */
+async function teamWithKeylessDevice(t) {
+  const calls = []
+  let refusing
+  let lagging = false
+  const f = await twoDeviceMemberJoin(t, {
+    reportedStatus: (value) => (lagging ? { ...value, status: 'NeedsEnvelope' } : value),
+    latency: (name, { device, args }) =>
+      Effect.suspend(() => {
+        calls.push({ name, device, frame: name === 'mailbox.put' ? Buffer.from(args[1]) : null })
+        return refusing?.(name, device)
+          ? Effect.fail(new BackendError({ service: 'KeyMailbox', reason: 'unavailable' }))
+          : Effect.void
+      })
+  })
+  f.approver.keyDeliveryTimers = fakeKeyDeliveryTimers().timers
+  await f.approver.open('team')
+  const approve = async (requestId) => {
+    await f.approver.memberJoinRequests('team')
+    await f.approver.approveMemberJoin('team', requestId, 'explicit')
+    await f.approver.keyDeliveryIdle('acc1', 'team')
+  }
+  const join = async (ipc, { requestId }, accountId) => {
+    await approve(requestId)
+    assert.equal((await ipc.claimMemberJoin('team', requestId)).ready, true)
+    await ipc.memberSettleIdle(accountId, 'team')
+  }
+  await join(f.joiner, await f.submit(), 'member')
+  const served = await f.addMember('m3', 11)
+  await join(served.ipc, served.submitted, 'm3')
+  refusing = (name, device) => name === 'mailbox.put' && device === 'owner'
+  const keyless = await f.addMember('m2', 10)
+  const keylessRequest = keyless.submitted.requestId
+  await approve(keylessRequest)
+  const claim = () => keyless.ipc.claimMemberJoin('team', keylessRequest)
+  assert.equal((await claim()).ready, false)
+  const { device } = f.approver.keyDelivery.slots.get('acc1\nteam').requests.get(keylessRequest)
+  const clock = fakeKeyDeliveryTimers()
+  const time = { now: 1_000_000 }
+  f.joiner.keyDeliveryTimers = clock.timers
+  f.joiner.keyDeliveryNow = () => time.now
+  calls.length = 0
+  return {
+    ...f,
+    desktop: f.joiner,
+    claim,
+    time,
+    waiting: clock.pending,
+    /** Runs the waiting background round to its end and returns this desktop's requests. */
+    async round() {
+      calls.length = 0
+      assert.deepEqual(
+        clock.pending.map((timer) => timer.ms),
+        [30_000]
+      )
+      clock.pending.shift().run()
+      await f.joiner.openKeyRoundIdle('member', 'team')
+      return calls.filter((call) => call.device === 'member').map((call) => call.name)
+    },
+    requests: () => calls.filter((call) => call.device === 'member').map((call) => call.name),
+    /** Whether each envelope this desktop sent names the keyless device as its recipient. */
+    sentToKeyless: () =>
+      calls
+        .filter((call) => call.device === 'member' && call.frame)
+        .map((call) => call.frame.includes(Buffer.from(device, 'hex'))),
+    refuse: (next) => {
+      refusing = next
+    },
+    /** From now on the relay claims that every device still needs its key. */
+    lagMailbox: () => {
+      lagging = true
+    },
+    keylessRequest
+  }
+}
+
+void test(
+  'an open desktop sends the current key to a device whose approver never delivered it',
+  { timeout: 60_000 },
+  async (t) => {
+    const f = await teamWithKeylessDevice(t)
+    await f.desktop.open('team')
+    assert.deepEqual(f.requests(), [])
+    const requests = await f.round()
+    t.diagnostic(`one device missing: ${requests.join(' ')}`)
+    assert.deepEqual(f.sentToKeyless(), [true], 'the member who already has the key gets nothing')
+    assert.equal((await f.claim()).ready, true)
+  }
+)
+
+void test(
+  'an open desktop sends no key to a device removed since its last ledger refresh, even if the relay asks for one',
+  { timeout: 60_000 },
+  async (t) => {
+    const f = await teamWithKeylessDevice(t)
+    await f.desktop.open('team')
+    const listed = await f.desktop.refresh('team', { keyMode: 'none' })
+    await f.approver.removeMember('team', f.keylessRequest)
+    f.lagMailbox()
+    await f.round()
+    assert.ok((await f.desktop.status('team')).length > listed.length)
+    assert.deepEqual(f.sentToKeyless(), [false], 'sends only to the member still in the ledger')
+  }
+)
+
+void test(
+  'an open desktop checks for missing keys at most once per ten minutes, however often it opens or fails',
+  { timeout: 60_000 },
+  async (t) => {
+    const f = await teamWithKeylessDevice(t)
+    const interval = 10 * 60_000
+    await f.desktop.open('team')
+    await f.desktop.close('team')
+    assert.deepEqual(await f.round(), [], 'a closed workspace sends nothing and spends no interval')
+    await f.desktop.open('team')
+    await f.desktop.open('team')
+    f.refuse((name, device) => name === 'history' && device === 'member')
+    assert.deepEqual(await f.round(), ['history'], 'a failed ledger refresh sends nothing')
+    f.refuse(undefined)
+    f.time.now += interval - 1
+    await f.desktop.open('team')
+    assert.deepEqual(f.waiting, [], 'a failed round still spends the interval')
+    f.time.now += 1
+    await f.desktop.open('team')
+    await f.round()
+    assert.deepEqual(f.sentToKeyless(), [true])
+    assert.equal((await f.claim()).ready, true)
+    f.time.now += interval
+    await f.desktop.open('team')
+    const idle = await f.round()
+    t.diagnostic(`nothing missing: ${idle.join(' ')}`)
+    assert.deepEqual(f.sentToKeyless(), [])
+  }
+)
+
 void test(
   'a member accepted before a rotation is ready only with the current epoch key, never the old one',
   { timeout: 30_000 },
@@ -1529,6 +1874,95 @@ void test(
 )
 
 void test(
+  'a joiner refuses a signed history that diverges from the invitation checkpoint',
+  { timeout: 30_000 },
+  async (t) => {
+    const f = await twoDeviceMemberJoin(t)
+    await f.approver.open('team')
+    const submitted = await f.submit()
+    await f.approver.memberJoinRequests('team')
+    await f.approver.approveMemberJoin('team', submitted.requestId, 'explicit')
+    await f.approver.keyDeliveryIdle('acc1', 'team')
+    const find = async (directory) => {
+      for (const entry of await readdir(directory, { withFileTypes: true, recursive: true }))
+        if (entry.isFile() && entry.name === 'creations.sqlite')
+          return join(entry.parentPath, entry.name)
+      return null
+    }
+    const path = await find(f.memberDirectory)
+    const rewrite = (change) => {
+      const db = new DatabaseSync(path)
+      try {
+        const row = db.prepare('SELECT offer FROM member_joins WHERE workspace_id=?').get('team')
+        const next = change(row.offer)
+        db.prepare('UPDATE member_joins SET offer=? WHERE workspace_id=?').run(next, 'team')
+        return row.offer
+      } finally {
+        db.close()
+      }
+    }
+    // The invitation names a checkpoint hash the genuine, self-admitting history lacks.
+    const original = rewrite((offer) =>
+      JSON.stringify({ ...JSON.parse(offer), mode: 'link', checkpointHash: 'ab'.repeat(32) })
+    )
+    await assert.rejects(
+      f.joiner.claimMemberJoin('team', submitted.requestId),
+      /invalid-ledger|conflict/
+    )
+    rewrite(() => original)
+    assert.equal((await f.joiner.claimMemberJoin('team', submitted.requestId)).ready, true)
+  }
+)
+
+void test(
+  'a pending join saved from a v1 invitation is retired by a reissued v2 invitation',
+  { timeout: 30_000 },
+  async (t) => {
+    const f = await twoDeviceMemberJoin(t)
+    const first = await f.submit()
+    const find = async (directory) => {
+      for (const entry of await readdir(directory, { withFileTypes: true, recursive: true }))
+        if (entry.isFile() && entry.name === 'creations.sqlite')
+          return join(entry.parentPath, entry.name)
+      return null
+    }
+    const db = new DatabaseSync(await find(f.memberDirectory))
+    let keyPackageHex
+    try {
+      const row = db
+        .prepare('SELECT offer,key_package FROM member_joins WHERE workspace_id=?')
+        .get('team')
+      keyPackageHex = row.key_package
+      const {
+        signature: _signature,
+        checkpointPosition: _position,
+        checkpointHash: _hash,
+        ...pins
+      } = JSON.parse(row.offer)
+      db.prepare('UPDATE member_joins SET offer=? WHERE workspace_id=?').run(
+        JSON.stringify({ ...pins, version: 1, endorser: 'ee'.repeat(32) }),
+        'team'
+      )
+    } finally {
+      db.close()
+    }
+    // The v1 row can never be admitted: it is not offered as a pending join.
+    assert.equal(await f.joiner.pendingMemberJoin('team'), null)
+    const again = await f.invite()
+    const second = await f.joiner.prepareMemberJoin(again)
+    assert.equal(
+      JSON.stringify(f.relay.retired),
+      JSON.stringify([{ token: f.offer.token, keyPackageHex }])
+    )
+    assert.notEqual(second.requestId, first.requestId)
+    assert.equal(
+      JSON.stringify(await f.joiner.pendingMemberJoin('team')),
+      JSON.stringify({ offer: again, requestId: second.requestId })
+    )
+  }
+)
+
+void test(
   'a member whose retained join predates signed invitations still reopens its workspace',
   { timeout: 30_000 },
   async (t) => {
@@ -1554,7 +1988,10 @@ void test(
       const row = db
         .prepare('SELECT offer,history FROM member_joins WHERE workspace_id=?')
         .get('team')
-      assert.ok(row.history)
+      const checkpoint = db
+        .prepare('SELECT origin FROM member_join_checkpoints WHERE workspace_id=?')
+        .get('team')
+      assert.ok(row.history || checkpoint?.origin)
       const { signature, ...unsigned } = JSON.parse(row.offer)
       assert.ok(signature)
       db.prepare('UPDATE member_joins SET offer=? WHERE workspace_id=?').run(
@@ -1831,6 +2268,7 @@ void test('approveMemberJoin surfaces allowlisted errors and masks unallowlisted
       appendRecord: () => Effect.fail(appendFailure)
     },
     host: {
+      prepareWriterPrefix: () => Effect.succeed(null),
       prepareMemberAdmission: () =>
         Effect.succeed({ workspaceId: 'team', requestId: approvalRequest, recordHex: 'bb' })
     }
@@ -2067,7 +2505,16 @@ void test('makeDesktopIrohClient.reset closes stale pre-sleep endpoint so next p
   }
   const fakeLedger = {
     inspectState: () => ({
-      devices: new Map([[machineKey, { kind: 'machine', machineId: 'm1' }]])
+      devices: new Map([
+        [
+          'cd'.repeat(32),
+          {
+            kind: 'machine',
+            machineId: 'm1',
+            keyBundle: { transportPublicKey: Buffer.from(machineKey, 'hex') }
+          }
+        ]
+      ])
     })
   }
   await Effect.runPromise(
@@ -2090,4 +2537,116 @@ void test('makeDesktopIrohClient.reset closes stale pre-sleep endpoint so next p
     )
   )
   assert.equal(closed, 2)
+})
+
+void test('account pairing retries activation after a transient mailbox outage even once registered as personal', async (t) => {
+  const { f, cloud, requester, approving } = await accountPairingFixture(t)
+  const originalKeyServices = cloud.keyServices
+  let failMailbox = true
+  let fetchAttempts = 0
+  cloud.keyServices = (access) =>
+    Effect.map(originalKeyServices(access), (services) => ({
+      ...services,
+      mailbox: () => {
+        const inner = services.mailbox()
+        return {
+          ...inner,
+          fetch: (...args) => {
+            fetchAttempts++
+            if (failMailbox) return Effect.fail(new Error('transient mailbox outage'))
+            return inner.fetch(...args)
+          }
+        }
+      }
+    }))
+  const request = await Effect.runPromise(requester.requestAccountPairing({}))
+  const preview = await Effect.runPromise(approving.inspectAccountPairing(request.pairingString))
+  await Effect.runPromise(
+    approving.approveAccountPairing({
+      pairingString: request.pairingString,
+      requestId: preview.requestId,
+      workspaceIds: [f.workspaceId]
+    })
+  )
+  const firstPoll = await Effect.runPromise(requester.accountPairingRequest())
+  assert.equal(firstPoll.status, 'waiting')
+  assert.ok(fetchAttempts >= 1)
+
+  failMailbox = false
+  const secondPoll = await Effect.runPromise(requester.accountPairingRequest())
+  assert.equal(secondPoll.status, 'joined')
+  assert.ok(fetchAttempts >= 2)
+})
+
+void test('account pairing finishes to joined even when normal key sync delivers hasCurrentKey between polls', async (t) => {
+  const { f, newDevice, cloud, requester, approving } = await accountPairingFixture(t)
+  const originalKeyServices = cloud.keyServices
+  let failMailbox = true
+  cloud.keyServices = (access) =>
+    Effect.map(originalKeyServices(access), (services) => ({
+      ...services,
+      mailbox: () => {
+        const inner = services.mailbox()
+        return {
+          ...inner,
+          fetch: (...args) =>
+            failMailbox ? Effect.fail(new Error('transient mailbox outage')) : inner.fetch(...args)
+        }
+      }
+    }))
+  const request = await Effect.runPromise(requester.requestAccountPairing({}))
+  const preview = await Effect.runPromise(approving.inspectAccountPairing(request.pairingString))
+  await Effect.runPromise(
+    approving.approveAccountPairing({
+      pairingString: request.pairingString,
+      requestId: preview.requestId,
+      workspaceIds: [f.workspaceId]
+    })
+  )
+  const firstPoll = await Effect.runPromise(requester.accountPairingRequest())
+  assert.equal(firstPoll.status, 'waiting')
+
+  failMailbox = false
+  const origStatus = newDevice.host.status.bind(newDevice.host)
+  newDevice.host.status = (workspaceId) =>
+    Effect.map(origStatus(workspaceId), (s) => ({ ...s, hasCurrentKey: true }))
+  const secondPoll = await Effect.runPromise(requester.accountPairingRequest())
+  assert.equal(secondPoll.status, 'joined')
+})
+
+void test('SQLite pairing store retries through brief cross-connection write lock', async (t) => {
+  const { DatabaseSync } = await import('node:sqlite')
+  const { mkdtempSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const { makeSqliteAccountPairingStore } = await import('./e2ee-account-pairing.mts')
+  const dir = mkdtempSync(join(tmpdir(), 'lody-e2ee-busy-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const dbPath = join(dir, 'account-pairing.sqlite')
+  const db1 = new DatabaseSync(dbPath)
+  const store1 = makeSqliteAccountPairingStore(db1)
+  const lockDb = new DatabaseSync(dbPath)
+  t.after(() => {
+    try {
+      lockDb.close()
+    } catch {}
+    try {
+      db1.close()
+    } catch {}
+  })
+
+  const lookupId = 'ab'.repeat(16)
+  lockDb.exec('BEGIN IMMEDIATE')
+  const releaseTimer = setTimeout(() => {
+    lockDb.exec('COMMIT')
+  }, 60)
+  t.after(() => clearTimeout(releaseTimer))
+
+  await Effect.runPromise(store1.addJoined(lookupId, 'ws-a'))
+
+  const db2 = new DatabaseSync(dbPath)
+  t.after(() => db2.close())
+  const store2 = makeSqliteAccountPairingStore(db2)
+  const requestEntries = await Effect.runPromise(store2.joined(lookupId))
+  assert.equal(requestEntries.has('ws-a'), true)
 })

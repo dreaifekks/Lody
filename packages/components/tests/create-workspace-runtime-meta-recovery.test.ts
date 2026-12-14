@@ -55,6 +55,7 @@ const mocks = vi.hoisted(() => {
   const machineRpcStart = vi.fn(async () => {});
   const machineRpcStop = vi.fn();
   const machineRpcOpenTurnDiff = vi.fn(async () => ({ status: 'ok' }));
+  const machineRpcAcpAuthenticate = vi.fn(async (_options: Record<string, unknown>) => null);
   const rpcResponseDispatcherStart = vi.fn(async () => {});
   const rpcResponseDispatcherStop = vi.fn();
   const presenceShouldRestartOnExternalWake = vi.fn(() => false);
@@ -112,6 +113,7 @@ const mocks = vi.hoisted(() => {
     machineRpcStart,
     machineRpcStop,
     machineRpcOpenTurnDiff,
+    machineRpcAcpAuthenticate,
     rpcResponseDispatcherStart,
     rpcResponseDispatcherStop,
     presenceShouldRestartOnExternalWake,
@@ -350,6 +352,7 @@ vi.mock('@lody/loro-streams-rpc', async (importOriginal) => ({
     start = mocks.machineRpcStart;
     stop = mocks.machineRpcStop;
     requestCodeCollabOpenTurnDiff = mocks.machineRpcOpenTurnDiff;
+    requestMachineAcpAuthenticate = mocks.machineRpcAcpAuthenticate;
   },
   LORO_STREAMS_RPC_RETENTION_SECONDS: 60,
 }));
@@ -523,6 +526,7 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
     mocks.machineRpcStart.mockClear();
     mocks.machineRpcStop.mockClear();
     mocks.machineRpcOpenTurnDiff.mockClear();
+    mocks.machineRpcAcpAuthenticate.mockClear();
     mocks.rpcResponseDispatcherStart.mockClear();
     mocks.rpcResponseDispatcherStop.mockClear();
     mocks.presenceShouldRestartOnExternalWake.mockReset();
@@ -813,6 +817,52 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
     expect(fresh).toBe(true);
     await runtime.dispose();
   });
+
+  it.each([{ caps: { rpcSecretV2: 1 } }])(
+    'starts remote ACP authentication for a machine with rpcSecretV2 ($caps)',
+    async ({ caps }) => {
+      vi.useRealTimers();
+      const { LoroRepo: RealRepo } = await vi.importActual<typeof import('loro-repo')>('loro-repo');
+      const repo = await RealRepo.create({});
+      mocks.repoOverride = repo;
+      await repo.upsertDocMeta('machine-remote-machine', { protocolCapabilities: caps });
+      const called = Promise.withResolvers<Record<string, unknown>>();
+      mocks.machineRpcAcpAuthenticate.mockImplementationOnce(async (options) => {
+        called.resolve(options);
+        return null;
+      });
+      const runtime = await createWorkspaceRuntime({
+        content: { mode: 'plaintext' },
+        workspaceSlug: 'workspace',
+        workspaceId: 'workspace-1' as WorkspaceId,
+        apiBaseUrl: 'https://api.example.test',
+        syncMode: 'cloud',
+      });
+      try {
+        await runtime.setAuthToken('auth-token');
+        const response = runtime.waitForMachineAcpAuthenticateResponse(
+          'remote-machine' as MachineId,
+          '01234567-89ab-4cde-8fab-0123456789ab'
+        );
+        void response.then((value) => called.reject(new Error(JSON.stringify(value))));
+        runtime.sendControl({
+          type: 'machine/acp-authenticate',
+          action: 'start',
+          workspaceId: 'workspace-1',
+          machineId: 'remote-machine',
+          configId: 'config',
+          requestId: '01234567-89ab-4cde-8fab-0123456789ab',
+        } as never);
+        expect(await called.promise).toMatchObject({
+          action: 'start',
+          configId: 'config',
+        });
+      } finally {
+        await runtime.dispose();
+        await repo.destroy();
+      }
+    }
+  );
 
   it('reopens unsent local edits after closing an offline runtime with a real repo', async () => {
     vi.useRealTimers();

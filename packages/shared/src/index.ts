@@ -30,6 +30,7 @@ export * from './hosted-config';
 export * from './lan-control';
 export * from './lan-release';
 export * from './ai';
+export * from './git-ref';
 export * from './acp-model-capabilities';
 export * from './acp-model-config-options';
 export * from './pi-provider-migration';
@@ -69,7 +70,7 @@ export * from './project';
 export * from './time-sync';
 export * from './time-sync-maintenance';
 export * from './session-status-machine';
-export * from './session-archive-targets';
+export * from './session-relations';
 export * from './session-operation-targets';
 export * from './session-orchestration';
 export * from './session-failure';
@@ -92,7 +93,20 @@ export * from './acp/ask-user-question';
 export * from './acp/lody-rate-limit-migration';
 export * from './acp/skills';
 export * from './replay-prompt-builder';
+export {
+  appendNotSubmittedAcpSessionIdToNoticeTurn,
+  areConcreteAgentIdentitiesEqual,
+  buildAgentSwitchedHistoryEntry,
+  findAgentSwitchedNoticeMeta,
+  formatAgentSwitchedTurnId,
+  isAgentIdentityDifferent,
+  isAgentSwitchedEntry,
+  resolvePendingAgentSwitchHandover,
+  type PartialSessionAgentIdentity,
+  type SessionAgentIdentity,
+} from './session-agent-switch';
 export * from './conversation-markdown';
+export * from './token-estimate';
 export * from './reliable-message';
 export * from './worktree-paths';
 export * from './loro-streams-auth';
@@ -117,6 +131,7 @@ export type * from './preview-comment-schema';
 export * from './task-types';
 export * from './today-types';
 export * from './today-outline';
+export * from './today-outline-ops';
 export * from './task-index';
 export * from './pr-prompts';
 export * from './preview-comment-mutation';
@@ -217,8 +232,10 @@ export interface Attachment {
 }
 
 export * from './schedule-control';
+export * from './session-inbox-deliver';
 export * from './workspace-bundle-control';
 export * from './codex-auth-profile';
+export * from './agent-account-profile';
 export * from './ios-simulator';
 export * from './session-acp-identity';
 
@@ -240,6 +257,9 @@ export * from './project-path';
 export * from './session-pull-requests';
 export * from './session-pull-request-links';
 export * from './pull-request-url';
+export * from './git-host';
+export * from './agent-config-control';
+export * from './magpie-machine-import';
 
 export type * from './prompt-suggestions';
 
@@ -260,3 +280,4 @@ export {
   getWorkspaceShortcutBodyStreamId,
   getWorkspaceShortcutIndexStreamId,
 } from './prompt-shortcuts/access';
+export * from './plugins/project-config';

@@ -119,6 +119,11 @@ Metadata idle/Presence loss is not completion; sequence is local.
 - `--agent-role`: `../lib/agent-role-create.ts` uses shared instance selection;
   `--machine` pins. Freeze instance/id/revision; warn and clear manual agent/run flags.
   Preserve work context/parent.
+- `CreateOptions` encodes `standalone`, `parentConversationId`, and
+  `useCurrentSessionAsParent` through the mutually exclusive `SessionCreatePlacement`
+  union. Delegated `createSessionResult` and `sendSessionChatResult` pass
+  `{ skipReadReceipt: true, alertUser: false }` so Agent-driven writes advance
+  `lastMessageAt` without overwriting `lastReadAt` or wiping prior human unread.
 - Local daemon IPC sends the real control request once; do not restore a health preflight. Native
   `LocalDaemonAvailabilityError` must be thrown outside the Effect runtime boundary so MCP can
   preserve `DAEMON_NOT_RUNNING` versus retryable `DAEMON_BUSY`: a connection refusal means not
@@ -132,8 +137,9 @@ Metadata idle/Presence loss is not completion; sequence is local.
 ## Agent config output
 
 - `agent-config-output.ts` owns the allowlisted inspection DTO; never spread a stored
-  config into output. Default show emits only `envKeys`; raw values require show-only
-  `--show-secrets`. Mutations emit receipts. Assignment errors never echo input.
+  config into output. Show emits only `envKeys`; stored values never leave the machine.
+  Changes go through `machine-agent-control.ts`, never the Machine Flock.
+  Mutations emit receipts. Assignment errors never echo input.
 
 ## Command loading
 

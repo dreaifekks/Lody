@@ -3,7 +3,7 @@ import type {
   RequestPermissionResponse,
   SessionConfigOption,
   SessionConfigSelectGroup,
-} from '@agentclientprotocol/sdk';
+} from '@/agent/drivers/protocol-driver';
 import {
   buildReplayPromptFromHistory,
   sessionRolloverStepId,
@@ -24,7 +24,7 @@ import { randomUUID } from 'node:crypto';
 import { access } from 'node:fs/promises';
 import path from 'node:path';
 import { shutdownLocalAcpAgent, startLocalAcpAgent } from '@/agent/acp-runner';
-import { parseLodyMessagePhase } from '@/agent/lody-acp-extension';
+import { parseLodyMessagePhase } from '@lody/shared';
 import { extractTextFromAgentResponse } from '@/agent/response-utils';
 import { extractTitleChunkFromNotification } from '@/agent/title-generator';
 import { prepareBtwIsolation } from '@/btw/btw-isolation';
@@ -355,7 +355,6 @@ export function createIsolatedColdRolloverSummarizer(deps: {
         const resolved = await raceAbort(
           resolveLaunch({
             workspaceDocument: deps.workspaceDocument,
-            workspaceId: deps.workspaceId,
             machineId: deps.machineId,
             sessionId,
             sessionMeta: meta,

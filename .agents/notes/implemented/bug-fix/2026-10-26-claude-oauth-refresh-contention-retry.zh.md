@@ -20,7 +20,7 @@ Translation: current
 
 ## confirm_ 工具调用（10-22 两次失败）
 
-Claude Code 的 `confirmWithUser`（比如 "safeguards flagged this session" 之后）通过 `canUseTool` 发问，工具是 `AskUserQuestion`，id 是合成的 `confirm_<uuid>`；它从不为这个 id 发 `tool_use` 或 `tool_result`。适配器把这个 id 记成前台工具调用，定时任务里没人回答（Lody 20 分钟后取消问题）、Claude 正常结束轮次时，适配器就以 "Claude ended the turn without returning results for tool calls: confirm_…" 判失败。fork 补丁 `patches/submodules/acp-extension-claude/0003-confirm-with-user-not-a-tool-call.patch` 把这类 id 和同样只走权限回调的 `SandboxNetworkAccess` 一样处理。触发提问的安全标记来自服务商，读安全资料的定时 prompt 仍可能触发。
+Claude Code 的 `confirmWithUser`（比如 "safeguards flagged this session" 之后）通过 `canUseTool` 发问，工具是 `AskUserQuestion`，id 是合成的 `confirm_<uuid>`；它从不为这个 id 发 `tool_use` 或 `tool_result`。适配器把这个 id 记成前台工具调用，定时任务里没人回答（Lody 20 分钟后取消问题）、Claude 正常结束轮次时，适配器就以 "Claude ended the turn without returning results for tool calls: confirm_…" 判失败。从 v0.121.0 起，上游 Claude 适配器在 V1 中排除这类确认问题，V2 则走 elicitation，分叉移除了 0003 补丁。触发提问的安全标记来自服务商，读安全资料的定时 prompt 仍可能触发。
 
 ## 已知限制
 
@@ -37,5 +37,5 @@ Claude Code 的 `confirmWithUser`（比如 "safeguards flagged this session" 之
 
 - `apps/cli/tests/session-execution-service.test.ts`（Claude OAuth refresh contention）：第二次成功时轮次正常完成；假时钟下间隔正好 30/60/120 秒，最终失败写明重试 3 次；重发期间 Stop 会发出 ACP cancel（去掉 drain 重置会失败）；用真实 SQLite Operation Inbox 时普通人类轮次会重试、认领了等待结果的轮次不重试（判断写错时各自会失败）；有工具调用的轮次、auth-required 错误、磁盘满文本都不重试。
 - `acp-error-classification.test.ts`：竞争不算 auth；磁盘满和登录文本不匹配。
-- 适配器 `incomplete-tools.test.ts`：没人回答的 `confirm_` 问题不再让轮次失败（去掉补丁会失败）。
+- 适配器 `incomplete-tools.test.ts`：没人回答的 `confirm_` 问题不再让轮次失败（使用上游适配器）。
 - 没有在真机上验证；homenucserver 下次撞上竞争时，daemon 日志会出现 "lost the OAuth refresh race" 警告。

@@ -6,7 +6,7 @@ import { X } from 'lucide-react';
 import { useAtomValue } from 'jotai';
 import { cloudOperations } from '@/lib/cloud-api-operations';
 import * as stylex from '@stylexjs/stylex';
-import { useCloudQuery, usePlatform } from '@lody/platform/react';
+import { useCloudQuery, usePlatform, usePlatformSession } from '@lody/platform/react';
 import { e2eeWorkspaceCreationFeatureEnabledAtom } from '@/atoms/settings';
 import { useE2eeAccountId } from '@/lib/e2ee-account';
 import {
@@ -25,6 +25,9 @@ import {
 } from '@/lib/e2ee-workspace-storage';
 import { isE2eeActionTimeoutError } from '../../providers/cloud-e2ee-workspaces';
 import { E2eeWorkspaceCreationOption } from '@/components/pages/e2ee-workspace-creation-option';
+import { isWebAssemblyCryptoAvailable } from '@lody/e2ee-core/protocol';
+import { isElectronRenderer } from '@/lib/electron';
+import { isWasmUnavailableError } from '@/lib/e2ee-control-failure';
 
 import { Drawer, DrawerClose, DrawerContent, DrawerDescription, DrawerTitle } from '@/ui/drawer';
 import { Button } from '@lody/ui/button';
@@ -35,6 +38,7 @@ import { Alert } from '@lody/ui/alert';
 import { useOrganization } from '../../hooks/useOrganization';
 import { useWorkspaceSlugField } from '../../hooks/useWorkspaceSlugField';
 import { useAuthenticatedConvex } from '@/hooks/use-authenticated-convex';
+import { useStableSession } from '@/hooks/useStableSession';
 import { themeColors } from '../../style/theme-colors.stylex';
 import { themeFontWeight, themeSpace, themeRadius } from '../../style/theme-scale.stylex';
 import { sheetSurface } from './sheet-surface';
@@ -46,7 +50,7 @@ export type MobileCreateWorkspaceSheetProps = {
      Caller is expected to navigate the user into the new workspace.
      `workspaceId` is present for an encrypted create so the caller can open
      its device/ledger control page instead of an ordinary chat route. */
-  onCreated?: (slug: string, workspaceId?: string) => void;
+  onCreated?: (slug: string) => void;
 };
 
 /** Tailwind's `transition-colors`: colour properties only, 150ms, standard ease. */
@@ -169,6 +173,8 @@ export function MobileCreateWorkspaceSheet({
   const maxHeight = useFoldAwareSheetHeight(92, true);
   const { createOrganization } = useOrganization();
   const platform = usePlatform();
+  const accountConfirmed = usePlatformSession().status === 'authenticated';
+  const sessionCheckFailed = Boolean(useStableSession().error);
   const { isAuthenticated: isConvexAuthenticated } = useAuthenticatedConvex();
   const creationEnabled = useAtomValue(e2eeWorkspaceCreationFeatureEnabledAtom);
   const accountId = useE2eeAccountId(creationEnabled);
@@ -189,12 +195,33 @@ export function MobileCreateWorkspaceSheet({
     useWorkspaceSlugField(name);
   const onCreatedRef = useRef(onCreated);
   onCreatedRef.current = onCreated;
-  const onOpenChangeRef = useRef(onOpenChange);
-  onOpenChangeRef.current = onOpenChange;
+  const handleClose = (next: boolean) => {
+    onOpenChange(next);
+    if (!next) {
+      /* Reset on close so reopening starts fresh — otherwise the
+         previously-typed name would still be there. The slug field's
+         own reset is wired separately so it follows the name. */
+      setName('');
+      setEncrypted(false);
+      setCreateError(null);
+      resetSlug();
+    }
+  };
+  const handleCloseRef = useRef(handleClose);
+  handleCloseRef.current = handleClose;
 
+  // A reply that arrives while the account is unconfirmed is refused although the server may
+  // have saved the workspace, so run again each time the session check recovers.
   useEffect(() => {
     const port = platform.e2eeWorkspaces;
-    if (!open || !accountId || !isConvexAuthenticated || !port?.prepareCreation) return undefined;
+    if (
+      !open ||
+      !accountId ||
+      !accountConfirmed ||
+      !isConvexAuthenticated ||
+      !port?.prepareCreation
+    )
+      return undefined;
     let active = true;
     void reconcilePendingE2eeWorkspaces(
       port,
@@ -203,21 +230,29 @@ export function MobileCreateWorkspaceSheet({
       () => active && accountRef.current === accountId && !submitInFlight.current
     ).then((created) => {
       if (!created || !active || accountRef.current !== accountId || submitInFlight.current) return;
-      onOpenChangeRef.current(false);
-      onCreatedRef.current?.(created.slug, created.workspaceId);
+      handleCloseRef.current(false);
+      onCreatedRef.current?.(created.slug);
     });
     return () => {
       active = false;
     };
-  }, [accountId, isConvexAuthenticated, open, platform.e2eeWorkspaces]);
+  }, [
+    accountId,
+    accountConfirmed,
+    sessionCheckFailed,
+    isConvexAuthenticated,
+    open,
+    platform.e2eeWorkspaces,
+  ]);
 
+  const wasmUnavailable = !isElectronRenderer() && !isWebAssemblyCryptoAvailable();
   const slugReady = !!slug && !error && !isChecking && isAvailable;
   const canSubmit =
     creationAvailable &&
     !!name.trim() &&
     slugReady &&
     !creating &&
-    (!encrypted || encryptionSupported);
+    (!encrypted || (encryptionSupported && !wasmUnavailable));
 
   /* While the create mutation is in flight (and during the close
      animation right after success), suppress the slug field's error
@@ -238,19 +273,6 @@ export function MobileCreateWorkspaceSheet({
   const showError = !creating && error && (error !== 'required' || name.trim().length > 0);
   const showCheckingHint = !creating && slug && isChecking;
   const showAvailableHint = !creating && slug && isAvailable && !error;
-
-  const handleClose = (next: boolean) => {
-    onOpenChange(next);
-    if (!next) {
-      /* Reset on close so reopening starts fresh — otherwise the
-         previously-typed name would still be there. The slug field's
-         own reset is wired separately so it follows the name. */
-      setName('');
-      setEncrypted(false);
-      setCreateError(null);
-      resetSlug();
-    }
-  };
 
   const handleSubmit = async () => {
     if (!canSubmit || submitInFlight.current) return;
@@ -278,7 +300,7 @@ export function MobileCreateWorkspaceSheet({
         if (isFreshIntent) savePendingE2eeWorkspace(localStorage, intent);
         const created = await createPreparedE2eeWorkspace(port, localStorage, intent);
         handleClose(false);
-        onCreated?.(created.slug, created.workspaceId);
+        onCreated?.(created.slug);
         return;
       }
       const created = await createOrganization(name.trim(), slug);
@@ -304,15 +326,17 @@ export function MobileCreateWorkspaceSheet({
         const refusalReasonKey = e2eeCreateRefusalReasonKey(e2eeCreationErrorCode(err), i18n);
         const refusalReason = refusalReasonKey ? t(refusalReasonKey) : undefined;
         setCreateError(
-          isE2eeCreationNotEnabled(err)
-            ? t('e2ee.create.notEnabled')
-            : isE2eeActionTimeoutError(err)
-              ? t('e2ee.create.timeout')
-              : isLocalStorageFailure(err)
-                ? t(localStorageFailureKey('create'))
-                : refusalReason
-                  ? t('e2ee.create.requestRemoved', { code: refusalReason })
-                  : t('e2ee.create.failed')
+          isWasmUnavailableError(err)
+            ? t('e2ee.failure.wasmUnavailable.body')
+            : isE2eeCreationNotEnabled(err)
+              ? t('e2ee.create.notEnabled')
+              : isE2eeActionTimeoutError(err)
+                ? t('e2ee.create.timeout')
+                : isLocalStorageFailure(err)
+                  ? t(localStorageFailureKey('create'))
+                  : refusalReason
+                    ? t('e2ee.create.requestRemoved', { code: refusalReason })
+                    : t('e2ee.create.failed')
         );
       } else {
         setCreateError(t('organization.createFailed'));

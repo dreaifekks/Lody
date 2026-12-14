@@ -319,7 +319,14 @@ describe('useLowStimulusConversationSeen', () => {
 describe('foldedFamilyActivity', () => {
   it('draws nothing for an idle, read family', () => {
     const activity = family(root, [{ id: 'child', latestMessageAt: 50 }], 100);
-    expect(activity).toEqual({ failed: 0, waiting: 0, working: 0, sending: 0, unread: 0 });
+    expect(activity).toEqual({
+      failed: 0,
+      failedTurn: 0,
+      waiting: 0,
+      working: 0,
+      sending: 0,
+      unread: 0,
+    });
   });
 
   it('clears a hidden unread the root read covers and brings it back on new output', () => {
@@ -365,7 +372,14 @@ describe('foldedFamilyActivity', () => {
 
 describe('the working mark of a row', () => {
   const NOW = 1_000_000;
-  const folded = (working: number) => ({ failed: 0, waiting: 0, working, sending: 0, unread: 0 });
+  const folded = (working: number) => ({
+    failed: 0,
+    failedTurn: 0,
+    waiting: 0,
+    working,
+    sending: 0,
+    unread: 0,
+  });
   /** The row's own Session at work, the only live state the mark reads for its style. */
   const runs = (sessionId: string) =>
     ({

@@ -1,19 +1,17 @@
+import { getMachineFlockDocId, toAgentConfigDraft } from '@lody/shared';
+import { readMachineAgent } from './machine-agent-control';
+import { toAgentConfigViewOutput } from './agent-config-output';
 import { Command } from 'commander';
 import { createHash } from 'node:crypto';
 import { fileLocksLegacy } from '@/utils/file-lock';
-import {
-  assertMagpieImportMachine,
-  importMagpieProviders,
-  resolveMagpieImport,
-} from './magpie-import';
+import { assertMagpieImportMachine, resolveMagpieImport } from './magpie-import';
 import { discoveryListCommand, discoveryGetCommand } from './discovery';
 import { promises as fs } from 'node:fs';
 import { v4 as uuidV4 } from 'uuid';
 import { z } from 'zod';
 import {
   MachineAcpCapabilitiesRefreshResponseSchema,
-  getMachineFlockDocId,
-  getServerNow,
+  importMagpieToMachine,
   isMachineDocRoomId,
   negotiatedAcpCapabilitiesRefreshForce,
   type AgentConfigCliType,
@@ -24,13 +22,13 @@ import {
   type LocalSessionControlResponse,
   type MachineId,
   type MachineMeta,
+  type MagpieImportedProvider,
   type WorkspaceId,
 } from '@lody/shared';
 import {
   resolveWorkspaceOrThrow,
   withWorkspaceManager,
   dispatchLocalControl,
-  ensureWorkspaceMetaSynced,
   getAuthContextOrThrow,
   listAliveDocMetas,
   syncFlockDocForRead,
@@ -42,6 +40,7 @@ import {
   type CommonCommandOptions,
 } from '@/lib/command-runtime';
 import { toAgentConfigOutput, type AgentConfigOutput } from './agent-config-output';
+import { openMachineAgentControl, type MachineAgentControl } from './machine-agent-control';
 import { readMachinePresence } from './session-machine-presence';
 import { renderTerminalTable } from '@/lib/terminal-table';
 import { formatErrorMessage } from '@/utils/format-error';
@@ -52,11 +51,7 @@ import {
   runWorkspaceCommand,
   type WorkspaceCommandContext,
 } from '@/lib/terminal-session-tools';
-import {
-  deleteMachineAgentConfig,
-  listMergedAgentConfigs,
-  upsertMachineAgentConfig,
-} from '@/lib/agent-config-machine-flock';
+import { listMergedAgentConfigs } from '@/lib/agent-config-machine-flock';
 
 type AgentConfigCommandOptions = CommonCommandOptions;
 type AgentConfigShowOptions = AgentConfigCommandOptions & { showSecrets?: boolean };
@@ -176,8 +171,11 @@ const LEGACY_BUILTIN_AGENT_TYPES = new Set([
   'grok',
   'bub',
   'dimcode',
+  'minimax',
   'sorbet',
   'antigravity',
+  'pi',
+  'deepseek',
 ]);
 
 export function inferAgentConfigCliType(agentType: string): AgentConfigCliType {
@@ -228,13 +226,14 @@ export function parseEnvFileText(text: string): Record<string, string> {
   return parsed;
 }
 
-export function applyEnvUpdates(
-  baseEnv: Record<string, string>,
+/** `Value` is `string | null` for an edit that keeps stored values it cannot read. */
+export function applyEnvUpdates<Value extends string | null>(
+  baseEnv: Record<string, Value>,
   fileEnv: Record<string, string>,
   inlineEnv: Record<string, string>,
   unsetEnv: string[] = []
-): Record<string, string> {
-  const nextEnv = {
+): Record<string, Value | string> {
+  const nextEnv: Record<string, Value | string> = {
     ...baseEnv,
     ...fileEnv,
     ...inlineEnv,
@@ -322,7 +321,7 @@ function printHumanAgentConfig(config: AgentConfigOutput): void {
   } else {
     console.log('env:');
     for (const key of config.envKeys) {
-      console.log(`  ${key}=${config.env ? config.env[key] : '[configured]'}`);
+      console.log(`  ${key}=[configured]`);
     }
   }
 
@@ -419,6 +418,18 @@ async function listMachineMetasForWorkspace(
   );
 }
 
+/** {@link openMachineAgentControl} for the machine an existing Agent belongs to. */
+async function openAgentOwnerControl(
+  args: Omit<Parameters<typeof openMachineAgentControl>[0], 'machine'>,
+  config: AgentConfigMeta
+): Promise<MachineAgentControl> {
+  const machine = (await listMachineMetasForWorkspace(args.manager, 'agent-config:owner')).find(
+    (entry) => entry.id === config.machineId
+  );
+  if (!machine) throw new Error('The machine of this Agent is no longer in the workspace.');
+  return openMachineAgentControl({ ...args, machine });
+}
+
 function formatMachineCandidates(machines: MachineMeta[]): string {
   return machines
     .map((machine) => `${machine.name} (${machine.id})`)
@@ -482,7 +493,7 @@ type AgentConfigInput<C extends TerminalCommand['command']> = Omit<
  * own replica and a local daemon on its (`runWorkspaceCommand`).
  */
 export async function showAgentConfig(
-  { workspace, manager }: WorkspaceCommandContext,
+  { auth, workspace, manager }: WorkspaceCommandContext,
   input: AgentConfigInput<'agent-config-show'>
 ) {
   const config = resolveAgentConfigSelector(
@@ -490,9 +501,15 @@ export async function showAgentConfig(
       .configs,
     { selector: input.selector }
   );
+  if (input.showSecrets)
+    throw new Error('Environment values stay on the machine and cannot be shown.');
+  const control = await openAgentOwnerControl({ auth, workspace, manager }, config);
   return {
     workspaceId: workspace.id,
-    agentConfig: toAgentConfigOutput(config, input.showSecrets === true),
+    agentConfig: {
+      ...toAgentConfigOutput(config),
+      ...toAgentConfigViewOutput(await readMachineAgent(control, config.id)),
+    },
   };
 }
 
@@ -539,8 +556,8 @@ export async function createAgentConfig(
     ...(input.prompt ? { prompt: input.prompt } : {}),
     ...(input.titleGeneration ? { titleGeneration: input.titleGeneration } : {}),
   };
-  await upsertMachineAgentConfig(manager.repo, workspace.id as WorkspaceId, config);
-  await ensureWorkspaceMetaSynced(manager, `agent-config.create:${config.id}`);
+  const control = openMachineAgentControl({ auth, workspace, manager, machine });
+  await control({ action: 'save', operationId: uuidV4(), expectedRevision: null, config });
   return {
     workspaceId: workspace.id,
     agentConfigId: config.id,
@@ -557,7 +574,7 @@ export async function createAgentConfig(
 }
 
 export async function updateAgentConfig(
-  { workspace, manager }: WorkspaceCommandContext,
+  { auth, workspace, manager }: WorkspaceCommandContext,
   input: AgentConfigInput<'agent-config-update'>
 ) {
   const current = resolveAgentConfigSelector(
@@ -570,16 +587,23 @@ export async function updateAgentConfig(
     ).configs,
     { selector: input.selector }
   );
-  const nextConfig: AgentConfigMeta = {
-    ...current,
+  const control = await openAgentOwnerControl({ auth, workspace, manager }, current);
+  const view = await readMachineAgent(control, current.id);
+  const draft = toAgentConfigDraft(view);
+  const nextConfig = {
+    ...draft,
     name: input.name ?? current.name,
     description: input.description ? input.description.value : current.description,
-    env: input.env ? applyEnvUpdates(current.env, {}, input.env.set, input.env.unset) : current.env,
+    env: input.env ? applyEnvUpdates(draft.env, {}, input.env.set, input.env.unset) : draft.env,
     prompt: input.prompt ? input.prompt.value : current.prompt,
     titleGeneration: input.titleGeneration ? input.titleGeneration.value : current.titleGeneration,
   };
-  await upsertMachineAgentConfig(manager.repo, workspace.id as WorkspaceId, nextConfig);
-  await ensureWorkspaceMetaSynced(manager, `agent-config.update:${current.id}`);
+  await control({
+    action: 'save',
+    operationId: uuidV4(),
+    expectedRevision: view.revision,
+    config: nextConfig,
+  });
   return {
     workspaceId: workspace.id,
     agentConfigId: nextConfig.id,
@@ -594,7 +618,7 @@ export async function updateAgentConfig(
 }
 
 export async function deleteAgentConfig(
-  { workspace, manager }: WorkspaceCommandContext,
+  { auth, workspace, manager }: WorkspaceCommandContext,
   input: AgentConfigInput<'agent-config-delete'>
 ) {
   const config = resolveAgentConfigSelector(
@@ -607,8 +631,14 @@ export async function deleteAgentConfig(
     ).configs,
     { selector: input.selector }
   );
-  await deleteMachineAgentConfig(manager.repo, workspace.id as WorkspaceId, config);
-  await ensureWorkspaceMetaSynced(manager, `agent-config.delete:${config.id}`);
+  const control = await openAgentOwnerControl({ auth, workspace, manager }, config);
+  const { revision } = await readMachineAgent(control, config.id);
+  await control({
+    action: 'delete',
+    operationId: uuidV4(),
+    id: config.id,
+    expectedRevision: revision,
+  });
   return { workspaceId: workspace.id, agentConfigId: config.id };
 }
 
@@ -619,8 +649,8 @@ const configSelector = (selector: string | undefined) =>
 const agentConfigListCommand = discoveryListCommand('agent_config');
 
 const agentConfigShowCommand = new Command('show')
-  .description('Show an agent config; environment values are hidden by default')
-  .option('--show-secrets', 'Include raw environment values in output; may expose credentials')
+  .description('Show an agent config; environment values stay on its machine')
+  .option('--show-secrets', 'No longer available: environment values cannot be read back')
   .option('--workspace <selector>', 'Target workspace id, slug, or name')
   .option('--json', 'Print JSON output')
   .option('--debug', 'Enable debug output')
@@ -919,6 +949,27 @@ const agentConfigDeleteCommand = new Command('delete')
     });
   });
 
+function printMagpieImport(
+  options: CommonCommandOptions,
+  result: {
+    workspaceId: WorkspaceId;
+    machineId: MachineId;
+    gatewayUrl: string;
+    providers: MagpieImportedProvider[];
+    synced: boolean;
+  }
+): void {
+  if (options.json) {
+    printJson({ ok: true, ...result });
+    return;
+  }
+  for (const provider of result.providers)
+    console.log(`${provider.target}: ${provider.status} (${provider.agentConfigId})`);
+  console.log(
+    'Configuration saved. Queued providers are prepared by the daemon; this does not verify model inference.'
+  );
+}
+
 const agentConfigImportMagpieCommand = new Command('import-magpie')
   .description('Import Magpie providers on this machine without a desktop confirmation dialog')
   .option('--workspace <selector>', 'Target workspace id, slug, or name')
@@ -955,60 +1006,87 @@ const agentConfigImportMagpieCommand = new Command('import-magpie')
             assertMagpieImportMachine(machine, request);
             if ((await readMachinePresence(manager, machine.id)) === 'offline')
               throw new Error('Current machine is offline. Run lody start first.');
-            if (
-              !(await manager.syncMachineFlockDoc(machine.id, { reason: 'magpie-import:prewrite' }))
-            )
-              throw new Error(
-                'Cannot synchronize existing providers; no changes were written. Retry after checking connectivity.'
-              );
-            const handle = await manager.repo.openFlockDoc(
-              getMachineFlockDocId(workspaceId, machine.id)
-            );
-            const existing = await listMergedAgentConfigs(manager.repo, workspaceId, [machine.id]);
-            const providers = importMagpieProviders({
-              flock: handle.flock,
-              machine,
-              request,
-              existing,
-              newId: () => uuidV4() as AgentConfigId,
-              now: getServerNow(),
-            });
-            await manager.repo.flush();
-            manager.markMachineFlockDocDirty(machine.id, { reason: 'magpie-import' });
-            const priorSynced = await manager.syncMachineFlockDoc(machine.id, {
-              reason: 'magpie-import:publish',
-            });
-            // The first waiter may have joined a sync started before our flush.
-            const synced =
-              priorSynced &&
-              (await manager.syncMachineFlockDoc(machine.id, {
-                reason: 'magpie-import:confirm',
-              }));
-            if (options.json)
-              printJson({
-                ok: true,
-                workspaceId,
+            const control = openMachineAgentControl({ auth, workspace, manager, machine });
+            printMagpieImport(options, {
+              workspaceId,
+              machineId: machine.id,
+              gatewayUrl: request.gatewayUrl,
+              providers: await importMagpieToMachine({
                 machineId: machine.id,
-                gatewayUrl: request.gatewayUrl,
-                providers,
-                synced,
-              });
-            else {
-              for (const provider of providers)
-                console.log(`${provider.target}: ${provider.status} (${provider.agentConfigId})`);
-              console.log(
-                'Configuration saved. Queued providers are prepared by the daemon; this does not verify model inference.'
-              );
-              if (!synced)
-                console.warn(
-                  'Saved locally, but workspace sync is unconfirmed. Retry this command to publish without duplicating providers.'
-                );
-            }
+                request,
+                control,
+                newId: () => uuidV4() as AgentConfigId,
+              }),
+              // Kept for scripts: the machine itself has stored the result by now.
+              synced: true,
+            });
           });
         });
       });
     }
   );
+
+const approvalsCommand = (name: 'approvals' | 'approve' | 'revoke') =>
+  new Command(name)
+    .description(
+      name === 'approvals'
+        ? 'List commands and scripts waiting for approval on an encrypted workspace machine'
+        : `${name === 'approve' ? 'Approve' : 'Revoke approval of'} a command or script by its hash`
+    )
+    .option('--workspace <selector>', 'Target workspace id, slug, or name')
+    .option('--machine <selector>', 'Machine id or name; defaults to this machine')
+    .option('--json', 'Print JSON output')
+    .option('--debug', 'Enable debug output')
+    .argument(name === 'approvals' ? '[hash]' : '<hash>')
+    .action(
+      async (
+        hash: string | undefined,
+        options: AgentConfigCommandOptions & { machine?: string }
+      ) => {
+        await runOneShotCommand('agent-config', options, async () => {
+          const auth = getAuthContextOrThrow('agent-config');
+          const workspace = await resolveWorkspaceOrThrow(auth, options.workspace);
+          await withWorkspaceManager(auth, workspace, 'agent-config', async (manager) => {
+            const machine = resolveMachineOrThrow(
+              await listMachineMetasForWorkspace(manager, 'agent-config:machine'),
+              {
+                selector: options.machine,
+                envSelector: process.env.LODY_MACHINE_ID,
+                authMachineId: auth.machineId,
+              }
+            );
+            const control = openMachineAgentControl({ auth, workspace, manager, machine });
+            if (!control) throw new Error('Approvals apply to encrypted workspaces only.');
+            const result =
+              name === 'approvals'
+                ? await control({ action: 'approvals' })
+                : await control({ action: name, operationId: uuidV4(), hash: hash! });
+            if (name !== 'approvals') {
+              if (options.json) printJson({ ok: true, hash });
+              else console.log(`${name === 'approve' ? 'Approved' : 'Revoked'} ${hash}`);
+              return;
+            }
+            const { awaiting = [], approved = [] } = result.approvals ?? {};
+            if (options.json) {
+              printJson({ ok: true, awaiting, approved });
+              return;
+            }
+            for (const item of awaiting) {
+              console.log(`${item.hash}  waiting  ${item.kind}  ${item.id}`);
+              if (item.command)
+                console.log(`  command: ${[item.command, ...(item.args ?? [])].join(' ')}`);
+              if (item.envNames?.length) console.log(`  environment: ${item.envNames.join(', ')}`);
+              for (const [shell, text] of Object.entries(item.scripts ?? {}))
+                console.log(`  ${shell} script:\n${text.replace(/^/gm, '    ')}`);
+            }
+            for (const item of approved)
+              console.log(`${item.hash}  approved  ${item.kind}  ${item.id}`);
+            if (!awaiting.length && !approved.length)
+              console.log('Nothing is waiting for approval.');
+          });
+        });
+      }
+    );
 
 export const agentConfigCommand = new Command('agent-config')
   .description('Manage agent configs')
@@ -1019,4 +1097,7 @@ export const agentConfigCommand = new Command('agent-config')
   .addCommand(agentConfigCreateCommand)
   .addCommand(agentConfigImportMagpieCommand)
   .addCommand(agentConfigUpdateCommand)
-  .addCommand(agentConfigDeleteCommand);
+  .addCommand(agentConfigDeleteCommand)
+  .addCommand(approvalsCommand('approvals'))
+  .addCommand(approvalsCommand('approve'))
+  .addCommand(approvalsCommand('revoke'));

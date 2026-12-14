@@ -11,12 +11,13 @@ const unitPatterns = ['src/__tests__/**/*.ts', 'src/**/*.{test,spec}.ts', 'tests
 const isolatedFiles = new Set([
   // Factory registration and live Flock timers outlive their importing module.
   'src/session/session-backend.test.ts',
+  // A prior workspace can bind fetch to its own dispatcher, bypassing the viewer's loopback lookup.
+  'src/preview/local-preview-proxy.test.ts',
   'tests/streams-relay-authorship.repro.test.ts',
   'tests/cli-streams-replica-checkpoints.test.ts',
   'src/lib/loro/presence.test.ts',
   // These suites replace process.env itself; Vitest retains the original object
   // for vi.stubEnv, so subsequent files must start with fresh worker state.
-  'src/lib/auth.test.ts',
   'src/mcp/daemon-session-tools.test.ts',
   'tests/cli-platform.test.ts',
   'tests/local-platform-zero-cloud.test.ts',

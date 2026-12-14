@@ -1,5 +1,6 @@
 import { Effect, Layer, Schema } from 'effect';
-import { bytesEqual } from '../../internal/foundation/cbor';
+import * as Bytes from '../../internal/foundation/bytes';
+import { bytesEqual, MAX_CANDIDATE_ENVELOPES_BYTES } from '../../internal/foundation/cbor';
 import { keyId } from '../../internal/foundation/identifiers';
 import { LocalStoreError } from '../../services/errors';
 import { EpochCandidateStore, type EpochCandidateRow } from '../../services/stores';
@@ -8,7 +9,7 @@ import { openSqliteStore, type SqliteFileOptions } from './store';
 
 const APPLICATION_ID = 0x4c455243;
 const MAX_BLOB = 24576;
-const MAX_ENVELOPES = 2 * 1024 * 1024;
+const MAX_ENVELOPES = MAX_CANDIDATE_ENVELOPES_BYTES;
 const fail = (reason: LocalStoreError['reason']) =>
   new LocalStoreError({ store: 'EpochCandidateStore', reason });
 const Row = Schema.Struct({
@@ -55,7 +56,10 @@ export const sqliteEpochCandidateStore = (options: SqliteFileOptions) =>
     EpochCandidateStore,
     Effect.gen(function* () {
       const genesis = keyId((yield* WorkspaceScope).genesis.toBytes());
-      const publisher = keyId((yield* DeviceIdentity).signer.publicKey.toBytes());
+      const deviceId = yield* Effect.fromResult(
+        Bytes.deviceId((yield* DeviceIdentity).ledgerSigner?.deviceId)
+      ).pipe(Effect.mapError(() => fail('corrupt')));
+      const publisher = keyId(deviceId.toBytes());
       const db = yield* openSqliteStore({
         ...options,
         applicationId: APPLICATION_ID,

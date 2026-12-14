@@ -1,5 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { SessionId } from '@lody/shared';
+import {
+  isAgentIdentityDifferent,
+  isAgentSwitchedEntry,
+  normalizeSessionTurnInputConfig,
+  resolveSessionConversationConfig,
+  type AcpConfigOptionValue,
+  type McpServerId,
+  type SessionId,
+  type SessionMeta,
+} from '@lody/shared';
+import type { SessionTurnAgentRoleSelection } from '@/lib/composer-agent-roles';
+import type { SessionTurnAgentOverride } from '@/lib/session-agent-switch';
 
 export const CAPACITY_RETRY_CONTINUATION_PROMPT =
   'Continue working from where you left off. The previous turn stopped because the selected model was at capacity.';
@@ -27,12 +38,13 @@ export type CapacityRetryControl = {
 type CapacityRetryHistoryEntry = {
   id: string;
   role: string;
-  items?: readonly ({ type: string; name?: string; meta?: unknown } | null | undefined)[];
+  inputConfig?: unknown;
+  items?: readonly ({ type: string; name?: unknown; meta?: unknown } | null | undefined)[];
 };
 
-export function findLatestCapacityFailure(
-  history: readonly CapacityRetryHistoryEntry[] | null | undefined
-): { noticeId: string; hostMessageId: string | null } | null {
+function findLatestCapacityFailureNotice(
+  history: readonly (CapacityRetryHistoryEntry | null | undefined)[] | null | undefined
+): { noticeId: string; hostMessageId: string | null; index: number } | null {
   if (!history) return null;
   for (let index = history.length - 1; index >= 0; index -= 1) {
     const entry = history[index];
@@ -47,6 +59,7 @@ export function findLatestCapacityFailure(
       const previous = history[index - 1];
       return {
         noticeId: entry.id,
+        index,
         hostMessageId: previous?.role === 'assistant' ? previous.id : null,
       };
     }
@@ -54,9 +67,82 @@ export function findLatestCapacityFailure(
   return null;
 }
 
+export function findLatestCapacityFailure(
+  history: readonly (CapacityRetryHistoryEntry | null | undefined)[] | null | undefined
+) {
+  const notice = findLatestCapacityFailureNotice(history);
+  return notice ? { noticeId: notice.noticeId, hostMessageId: notice.hostMessageId } : null;
+}
+
+export function findLatestCapacityFailureNoticeId(
+  history: readonly (CapacityRetryHistoryEntry | null | undefined)[] | null | undefined
+): string | null {
+  return findLatestCapacityFailure(history)?.noticeId ?? null;
+}
+
+/**
+ * Freeze committed-agent execution and run config for capacity auto-retry directly from
+ * the triggering failed turn lineage before `agent_switched`, ignoring paused queue rows
+ * and staged composer switches.
+ */
+export function resolveCapacityRetryRunConfig(args: {
+  session: Pick<SessionMeta, 'agentConfigId' | 'cliType' | 'agentType' | 'acpSessionId'>;
+  history: readonly (CapacityRetryHistoryEntry | null | undefined)[] | null | undefined;
+}): {
+  agentConfigOverride: SessionTurnAgentOverride;
+  modeIdOverride: string | null;
+  modelIdOverride: string | null;
+  configOptionValuesOverride: Record<string, AcpConfigOptionValue>;
+  agentRole: SessionTurnAgentRoleSelection;
+  mcpServerIds: readonly McpServerId[];
+} {
+  const { session, history } = args;
+  const noticeIndex = findLatestCapacityFailureNotice(history)?.index ?? -1;
+  const matchingReversed: { id: string; role: string; inputConfig?: unknown }[] = [];
+  if (noticeIndex > 0 && history) {
+    for (let index = noticeIndex - 1; index >= 0; index -= 1) {
+      const entry = history[index];
+      if (!entry) continue;
+      if (isAgentSwitchedEntry(entry)) break;
+      if (entry.role !== 'user') continue;
+      const candidate = normalizeSessionTurnInputConfig(entry.inputConfig);
+      if (isAgentIdentityDifferent({ base: session, candidate: candidate ?? {} })) continue;
+      matchingReversed.push(entry);
+    }
+  }
+  const matchingTurns = matchingReversed.reverse();
+  const frozen =
+    matchingTurns.length > 0 ? resolveSessionConversationConfig(matchingTurns, []) : {};
+  const agentRole: SessionTurnAgentRoleSelection =
+    frozen.agentRoleId && typeof frozen.agentRoleRevision === 'number'
+      ? {
+          agentRoleId: frozen.agentRoleId,
+          agentRoleRevision: frozen.agentRoleRevision,
+          ...(frozen.memory !== undefined ? { memory: frozen.memory } : {}),
+          ...(frozen.agentRoleSnapshot !== undefined
+            ? { agentRoleSnapshot: frozen.agentRoleSnapshot }
+            : {}),
+        }
+      : null;
+
+  return {
+    agentConfigOverride: {
+      agentConfigId: session.agentConfigId,
+      cliType: session.cliType,
+      agentType: session.agentType,
+      resume: session.acpSessionId ?? undefined,
+    },
+    modeIdOverride: frozen.modeId ?? null,
+    modelIdOverride: frozen.modelId ?? null,
+    configOptionValuesOverride: frozen.configOptionValues ? { ...frozen.configOptionValues } : {},
+    agentRole,
+    mcpServerIds: frozen.mcpServerIds !== undefined ? [...frozen.mcpServerIds] : [],
+  };
+}
+
 export function useCapacityAutoRetry(options: {
   sessionId: SessionId;
-  history: readonly CapacityRetryHistoryEntry[] | null | undefined;
+  history: readonly (CapacityRetryHistoryEntry | null | undefined)[] | null | undefined;
   canRetry: boolean;
   /** The Host owns automatic recovery when the Session tweak is enabled. */
   hostRecoveryEnabled?: boolean;

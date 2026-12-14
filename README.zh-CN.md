@@ -16,7 +16,7 @@
   |
   <a href="./.agents/docs/lan.md"><b>LAN 的工作方式</b></a>
   |
-  <a href="https://github.com/LodyAI/Lody"><b>上游 Lody</b></a>
+  <a href="https://github.com/LodyAI/Lody/"><b>上游 Lody</b></a>
 </p>
 
 ## 这是什么
@@ -111,7 +111,7 @@ npx lody session create --workspace my-team --agent-config codex \
 npx lody session list --workspace my-team
 ```
 
-完整命令请查看 [CLI 文档](https://lody.ai/zh/docs/cli)。
+完整命令请查看 [CLI 文档](https://lody.ai/zh/docs/cli/)。
 
 ### 让 Agent 跨对话协调工作
 

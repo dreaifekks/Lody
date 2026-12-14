@@ -316,6 +316,11 @@ describe('Lody MCP tool catalog', () => {
               frontmatter: { name: 'genui' },
               resources: expect.any(Array),
             },
+            {
+              uri: 'skill://lody/SKILL.md',
+              frontmatter: { name: 'lody' },
+              resources: expect.any(Array),
+            },
           ],
         },
       });
@@ -325,6 +330,12 @@ describe('Lody MCP tool catalog', () => {
         result: {
           resultType: 'complete',
           skill: { uri: 'skill://lody-automations/SKILL.md' },
+        },
+      });
+      expect(await request('skills/get', { uri: 'skill://lody/SKILL.md' })).toMatchObject({
+        result: {
+          resultType: 'complete',
+          skill: { uri: 'skill://lody/SKILL.md', frontmatter: { name: 'lody' } },
         },
       });
       expect(
@@ -339,6 +350,24 @@ describe('Lody MCP tool catalog', () => {
       expect(
         await request('resources/read', {
           uri: 'skill://lody-automations/SKILL.md',
+        })
+      ).toMatchObject({
+        result: {
+          contents: [{ mimeType: 'text/markdown', text: expect.any(String) }],
+        },
+      });
+      expect(
+        await request('resources/read', {
+          uri: 'skill://lody/SKILL.md',
+        })
+      ).toMatchObject({
+        result: {
+          contents: [{ mimeType: 'text/markdown', text: expect.any(String) }],
+        },
+      });
+      expect(
+        await request('resources/read', {
+          uri: 'skill://lody/references/source-and-troubleshooting.md',
         })
       ).toMatchObject({
         result: {
@@ -360,12 +389,7 @@ describe('Lody MCP tool catalog', () => {
         /^Lody tools coordinate work across Lody conversations/
       );
       expect(client.getInstructions()).toContain(LODY_HELP_INSTRUCTIONS);
-      for (const name of [
-        'lody_session_create',
-        'lody_session_create',
-        'lody_session_chat',
-        'lody_session_chat',
-      ]) {
+      for (const name of ['lody_session_create', 'lody_session_chat']) {
         const help = CallToolResultSchema.parse(
           await client.callTool({ name: 'lody_help', arguments: { command: name } })
         );
@@ -457,6 +481,8 @@ describe('Lody MCP tool catalog', () => {
       'lody_session_queue',
       'lody_session_status_many',
       'lody_simulator_preview',
+      'lody_today',
+      'lody_today_edit',
       'lody_upload',
     ]);
     expect(names.filter((name) => name.startsWith('lody_task_'))).toEqual([]);
@@ -520,7 +546,7 @@ describe('Lody MCP tool catalog', () => {
           .filter((tool) => tool.annotations?.readOnlyHint === true)
           .map((tool) => tool.name)
           .sort()
-      ).toEqual(['lody_catalog', 'lody_help', 'lody_operation']);
+      ).toEqual(['lody_catalog', 'lody_help', 'lody_operation', 'lody_today']);
     } finally {
       await Promise.all([client.close(), server.close()]);
     }
@@ -2690,6 +2716,7 @@ describe('session MCP input schemas', () => {
     const data = createLoroSessionData({ sessionId, doc, writer });
     const manager = {
       getOrCreateSessionDoc: async () => ({ sessionData: data, getMessageQueue: async () => [{}] }),
+      openIdleSessionReader: async () => undefined,
     };
     const spy = vi.spyOn(LoroMap.prototype, 'toJSON').mockImplementation(() => {
       throw new Error('Status must not materialize a body');

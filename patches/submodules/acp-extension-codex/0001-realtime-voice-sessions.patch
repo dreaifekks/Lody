@@ -1,38 +1,55 @@
 diff --git a/src/AcpAgentRouter.ts b/src/AcpAgentRouter.ts
-index 4fc9c49..da5e26e 100644
+index f6162d9..8a42651 100644
 --- a/src/AcpAgentRouter.ts
 +++ b/src/AcpAgentRouter.ts
-@@ -2,6 +2,7 @@ import {LODY_EXTENSION_METHODS} from "acp-extension-core";
- import * as acp from "@agentclientprotocol/sdk/unstable";
+@@ -3,6 +3,7 @@ import * as acp from "@agentclientprotocol/sdk/unstable";
  import * as acpV2 from "@agentclientprotocol/sdk/experimental/v2/unstable";
+ import {McpOverAcpHttpBridge} from "@agentclientprotocol/sdk/experimental/mcp-http";
  import {z} from "zod";
 +import {registerVoiceRequests} from "./VoiceExtension";
+ import {isRecord} from "./permissions/json";
+ import {validateInitialConfigOptions} from "./SessionConfigOptions";
  import type {CodexAcpServer} from "./CodexAcpServer";
- import {type AcpClientConnection, AcpV2Connection} from "./ACPSessionConnection";
- import packageJson from "../package.json";
-@@ -268,5 +269,7 @@ function createRouter(
-         .onRequest(SESSION_LIST_SUBSCRIBE_METHOD, sessionListSubscriptionParamsParser, (ctx) => getAgent().sessionIndex.subscribeList(ctx.params))
-         .onRequest(SESSION_LIST_UNSUBSCRIBE_METHOD, sessionListSubscriptionParamsParser, (ctx) => getAgent().sessionIndex.unsubscribeList(ctx.params));
- 
--    return acpV2.agentProtocolRouter().withV1(v1Agent).withV2(v2Agent);
-+    return acpV2.agentProtocolRouter()
-+        .withV1(registerVoiceRequests(v1Agent, getAgent))
-+        .withV2(registerVoiceRequests(v2Agent, getAgent));
+@@ -336,7 +337,7 @@ function createRouter(
+         .onRequest(LODY_EXTENSION_METHODS.mcpAppsResourceRead, mcpAppResourceReadParamsParser, (ctx) => getAgent().mcpApps.readResource(ctx.params))
+         .onRequest(LODY_EXTENSION_METHODS.mcpAppsToolCall, mcpAppToolCallParamsParser, (ctx) => getAgent().mcpApps.callTool(ctx.params));
+
+-    const v1Connector: acp.AgentConnector = v1Agent;
++    const v1Connector: acp.AgentConnector = registerVoiceRequests(v1Agent, getAgent);
+     return acpV2.agentProtocolRouter().withV1({
+         connect(stream, options) {
+             const readable = stream.readable.pipeThrough(new TransformStream<acp.AnyMessage, acp.AnyMessage>({
+@@ -346,7 +347,7 @@ function createRouter(
+             }));
+             return v1Connector.connect({...stream, readable}, options);
+         },
+-    }).withV2(v2Agent);
++    }).withV2(registerVoiceRequests(v2Agent, getAgent));
  }
+
+ const setupMethods = new Set<string>(["session/new", "session/load", "session/resume", "session/fork"]);
 diff --git a/src/AcpExtensions.ts b/src/AcpExtensions.ts
-index 0c507cb..13baed0 100644
+index e72f33e..929653e 100644
 --- a/src/AcpExtensions.ts
 +++ b/src/AcpExtensions.ts
-@@ -87,6 +87,7 @@ export const CODEX_LODY_CAPABILITIES = {
+@@ -108,6 +108,7 @@ export const CODEX_LODY_CAPABILITIES = {
      sessionHistory: {version: 1},
      sessionArchive: {version: 1, mode: "native"},
      worktreeProject: {version: 1},
 +    voice: {version: 1, modes: ["conversation", "dictation"], voices: true},
+     mcpApps: {version: 1},
+ } as const satisfies LodyExtensionCapabilities;
+
+@@ -123,6 +124,7 @@ export const CODEX_LODY_V2_CAPABILITIES = {
+     goal: CODEX_LODY_CAPABILITIES.goal,
+     sessionArchive: CODEX_LODY_CAPABILITIES.sessionArchive,
+     worktreeProject: CODEX_LODY_CAPABILITIES.worktreeProject,
++    voice: CODEX_LODY_CAPABILITIES.voice,
+     mcpApps: CODEX_LODY_CAPABILITIES.mcpApps,
  } as const satisfies LodyExtensionCapabilities;
  export function getLodyForkTurnId(meta: unknown): string | null {
-     if (typeof meta !== "object" || meta === null) return null;
 diff --git a/src/CodexAcpServer.ts b/src/CodexAcpServer.ts
-index 737b4f0..d8a0551 100644
+index f3d0056..ad2bbe6 100644
 --- a/src/CodexAcpServer.ts
 +++ b/src/CodexAcpServer.ts
 @@ -1,3 +1,4 @@
@@ -40,7 +57,7 @@ index 737b4f0..d8a0551 100644
  import {publishLodySessionMetadata} from "./AcpExtensions";
  import {clientSupportsNotices} from "./SessionNotice";
  import {GOAL_EXTENSION_VERSION, GOAL_CONTROL_ACTIONS} from "./GoalExtension";
-@@ -525,6 +526,7 @@ export interface CodexProcessState {
+@@ -596,6 +597,7 @@ export interface CodexProcessState {
  
  export class CodexAcpServer {
      private codexAcpClient: CodexAcpClient;
@@ -48,7 +65,7 @@ index 737b4f0..d8a0551 100644
      private readonly connection: AcpClientConnection;
      private readonly mcpServerSignIn: McpServerSignIn;
      private readonly clientDelivery: AcpClientDelivery;
-@@ -664,6 +666,10 @@ export class CodexAcpServer {
+@@ -776,6 +778,10 @@ export class CodexAcpServer {
              (sessionId) => this.sessions.has(sessionId) && !this.sessionIsClosing(sessionId),
              (sessionId, signal) => this.clientDelivery.waitForSessionSetup(sessionId, signal),
          );
@@ -59,7 +76,7 @@ index 737b4f0..d8a0551 100644
          this.defaultAuthRequest = defaultAuthRequest ?? null;
          this.codexProcessState = codexProcessState ?? null;
          this.captureStderr();
-@@ -2511,6 +2517,7 @@ export class CodexAcpServer {
+@@ -3154,6 +3160,7 @@ export class CodexAcpServer {
                  session.asyncTasks.prepareForAppServerReplacement();
              }
              await this.finishAllAsyncTasks("stopped", "before the provider restart");
@@ -68,10 +85,10 @@ index 737b4f0..d8a0551 100644
              // Captured before the swap: draining its per-session queues below (after the process
              // it wraps has already exited) is how a turn left running on the old client gets
 diff --git a/src/CodexAppServerClient.ts b/src/CodexAppServerClient.ts
-index b8041f8..cc6c57f 100644
+index d5b6e6b..d98c1f6 100644
 --- a/src/CodexAppServerClient.ts
 +++ b/src/CodexAppServerClient.ts
-@@ -1040,6 +1040,15 @@ export class CodexAppServerClient {
+@@ -1108,6 +1108,15 @@ export class CodexAppServerClient {
          this.notificationHandlers.set(sessionId, callback);
      }
  

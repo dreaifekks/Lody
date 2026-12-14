@@ -1,3 +1,6 @@
+import { useConversationSearch, type FlatConversationSearchHit } from './use-conversation-search';
+import { useSetAtom } from 'jotai';
+import type { SessionId } from '@lody/shared';
 import { useCallback, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useRouter } from '@tanstack/react-router';
@@ -11,7 +14,11 @@ import {
   type CommandCategory,
 } from '@/lib/commands';
 import { LayoutDashboard } from 'lucide-react';
-import { currentWorkspaceSlugAtom } from '@/atoms';
+import {
+  conversationSearchJumpTargetAtom,
+  currentWorkspaceIdAtom,
+  currentWorkspaceSlugAtom,
+} from '@/atoms';
 import { boardEnabledAtom } from '@/atoms/settings';
 import { useVisibleSessionMetas } from '@/hooks/use-visible-session-metas';
 import { useWorkspaceCatalog } from '@/hooks/use-workspace-catalog';
@@ -20,7 +27,12 @@ import { useVisibleLocalProjects } from '@/hooks/use-visible-local-projects';
 import { useStableNow } from '@/hooks/use-stable-now';
 import type { SessionListEntry } from '@/lib/session-visibility';
 import { formatCompactRelativeTime } from '@/lib/format-relative-time';
-import { CommandPaletteView, type PaletteResult } from './command-palette-view';
+import {
+  CommandPaletteView,
+  type ConversationSearchDisplayGroup,
+  type ConversationSearchViewProps,
+  type PaletteResult,
+} from './command-palette-view';
 import { COMMAND_ICONS } from './command-icons';
 import {
   getSessionPaletteSubtitle,
@@ -42,10 +54,12 @@ const CATEGORY_ORDER: CommandCategory[] = [
 const MAX_SESSION_RESULTS = 8;
 
 export function CommandPalette() {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const router = useRouter();
   const store = useStore();
+  const workspaceId = useAtomValue(currentWorkspaceIdAtom);
   const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
+  const setJumpTarget = useSetAtom(conversationSearchJumpTargetAtom);
   const [open, setOpen] = useCommandPaletteState();
   const [query, setQuery] = useState('');
   const all = useCommands();
@@ -91,6 +105,7 @@ export function CommandPalette() {
   const openSession = useCallback(
     (session: SessionListEntry) => {
       if (!workspaceSlug) return;
+      setJumpTarget(null);
       handleOpenChange(false);
       const boardNavigation = store.get(boardSessionNavigationAtom);
       if (boardNavigation && boardNavigation.boardId === session.boardId) {
@@ -112,6 +127,37 @@ export function CommandPalette() {
       });
     },
     [activeBoards, handleOpenChange, router, store, workspaceSlug]
+  );
+
+  // Clicking a content hit opens that Session at the matched message while
+  // keeping the search panel open so the user can step across matches.
+  const handleNavigateContentHit = useCallback(
+    (hit: FlatConversationSearchHit) => {
+      if (!workspaceSlug) return;
+      setJumpTarget({
+        sessionId: hit.sessionId,
+        messageId: hit.messageId,
+        query: trimmedQuery,
+        nonce: Date.now(),
+      });
+      void router.navigate({
+        to: '/$workspaceName/sessions/$sessionId',
+        params: { workspaceName: workspaceSlug, sessionId: hit.sessionId },
+      });
+    },
+    [router, setJumpTarget, trimmedQuery, workspaceSlug]
+  );
+
+  const contentSearch = useConversationSearch({
+    open,
+    workspaceId,
+    query,
+    onNavigateHit: handleNavigateContentHit,
+  });
+
+  const sessionsById = useMemo(
+    () => new Map(sessions.map((session) => [session.id, session])),
+    [sessions]
   );
 
   const resolveLabel = useCallback(
@@ -230,6 +276,119 @@ export function CommandPalette() {
     visibleCommands,
   ]);
 
+  const contentGroups = useMemo<ConversationSearchDisplayGroup[]>(
+    () =>
+      contentSearch.groups.map((group) => {
+        const meta = sessionsById.get(group.sessionId as SessionId);
+        return {
+          sessionId: group.sessionId,
+          title: meta?.title?.trim() || t('sessions.untitled', 'Untitled session'),
+          latestHitTimeLabel:
+            group.latestHitTime > 0 ? formatCompactRelativeTime(group.latestHitTime, now) : null,
+          hitCount: group.hitCount,
+          hitCountCapped: group.hitCountCapped,
+          hits: group.hits,
+        };
+      }),
+    [contentSearch.groups, now, sessionsById, t]
+  );
+
+  const conversationSearchView = useMemo<ConversationSearchViewProps | undefined>(() => {
+    if (!contentSearch.available) return undefined;
+    const formatDate = (ms: number) =>
+      new Intl.DateTimeFormat(i18n.language || undefined, {
+        month: 'short',
+        day: 'numeric',
+      }).format(new Date(ms));
+
+    return {
+      enabled: contentSearch.enabled,
+      isSearching,
+      order: contentSearch.order,
+      onOrderChange: contentSearch.setOrder,
+      status: contentSearch.status,
+      loading: contentSearch.loading,
+      loadingMore: contentSearch.loadingMore,
+      hasMore: contentSearch.hasMore,
+      onLoadMore: contentSearch.loadMore,
+      groups: contentGroups,
+      activeHit: contentSearch.activeHit,
+      activeHitPosition:
+        contentSearch.flatHits.length > 0
+          ? {
+              current: contentSearch.activeHitIndex + 1,
+              total: contentSearch.flatHits.length,
+            }
+          : null,
+      onSelectHit: contentSearch.selectHit,
+      onStepPrev: contentSearch.stepPrev,
+      onStepNext: contentSearch.stepNext,
+      labels: {
+        sectionHeading: t('commands.palette.conversationSearch.sectionHeading', {
+          defaultValue: 'Messages',
+        }),
+        orderRecent: t('commands.palette.conversationSearch.orderRecent', {
+          defaultValue: 'Recent',
+        }),
+        orderRelevant: t('commands.palette.conversationSearch.orderRelevant', {
+          defaultValue: 'Most relevant',
+        }),
+        sourceUser: t('commands.palette.conversationSearch.sourceUser', {
+          defaultValue: 'User',
+        }),
+        sourceAssistant: t('commands.palette.conversationSearch.sourceAssistant', {
+          defaultValue: 'AI',
+        }),
+        sourcePlan: t('commands.palette.conversationSearch.sourcePlan', {
+          defaultValue: 'Plan',
+        }),
+        matchCount: (count, capped) =>
+          capped
+            ? t('commands.palette.conversationSearch.matchCountCapped', {
+                count,
+                defaultValue: '{{count}}+ matches',
+              })
+            : t('commands.palette.conversationSearch.matchCount', {
+                count,
+                defaultValue: '{{count}} matches',
+              }),
+        previousMatch: t('commands.palette.conversationSearch.previousMatch', {
+          defaultValue: 'Previous match',
+        }),
+        nextMatch: t('commands.palette.conversationSearch.nextMatch', {
+          defaultValue: 'Next match',
+        }),
+        searching: t('commands.palette.conversationSearch.searching', {
+          defaultValue: 'Searching...',
+        }),
+        loadMore: t('commands.palette.conversationSearch.loadMore', {
+          defaultValue: 'Load more results',
+        }),
+        coverage: (status) =>
+          status.coveredSince != null
+            ? t('commands.palette.conversationSearch.coverageSince', {
+                indexed: status.indexedSessions,
+                total: status.totalReadableSessions,
+                since: formatDate(status.coveredSince),
+                defaultValue: '{{indexed}} of {{total}} sessions indexed · since {{since}}',
+              })
+            : t('commands.palette.conversationSearch.coverage', {
+                indexed: status.indexedSessions,
+                total: status.totalReadableSessions,
+                defaultValue: '{{indexed}} of {{total}} sessions indexed',
+              }),
+        indexingNewContent: t('commands.palette.conversationSearch.indexingNewContent', {
+          defaultValue: 'Indexing new content...',
+        }),
+        unsyncedSessions: (count) =>
+          t('commands.palette.conversationSearch.unsyncedSessions', {
+            count,
+            defaultValue: '{{count}} not yet synced to this device',
+          }),
+      },
+    };
+  }, [contentGroups, contentSearch, i18n.language, isSearching, t]);
+
   const labels = useMemo(
     () => ({
       placeholder: t('commands.palette.placeholder', {
@@ -251,6 +410,7 @@ export function CommandPalette() {
       onQueryChange={setQuery}
       results={results}
       labels={labels}
+      conversationSearch={conversationSearchView}
     />
   );
 }

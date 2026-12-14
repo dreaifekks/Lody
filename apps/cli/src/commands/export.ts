@@ -16,6 +16,7 @@ import {
 } from '@/lib/command-runtime';
 import { exportWorkspaceData } from '@/lib/session-export';
 import { mapWithConcurrency } from '@/lib/session-export/concurrency';
+import { collectTodayExportPages, writeTodayExportToDirectory } from '@/lib/today/today-service';
 import type { WorkspaceSummary } from '@/lib/workspace';
 import { workspaceSupports } from '@lody/shared/workspace-streams-content';
 import { Effect } from 'effect';
@@ -30,6 +31,7 @@ import {
 
 type ExportOptions = Pick<CommonCommandOptions, 'workspace' | 'debug'> & {
   images?: boolean;
+  today?: boolean;
   allWorkspace?: boolean;
   offline?: boolean;
 };
@@ -126,6 +128,7 @@ export const exportCommand = new Command('export')
   .option('--workspace <selector>', 'Target workspace id, slug, or name')
   .option('--all-workspace', 'Export all accessible workspaces')
   .option('--no-images', 'Skip downloading image binaries')
+  .option('--no-today', 'Skip exporting Today outline notes')
   .option('--offline', 'Read the local cache without syncing first')
   .option('--debug', 'Enable debug output')
   .argument('[outputDir]', 'Output directory for export files')

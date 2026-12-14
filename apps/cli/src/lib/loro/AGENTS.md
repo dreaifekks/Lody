@@ -34,6 +34,8 @@ Rules:
   so slow rooms still converge and no one-off read holds the room forever. A
   failed wrapper cleanup never replaces the completed read
   ([rationale](../../../../../.agents/notes/implemented/bug-fix/2026-11-02-cross-machine-read-room-lifetime.md)).
+- Read-only reports on an idle native Session use `openIdleSessionReader`; check-then-write
+  calls take a replica ([boundary](../../../../../.agents/docs/native-workspace-meta.md#daemon-replicas-only-for-running-sessions)).
 - Inspection cleanup requires proof of sole ownership: `sessions` has no refcounts,
   and destroy kills every holder's subscriptions. Otherwise leave the wrapper cached.
   Never unload a live wrapper's Repo room directly or let teardown publish hidden
@@ -114,8 +116,8 @@ Share Promise Repo; close readers first. Timeouts end waiters.
 Retry baseline errors in-place. Only metadata and the workspace Flock stay joined;
 any other catalog is released after `TRANSIENT_CATALOG_IDLE_MS` without a read
 and stops retrying then. Role writes confirm remote sync.
-Default MCP fallback requires an actual persisted remote cursor for that workspace
-Flock, not local rows or an empty checkpoint generation. Keep the pinned SQLite
+Local-first catalog and default MCP fallback require an actual persisted remote cursor
+for metadata (`'meta'`) or that Flock (`'flock:<id>'`), not local rows or an empty generation. Keep the pinned SQLite
 checkpoint reader read-only; cover receipt, restart and purge through real Streams
 persistence when changing this SDK-format compatibility boundary.
 

@@ -1,11 +1,19 @@
 import { isSessionInMyScope, isSessionInTaskOwnerFilter } from '@/lib/session-visibility';
-import { hasFailedLatestTurn, resolveSessionPrimaryPullRequest } from '@lody/shared';
+import {
+  getEffectiveSessionLastMessageAt,
+  sessionHasUnreadMessages,
+} from '@/lib/session-read-receipt';
+import {
+  getServerNow,
+  hasUnseenFailedLatestTurn,
+  resolveSessionPrimaryPullRequest,
+} from '@lody/shared';
 import { childTabActivity } from '@/lib/low-stimulus';
-import { sessionHasUnreadMessages } from '@/lib/session-read-receipt';
 import type {
   LocalProjectHistoryProvider,
   MachineId,
   PrStatus,
+  SessionId,
   SessionPullRequestCiState,
   SessionPullRequestReadiness,
   SessionMeta,
@@ -14,7 +22,13 @@ import type {
 import { resolveProjectGitHubRepo, resolveSessionHistoryBackendKind } from '@lody/shared';
 import type { SessionListRow, SessionListRowOwner } from '@/components/session-list';
 import { getLineChangeDeltaForScope, type LineChangeScope } from '@/lib/file-change-category';
-import { placeOpenedSessionsWithOpeners } from '@/lib/session-opened-by-tree';
+import {
+  placeOpenedSessionsWithOpeners,
+  resolveSidebarLogicalParentRowId,
+  resolveSidebarOpenerProvenanceRootId,
+  resolveSidebarRowParentId,
+} from '@/lib/session-opened-by-tree';
+export { resolveSidebarLogicalParentRowId, resolveSidebarOpenerProvenanceRootId };
 
 export type SessionListScope = 'my' | 'team';
 
@@ -217,10 +231,10 @@ export type EffectiveSessionActivitySummary = {
 
 export function getEffectiveSessionActivitySummary(
   session: SessionMeta,
-  childSessionsByParent?: Map<string, SessionMeta[]>,
+  childSessionsByParent?: ReadonlyMap<string, readonly SessionMeta[]>,
   liveSessionStatuses?: ReadonlyMap<string, SessionStatus>,
-  /** Low-stimulus mode: how far this session is read, which quiets Tabs an agent opened. */
-  readThrough?: number
+  readThrough?: number,
+  nowMs: number = getServerNow()
 ): EffectiveSessionActivitySummary {
   const liveStatus = liveSessionStatuses?.get(session.id);
   // Sidebar working state is live presence only. A goal may remain active while
@@ -230,8 +244,8 @@ export function getEffectiveSessionActivitySummary(
   let hasActiveWork = liveStatus != null && !selfIsBackground;
   let hasBackgroundWork = selfIsBackground;
   let isWaitingPermission = liveStatus?.type === 'requestPermission';
-  let hasUnreadMessages = sessionHasUnreadMessages(session);
-  let hasFailedTurn = hasFailedLatestTurn(session);
+  let hasUnreadMessages = sessionHasUnreadMessages(session, nowMs);
+  let hasFailedTurn = hasUnseenFailedLatestTurn(session);
   let latestMessageAt =
     parseTimestamp(session.lastMessageAt) ?? parseTimestamp(session.createdAt) ?? 0;
 
@@ -253,7 +267,7 @@ export function getEffectiveSessionActivitySummary(
       if (!hasUnreadMessages && tab.unread) {
         hasUnreadMessages = true;
       }
-      if (!hasFailedTurn && hasFailedLatestTurn(child)) {
+      if (!hasFailedTurn && hasUnseenFailedLatestTurn(child)) {
         hasFailedTurn = true;
       }
       const childMs = parseTimestamp(child.lastMessageAt) ?? parseTimestamp(child.createdAt) ?? 0;
@@ -271,6 +285,83 @@ export function getEffectiveSessionActivitySummary(
     hasFailedTurn,
     latestMessageAt,
   };
+}
+
+export type SidebarMarkReadTarget = {
+  sessionId: SessionId;
+  lastMessageAt: number | null;
+};
+
+function resolveSessionReadWatermark(session: SessionMeta, nowMs: number): number | null {
+  return getEffectiveSessionLastMessageAt(
+    {
+      lastMessageAt: parseTimestamp(session.lastMessageAt),
+      unreadMessageAt:
+        session.unreadMessageAt === null ? null : parseTimestamp(session.unreadMessageAt),
+      snoozedUntil: parseTimestamp(session.snoozedUntil),
+    },
+    nowMs
+  );
+}
+
+/**
+ * Builds per-row read-receipt chains for "Mark all as read" across every
+ * sidebar organize mode (Chats, GitHub Worktrees, Project groups, Local
+ * Projects, Pinned, Updated, and Status).
+ *
+ * Each returned chain belongs to one unread sidebar row, ordering any unread
+ * open child Tabs before the root Session so sequential execution within a
+ * chain clears child-Tab unread dots without racing parent `DocMeta` rollup.
+ */
+export function planSidebarMarkAllRead(
+  unreadItems: ReadonlyArray<{
+    id: string;
+    latestMessageAt?: number | string | Date | null;
+  }>,
+  sessionById: ReadonlyMap<string, SessionMeta>,
+  childSessionsByParent?: ReadonlyMap<string, readonly SessionMeta[]>,
+  nowMs: number = getServerNow()
+): SidebarMarkReadTarget[][] {
+  const seenRowIds = new Set<string>();
+  const chains: SidebarMarkReadTarget[][] = [];
+
+  for (const item of unreadItems) {
+    if (!item.id || seenRowIds.has(item.id)) continue;
+    seenRowIds.add(item.id);
+
+    const chain: SidebarMarkReadTarget[] = [];
+    const children = childSessionsByParent?.get(item.id);
+    if (children) {
+      for (const child of children) {
+        if (!sessionHasUnreadMessages(child, nowMs)) continue;
+        chain.push({
+          sessionId: child.id,
+          lastMessageAt: resolveSessionReadWatermark(child, nowMs),
+        });
+      }
+    }
+
+    const meta = sessionById.get(item.id);
+    if (meta) {
+      if (sessionHasUnreadMessages(meta, nowMs)) {
+        chain.push({
+          sessionId: meta.id,
+          lastMessageAt: resolveSessionReadWatermark(meta, nowMs),
+        });
+      }
+    } else if (chain.length === 0) {
+      chain.push({
+        sessionId: item.id as SessionId,
+        lastMessageAt: parseTimestamp(item.latestMessageAt),
+      });
+    }
+
+    if (chain.length > 0) {
+      chains.push(chain);
+    }
+  }
+
+  return chains;
 }
 
 export type LatestPullRequestInfo = {
@@ -355,15 +446,11 @@ export function mapSessionMetaToSessionListRow(
     // PRECISE: keeps the exact opener even when that opener is a child Tab with
     // no sidebar row, so navigation back to it stays truthful.
     openedBySessionId: session.openedBySessionId ?? null,
-    // Sidebar row to nest under: the opener's root Session when the opener is a
-    // child Tab, otherwise the opener itself. New Sessions persist that root;
-    // resolving the opener meta keeps pre-existing relationships working.
-    // Nesting only.
-    openedByRowSessionId:
-      session.openedByRootSessionId ??
-      resolveOpenerRowId?.(session.openedBySessionId) ??
-      session.openedBySessionId ??
-      null,
+    openerRootSessionId: resolveSidebarOpenerProvenanceRootId(session, resolveOpenerRowId),
+    // Sidebar row to nest under: respects explicit `parentConversationId`
+    // (`null` detaches as standalone, string attaches under that root),
+    // otherwise falls back to the opener's root Session.
+    openedByRowSessionId: resolveSidebarLogicalParentRowId(session, resolveOpenerRowId),
     machineId: session.machineId,
     historyBackend: resolveSessionHistoryBackendKind(session),
     repoFullName: repoFullNameRaw ? repoFullNameRaw : null,
@@ -382,7 +469,7 @@ export function mapSessionMetaToSessionListRow(
     hasUnreadMessages,
     isOffline,
     isWaitingPermission: liveStatus?.type === 'requestPermission',
-    hasFailedTurn: hasFailedLatestTurn(session),
+    hasFailedTurn: hasUnseenFailedLatestTurn(session),
     deliveryStalled: session.autoDelivery?.state === 'stalled',
     isPinned: Boolean(session.isPinned),
     isWorktree: Boolean(session.isWorktree),
@@ -562,7 +649,7 @@ export function placeWorkspaceSessionsWithOpeners(
   const taskGroupFields = new Map<string, Pick<SessionListRow, 'repoFullName' | 'projectGroup'>>();
   const addTask = (task: SessionListRow, groupKey: string) => {
     groupBySessionId.set(task.sessionId, groupKey);
-    openerRowBySessionId.set(task.sessionId, task.openedByRowSessionId ?? null);
+    openerRowBySessionId.set(task.sessionId, resolveSidebarRowParentId(task));
     if (!taskGroupFields.has(groupKey)) {
       taskGroupFields.set(groupKey, {
         repoFullName: task.repoFullName ?? null,
@@ -582,7 +669,7 @@ export function placeWorkspaceSessionsWithOpeners(
       groupBySessionId.set(session.id, `local:${projectKey}`);
       openerRowBySessionId.set(
         session.id,
-        session.openedByRootSessionId ?? options.resolveOpenerRowId(session.openedBySessionId)
+        resolveSidebarLogicalParentRowId(session, options.resolveOpenerRowId)
       );
       sessionById.set(session.id, session);
     }

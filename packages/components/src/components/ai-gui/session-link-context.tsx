@@ -5,12 +5,17 @@ import { useStore } from 'jotai';
 import { currentWorkspaceIdAtom } from '@/atoms';
 import { boardSessionNavigationAtom } from '../boards/board-session-navigation';
 import { useStableCallback } from '@/hooks/use-stable-callback';
-import { openAppActionDeepLink, openSessionDeepLink } from '@/lib/session-deep-link';
+import {
+  openAppActionDeepLink,
+  openSessionDeepLink,
+  openTodayDeepLink,
+} from '@/lib/session-deep-link';
 import {
   parseAppActionLink,
   parseSessionLink,
   type AppActionLink,
   type SessionLink,
+  type TodayLink,
 } from '@lody/shared/session-link';
 import type { SessionId } from '@lody/shared';
 import type { SessionNavigationTarget } from '@/lib/session-navigation';
@@ -28,14 +33,14 @@ export function parseAppActionLinkHref(href: string): AppActionLink | null {
 }
 
 /**
- * Opens a Session named by a Markdown resource link. Absent outside a live
- * Session workspace (share pages, settings), where the link renders inert.
+ * Enables live in-workspace resource navigation (sessions, app actions, Today).
+ * False outside a live workspace (share pages, settings), where chips render inert.
  */
 const SessionLinkContext = createContext<
   ((target: SessionNavigationTarget & Pick<SessionLink, 'workspaceId'>) => void) | null
 >(null);
+const ResourceLinksEnabledContext = createContext<boolean>(false);
 
-const AppActionLinkContext = createContext<((target: AppActionLink) => void) | null>(null);
 export function SessionLinkProvider({
   enabled,
   children,
@@ -61,17 +66,23 @@ export function SessionLinkProvider({
   );
   return (
     <SessionLinkContext.Provider value={enabled ? navigate : null}>
-      <AppActionLinkContext.Provider value={enabled ? openAppActionDeepLink : null}>
+      <ResourceLinksEnabledContext.Provider value={enabled}>
         {children}
-      </AppActionLinkContext.Provider>
+      </ResourceLinksEnabledContext.Provider>
     </SessionLinkContext.Provider>
   );
 }
 
-export function useSessionLinkNavigator() {
+export function useSessionLinkNavigator():
+  | ((target: SessionNavigationTarget & Pick<SessionLink, 'workspaceId'>) => void)
+  | null {
   return useContext(SessionLinkContext);
 }
 
-export function useAppActionLinkNavigator() {
-  return useContext(AppActionLinkContext);
+export function useAppActionLinkNavigator(): ((target: AppActionLink) => void) | null {
+  return useContext(ResourceLinksEnabledContext) ? openAppActionDeepLink : null;
+}
+
+export function useTodayLinkNavigator(): ((target: TodayLink) => void) | null {
+  return useContext(ResourceLinksEnabledContext) ? openTodayDeepLink : null;
 }

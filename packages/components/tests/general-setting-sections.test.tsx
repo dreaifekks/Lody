@@ -11,6 +11,7 @@ vi.mock('@/hooks/use-workspace-catalog', () => ({
   useWorkspaceCatalog: () => ({ promptSuggestions: catalog.promptSuggestions, voice: null }),
 }));
 
+const { EarlyAccessSection } = await import('../src/components/settings/about-setting');
 const { GeneralSettingsComponent } = await import('../src/components/settings');
 const { experimentalFeaturesEnabledAtom } = await import('../src/atoms/settings');
 const { runtimeAtom } = await import('../src/atoms/runtime');
@@ -56,6 +57,7 @@ describe('General settings sections', () => {
           <Provider store={store}>
             <RoutedStory>
               <GeneralSettingsComponent />
+              <EarlyAccessSection />
             </RoutedStory>
           </Provider>
         </SettingsStoryProviders>
@@ -97,9 +99,7 @@ describe('General settings sections', () => {
 
   it('groups experimental features by use and leaves Advanced with clearing the cache', async () => {
     await render(true);
-    const titles = sections().map((entry) => entry.title);
-    expect(titles.slice(-2)).toEqual(['Experimental features', 'Advanced']);
-    expect(section('Experimental features')?.switches).toEqual([
+    expect(section('Early access')?.switches).toEqual([
       'Enable experimental features',
       'Low-stimulus mode',
       'Streaming thought preview',
@@ -111,8 +111,11 @@ describe('General settings sections', () => {
       'Plan review',
       'Interactive widgets',
     ]);
-    const advanced = section('Advanced');
-    expect(advanced?.switches).toEqual([]);
-    expect(advanced?.text).toContain('Clear');
+    const advanced = [...container.querySelectorAll('button')].find(
+      (b) => b.textContent === 'Advanced'
+    );
+    expect(advanced?.getAttribute('aria-expanded')).toBe('false');
+    await act(async () => advanced?.click());
+    expect(container.textContent).toContain('Clear local cache');
   });
 });

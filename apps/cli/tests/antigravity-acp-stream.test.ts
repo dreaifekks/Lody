@@ -1,4 +1,4 @@
-// LAN fork: what Lody changes on agy's ACP stream (src/agent/antigravity-acp-stream.ts).
+// LAN fork: what Lody changes on agy's ACP stream (src/agent/drivers/v1/quirks/antigravity-acp-stream.ts).
 import type { AnyMessage, SessionNotification } from '@agentclientprotocol/sdk';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -33,7 +33,7 @@ import {
   antigravitySupportsContextCompaction,
   antigravityYoloChanged,
   withAntigravityAcpStream,
-} from '../src/agent/antigravity-acp-stream';
+} from '../src/agent/drivers/v1/quirks/antigravity-acp-stream';
 import { applyAcpSessionRunConfig } from '../src/session/acp-session-config-applier';
 import { Session } from '../src/session/session';
 import type { CreateAgentConfig } from '../src/session/session-manager';

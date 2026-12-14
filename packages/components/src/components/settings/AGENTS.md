@@ -13,6 +13,8 @@ follow [Lody Agent setup](README.md#lody-agent-setup).
 
 - Desktop overlay close is `absolute` on the RIGHT pane only (equal `top`/`right`
   inset); the pane's in-scroll `padding-right` keeps chrome off that column.
+- Settings context (machine, project, owner filter) is written only through
+  `settingsContextAtom`; opening settings always replaces it.
 - Settings style in StyleX from `surface.ts`/`compact-layout.tsx`. The desktop pane
   header names every page; a page hands it actions and a one-line lead through
   `settings-page-header.tsx`, never its own title. Groups are flat in `settingsFlat`
@@ -68,11 +70,9 @@ follow [Lody Agent setup](README.md#lody-agent-setup).
   `--lody-font-ligatures` for conversation, code, and tool output.
 - Quota UI requires Core `rateLimits`; refresh also requires `query: true`.
   Keep cached values while the shared Provider RPC refreshes.
-- Provider rows show identity, read-only remaining quota, a direct flat forecast
-  action, and a persistent Provider `…` menu. The forecast action opens its dialog
-  in one step; no quota-details interstitial or forecast probability belongs in
-  the overview. Listing rows does not fetch forecasts:
-  [../codex-reset/AGENTS.md](../codex-reset/AGENTS.md).
+- Provider rows show identity, read-only remaining quota, and a persistent
+  Provider `…` menu. No quota-details interstitial belongs in the overview;
+  remaining windows stay visible directly in the row.
 - The usage share card is a fixed-format report, not a second `ChatShareCard`:
   fixed aspects, period = page range, headline = range total.
   Derive numbers through `usage-share-stats.ts` (stamp the metric on stats,
@@ -91,10 +91,17 @@ follow [Lody Agent setup](README.md#lody-agent-setup).
   (hour skyline, day-by-hour grid, or 53-week calendar, as on the Usage screen);
   every kind fits the one `GRAPHIC_H` box so card height never depends on range. Leave the space beside the headline empty.
 
-- Bind `agent-provider-add` to its resolved machine and `agent-config-dialog` to
-  its captured `data-machine-id`, including fallback/open-dialog changes. Both
-  Add and dialogs honor workspace RPC restrictions before probes/draft writes.
-  Signed file RPC grants no Provider management; same-machine IPC remains available.
+- Provider automation binds `agent-provider-add` to the actual resolved machine
+  and `agent-config-dialog` to its captured machine through `data-machine-id`.
+  Preserve these identities when selection falls back or a dialog remains open.
+  Add actions and the dialog itself must honor `useAgentManagementReason` before
+  mounting probes or persisting a draft. It requires an owned, online machine
+  with `machineAgentConfig`, or the workspace's own cloud machine in an ordinary workspace.
+  An encrypted workspace also needs the encrypted channel or same-machine IPC; never enable
+  the general `rpc` feature there. Edits start from the machine's copy and
+  go through `machine-agent-control.ts`, never the shared document
+  ([Spec](../../../../../specs/machine-owned-agent-config.md)).
+- A settings record that names another configurable entity (machine, project, provider config, MCP server, Role, memory) opens that entity's own settings through `useOpenSettings().openSettings(tab, { machineId, projectKey, machineOwnerUserId, action })`, carrying the machine and item it names. Never land on a generic tab when the target accepts that context, never nest the control inside another interactive row, and leave an editor that holds a draft only through its discard confirmation.
 
 ## Agent Roles
 

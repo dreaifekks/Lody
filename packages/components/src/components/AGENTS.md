@@ -43,7 +43,11 @@ Parent/child scopes apply. `CLAUDE.md` symlinks here; edit `AGENTS.md` only.
   the synced compact state agrees; a close that never finishes is unmounted.
 - Every list uses `lib/session-opened-by-tree.ts`; keyboard navigation uses
   `sidebar-navigation-model.ts`.
-- `openedBySessionId` is the precise opener; `openedByRowSessionId` its row.
+- `openedBySessionId` and `openerRootSessionId` carry immutable creation provenance;
+  `openedByRowSessionId` carries the resolved mutable logical parent (`parentConversationId`
+  tri-state `null` vs `undefined`, resolved via `resolveSidebarLogicalParentRowId` and read
+  via `resolveSidebarRowParentId`). "Go to Opener Session" reads `resolveSidebarRowOpenerRootId`
+  (never mutable `openedByRowSessionId` when `openerRootSessionId` is populated).
   `buildSidebarOpenerRowResolver` walks `parentSessionId` to root using `allActiveSessions`,
   never visible rows. Preserve openers/child workspaces; exclude contained children from
   `sessionListAtom`. Read [provenance rules](sessions/AGENTS.md#opener-provenance).
@@ -58,8 +62,14 @@ Parent/child scopes apply. `CLAUDE.md` symlinks here; edit `AGENTS.md` only.
 - Desktop work/wait/unread/send status belongs only in `SessionRowStatusIndicator`
   inside `SidebarRowEndSlot`, never the leading slot; it replaces resting `Mergeable`,
   worktree, PR icon or mobile time with one 14px mark. +/- totals: hover card only.
-  Mobile: [mobile/AGENTS.md](mobile/AGENTS.md). Folded groups: only
-  `SidebarGroupActivityMark`, no counts ([why](../../../../.agents/notes/implemented/feature/2026-09-26-sidebar-folded-group-status.md)).
+  Mobile: [mobile/AGENTS.md](mobile/AGENTS.md). Folded groups and folded opener rows use
+  `summarizeSidebarGroupActivity` / `buildFoldedChildrenActivityMap` and
+  `sidebarGroupActivityToStatusFlags`, with no inline counts ([why](../../../../.agents/notes/implemented/feature/2026-09-26-sidebar-folded-group-status.md)).
+  `data-session-failed-turn` stamps only when the failed-turn mark actually renders.
+- `ParentConversationPickerHost` is mounted once in `AuthenticatedWorkspaceContent`; sidebar
+  rows, headers, mobile menus, and `SessionRelationsChip` open it through
+  `useOpenParentConversationPicker` and run inline detaches through
+  `detachSessionParentWithToast` (never mounting per-row dialogs or double-toasting).
 - Missing, cross-section, cyclic or deeper-than-one-level openers render top-level.
   `placeWorkspaceSessionsWithOpeners` moves Sessions into their opener's group; pinned
   openers bring visible descendants into Pinned without changing pin flags.
@@ -115,11 +125,11 @@ Parent/child scopes apply. `CLAUDE.md` symlinks here; edit `AGENTS.md` only.
 ## Local projects
 
 - Project rows follow visibility: shared projects navigate and offer New chat;
-  only removal is owner-only.
+  removal is restricted to the machine owner or a shared workspace cloud machine.
 - Adding folders is workspace-scoped: say "Add folder"; the picker chooses the
   machine. Settings > Projects lists every addable machine, including empty ones,
   and passes `initialMachineId`. `useAddLocalProjectMachines` owns the addable set
-  and `canAddProjects`. Onboarding alone uses the this-machine desktop picker.
+  and `ownership`. Onboarding alone uses the this-machine desktop picker.
 - Directory registration and standalone display are independent. Missing
   `standaloneVisible` means visible. Standalone lists filter hidden registrations;
   member resolution, repository-copy selection and session access retain them.

@@ -203,6 +203,25 @@ describe('local-project helpers', () => {
     });
   });
 
+  it('reports tracked branch divergence without inventing counts for an untracked branch', async () => {
+    tempDir = makeTempDir();
+    buildBaseGitProjectTemplate(tempDir);
+    const read = () => localProjectsLegacy.getLocalProjectWorkingTreeAtRootPath(tempDir!);
+    expect((await read()).upstream).toBeUndefined();
+    runGit(tempDir, ['branch', 'baseline']);
+    runGit(tempDir, ['branch', '--set-upstream-to=baseline']);
+    runGit(tempDir, [
+      '-c',
+      'user.name=Test',
+      '-c',
+      'user.email=test@example.com',
+      'commit',
+      '--allow-empty',
+      '-m',
+      'ahead',
+    ]);
+    expect(await read()).toMatchObject({ clean: true, upstream: { ahead: 1, behind: 0 } });
+  });
   it(
     'reports an initialized repository with no commits as git with no branches',
     async () => {
@@ -1060,6 +1079,12 @@ describe('local-project helpers', () => {
         currentBranch: 'fix/search-target',
         defaultBranch: 'lody:branch:local:main',
         githubRepoFullName: 'loro-dev/lody',
+        remoteRepo: {
+          provider: 'github',
+          baseUrl: 'https://github.com',
+          repoPath: 'loro-dev/lody',
+        },
+        unmatchedRemoteHost: null,
       });
 
       const page1 = await localProjectsLegacy.listLocalProjectBranchesAtRootPath(projectDir, {

@@ -19,6 +19,7 @@ import { settingsActionIntentAtom, settingsSelectedMachineIdAtom, userAtom } fro
 import { getAllAgentConfigAtom } from '@/atoms/agents';
 import { onlineMachineIdsAtom } from '@/atoms/presence';
 import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
+import { useOpenSettings } from '@/hooks/use-open-settings';
 import {
   useAgentRoleAvailability,
   useWorkspaceAgentRoleActions,
@@ -100,6 +101,7 @@ export function AgentRolesSetting() {
         );
         return {
           machineId: target.machineId,
+          agentConfigId: target.agentConfigId,
           label: machines.get(target.machineId)?.name ?? t('settings.agentRoles.unknownMachine'),
           online: onlineMachineIds.has(target.machineId),
           availability: resolve(bound),
@@ -291,6 +293,7 @@ export function AgentRolesSetting() {
 /** One machine a Role runs on, as its row states it. */
 export type AgentRoleRowTarget = {
   machineId: MachineId;
+  agentConfigId?: AgentConfigMeta['id'];
   label: string;
   online: boolean;
   availability: AgentRoleAvailability;
@@ -378,6 +381,7 @@ export function AgentRoleRow({
             {role.visibility === 'workspace' ? (
               <Badge>{t('settings.agentRoles.visibility.workspace')}</Badge>
             ) : null}
+            {role.id.startsWith('plugin:') ? <Badge>{role.id.split(':')[1]}</Badge> : null}
             {role.promptPrefix ? <Badge>{t('settings.agentRoles.hasPrompt')}</Badge> : null}
           </span>
           <span {...stylex.props(catalog.meta)}>
@@ -401,7 +405,7 @@ export function AgentRoleRow({
       </button>
       <AgentRoleMachines targets={targets} allMachines={allMachines} />
       <div {...stylex.props(catalog.actions, styles.reveal)}>
-        {canManage ? (
+        {canManage && !role.id.startsWith('plugin:') ? (
           <Button
             type="button"
             variant="ghost"
@@ -445,6 +449,7 @@ function AgentRoleMachines({
   allMachines: boolean;
 }) {
   const { t } = useTranslation();
+  const { openSettings } = useOpenSettings();
   const describe = (target: AgentRoleRowTarget): string => {
     const state = machineState(target);
     if (state === 'checking') return t('settings.agentRoles.status.checking');
@@ -485,6 +490,28 @@ function AgentRoleMachines({
           state={machineState(target)}
           label={target.label}
           note={describe(target) || undefined}
+          onClick={() => {
+            if (
+              target.availability.kind === 'unavailable' &&
+              target.availability.reason === 'machine_offline'
+            ) {
+              openSettings('machines', { machineId: target.machineId });
+              return;
+            }
+            openSettings('agents', {
+              machineId: target.machineId,
+              ...(target.agentConfigId
+                ? {
+                    action: {
+                      kind: 'settings' as const,
+                      tab: 'agents' as const,
+                      machineId: target.machineId,
+                      configId: target.agentConfigId,
+                    },
+                  }
+                : {}),
+            });
+          }}
         />
       ))}
       {folded.length > 0 ? (
@@ -502,14 +529,16 @@ function MachineMark({
   state,
   label,
   note,
+  onClick,
 }: {
   state: MachineState | 'none';
   label: string;
   /** Said on hover and to a screen reader: why this machine is not ready. */
   note?: string;
+  onClick?: () => void;
 }) {
-  const mark = (
-    <span {...stylex.props(styles.machine, state === 'problem' && styles.machineProblem)}>
+  const content = (
+    <>
       {state === 'none' ? null : (
         <span
           aria-hidden="true"
@@ -523,6 +552,21 @@ function MachineMark({
       )}
       <span {...stylex.props(catalog.truncate, styles.machineLabel)}>{label}</span>
       {note ? <span {...stylex.props(catalog.srOnly)}>{note}</span> : null}
+    </>
+  );
+  const mark = onClick ? (
+    <Button
+      type="button"
+      variant="ghost"
+      size="mini"
+      xstyle={[styles.machine, state === 'problem' && styles.machineProblem]}
+      onClick={onClick}
+    >
+      {content}
+    </Button>
+  ) : (
+    <span {...stylex.props(styles.machine, state === 'problem' && styles.machineProblem)}>
+      {content}
     </span>
   );
   if (!note) return mark;

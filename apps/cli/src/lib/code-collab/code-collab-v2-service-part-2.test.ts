@@ -1145,7 +1145,7 @@ describe('CodeCollabV2Service text RPC boundary', () => {
     });
   });
 
-  it('marks a file opened under an unopened ignored directory as ignored', async () => {
+  it('marks a file saved under an unopened ignored directory as ignored', async () => {
     await withWorkspace(async (workspaceRoot) => {
       await mkdir(path.join(workspaceRoot, 'dist', 'assets'), { recursive: true });
       await writeFile(path.join(workspaceRoot, 'dist', 'assets', 'out.js'), 'out\n');
@@ -1166,7 +1166,16 @@ describe('CodeCollabV2Service text RPC boundary', () => {
       const reconciled = new Promise<void>((resolve) => {
         notifyPublished = resolve;
       });
-      await service.openText({ sessionId: SESSION_ID, path: 'dist/assets/out.js' });
+      const opened = await service.openText({ sessionId: SESSION_ID, path: 'dist/assets/out.js' });
+      expect(published.at(-1)?.fileTree).toEqual({ dist: { kind: 'lazy', ignored: true } });
+      const saved = await service.saveText({
+        sessionId: SESSION_ID,
+        requestedByUserId: 'user-1',
+        path: opened.path,
+        baseDigest: opened.digest,
+        text: { encoding: 'plain', text: 'updated', rawBytes: 7 },
+      });
+      expect(saved.status).toBe('ok');
       await reconciled;
       expect(published.at(-1)?.fileTree).toEqual({
         dist: { kind: 'lazy', ignored: true },

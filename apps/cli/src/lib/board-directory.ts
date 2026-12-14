@@ -84,7 +84,8 @@ export async function assertBoardProjectInScope(
     !scope ||
     ('members' in project
       ? Object.values(project.members).every((member) => isProjectInBoardScope(scope, member.src))
-      : isProjectInBoardScope(
+      : project.kind !== 'gitlab' &&
+        isProjectInBoardScope(
           scope,
           project.kind === 'local'
             ? { kind: 'local', machineId, localProjectId: project.localProjectId }

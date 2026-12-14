@@ -54,6 +54,15 @@ this renderer capability. [Boundary](../../../../../.agents/docs/lan.md#the-desk
   distinguish page-originated requests from human navigation.
 - Run engine routing on both `will-navigate` and `will-redirect`, as in
   `installNavigationGuard` in `window.ts`, so 3xx redirects cannot commit loopback here.
+  Docked `WebContentsView` focus acquires a revocable lease from
+  `window-shortcuts.ts` (never on detached passthrough windows), releases it on
+  blur, hide, reparent, re-home, or destroy, and consumes docked plain `Escape`
+  before forwarding keyboard interaction signals.
+- `PublicBrowserService` is app-owned across windows and keeps `ownerWindow`
+  distinct from an explicit `hostWindow` (never falling back silently when
+  `targetWindowName` is missing or unknown). Gate interaction events on
+  `hostWindow.isFocused()`, re-home views on companion `close` before native
+  window teardown, and never dispose a healthy view on transient bounds errors.
 
 Product-window `beforeunload` vetoes always show native Stay/Leave confirmation
 (`../renderer-unload.ts`). Leave ignores only that document's veto. Quit closes
@@ -109,6 +118,7 @@ Workspace custody; reset binds account/generation; recheck after lock/drain befo
 No network or proxy lookup under locks; drain before release. Bad keys allow ledger open; core repairs.
 Account turns share the barrier and lock only their directory; switch, close, cleanup, and reset hold it exclusively, draining and fencing turns without re-entry.
 Recovery keeps completed anchors; unfinished rebinding needs verified same-device admission and archived originals.
+`desktopE2eeHasWorkspaceIdentity` answers false only for `missing-binding`; an unreadable identity fails, so a vault replacement stops before reserving instead of leaving it out.
 Isolate verification/storage errors; bad input keeps readers.
 Originals precede feed/pin; compare overlaps, retain checkpoints, await history.
 Compaction failures warn only; retry after 64 records, keeping originals/pins.

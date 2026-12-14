@@ -3,19 +3,19 @@
 `CLAUDE.md` aliases this file. Index:
 [README.md](README.md). Scoped rules: [acp](acp/AGENTS.md),
 [code-collab](code-collab/AGENTS.md), [file-preview](file-preview/AGENTS.md),
-[loro](loro/AGENTS.md), [pr-poller](pr-poller/AGENTS.md).
+[loro](loro/AGENTS.md), [pr-poller](pr-poller/AGENTS.md), [today](today/AGENTS.md).
 
 **Before dispatch/sync read context/message-flow.md; before catalog/Fleet changes read [E2EE rules](e2ee/AGENTS.md).** WS/DO is deprecated; do not extend it.
 
 Credential JSON publication creates an exclusive 0600 temporary file and atomically
-replaces its destination on POSIX. New state roots use 0700; existing custom
-directories keep their permissions. Windows retains direct file writes.
+replaces its destination on every platform; never write one in place. New state roots
+use 0700; existing custom directories keep their permissions.
 
 Before changing `machine-identity.ts`, `credentials-file.ts`, or `machine-identity-restore.ts`, read the [machine identity rules](../../../../.agents/docs/cli-lib-machine-identity.md): resolution precedence, default-dir anchor isolation, probe failure containment, telemetry read-only ordering, and offline/online restore boundaries.
 
 ## Composition and transports
 
-- Encrypted local RPC allows iOS simulators; `session/dispatch-turn` stays blocked.
+- Encrypted local IPC serves iOS simulators and [Roost reads](../session/README.md#encrypted-roost-history). `session/dispatch-turn` stays blocked.
 
 - `session-command-environment.ts` `resolveDaemonTarget` is the sole binding and local-authority gate for daemon-hosted commands (`sameReplica`, `localHost`, `authority`, `nativeOwnerAccess`): bound ordinary daemon owners act on same-machine Sessions locally, while other accounts, remote targets, and `revoked`/`unauthorized`/`unknown` daemon states require cloud checks or fail closed.
 
@@ -110,6 +110,7 @@ receive cloud status as local health.
   MessageHandler-owned authorization-generation/AbortController backfill fencing.
 - Read [ACP rules](acp/AGENTS.md) before buffering, history gates, evidence persistence,
   late-output routing or shutdown changes. Resume replay follows context/hotspots.md.
+- External host delivery obeys [Ryugi delivery](../../../../specs/ryugi-feedback-delivery.md): read-only host merge, conflict yield, and unchanged text.
 
 ## Projects, providers, tasks
 
@@ -134,6 +135,11 @@ receive cloud status as local health.
   inspect before submission and deletion, never force-delete or backup-commit dirty
   worktrees, record deleted/kept/failed results, and complete with visible results
   even on cleanup failure. Never delete the original project directory.
+- `MachineAgentStore` owns this machine's Agent rows in every workspace. Open them
+  only through `openMachineAgentRows`; never launch, install or sign in from the shared
+  Machine Flock, which is a published display copy
+  ([Spec](../../../../specs/machine-owned-agent-config.md),
+  [decision](../../../../.agents/notes/implemented/architecture/2026-12-10-machine-owned-agent-config.md)).
 - Before provider setup changes read its [rules](../../../../.agents/docs/cli-lib-provider-setup.md).
   Preserve row ownership, single publication, cancellation and cloud/local queue timing.
   Setup rows contain no authorization URLs, codes, tokens or raw provider output.

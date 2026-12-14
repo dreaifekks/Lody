@@ -16,7 +16,9 @@ export type BuiltinPathLauncherId =
   | 'windsurf'
   | 'zed'
   | 'sublime'
+  | 'see'
   | 'warp'
+  | 'ghostty'
   | 'delta'
   | 'xcode';
 export type CustomPathLauncher = { id: string; label: string; commandTemplate: string };
@@ -354,6 +356,34 @@ export function buildVSCodePathLauncherFallbackUrl(
   return buildEditorLocalFallbackUrl('vscode', targetPath, targetKind, fileTarget);
 }
 
+/**
+ * See takes a file or a folder on its own command line, so a file opens inside
+ * its folder and a folder that is already open comes forward instead of opening
+ * a second window. Like Zed it gets no new-window flag.
+ *
+ * LaunchServices delivers a document to an app as an Apple Event, which a MyGo
+ * app never reads, so `open -a See <path>` would open nothing. The shell
+ * command See installs (**Settings → General → Shell Command**) is the entry
+ * point; the bundle executable carries the same command line and covers a Mac
+ * where only the app is installed.
+ */
+function buildSeePathLauncherInput(
+  targetPath: string,
+  platform: PathLauncherPlatform,
+  label: string
+): LaunchLocalPathInput {
+  const open = (command: string): LocalPathCommandSpec => ({ command, args: [targetPath] });
+  const base = { kind: 'command' as const, targetPath, label };
+  if (platform !== 'darwin') {
+    return { ...base, command: open('see') };
+  }
+  return {
+    ...base,
+    command: open('see'),
+    fallbackCommands: [open('/Applications/See.app/Contents/MacOS/See')],
+  };
+}
+
 function buildEditorLocalFallbackUrl(
   scheme: 'vscode' | 'cursor',
   targetPath: string,
@@ -513,6 +543,10 @@ export function buildPathLauncherLaunchInput(
     );
   }
 
+  if (launcher.id === 'see') {
+    return buildSeePathLauncherInput(targetPath, normalizePlatform(platform), launcher.label);
+  }
+
   if (launcher.id === 'delta') {
     return {
       kind: 'command',
@@ -527,6 +561,21 @@ export function buildPathLauncherLaunchInput(
       kind: 'command',
       command: { command: '/usr/bin/xed', args: [targetPath] },
       fallbackCommands: [{ command: 'xed', args: [targetPath] }],
+      targetPath,
+      label: launcher.label,
+    };
+  }
+
+  if (launcher.id === 'ghostty') {
+    const directory =
+      targetKind === 'file' ? targetPath.slice(0, targetPath.lastIndexOf('/')) || '/' : targetPath;
+    const workingDirectory = `--working-directory=${directory}`;
+    return {
+      kind: 'command',
+      command:
+        platform === 'darwin'
+          ? { command: '/usr/bin/open', args: ['-a', 'Ghostty', '-n', '--args', workingDirectory] }
+          : { command: 'ghostty', args: [workingDirectory] },
       targetPath,
       label: launcher.label,
     };

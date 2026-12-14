@@ -7,6 +7,11 @@ import {
   type WorkspaceProject,
 } from '@lody/shared';
 import { partitionPinnedLocalProjects, sortLocalProjectsForSidebar } from '@/atoms/sidebar-state';
+import {
+  resolveMachineAccess,
+  type MachineAccessVisibilityRow,
+  type WorkspaceSecurityContext,
+} from '@/lib/machine-access';
 import { compareSidebarMachineOrder } from '@/components/sidebar-machine-order';
 import type { VisibleLocalProjectEntry } from '@/lib/visible-local-project-index';
 
@@ -48,6 +53,8 @@ export function buildSidebarLocalProjectLayout(input: {
   lastKnownLocalMachineId: MachineId | null;
   isElectron: boolean;
   userId: string | null;
+  security?: WorkspaceSecurityContext;
+  accessByMachineId?: ReadonlyMap<MachineId, MachineAccessVisibilityRow>;
   localProjectOrder: readonly string[];
   pinnedProjects: readonly string[];
   localProjectsFallbackLabel: string;
@@ -134,10 +141,23 @@ export function buildSidebarLocalProjectLayout(input: {
 
   const remoteSections = Array.from(remoteEntriesByMachineId.entries())
     .sort((left, right) =>
-      compareSidebarMachineOrder(left[1].machine, right[1].machine, lastKnownLocalMachineId, userId)
+      compareSidebarMachineOrder(
+        left[1].machine,
+        right[1].machine,
+        lastKnownLocalMachineId,
+        userId,
+        input
+      )
     )
     .map(([machineId, { machine, projects }]) => {
-      const isOwnMachine = Boolean(userId) && machine.ownerUserId === userId;
+      const access = resolveMachineAccess({
+        machineId,
+        machineOwnerUserId: machine.ownerUserId,
+        currentUserId: userId,
+        localMachineId,
+        security: input.security ?? { mode: 'unverified' },
+        shareEvidence: { kind: 'visibility_row', access: input.accessByMachineId?.get(machineId) },
+      });
       return {
         kind: 'remote' as const,
         sectionKey: machineId,
@@ -147,7 +167,8 @@ export function buildSidebarLocalProjectLayout(input: {
           typeof machine.name === 'string' && machine.name.trim() ? machine.name.trim() : null,
         nameColor: machine.lanColor,
         canImport: false,
-        canRemoveProject: isOwnMachine && machineSupportsLocalProjectRemovalProtocol(machine),
+        canRemoveProject:
+          access.canManageResources && machineSupportsLocalProjectRemovalProtocol(machine),
         projects,
       };
     });

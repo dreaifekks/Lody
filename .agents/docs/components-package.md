@@ -69,7 +69,7 @@ explain the restriction before users begin editing or transfer. Presence
 uses a neutral status-slot message; Code Collab reports unavailable rather than
 waiting for an intentionally disabled index. Schedules use the protected Repo, including
 the workspace Registry, and retain ordinary machine/readiness validation. Confirmed local desktop file preview
-and prepared local file receipts keep their IPC paths. Encrypted attachments use per-file keys inside protected conversation content and opaque relay parts; preparation failures preserve the draft. The Loro pending queue prepares new images and files through that protected path and verifies their manifests before history writes. Direct ordinary uploads require an account/workspace-bound mode proof before any source bytes leave the client; unknown-mode admission waits before consuming the composer draft. The [attachment decision](../notes/implemented/architecture/2026-10-28-encrypted-attachments.md) explains historical reads, local backfill receipts and cloud authorization. Local failure cannot enable an unprotected upload. See the
+and prepared local file receipts keep their IPC paths. Same-computer local-project directory control (browse, create and prepare-add) also keeps its Electron `localProjects.control` path; other machines stay on the encrypted write lane. [Decision](../notes/implemented/bug-fix/2026-12-10-e2ee-local-project-control-latency.md). Encrypted attachments use per-file keys inside protected conversation content and opaque relay parts; preparation failures preserve the draft. The Loro pending queue prepares new images and files through that protected path and verifies their manifests before history writes. Direct ordinary uploads require an account/workspace-bound mode proof before any source bytes leave the client; unknown-mode admission waits before consuming the composer draft. The [attachment decision](../notes/implemented/architecture/2026-10-28-encrypted-attachments.md) explains historical reads, local backfill receipts and cloud authorization. Local failure cannot enable an unprotected upload. See the
 [availability decision](../notes/implemented/bug-fix/2026-10-27-e2ee-feature-availability.md).
 
 Legacy cloud machine/project visibility, inbox and content-bearing usage queries require
@@ -291,47 +291,36 @@ foreground and every 30s while the page is visible. [Decision](../notes/implemen
 
 ## Published Roost history
 
-A remote plaintext Roost session starts by requesting an exact-session Streams
-grant. Metadata publication fields wake the reader. The grant authorizes and
-identifies the replica, including when those fields have yet to arrive. The
-server distinguishes pending publication, access that requires the target
-machine, and refusal. Pending publication, required machine authorization,
-temporary transport failure, or local replica quota exhaustion lets the owning
-machine admit a fresh exact-session read. A backend without the read-grant route
-(HTTP 404) is treated as required machine authorization, so clients released
-before that route is deployed keep the machine read path. A Streams access
-refusal ends that read route.
+A remote Roost session (both plaintext and encrypted) reads and writes directly
+through the browser `RoostHistoryReplica` (`roost-history-replica.ts`) synced
+over workspace Loro Streams (`{workspaceId}:sh:{sessionId}`, using
+`@loro-dev/streams-crdt/effect` `makeDurableStream` in `explicit` mode with
+`tail-join` and `allowMissingStream: true`). Plaintext workspaces use bucket
+`lody`; encrypted workspaces use bucket `lody-ec` with `LSCE v2`
+(`roost-update`, update batches only — never snapshots) provided by
+`desktop-e2ee-content.ts` (`resolveRoost`), fail closed if the bucket is absent
+or `'lody'`, and store local state in an incarnation-isolated IndexedDB
+(`lody-roost-replica-v2:<instance>`) that `removeEncryptedWorkspaceLocalData`
+erases after `replica.close()` drains open connections. Guests and non-writable
+roles are enforced read-only before local commits (`canWrite`). Remote sessions
+never fall back to machine RPC reads, writes, or subscriptions. A Streams access
+refusal (HTTP 401/403/410) ends that read/write route. The plaintext replica
+purges the refused stream. The encrypted replica retains the stream and any
+pending local writes. Verified workspace access loss triggers encrypted local
+data erasure.
 
-During machine admission and while the machine serves history, Streams can
-prepare a window at a captured tail independently. The route switches when
-that window is readable. The replica renews its exact-session grant before
-serving an expired window. A new grant for a different generation retires the
-old replica and restarts the affected read on Streams. Changing sources wakes
-waiting reads and expires replies and paging cursors from the previous selection.
-The status shows the
-selected source, pending publication, retry or refusal, and whether a prior
-publication is still being served. Electron reads its own machine through
-local session control. A shared snapshot catches up to an observed Streams tail
-before detaching the history.
+Direct browser writes (`acceptUserTurn`, `respondPermission`, and `replaceTurn`
+via sealed `acceptState`) commit into the IndexedDB Roost replica and upload
+through the single Web Locks–elected leader tab, while follower tabs delegate
+older-page fetches, full backfills, and upload-ack waits over `BroadcastChannel`.
+On-demand backward paging and automatic same-turn sequence-gap backfill use
+`readBackwardMessages` without fetching unrelated older prefixes.
 
-The Streams replica drains persisted SDK receipts before exposing an applied
-position. Its initial live cursor comes from the observed history window. It
-persists the window hints after the frames and cursor are durable. Losing a hint
-can repeat a window, whose imports deduplicate. Where available, Web Locks
-serialize intake across tabs before each tab reloads shared hints. The Native
-Inbox and Replay transactions own durability. Unknown application envelopes are
-skipped. Storage and admission failures retain the previous event cursor.
-
-Directory metadata reads project scalar rows from the branch seen on the first
-page. The reader allows live intake between local pages and between bounded
-fetches of missing history. An appended message can advance the live view while
-the metadata read finishes. A branch replacement or a change to an unread row
-invalidates the observation.
-
-A cursor from a replaced branch resolves against the active branch. On the
-owner read path, a verified checkpoint interval repairs the retained window
-without rereading its tail. If the interval is no longer available, a bounded
-snapshot establishes the next patch baseline.
+Electron desktop composes `createRoostSessionDataFactoryForMachine` to switch
+between local IPC (`local`, backed by `roost-history-cache.ts` and live
+checkpoint subscriptions) and the browser Streams replica (`cloud`) as the
+machine plane changes, expiring cursors across plane switches. Encrypted
+workspaces always use the `cloud` plane through the same unified factory.
 
 ## Locally accepted messages
 
@@ -393,13 +382,15 @@ opening its history store on that path. Background delivery persists the trusted
 and control queues preserve the same provenance-before-activation ordering.
 Receipt lookup stays read-only.
 
-Encrypted Roost requires `e2eeRoostHistory` v1 on the owner. Desktop, browser and
-Capacitor use the protected feature client even when the owner is on the same
-computer. Attachment preparation completes before the device signs the input.
-The durable input record retains this signature across retries. An observed
-conversation refreshes from its owner while visible. Its IndexedDB projection
-belongs to the account, workspace, genesis and device. Authenticated access loss
-records cleanup before disposal and retries it on the next open.
+Encrypted Roost syncs directly through the protected `lody-ec` Streams replica
+rather than encrypted history RPC (`e2eeRoostHistory` and `session/history-read`
+/ `session/history-write` are removed), gated on `e2eeRoostStreams` v1 so clients
+never strand turns against pre-Streams daemons. Attachment preparation completes before
+the device signs the input (`entry.e2eeIntent`), and the durable input record
+retains this signature across retries. Both the Roost replica DB
+(`lody-roost-replica-v2:<instance>`) and local cache belong to the account,
+workspace, genesis, and device; authenticated access loss records cleanup before
+disposal, closes open replicas, deletes them, and retries on the next open.
 
 Ordinary Roost sends negotiate `sessionInputDispatch` v1 and use one
 `accept_input_and_dispatch` owner request. The native writer queue commits trusted
@@ -542,26 +533,9 @@ plugin ships an empty picker. Anchoring on `document.baseURI` fails for the same
 reason — the router uses browser history, so a deep route resolves the dataset path
 against the route and the dev server answers with the SPA fallback HTML.
 
-## Codex reset forecast
+## Provider quota overview
 
-`SessionUsagePopover` is mounted per open tab and side chat, hidden ones included, and
-`ProviderRow` per provider, so a mount-time fetch of the third-party forecast was a
-request storm. Loading only when a user opens a surface, coalescing concurrent callers
-onto one in-flight request, and clamping the served `Cache-Control: max-age` to 1m–5m
-(the endpoint's CDN-shaped 4h is wrong for someone who just opened the panel) keep it to
-roughly one 304 per interaction. Settings puts a stable read-only remaining-quota
-summary, a flat direct Reset forecast action, and a Provider action menu in the row.
-The action opens the existing forecast dialog in one step; there is no quota-details
-interstitial repeating visible data. Forecast probabilities appear only in that
-dialog, never beside the row's remaining-quota percentages. See the
-[provider quota overview draft](../../specs/provider-quota-overview.md).
-An always-visible composer band was rejected because it would have to load in the
-background to know whether to render at all.
-
-The parser also normalizes `scheduled_reset` independently of `active_watch`. Both entry
-points and the dialog prioritize an announced schedule over the forecast probability.
-The local scheduled time is optional; crossing it shows pending execution confirmation.
-See the [API compatibility decision](../notes/implemented/bug-fix/2026-10-02-codex-scheduled-reset.md).
+Settings puts a stable read-only remaining-quota summary and a persistent named Provider action menu in the row, without a quota-details interstitial repeating visible data. See the [provider quota overview draft](../../specs/provider-quota-overview.md).
 
 ## Direct folder project creation
 
@@ -586,10 +560,16 @@ remain available for earlier commands that explicitly requested cleanup. Behavio
 
 Foreground workspace runtimes default to HTTP. An explicit
 `streamsWebSocketEnabled` overrides `VITE_LORO_STREAMS_WS_ENABLED`; the environment
-opts in only with `true` or `1`. Durable, ephemeral, RPC, and shortcut transports
+opts in only with `true` or `1`. Durable, ephemeral, ordinary RPC, and shortcut transports
 then forward `webSocket: { enabled: true, url: streamsBaseUrl, authPoolKey }` where
 `authPoolKey` is `${workspaceId}:${accountId}` when authenticated (or `workspaceId`
 otherwise) so different accounts never share a pooled connection.
+Encrypted machine RPC (`ensureEncryptedRpc` in `create-workspace-runtime.ts`) uses an
+isolated `${authPoolKey}:e2ee-rpc:${signingPublicKey}` WebSocket pool so its narrowed
+`rpcOnly` token never collides with workspace content streams or a replaced device
+identity, detaches the channel abort signal from `/ds/ws` probes, and pre-warms its
+`autoCreate`-enabled response channel on cloud attach (retrying on token refresh or
+`online`) when WS and dispatch are enabled.
 Presence retains its sharded HTTP URL for fallback. Disposable eager-sync workers
 receive no WS option. The pinned `loro-repo` 0.29.2, `@loro-dev/streams-crdt` 0.26.2,
 and `@loro-dev/streams-client` 0.17.1 packages implement URL override, Repo

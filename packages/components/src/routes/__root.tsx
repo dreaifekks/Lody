@@ -1,3 +1,4 @@
+import { getGithubProjectKey } from '@lody/shared/session-visibility';
 import { navigateToResolvedPath } from '@/lib/deep-link-path';
 import { receiveMagpieImportAtom } from '@/atoms/magpie-import';
 import { isMagpieImportLink } from '@lody/shared';
@@ -20,7 +21,7 @@ import { RuntimeProvider } from '../providers/runtime-provider';
 import { markStartupNavigationForEagerSync } from '../providers/startup-network-idle';
 import { trackDeferredPostHogPageView } from '../lib/deferred-posthog';
 import { scheduleIdleTask } from '../lib/idle-task';
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { keepAppRootOffBodyTail } from '../lib/body-tail-sentinel';
 import { BootShellBoundary } from '@/components/boot-shell-boundary';
 import { ErrorBoundary } from '@/components/error-boundary';
@@ -58,6 +59,7 @@ import { pendingTurnLinkAtom } from '@/lib/pending-turn-link';
 import { usePlatformWorkspaces } from '@lody/platform/react';
 import { currentWorkspaceIdAtom } from '@/atoms/workspace-context';
 import { onIpcEvent, getIpcServices } from '@/lib/electron-ipc-client';
+import { useLeaveReplacedLogin } from '@/hooks/use-leave-replaced-login';
 import { useStableSession } from '@/hooks/useStableSession';
 import { safeNormalizeCurrentUserFromSessionUser } from '@/lib/current-user';
 import { writeAuthBootstrapSnapshot } from '@/lib/auth-bootstrap';
@@ -101,6 +103,9 @@ import { LocalPlatformAuthProvider } from '../providers/local-platform-auth-prov
 import { CloudPlatformProvider } from '../providers/cloud-platform-provider';
 import { TodayCompanionHost } from '@/components/today/today-companion-host';
 import { useOpenToday } from '@/components/today/use-open-today';
+const LazyE2eBridgeMount = lazy(() =>
+  import('@/lib/e2e-bridge').then((module) => ({ default: module.E2eBridgeMount }))
+);
 
 const PENDING_MACHINE_PAIRING_KEY = 'lody:pending-machine-pairing-request';
 
@@ -183,6 +188,7 @@ function RootApp() {
     isPending,
     isRetrying,
     error,
+    loginReplaced,
   } = useStableSession();
   const isElectron = typeof window !== 'undefined' && window.__LODY_ELECTRON__ === true;
   const isNativeApp = isNativeAppShell();
@@ -225,10 +231,10 @@ function RootApp() {
       writeAuthBootstrapSnapshot(currentUser);
       return;
     }
-    if (!hasLocalToken) {
+    if (!hasLocalToken || loginReplaced) {
       setUser(null);
     }
-  }, [currentUser, hasLocalToken, setUser]);
+  }, [currentUser, hasLocalToken, loginReplaced, setUser]);
 
   useEffect(() => {
     const token = session?.session?.token ?? null;
@@ -237,10 +243,10 @@ function RootApp() {
       persistAuthToken(token);
       return;
     }
-    if (!hasLocalToken) {
+    if (!hasLocalToken || loginReplaced) {
       setAuthToken(null);
     }
-  }, [hasLocalToken, session?.session?.token, setAuthToken]);
+  }, [hasLocalToken, loginReplaced, session?.session?.token, setAuthToken]);
 
   return (
     <LodyPostHogProvider>
@@ -271,6 +277,11 @@ function RootApp() {
                 {isElectron && <StorageFullGuard />}
                 <ErrorBoundary name="RootRuntime" variant="page" propagateAuthErrors={false}>
                   <RuntimeProvider>
+                    {isElectron && window.__LODY_E2E__ === true && (
+                      <Suspense fallback={null}>
+                        <LazyE2eBridgeMount />
+                      </Suspense>
+                    )}
                     <RootOutletBoundary />
                     {isElectron && isLocalAppPlatform() && <TodayCompanionHost />}
                   </RuntimeProvider>
@@ -304,6 +315,7 @@ function RootLocationEffects() {
     isRetrying,
     error,
     confirmedUnauthenticated,
+    loginReplaced,
   } = useStableSession();
   const userEmail = session?.user?.email;
   const electronSignInInProgress = useAtomValue(electronDeepLinkSignInInProgressAtom);
@@ -361,6 +373,8 @@ function RootLocationEffects() {
       authInvalidationRef.current = false;
     }
   }, [confirmedUnauthenticated, hasRawUser]);
+
+  useLeaveReplacedLogin(Boolean(loginReplaced), electronSignInInProgress || nativeSignInInProgress);
 
   useEffect(() => {
     if (!confirmedUnauthenticated || authInvalidationRef.current) {
@@ -551,16 +565,23 @@ export function SessionDeepLinkRouter() {
     const projectKey =
       pendingAction.tab === 'projects'
         ? pendingAction.repoFullName
-          ? `github:${pendingAction.repoFullName}`
+          ? getGithubProjectKey(pendingAction.repoFullName)
           : pendingAction.localProjectId && pendingAction.machineId
             ? getLocalProjectVisibilityKey(pendingAction.machineId, pendingAction.localProjectId)
             : undefined
         : undefined;
-    store.set(settingsActionIntentAtom, nextSettingsActionIntent(pendingAction));
     if (sameWorkspace) {
-      openSettings(pendingAction.tab, { machineId, projectKey });
+      // Appearance is part of Preferences; older links still name it.
+      // Dynamic deep-link dispatch: tab and action are correlated by construction,
+      // which the per-tab options type cannot express for a union-typed action.
+      openSettings(pendingAction.tab === 'appearance' ? 'preferences' : pendingAction.tab, {
+        machineId,
+        projectKey,
+        action: pendingAction,
+      } as never);
       return;
     }
+    store.set(settingsActionIntentAtom, nextSettingsActionIntent(pendingAction));
     void navigate({
       to: `/$workspaceName/settings/${pendingAction.tab}`,
       params: { workspaceName: resolution.slug },
@@ -595,6 +616,7 @@ export function SessionDeepLinkRouter() {
       sameWorkspace: resolution.workspaceId === currentWorkspaceId,
       member: pendingToday.userId,
       date: pendingToday.date,
+      focus: pendingToday.focus,
     });
   }, [currentWorkspaceId, openToday, pendingToday, workspaces]);
   useEffect(() => {

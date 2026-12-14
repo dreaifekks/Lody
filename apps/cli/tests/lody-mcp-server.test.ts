@@ -56,6 +56,8 @@ const ENV_KEYS = [
   'LODY_MCP_SESSION_ID',
   'LODY_MCP_SOCKET_PATH',
   'LODY_MCP_WORKDIR',
+  'LODY_MCP_PA_SESSION',
+  'LODY_MCP_BOARD_ID',
   'LODY_PREVIEW_MCP_MACHINE_ID',
   'LODY_PREVIEW_MCP_WORKSPACE_ID',
   'LODY_PREVIEW_MCP_SESSION_ID',
@@ -275,6 +277,7 @@ describe('lody MCP server internals', () => {
     process.env.LODY_MCP_WORKDIR = '/workdir';
 
     expect(getSessionContext()).toEqual({
+      paSession: false,
       machineId: 'machine',
       workspaceId: 'workspace',
       sessionId: 'session',
@@ -291,6 +294,7 @@ describe('lody MCP server internals', () => {
     process.env.LODY_PREVIEW_MCP_WORKDIR = '/legacy-workdir';
 
     expect(getSessionContext()).toEqual({
+      paSession: false,
       machineId: 'legacy-machine',
       workspaceId: 'legacy-workspace',
       sessionId: 'legacy-session',
@@ -312,6 +316,7 @@ describe('lody MCP server internals', () => {
     process.env.LODY_PREVIEW_MCP_WORKDIR = '/legacy-workdir';
 
     expect(getSessionContext()).toEqual({
+      paSession: false,
       machineId: 'machine',
       workspaceId: 'workspace',
       sessionId: 'session',

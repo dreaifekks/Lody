@@ -345,7 +345,9 @@ export function useThreadLocation(session: SessionMeta | null): string | undefin
       ? ({ ...machine?.localProjects, ...localProjectsOf(rows.get(session.machineId)) }[
           project.localProjectId
         ]?.name ?? undefined)
-      : project.repoFullName.split('/').pop();
+      : (project.kind === 'gitlab' ? project.remoteRepo.repoPath : project.repoFullName)
+          .split('/')
+          .pop();
   return [machine?.name ?? session.machineId, name].filter(Boolean).join(' · ');
 }
 

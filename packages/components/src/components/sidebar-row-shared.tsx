@@ -27,8 +27,10 @@ import {
   CornerLeftUp,
   Github,
   GitBranch,
+  GitBranchPlus,
   Hand,
   MoreHorizontal,
+  Unlink,
   X,
   type LucideIcon,
 } from 'lucide-react';
@@ -54,7 +56,12 @@ import { Badge } from '@lody/ui/badge';
 import { mergeableBadgeTheme } from './sidebar-mergeable-badge.stylex';
 import { ContextMenu } from '@lody/ui/context-menu';
 import { Skeleton } from '@lody/ui/skeleton';
-import { PR_STATUS_META } from '@/components/sessions/pull-request-badge';
+import {
+  getGitHostPresentation,
+  resolveGitHostPresentationFromUrl,
+  type GitHostIconComponent,
+} from '@/lib/git-host-presentation';
+import type { GitHostKind } from '@lody/shared';
 import { SidebarConfirmArchiveButton } from '@/components/sidebar-confirm-archive-button';
 import { CachedAvatarImg } from '@/components/cached-avatar-img';
 import { UserAvatar } from '@/components/user-avatar';
@@ -198,6 +205,7 @@ const rowParts = stylex.create({
       default: null,
       [GROUP_HOVER]: { '@media (hover: hover)': 'auto' },
       [GROUP_OPEN]: 'auto',
+      ':focus-visible': 'auto',
     },
   },
   fade: {
@@ -239,14 +247,18 @@ const rowParts = stylex.create({
       default: 0,
       [GROUP_HOVER]: { '@media (hover: hover)': 1 },
       [GROUP_OPEN]: 1,
+      ':focus-visible': 1,
     },
     pointerEvents: {
       default: 'none',
       [GROUP_HOVER]: { '@media (hover: hover)': 'auto' },
       [GROUP_OPEN]: 'auto',
+      ':focus-visible': 'auto',
     },
   },
-  hoverActionFocus: { boxShadow: { default: null, ':focus-visible': 'none' } },
+  hoverActionFocus: {
+    boxShadow: { default: null, ':focus-visible': 'inset 0 0 0 2px hsl(var(--sidebar-ring))' },
+  },
   verdictSuccess: { color: themeColors.statusSuccess },
   verdictFailure: { color: themeColors.destructive },
   verdictWarning: { color: themeColors.statusWarning },
@@ -412,6 +424,16 @@ const rowParts = stylex.create({
   },
   /** The tree row's trailing slot. */
   treeAction: { marginRight: themeSpace[2], flexShrink: 0 },
+  loadingStatus: {
+    position: 'absolute',
+    width: 1,
+    height: 1,
+    padding: 0,
+    margin: -1,
+    overflow: 'hidden',
+    clipPath: 'inset(50%)',
+    whiteSpace: 'nowrap',
+  },
   listStack: { display: 'flex', flexDirection: 'column' },
   listSpacing: { marginBottom: { default: themeSpace[2.5], ':last-child': 0 } },
   /** The tree trunk's own pixel: it owns the list's 1px gap. */
@@ -510,7 +532,7 @@ function MaskedPrCiIcon({
   verdict,
   className,
 }: {
-  BaseIcon: LucideIcon;
+  BaseIcon: GitHostIconComponent;
   VerdictIcon: LucideIcon | null;
   baseToneClassName: string;
   verdict: PrCiVerdict;
@@ -660,9 +682,10 @@ export function SessionSendProgressRing({
 /**
  * ③ The 14px status mark, rendered at the row's TRAILING edge inside
  * {@link SidebarRowEndSlot}. Single-mark priority:
- * `sendFailed > waitingPermission > needsAttention > isWorking > sending > hasUnread`. A failed
- * local send outranks everything because nothing else will retry it; an upload
- * in progress yields to the agent's own activity. Returns `null` when the
+ * `sendFailed > waitingPermission > needsAttention > isWorking > sending > hasFailedTurn > hasUnread`. A failed
+ * local send outranks everything because nothing else will retry it; live agent activity
+ * (`waitingPermission`, `isWorking`) outranks an unseen failed turn so active work in another
+ * tab is never masked. Returns `null` when the
  * session is idle and read, which is what lets the end slot fall back to its
  * resting metric cluster (diff / worktree / PR) — a row shows one or the other,
  * never both.
@@ -681,12 +704,14 @@ export function SessionRowStatusIndicator({
   isWorking,
   isBackgroundWorking,
   workingStill,
+  hasFailedTurn,
   hasUnreadMessages,
   sendState,
   sendProgress,
   sendLabel,
   prMergePhase,
   prMergeLabel,
+  statusLabel,
 }: {
   isWaitingPermission?: boolean;
   /** Something Lody ran for this session stopped and needs the person (Auto delivery). */
@@ -696,6 +721,8 @@ export function SessionRowStatusIndicator({
   isBackgroundWorking?: boolean;
   /** Draw the working grid without motion (`useStillWorkingMark`). */
   workingStill?: boolean;
+  /** Latest finished turn failed and has not been closed or viewed yet. */
+  hasFailedTurn?: boolean;
   hasUnreadMessages?: boolean;
   /** Renderer-local state of this session's held (in-memory) sends. */
   sendState?: SessionSendState | null;
@@ -705,30 +732,35 @@ export function SessionRowStatusIndicator({
   sendLabel?: string;
   prMergePhase?: Exclude<SessionPrMergePhase, 'merged'> | null;
   prMergeLabel?: string;
+  /** Fallback accessible label & hover title (e.g. folded children summary). */
+  statusLabel?: string;
 }) {
   const lowStimulusMode = useAtomValue(lowStimulusModeEnabledAtom);
   let icon: ReactNode = null;
   let label: string | undefined;
   const backgroundOnly = isBackgroundWorking === true;
   const activeWorking = isWorking === true && !backgroundOnly;
+  let showingFailedTurn = false;
 
   if (sendState === 'failed') {
     icon = <CircleAlert {...stylex.props(rowParts.destructiveGlyph)} strokeWidth={2.25} />;
-    label = sendLabel;
+    label = sendLabel ?? statusLabel;
   } else if (prMergePhase === 'failed') {
     icon = <CircleAlert {...stylex.props(rowParts.destructiveGlyph)} strokeWidth={2.25} />;
-    label = prMergeLabel;
+    label = prMergeLabel ?? statusLabel;
   } else if (isWaitingPermission === true) {
     icon = <Hand {...stylex.props(rowParts.primaryGlyph)} />;
+    label = statusLabel;
   } else if (needsAttention === true && !activeWorking && !backgroundOnly) {
     icon = <CircleAlert {...stylex.props(rowParts.warningGlyph)} strokeWidth={2.25} />;
+    label = statusLabel;
   } else if (!activeWorking && !backgroundOnly && sendState === 'sending') {
     icon = <SessionSendProgressRing progress={sendProgress} />;
-    label = sendLabel;
+    label = sendLabel ?? statusLabel;
   } else if (!activeWorking && !backgroundOnly && prMergePhase === 'merging') {
     icon = <SessionSendProgressRing xstyle={rowParts.prMerged} />;
     label = prMergeLabel;
-  } else if (activeWorking || backgroundOnly || hasUnreadMessages === true) {
+  } else if (activeWorking || backgroundOnly || (hasUnreadMessages === true && !hasFailedTurn)) {
     // Working grid, background breathing ring, working → unread "done" transition,
     // and unread dot share one component so it stays mounted across changes.
     icon = (
@@ -741,6 +773,11 @@ export function SessionRowStatusIndicator({
         xstyle={rowParts.primary}
       />
     );
+    label = statusLabel;
+  } else if (hasFailedTurn === true) {
+    icon = <CircleAlert {...stylex.props(rowParts.destructiveGlyph)} strokeWidth={2.25} />;
+    label = statusLabel;
+    showingFailedTurn = true;
   }
 
   if (!icon) return null;
@@ -750,6 +787,7 @@ export function SessionRowStatusIndicator({
       data-session-row-indicator=""
       data-session-send-state={sendState ?? undefined}
       data-session-pr-merge-phase={prMergePhase ?? undefined}
+      data-session-failed-turn={showingFailedTurn ? '' : undefined}
       role={label ? 'img' : undefined}
       aria-label={label}
       title={label}
@@ -766,11 +804,13 @@ function hasSessionRowStatus({
   needsAttention,
   isWorking,
   isBackgroundWorking,
+  hasFailedTurn,
   hasUnreadMessages,
   sendState,
   prMergePhase,
 }: SessionRowStatusFlags & {
   needsAttention?: boolean;
+  hasFailedTurn?: boolean;
   prMergePhase?: Exclude<SessionPrMergePhase, 'merged'> | null;
 }): boolean {
   return Boolean(
@@ -778,6 +818,7 @@ function hasSessionRowStatus({
     needsAttention ||
     isWorking ||
     isBackgroundWorking ||
+    hasFailedTurn ||
     hasUnreadMessages ||
     sendState ||
     prMergePhase
@@ -866,11 +907,15 @@ const SIDEBAR_PR_ICON_COMPACT_CLASS = stylex.props(rowParts.compactPr).className
 export function SessionPrIcon({
   prStatus,
   prCiState,
+  provider,
+  prUrl,
   compact = false,
   className,
 }: {
   prStatus: PrStatus;
   prCiState?: SessionPullRequestCiState | null;
+  provider?: GitHostKind | null;
+  prUrl?: string | null;
   /**
    * Sidebar rows: a 12px mark (14px with a CI verdict) at reduced saturation, so
    * the GitHub status hues stay readable without outshining the titles.
@@ -878,7 +923,10 @@ export function SessionPrIcon({
   compact?: boolean;
   className?: string;
 }) {
-  const meta = PR_STATUS_META[prStatus] ?? PR_STATUS_META.open;
+  const presentation = provider
+    ? getGitHostPresentation(provider)
+    : resolveGitHostPresentationFromUrl(prUrl);
+  const meta = presentation.getStatusVisual(prStatus);
   const BaseIcon = meta.icon;
   const toneClassName =
     stylex.props(
@@ -1073,6 +1121,40 @@ export function SessionRowOpenedByMenuItems({
           onClick={opener.onToggle}
         >
           {opener.label}
+        </ContextMenu.Item>
+      ) : null}
+    </>
+  );
+}
+
+/**
+ * Context-menu actions for adjusting a root conversation's logical parent
+ * (`SessionMeta.parentConversationId`): attach/change parent via the picker
+ * dialog, or detach an attached conversation as standalone.
+ */
+export function SessionRowParentMenuItems({
+  hasParent,
+  onSetParent,
+  onDetachParent,
+}: {
+  hasParent: boolean;
+  onSetParent?: () => void;
+  onDetachParent?: () => void;
+}) {
+  const { t } = useTranslation();
+  if (!onSetParent && !(hasParent && onDetachParent)) return null;
+  return (
+    <>
+      {onSetParent ? (
+        <ContextMenu.Item icon={GitBranchPlus} onClick={onSetParent}>
+          {hasParent
+            ? t('sessions.contextMenu.changeParentConversation', 'Change parent conversation…')
+            : t('sessions.contextMenu.setParentConversation', 'Set parent conversation…')}
+        </ContextMenu.Item>
+      ) : null}
+      {hasParent && onDetachParent ? (
+        <ContextMenu.Item icon={Unlink} onClick={onDetachParent}>
+          {t('sessions.contextMenu.detachFromParent', 'Detach as standalone')}
         </ContextMenu.Item>
       ) : null}
     </>
@@ -1283,8 +1365,10 @@ export function SidebarRowEndSlot({
   needsAttention,
   isWorking,
   isBackgroundWorking,
+  hasFailedTurn,
   hasUnreadMessages,
   familyActivity,
+  foldedChildrenActivity,
   restIcon,
   menu,
   archive,
@@ -1302,9 +1386,12 @@ export function SidebarRowEndSlot({
   needsAttention?: boolean;
   isWorking?: boolean;
   isBackgroundWorking?: boolean;
+  hasFailedTurn?: boolean;
   hasUnreadMessages?: boolean;
   /** A folded family: draws its one mark in place of the row's own flags. */
   familyActivity?: SidebarGroupActivity;
+  /** Status of hidden sub-conversations when this opener row is folded. */
+  foldedChildrenActivity?: SidebarGroupActivity | null;
   restIcon?: ReactNode;
   /** The hover-revealed ⋯ menu (`SessionRowMenuButton`), pinned left of Archive. */
   menu?: ReactNode;
@@ -1319,6 +1406,12 @@ export function SidebarRowEndSlot({
   const backgroundOnly = familyActivity
     ? familyActivity.working === 0 && (familyActivity.background ?? 0) > 0
     : isBackgroundWorking === true;
+  const foldedDescription = useSidebarGroupActivityDescription(foldedChildrenActivity);
+  const foldedFlags = sidebarGroupActivityToStatusFlags(foldedChildrenActivity);
+
+  const effectiveFailedTurn = familyActivity
+    ? familyActivity.failedTurn > 0
+    : hasFailedTurn === true || foldedFlags.hasFailedTurn;
   // The end slot outlives the status mark, so the hand-over hold lives here.
   // Hold only foreground working so a silent background wait never flashes WorkingGrid.
   const drawForegroundWorking = useWorkingHandOver(foregroundWorking, unread === true);
@@ -1328,6 +1421,10 @@ export function SidebarRowEndSlot({
   const shortcut = useSidebarRowShortcut(sessionId);
   const sendLabel = useSessionSendLabel(sendStatus);
   const prMergeLabel = useSessionPrMergeLabel(prMergeStatus);
+  const effectiveSendState: SessionSendState | null =
+    sendStatus?.state === 'failed' || foldedFlags.sendState === 'failed'
+      ? 'failed'
+      : (sendStatus?.state ?? foldedFlags.sendState);
   const activePrMergePhase =
     prMergeStatus?.phase === 'merging' || prMergeStatus?.phase === 'failed'
       ? prMergeStatus.phase
@@ -1338,12 +1435,27 @@ export function SidebarRowEndSlot({
       : familyActivity.sending
         ? 'sending'
         : null
-    : sendStatus?.state;
+    : effectiveSendState;
   const effectiveBackgroundOnly = !drawForegroundWorking && backgroundOnly;
+  // Only attribute the indicator's hover/aria label to folded children when their
+  // winning priority matches or outranks the parent's own mark.
+  const ownPriority = sessionRowStatusPriority({
+    isWaitingPermission,
+    isWorking,
+    hasFailedTurn,
+    hasUnreadMessages,
+    sendState: sendStatus?.state ?? null,
+  });
+  const foldedPriority = sessionRowStatusPriority(foldedFlags);
+  const statusLabel =
+    foldedDescription && foldedPriority > 0 && foldedPriority >= ownPriority
+      ? foldedDescription
+      : undefined;
   const showStatus =
     !shortcut &&
     hasSessionRowStatus({
       isWaitingPermission: waiting,
+      hasFailedTurn: effectiveFailedTurn,
       needsAttention,
       isWorking: drawForegroundWorking || effectiveBackgroundOnly,
       isBackgroundWorking: effectiveBackgroundOnly,
@@ -1356,6 +1468,7 @@ export function SidebarRowEndSlot({
   ) : showStatus ? (
     <SessionRowStatusIndicator
       isWaitingPermission={waiting}
+      hasFailedTurn={effectiveFailedTurn}
       needsAttention={needsAttention}
       isWorking={drawForegroundWorking || effectiveBackgroundOnly}
       isBackgroundWorking={effectiveBackgroundOnly}
@@ -1366,6 +1479,7 @@ export function SidebarRowEndSlot({
       sendLabel={sendLabel}
       prMergePhase={activePrMergePhase}
       prMergeLabel={prMergeLabel}
+      statusLabel={statusLabel}
     />
   ) : prMergeStatus?.phase === 'merged' ? (
     <SessionPrIcon compact prStatus="merged" />
@@ -1433,15 +1547,16 @@ export type SessionRowStatusFlags = {
   isWaitingPermission?: boolean;
   isWorking?: boolean;
   isBackgroundWorking?: boolean;
+  hasFailedTurn?: boolean;
   hasUnreadMessages?: boolean;
   sendState?: SessionSendState | null;
 };
 
 /**
- * What a folded group hides, counted by the mark each hidden row would draw:
- * a row counts once, under its own priority
- * (`failed > waiting > working > background > sending > unread`), so the numbers add up to
- * the rows that are asking for attention.
+ * What a folded group or folded opener hides, counted by the mark each hidden
+ * row would draw: a row counts once, under its own priority
+ * (`failed > waiting > working > background > sending > failedTurn > unread`), so the
+ * numbers add up to the rows that are asking for attention.
  */
 export type SidebarGroupActivity = {
   failed: number;
@@ -1449,6 +1564,7 @@ export type SidebarGroupActivity = {
   working: number;
   background?: number;
   sending: number;
+  failedTurn: number;
   unread: number;
 };
 
@@ -1457,49 +1573,93 @@ export const EMPTY_SIDEBAR_GROUP_ACTIVITY: SidebarGroupActivity = Object.freeze(
   waiting: 0,
   working: 0,
   sending: 0,
+  failedTurn: 0,
   unread: 0,
 });
 
-/**
- * Joins each row with the local send state of its session. Group summaries take
- * the progress-free `sessionSendStatesAtom` map, so a layout-level group
- * re-renders on send start, failure and completion, never on upload progress.
- */
-export function withSessionSendStates<Row extends SessionRowStatusFlags>(
-  rows: Iterable<Row>,
-  getSessionId: (row: Row) => string,
-  sendStates: Readonly<Record<string, SessionSendState>>
-): Row[] {
-  const joined: Row[] = [];
-  for (const row of rows) {
-    const sendState = sendStates[getSessionId(row)];
-    joined.push(sendState ? { ...row, sendState } : row);
-  }
-  return joined;
+export type ResolvedSessionRowStatusFlags = {
+  isWaitingPermission: boolean;
+  isWorking: boolean;
+  hasFailedTurn: boolean;
+  hasUnreadMessages: boolean;
+  sendState: SessionSendState | null;
+};
+
+/** Single authoritative conversion from aggregated counts to row status flags. */
+export function sidebarGroupActivityToStatusFlags(
+  activity: SidebarGroupActivity | null | undefined
+): ResolvedSessionRowStatusFlags {
+  return {
+    isWaitingPermission: (activity?.waiting ?? 0) > 0,
+    isWorking: (activity?.working ?? 0) > 0,
+    hasFailedTurn: (activity?.failedTurn ?? 0) > 0,
+    hasUnreadMessages: (activity?.unread ?? 0) > 0,
+    sendState: activity?.failed ? 'failed' : activity?.sending ? 'sending' : null,
+  };
 }
 
-export function summarizeSidebarGroupActivity(
-  rows: Iterable<SessionRowStatusFlags>
+function sessionRowStatusPriority(flags: SessionRowStatusFlags): number {
+  if (flags.sendState === 'failed') return 6;
+  if (flags.isWaitingPermission) return 5;
+  if (flags.isWorking) return 4;
+  if (flags.sendState === 'sending') return 3;
+  if (flags.hasFailedTurn) return 2;
+  if (flags.hasUnreadMessages) return 1;
+  return 0;
+}
+
+export function mergeSidebarGroupActivities(
+  ...activities: ReadonlyArray<SidebarGroupActivity | null | undefined>
+): SidebarGroupActivity {
+  let failed = 0;
+  let waiting = 0;
+  let working = 0;
+  let sending = 0;
+  let failedTurn = 0;
+  let unread = 0;
+  for (const activity of activities) {
+    if (!activity) continue;
+    failed += activity.failed;
+    waiting += activity.waiting;
+    working += activity.working;
+    sending += activity.sending;
+    failedTurn += activity.failedTurn;
+    unread += activity.unread;
+  }
+  if (!failed && !waiting && !working && !sending && !failedTurn && !unread) {
+    return EMPTY_SIDEBAR_GROUP_ACTIVITY;
+  }
+  return { failed, waiting, working, sending, failedTurn, unread };
+}
+
+export function summarizeSidebarGroupActivity<Row extends SessionRowStatusFlags>(
+  rows: Iterable<Row>,
+  sendStates?: Readonly<Record<string, SessionSendState>>,
+  getSessionId?: (row: Row) => string
 ): SidebarGroupActivity {
   let failed = 0;
   let waiting = 0;
   let working = 0;
   let background = 0;
   let sending = 0;
+  let failedTurn = 0;
   let unread = 0;
   for (const row of rows) {
-    if (row.sendState === 'failed') failed += 1;
+    const sendState =
+      sendStates && getSessionId ? (sendStates[getSessionId(row)] ?? row.sendState) : row.sendState;
+    if (sendState === 'failed') failed += 1;
     else if (row.isWaitingPermission) waiting += 1;
     else if (row.isWorking && !row.isBackgroundWorking) working += 1;
     else if (row.isBackgroundWorking) background += 1;
-    else if (row.sendState === 'sending') sending += 1;
+    else if (sendState === 'sending') sending += 1;
+    else if (row.hasFailedTurn) failedTurn += 1;
     else if (row.hasUnreadMessages) unread += 1;
   }
-  if (!failed && !waiting && !working && !background && !sending && !unread)
+  if (!failed && !waiting && !working && !background && !sending && !failedTurn && !unread)
     return EMPTY_SIDEBAR_GROUP_ACTIVITY;
   return background > 0
-    ? { failed, waiting, working, background, sending, unread }
-    : { failed, waiting, working, sending, unread };
+    ? { failed, waiting, working, background, sending, failedTurn, unread }
+    : { failed, waiting, working, sending, failedTurn, unread };
 }
 
 /** The activity of two folded groups shown by one header. */
@@ -1515,9 +1675,34 @@ export function addSidebarGroupActivity(
     waiting: left!.waiting + right!.waiting,
     working: left!.working + right!.working,
     ...(background > 0 ? { background } : {}),
+    failedTurn: left!.failedTurn + right!.failedTurn,
     sending: left!.sending + right!.sending,
     unread: left!.unread + right!.unread,
   };
+}
+
+export function buildFoldedChildrenActivityMap<
+  Item,
+  Row extends SessionRowStatusFlags = SessionRowStatusFlags,
+>(
+  nodes: ReadonlyArray<{ id: string; expanded: boolean; collapsedChildren?: readonly Item[] }>,
+  toRow: (item: Item) => Row,
+  sendStates?: Readonly<Record<string, SessionSendState>>,
+  getSessionId?: (row: Row) => string
+): Map<string, SidebarGroupActivity> {
+  const result = new Map<string, SidebarGroupActivity>();
+  for (const node of nodes) {
+    if (node.expanded || !node.collapsedChildren?.length) continue;
+    const summary = summarizeSidebarGroupActivity(
+      node.collapsedChildren.map(toRow),
+      sendStates,
+      getSessionId
+    );
+    if (hasSidebarGroupActivity(summary)) {
+      result.set(node.id, summary);
+    }
+  }
+  return result;
 }
 
 export function hasSidebarGroupActivity(activity: SidebarGroupActivity | null | undefined) {
@@ -1528,11 +1713,12 @@ export function hasSidebarGroupActivity(activity: SidebarGroupActivity | null | 
       activity.working ||
       activity.background ||
       activity.sending ||
+      activity.failedTurn ||
       activity.unread)
   );
 }
 
-/** "1 not sent · 1 waiting for approval · 2 working · 1 background · 1 sending · 3 unread", omitting zeros. */
+/** "1 not sent · 1 waiting for approval · 2 working · 1 background · 1 sending · 1 failed · 3 unread", omitting zeros. */
 export function useSidebarGroupActivityDescription(
   activity: SidebarGroupActivity | null | undefined
 ): string | null {
@@ -1564,6 +1750,11 @@ export function useSidebarGroupActivityDescription(
   if (activity.sending) {
     parts.push(t('sidebar.groupActivity.sending', { count: activity.sending }));
   }
+  if (activity.failedTurn) {
+    parts.push(
+      t('sidebar.groupActivity.failedTurn', '{{count}} failed', { count: activity.failedTurn })
+    );
+  }
   if (activity.unread) {
     parts.push(t('sidebar.groupActivity.unread', '{{count}} unread', { count: activity.unread }));
   }
@@ -1574,7 +1765,7 @@ export function useSidebarGroupActivityDescription(
  * The status a FOLDED group (project, repo, machine, section) draws for the
  * Sessions it hides: the one 14px mark a row would draw, in the same trailing
  * column as the rows, chosen by the rows' own priority. Folding therefore never
- * hides that something is waiting on the user, running, or finished unread —
+ * hides that something is waiting on the user, running, failed, or finished unread —
  * and an expanded group draws nothing, because its rows already say it.
  *
  * One mark, never a count or a stack: the glance answers "does anything in
@@ -1595,19 +1786,15 @@ export function SidebarGroupActivityMark({
   describe?: boolean;
 }) {
   const description = useSidebarGroupActivityDescription(activity);
-  const isWaitingPermission = (activity?.waiting ?? 0) > 0;
-  const hasUnreadMessages = (activity?.unread ?? 0) > 0;
-  const drawForegroundWorking = useWorkingHandOver((activity?.working ?? 0) > 0, hasUnreadMessages);
+  const { isWaitingPermission, isWorking, hasFailedTurn, hasUnreadMessages, sendState } =
+    sidebarGroupActivityToStatusFlags(activity);
+  const drawForegroundWorking = useWorkingHandOver(isWorking, hasUnreadMessages, hasFailedTurn);
   const isBackgroundOnly = !drawForegroundWorking && (activity?.background ?? 0) > 0;
-  const sendState: SessionSendState | null = activity?.failed
-    ? 'failed'
-    : activity?.sending
-      ? 'sending'
-      : null;
   const hasStatus = hasSessionRowStatus({
     isWaitingPermission,
     isWorking: drawForegroundWorking || isBackgroundOnly,
     isBackgroundWorking: isBackgroundOnly,
+    hasFailedTurn,
     hasUnreadMessages,
     sendState,
   });
@@ -1627,6 +1814,7 @@ export function SidebarGroupActivityMark({
           isWaitingPermission={isWaitingPermission}
           isWorking={drawForegroundWorking || isBackgroundOnly}
           isBackgroundWorking={isBackgroundOnly}
+          hasFailedTurn={hasFailedTurn}
           hasUnreadMessages={hasUnreadMessages}
           sendState={sendState}
         />
@@ -1980,12 +2168,16 @@ export function SidebarListSkeleton({
   showHeaderIcon?: boolean;
   sectionClassName?: string;
 }) {
+  const { t } = useTranslation();
   return (
     <div
       className={cn(stylex.props(rowParts.listStack, xstyle).className, className)}
       style={stylex.props(rowParts.listStack, xstyle).style}
       data-sidebar-loading-skeleton=""
     >
+      <span role="status" {...stylex.props(rowParts.loadingStatus)}>
+        {t('common.loading', 'Loading…')}
+      </span>
       <div className={cn(stylex.props(rowParts.skeletonSection).className, sectionClassName)}>
         <div className={cn('group', stylex.props(rowParts.skeletonHeaderRow).className)}>
           <div {...stylex.props(rowParts.skeletonHeader)}>

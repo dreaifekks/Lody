@@ -80,7 +80,8 @@ export interface McpAuthenticationIO {
     job: McpRelayRequest,
     url: string,
     headers: Record<string, string>,
-    signal: AbortSignal
+    signal: AbortSignal,
+    failureHandling?: 'relay' | 'caller'
   ): Promise<Response | undefined>;
 }
 
@@ -378,7 +379,7 @@ export function makeMcpAuthenticationIO(forward: typeof fetch = fetch): McpAuthe
       });
       return { record, url: redirect, verifier, discovery };
     },
-    forward: async (job, url, credentials, signal) => {
+    forward: async (job, url, credentials, signal, failureHandling = 'relay') => {
       const { request, response } = job;
       const disconnected = new AbortController();
       const abort = () => disconnected.abort();
@@ -414,8 +415,21 @@ export function makeMcpAuthenticationIO(forward: typeof fetch = fetch): McpAuthe
           credentials: 'omit',
         });
         if (!result.ok) {
-          await result.body?.cancel();
-          return result;
+          await result.body?.cancel().catch(() => undefined);
+          if (result.status === 401 || failureHandling === 'caller') return result;
+          if (response.writableEnded || response.destroyed) return undefined;
+          const bodyless = result.status === 204 || result.status === 205 || result.status === 304;
+          const failure = new Headers({
+            'cache-control': 'no-store',
+            ...(bodyless ? {} : { 'content-type': 'text/plain' }),
+          });
+          for (const name of ['allow', 'mcp-session-id', 'mcp-protocol-version']) {
+            const value = result.headers.get(name);
+            if (value) failure.set(name, value);
+          }
+          response.writeHead(result.status, Object.fromEntries(failure));
+          response.end(bodyless ? undefined : `MCP upstream responded with HTTP ${result.status}.`);
+          return undefined;
         }
         const outgoing = new Headers({ 'cache-control': 'no-store' });
         for (const name of ['content-type', 'mcp-session-id', 'mcp-protocol-version']) {

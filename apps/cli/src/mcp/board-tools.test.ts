@@ -280,6 +280,7 @@ describe('Board line MCP tools (expand & pin)', () => {
       workspace: { id: WORKSPACE },
       manager: {
         syncFlockDocOrThrow: async () => {},
+        openIdleSessionReader: async () => null,
         getOrCreateSessionDoc: async (id: SessionId) => {
           if (id !== ('coordinator' as SessionId)) throw new Error(`unexpected doc ${id}`);
           return { sessionData: coordinatorSessionData };
