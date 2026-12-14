@@ -481,6 +481,27 @@ afterEach(async () => {
 });
 
 describe('LodyOperationCoordinator', () => {
+  it('reads requester handles only from the active coordinator connection', async () => {
+    const h = await makeHarness();
+    const handles = () => h.coordinator.listRequesterHandles(h.requesterSessionId, TEST_NOW_MS);
+    expect(handles()).toEqual([]);
+    h.coordinator.start();
+    try {
+      await h.coordinator.idle();
+      expect(handles()).toEqual([
+        {
+          operationId: 'review-round-1',
+          kind: 'session_chat',
+          status: 'active',
+          sessionIds: [h.targetSessionId],
+        },
+      ]);
+    } finally {
+      await h.coordinator.stop();
+    }
+    expect(handles()).toEqual([]);
+  });
+
   it.each(['open', 'activate', 'watch'])(
     'degrades after %s failure and recovers without restarting',
     async (boundary) => {

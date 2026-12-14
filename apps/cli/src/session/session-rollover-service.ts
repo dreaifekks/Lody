@@ -264,6 +264,7 @@ export type SessionRolloverColdSummarizer = (args: {
   readonly meta?: SessionMeta;
   readonly prompt: string;
   readonly signal?: AbortSignal;
+  readonly requireAgentConfig?: boolean;
 }) => Promise<string | null>;
 
 const COLD_ROLLOVER_SUMMARY_TIMEOUT_MS = 45_000;
@@ -300,7 +301,7 @@ export function createIsolatedColdRolloverSummarizer(deps: {
   const shutdownAgent = deps.shutdownAgent ?? shutdownLocalAcpAgent;
   const timeoutMs = deps.timeoutMs ?? COLD_ROLLOVER_SUMMARY_TIMEOUT_MS;
 
-  return async ({ sessionId, meta, prompt, signal }) => {
+  return async ({ sessionId, meta, prompt, signal, requireAgentConfig }) => {
     if (signal?.aborted || !meta?.cliType || !meta.agentType) {
       return null;
     }
@@ -361,6 +362,7 @@ export function createIsolatedColdRolloverSummarizer(deps: {
             logger: deps.logger,
           })
         );
+        if (requireAgentConfig && resolved.source !== 'agent-config') return null;
         launchConfig = resolved.config;
       } catch (error) {
         if (!localAbort.signal.aborted) {

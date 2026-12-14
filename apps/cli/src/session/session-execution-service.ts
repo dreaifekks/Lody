@@ -22,6 +22,7 @@ import {
 } from './board-compact-reinject';
 import { extractTextFromAgentResponse } from '@/agent/response-utils';
 import { extractVisibleTurnText } from '@/orchestration/board-fold-opening';
+import { isPaRolloverCommand, paSegmentPositions } from '@/orchestration/pa-segment-history';
 import {
   createMemorySessionRolloverStore,
   type SessionRolloverState,
@@ -245,6 +246,7 @@ import {
   assertManagedCodexProfileConfig,
   createReplayPromptBuilder,
   decideSessionAutoRollover,
+  sessionRolloverThreshold,
   type ReplayPromptBuilderOptions,
   hasEmptyModelSelectOption,
   hasManagedAccountProfile,
@@ -269,7 +271,7 @@ import {
   createLocalProjectBranchSelector,
   localProjectsLegacy,
 } from '@lody/shared/node/local-project';
-import { findProgressMessageId } from '@lody/shared/session-data';
+import { findProgressMessageId, type HistoryQueryRow } from '@lody/shared/session-data';
 import { stat } from 'node:fs/promises';
 import { join as joinPath } from 'node:path';
 import {
@@ -2214,20 +2216,39 @@ export class SessionExecutionService {
         rolloverState?.degradedByNativeCompact && !rolloverState.pendingSwitch
       );
 
+      const usage = freshMeta.contextWindowUsage;
+      const delegatedHistory =
+        freshMeta.openedBySessionId &&
+        (isPostCompactRecovery || (usage && usage.used >= sessionRolloverThreshold(usage.size)))
+          ? await backend.readHistory()
+          : undefined;
+      const isDelegatedWorker =
+        delegatedHistory !== undefined &&
+        !delegatedHistory.some(
+          (entry) => entry.role === 'user' && classifyPaUserTurn(entry).kind === 'human'
+        );
+
       let sealReason: 'proactive_threshold' | 'post_compact_recovery';
       let usedBefore: number | undefined;
       if (isPostCompactRecovery) {
         // Automatic cold Loro recovery after mid-turn native auto-compact:
         // defer cleanly (retaining `degradedByNativeCompact: true`) whenever a
         // safety gate blocks sealing on this boundary.
-        if (isGoalActive || hasPinnedNativeSessionId || hasNativeWork || hasQueuedUserMessages) {
+        if (
+          isDelegatedWorker ||
+          isGoalActive ||
+          hasPinnedNativeSessionId ||
+          hasNativeWork ||
+          hasQueuedUserMessages
+        ) {
           return;
         }
         sealReason = 'post_compact_recovery';
         usedBefore = freshMeta.contextWindowUsage?.used;
       } else {
         const decision = decideSessionAutoRollover({
-          usage: freshMeta.contextWindowUsage,
+          usage,
+          isDelegatedWorker,
           usedAfterLastRollover: rolloverState?.usedAfterLastRollover,
           isBoardCoordinator: freshMeta.boardRole === 'coordinator',
           isGoalActive,
@@ -2248,7 +2269,7 @@ export class SessionExecutionService {
         return;
       }
 
-      const fullHistory = await backend.readHistory();
+      const fullHistory = delegatedHistory ?? (await backend.readHistory());
       const dividerTimestamps = new Map<string, string>();
       const autoSealController = new AbortController();
       runtime.autoRolloverSealing = true;
@@ -8414,12 +8435,29 @@ export class SessionExecutionService {
   private async buildHistoryReplay(
     sessionDoc: SessionDocument,
     excludeTurnId?: string,
-    options?: ReplayPromptBuilderOptions
-  ): Promise<ReplayPromptResult> {
+    options?: ReplayPromptBuilderOptions,
+    priorRows?: readonly HistoryQueryRow[]
+  ): Promise<ReplayPromptResult & { hasPaOpening?: boolean }> {
     const backend = await this.getSessionBackend(sessionDoc, sessionDoc.sessionId);
-    // Hard Trap #2: once a session has rolled over to a newer node, replay only
-    // the bounded current-node opening plus turns after `lastSealedTurnId`,
-    // never dumping 100k of pre-rollover history back into the model.
+    if (this.deps.paRuntime && (await this.isPaSessionId(sessionDoc.sessionId))) {
+      const { tree, afterTurnId } = await this.deps.paRuntime.readLineHead();
+      const hasPaOpening = tree.byId.size > 0;
+      const createBuilder = () => createReplayPromptBuilder({ ...options, excludeTurnId });
+      const rows = priorRows ?? (await backend.readHistoryQuery());
+      const ids = paSegmentPositions(rows, { afterTurnId, excludeTurnId, mode: 'replay' }).map(
+        (index) => rows[index]?.id
+      );
+      if (!ids.length || (hasPaOpening && !afterTurnId)) {
+        return { ...createBuilder().finish(), hasPaOpening };
+      }
+      const { builder } = await backend.foldHistory(
+        () => ({ builder: createBuilder(), remaining: new Set(ids) }),
+        ({ builder, remaining }, entry) => {
+          if (remaining.delete(entry.id) && !isPaRolloverCommand(entry)) builder.add(entry);
+        }
+      );
+      return { ...builder.finish(), hasPaOpening };
+    }
     const rolloverState = await this.sessionRollover
       .getState(sessionDoc.sessionId)
       .catch(() => undefined);
@@ -8475,11 +8513,12 @@ export class SessionExecutionService {
     replayOptions?: ReplayPromptBuilderOptions;
   }): Promise<ReplayPromptResult | undefined> {
     const { sessionId, sessionDoc, userTurnId, meta, replayOptions } = args;
-    if (!userTurnId || !this.hasPriorCreateHistory(meta, userTurnId)) {
-      return undefined;
-    }
-
     try {
+      if (!userTurnId || !this.hasPriorCreateHistory(meta, userTurnId)) {
+        if (!this.deps.paRuntime || !(await this.isPaSessionId(sessionId))) return undefined;
+        const replay = await this.buildHistoryReplay(sessionDoc, userTurnId, replayOptions);
+        return replay.stats.messagesIncluded > 0 ? replay : undefined;
+      }
       const replayHistory = await this.waitForReplayableHistory({
         sessionId,
         sessionDoc,
@@ -8496,8 +8535,14 @@ export class SessionExecutionService {
         );
         return undefined;
       }
-      const replay = await this.buildHistoryReplay(sessionDoc, userTurnId, replayOptions);
+      const replay = await this.buildHistoryReplay(
+        sessionDoc,
+        userTurnId,
+        replayOptions,
+        replayHistory
+      );
       if (replay.stats.messagesIncluded === 0) {
+        if (replay.hasPaOpening) return undefined;
         this.deps.logger.warn(
           `[${sessionId}] Continuing create without history replay; replay contained no messages`
         );
@@ -9086,6 +9131,7 @@ export class SessionExecutionService {
     // Set when this turn restored the native session by id, so its replay is the
     // native history and may hold turns written outside Lody.
     let restoredNativeSessionId: ACPSessionId | undefined;
+    let restoredFreshAcpSession = false;
     // Tracks the effective ACP resume target for this turn; updated when lazy
     // rollover commits a fresh node so stale-ACP disconnect retries target the new node.
     let effectiveResumeSessionId: ACPSessionId | undefined = acpSessionConfig.resume;
@@ -9380,7 +9426,12 @@ export class SessionExecutionService {
         // Build the replay before creating the fresh ACP session so the
         // first `setACPSessionId` write atomically marks `acpSessionReplaced`.
         let preCreateReplayResult: ReplayPromptResult | null = null;
-        if (!resumeSessionId && !effectiveFreshAgentSession) {
+        if (
+          !deferSwitchPersistence &&
+          restorePlan.kind === 'fresh' &&
+          (!effectiveFreshAgentSession ||
+            (yield* self.tryPromise(() => self.isPaSessionId(sessionId))))
+        ) {
           const candidateReplay = yield* self.tryPromise(() =>
             self.buildHistoryReplay(sessionDoc, message.userTurnId)
           );
@@ -9433,6 +9484,8 @@ export class SessionExecutionService {
         yield* ctx.abortIfCancelled({ terminateSession: true });
         const actual = restoredSession.acpSessionId ?? null;
         const requested = restorePlan.kind === 'resume' ? restorePlan.acpSessionId : undefined;
+        restoredFreshAcpSession =
+          restorePlan.kind === 'fresh' || (restorePlan.kind === 'resume' && actual !== requested);
         if (actual && requested !== actual) self.markUnderlyingAcpSessionRebuilt(sessionId, actual);
         if (requested && actual === requested) restoredNativeSessionId = requested;
         if (pinnedNativeSessionId && actual !== pinnedNativeSessionId)
@@ -9449,6 +9502,17 @@ export class SessionExecutionService {
             usedHistoryReplay = false;
           }
         } else if (restorePlan.kind === 'resume') {
+          if (
+            restoredFreshAcpSession &&
+            self.deps.paRuntime &&
+            (yield* self.tryPromise(() => self.isPaSessionId(sessionId)))
+          ) {
+            const delta = yield* self.tryPromise(() =>
+              self.buildHistoryReplay(sessionDoc, message.userTurnId)
+            );
+            usedHistoryReplay = delta.stats.messagesIncluded > 0;
+            replayPromptResult = usedHistoryReplay ? delta : null;
+          }
           self.deps.logger.debug(
             `[${sessionId}] Session restore result (requestedAcpSessionId=${restorePlan.acpSessionId} actualAcpSessionId=${actual ?? 'null'} resumed=${actual === restorePlan.acpSessionId ? 'yes' : 'no'})`
           );
@@ -9518,11 +9582,19 @@ export class SessionExecutionService {
               const fallbackReplay =
                 replayHistory.length > 0
                   ? yield* self.tryPromise(() =>
-                      self.buildHistoryReplay(sessionDoc, message.userTurnId)
+                      self.buildHistoryReplay(
+                        sessionDoc,
+                        message.userTurnId,
+                        undefined,
+                        replayHistory
+                      )
                     )
                   : null;
 
-              if (!fallbackReplay || fallbackReplay.stats.messagesIncluded === 0) {
+              if (
+                !fallbackReplay ||
+                (!fallbackReplay.hasPaOpening && fallbackReplay.stats.messagesIncluded === 0)
+              ) {
                 // A session that had a resumable ACP session necessarily had
                 // prior turns, so an empty local history means this machine's
                 // history CRDT has not caught up rather than that the
@@ -9563,8 +9635,9 @@ export class SessionExecutionService {
                 );
                 ctx.bindSession(fallbackSession);
                 yield* ctx.abortIfCancelled({ terminateSession: true });
-                usedHistoryReplay = true;
-                replayPromptResult = fallbackReplay;
+                restoredFreshAcpSession = true;
+                usedHistoryReplay = fallbackReplay.stats.messagesIncluded > 0;
+                replayPromptResult = usedHistoryReplay ? fallbackReplay : null;
                 if (
                   dispatchOptions?.dispatchSource !== 'maintenance' &&
                   (preTurnMeta?.boardId ?? meta?.boardId)
@@ -9938,6 +10011,16 @@ export class SessionExecutionService {
                   );
                 }
               }
+              const pa = self.deps.paRuntime;
+              if (
+                pa &&
+                preparedPaRound &&
+                !preparedPaRound.injectedOpening &&
+                restoredFreshAcpSession
+              ) {
+                const opening = yield* self.tryPromise(() => pa.rebuildFoldOpening(sessionId));
+                retryPromptBlocks = [{ type: 'text', text: opening }, ...retryPromptBlocks];
+              }
 
               runtime.promptFailed = false;
               yield* abortIfCancelled();
@@ -10063,7 +10146,8 @@ export class SessionExecutionService {
             paReplyTo: runtime.invocation?.inputConfig?.paReplyTo,
             channel: runtime.invocation?.inputConfig?.paChannel,
             tgMessageId: runtime.invocation?.inputConfig?.paTgMessageId,
-            freshAcpSession: freshAgentSession || justRolledOverInThisTurn,
+            freshAcpSession:
+              restoredFreshAcpSession || freshAgentSession || justRolledOverInThisTurn,
           })
         );
         preparedPaRound = prepared;
@@ -10543,10 +10627,11 @@ export class SessionExecutionService {
             let paFoldFailed = false;
             if (self.deps.paRuntime) {
               const foldError = yield* self
-                .tryPromise(() =>
+                .tryPromise((signal) =>
                   self.deps.paRuntime!.foldCurrentSegment(sessionId, {
                     trigger: 'manual',
                     excludeTurnId: executionUserTurnId,
+                    signal,
                   })
                 )
                 .pipe(

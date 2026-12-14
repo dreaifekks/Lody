@@ -7,7 +7,11 @@ import {
   type SessionMeta,
   type SessionTurnInputConfig,
 } from '@lody/shared';
-import type { AutomationOrigin, ConditionObservation } from '@lody/shared/automations';
+import type {
+  AutomationOrigin,
+  AutomationWait,
+  ConditionObservation,
+} from '@lody/shared/automations';
 import type { LoroDocumentManager } from '@/lib/loro/doc';
 import { buildSessionArchiveMetaPatch } from '@/commands/session';
 import { createSessionBackend } from './session-backend';
@@ -39,6 +43,17 @@ export class SessionAutomationAuthority {
   ) {}
 
   private observations: import('./automation-observations').AutomationObservationSink | undefined;
+  /** Supplied only while the host owns the workspace ledger. */
+  listWaitHandles?: (
+    sessionId: SessionId,
+    sinceMs: number
+  ) => readonly {
+    waitId: string;
+    key?: string;
+    state: AutomationWait['state'];
+    reason?: string;
+    registeredAt: number;
+  }[];
   private pendingAutomationWork:
     | ((sessionId: SessionId, excludingInvocationId?: string) => boolean)
     | undefined;

@@ -64,6 +64,14 @@ embedded clients pass them at startup, while local builds do not require them.
   sensitive-field exclusion and list/get behavior shared by MCP and CLI.
   List inputs are validated here against resource-specific allowlists derived from
   the shared query schema; the CLI only translates flags and resolves selectors.
+  Agent configs and create options share the same quota calculation. A general
+  limit constrains every model. Model scopes and family labels such as
+  `Claude and GPT models` identify independent pools. Duration labels such as
+  `Weekly` carry no family information. Within a pool the latest future reset
+  of an exhausted window controls availability. A Role follows its pinned model.
+  An unpinned config remains usable while a reported pool or an uncovered model
+  is available, and otherwise reopens at the first pool reset subject to general
+  limits. Discovery reports estimates and leaves dispatch validation unchanged.
 - `resource-discovery-runtime.ts` — workspace readers and caller-specific authorization.
   Daemon reads wait briefly for the first baseline, then return cached results with
   `catalog_syncing` uncertainty until confirmed; later reads never force catch-up.

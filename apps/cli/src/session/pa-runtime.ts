@@ -40,6 +40,8 @@ import {
   normalizePaLineTitle,
   serializePaLineTreeNodes,
   type PaLineStore,
+  type PaLineNode,
+  type PaLineTree,
   type PaPendingReaction,
   type PaPendingReactionWake,
   type PaReleasedBatch,
@@ -53,9 +55,12 @@ import {
   buildPaNetworkDelta,
   expandPaLineNode,
   extractRecentPaContext,
+  PA_RECENT_WORK_MS,
+  type PaActiveWorkingSetInput,
   type PaHistoryReader,
   type PaNetworkDeltaSession,
 } from '@/orchestration/pa-fold-opening';
+import { isPaRolloverCommand, paSegmentPositions } from '@/orchestration/pa-segment-history';
 
 export const PA_READ_MAX_BYTES = 16 * 1024;
 
@@ -137,11 +142,18 @@ export interface PaRecordSayResult {
   telegramDelivery?: PaTelegramDelivery;
 }
 
-export interface PaSegmentSummaryInput {
+export interface PaSummaryContext {
+  sessionId: SessionId;
+  meta?: SessionMeta;
+  signal: AbortSignal;
+}
+
+export interface PaSegmentSummaryInput extends PaSummaryContext {
   segmentEntries: readonly SessionHistoryInput[];
   coversFrom: string;
   coversTo: string;
   turnCount: number;
+  workingSet?: PaActiveWorkingSetInput;
 }
 
 export interface PaSegmentSummaryResult {
@@ -178,6 +190,8 @@ export interface PaRuntimeCallbacks {
   readSessionMeta?: (sessionId: SessionId) => Promise<SessionMeta | undefined>;
   /** Read all workspace sessions for `<network_delta>` calculation. */
   listWorkspaceSessions?: () => Promise<PaNetworkDeltaSession[]>;
+  /** Scoped automation and operation handles from the host's live owners. */
+  readActiveWorkingSet?: (sessionId: SessionId, sinceMs: number) => PaActiveWorkingSetInput;
   /** Reset the underlying ACP session on fold-rollover while keeping `title: 'Hebi8'`. */
   resetUnderlyingAcpSession?: (args: {
     sessionId: SessionId;
@@ -193,6 +207,12 @@ export interface PaRuntimeCallbacks {
   }) => Promise<void>;
   /** Optional model-assisted segment summarizer; falls back mechanically if omitted/fails. */
   summarizeSegment?: (input: PaSegmentSummaryInput) => Promise<PaSegmentSummaryResult | null>;
+  summarizeFold?: (
+    input: PaSummaryContext & {
+      nodes: readonly PaLineNode[];
+      targetLevel: number;
+    }
+  ) => Promise<PaSegmentSummaryResult | null>;
   applyUserReaction?: (args: {
     sessionId: SessionId;
     turnId: string;
@@ -405,10 +425,11 @@ function fitCodePointsToUtf8Budget(
  * - Mid-round zero-cancel queueing (`paUnreadQueue`), step-wise factual unread
  *   reminders, `<= 16 KiB` paginated `lody_pa_read`, and turn-end `flushUnread`
  *   auto-continuation (adapted from `hebi8/internal/session/conversation.go` & `hands/chat.go`)
- * - Deterministic 6-section `<= 14,000`-token fold-rollover opening and
+ * - Deterministic `<= 14,000`-token fold-rollover opening and
  *   fixed-watermark `H` `<= 4,000`-token `<network_delta>`
  */
 export class PaRuntime {
+  private readonly summaryLifetime = new AbortController();
   private readonly states = new Map<SessionId, PaSessionState>();
   private readonly clock: PaRuntimeClock;
   private telegram?: PaTelegramRuntimePort;
@@ -1605,8 +1626,65 @@ export class PaRuntime {
     return promoted.representativeTurnId;
   }
 
+  /** Immutable nodes survive a crash between appending a segment and updating state.json. */
+  async readLineHead() {
+    const [tree, state] = await Promise.all([
+      this.options.lineStore.readTree(this.options.workspaceId),
+      this.options.lineStore.readState(this.options.workspaceId),
+    ]);
+    const stored = state.activeSegmentAfterTurnId;
+    const last = tree.segments.at(-1);
+    const afterTurnId =
+      last && (!stored || tree.segments.some((node) => node.meta.turnRange.endTurnId === stored))
+        ? last.meta.turnRange.endTurnId
+        : stored;
+    return { tree, afterTurnId };
+  }
+
+  /** Only the sealed tail belongs in the opening. Replay owns the unsealed delta. */
+  async rebuildFoldOpening(
+    sessionId: SessionId,
+    sessions?: readonly PaNetworkDeltaSession[]
+  ): Promise<string> {
+    const [{ tree, afterTurnId }, history] = await Promise.all([
+      this.readLineHead(),
+      this.options.callbacks?.readSessionHistory?.(sessionId) ?? [],
+    ]);
+    return this.buildOpening({ sessionId, tree, history, afterTurnId, sessions });
+  }
+
+  private async buildOpening(input: {
+    sessionId: SessionId;
+    tree: PaLineTree;
+    history: readonly SessionHistoryInput[];
+    afterTurnId?: string;
+    sessions?: readonly PaNetworkDeltaSession[];
+    usage?: SessionMeta['contextWindowUsage'];
+  }): Promise<string> {
+    const { sessionId, tree, history, afterTurnId } = input;
+    const sealed = afterTurnId
+      ? paSegmentPositions(history, { endTurnId: afterTurnId })
+          .map((index) => history[index])
+          .filter((entry): entry is SessionHistoryInput => !!entry && !isPaRolloverCommand(entry))
+      : [];
+    const sessions = input.sessions ?? (await this.options.callbacks?.listWorkspaceSessions?.());
+    const now = this.clock.now();
+    return buildPaFoldOpening({
+      tree,
+      paSessionId: sessionId,
+      ...extractRecentPaContext(sealed),
+      workingSet: {
+        sessions,
+        ...this.options.callbacks?.readActiveWorkingSet?.(sessionId, now - PA_RECENT_WORK_MS),
+      },
+      nowIso: new Date(now).toISOString(),
+      lastSegmentEndedAtIso: tree.segments.at(-1)?.meta.coversTo,
+      usage: input.usage,
+    });
+  }
+
   /**
-   * Prepare a PA round's prompt augmentation (6-section opening + `<network_delta>` +
+   * Prepare a PA round's prompt augmentation (fold opening + `<network_delta>` +
    * coalesced follow-up messages) without mutating `inRound` until all fallible reads
    * succeed. Watermark and sibling `handled` commits wait for `confirmRoundDispatched`.
    */
@@ -1636,25 +1714,16 @@ export class PaRuntime {
         );
       }
 
+      const sessions = await this.options.callbacks?.listWorkspaceSessions?.();
       let openingText = state.pendingOpeningText;
       if (!openingText && args.freshAcpSession) {
-        const tree = await this.options.lineStore.readTree(this.options.workspaceId);
-        const history = (await this.options.callbacks?.readSessionHistory?.(args.sessionId)) ?? [];
-        const { recentUserMessages, recentExchanges } = extractRecentPaContext(history);
-        openingText = buildPaFoldOpening({
-          tree,
-          paSessionId: args.sessionId,
-          recentUserMessages,
-          recentExchanges,
-          nowIso: new Date(this.clock.now()).toISOString(),
-        });
+        openingText = await this.rebuildFoldOpening(args.sessionId, sessions);
       }
 
       let deltaXml: string | null = null;
       let pendingWatermark: { ms: number; sessionId?: string } | null = null;
-      if (this.options.callbacks?.listWorkspaceSessions) {
+      if (sessions) {
         const lineState = await this.options.lineStore.readState(this.options.workspaceId);
-        const sessions = await this.options.callbacks.listWorkspaceSessions();
         const delta = buildPaNetworkDelta({
           sessions,
           paSessionId: args.sessionId,
@@ -2455,16 +2524,12 @@ export class PaRuntime {
    * Read the PA context tree for UI / RPC consumers.
    */
   async readLineTree(sessionId: SessionId): Promise<PaLineTreeResult> {
-    const [tree, lineState, history, meta] = await Promise.all([
-      this.options.lineStore.readTree(this.options.workspaceId),
-      this.options.lineStore.readState(this.options.workspaceId),
+    const [{ tree, afterTurnId }, history, meta] = await Promise.all([
+      this.readLineHead(),
       this.options.callbacks?.readSessionHistory?.(sessionId) ?? Promise.resolve([]),
       this.options.callbacks?.readSessionMeta?.(sessionId) ?? Promise.resolve(undefined),
     ]);
-    const activeEntries = this.sliceActiveSegmentEntries(
-      history,
-      lineState.activeSegmentAfterTurnId
-    );
+    const activeEntries = this.sliceActiveSegmentEntries(history, afterTurnId);
     const headTurns = activeEntries.filter(
       (entry) => entry.role === 'user' && classifyPaUserTurn(entry).kind === 'human'
     ).length;
@@ -2547,12 +2612,12 @@ export class PaRuntime {
   /**
    * Seal the active segment into an immutable `seg_xxxxxxxx` node, trigger automatic 8->5
    * multi-level folding (preserving pins), reset the underlying ACP session with a fresh
-   * deterministic `<= 14,000`-token 6-section opening, and record a single `pa_fold_rollover`
+   * deterministic `<= 14,000`-token opening, and record a single `pa_fold_rollover`
    * divider notice in Loro history (preserving `"Hebi8"` title).
    */
   async foldCurrentSegment(
     sessionId: SessionId,
-    options?: { trigger?: 'manual' | 'auto'; excludeTurnId?: string }
+    options: { trigger?: 'manual' | 'auto'; excludeTurnId?: string; signal?: AbortSignal } = {}
   ): Promise<PaLineFoldResult> {
     return await this.runSerialized(sessionId, async (state) => {
       if (state.inRound) {
@@ -2562,22 +2627,18 @@ export class PaRuntime {
         throw new Error('PA_BUSY:Cannot fold while a Hebi8 host transfer is in progress.');
       }
 
-      const [lineState, history, meta] = await Promise.all([
-        this.options.lineStore.readState(this.options.workspaceId),
+      const [{ afterTurnId }, history, meta] = await Promise.all([
+        this.readLineHead(),
         this.options.callbacks?.readSessionHistory?.(sessionId) ?? Promise.resolve([]),
         this.options.callbacks?.readSessionMeta?.(sessionId) ?? Promise.resolve(undefined),
       ]);
 
-      const activeEntries = this.sliceActiveSegmentEntries(
-        history,
-        lineState.activeSegmentAfterTurnId
-      ).filter((entry) => !options?.excludeTurnId || entry.id !== options.excludeTurnId);
-      if (activeEntries.length === 0) {
+      const activeEntries = this.sliceActiveSegmentEntries(history, afterTurnId, options);
+      const firstEntry = activeEntries[0];
+      const lastEntry = activeEntries.at(-1);
+      if (!firstEntry || !lastEntry) {
         throw new Error('PA_NOTHING_TO_FOLD:There are no active turns to fold.');
       }
-
-      const firstEntry = activeEntries[0]!;
-      const lastEntry = activeEntries.at(-1)!;
       const coversFrom = firstEntry.timestamp;
       const coversTo = lastEntry.timestamp;
       const turnCount =
@@ -2586,13 +2647,22 @@ export class PaRuntime {
         ).length || activeEntries.length;
 
       let summaryResult: PaSegmentSummaryResult | null = null;
+      const signal = options.signal
+        ? AbortSignal.any([options.signal, this.summaryLifetime.signal])
+        : this.summaryLifetime.signal;
+      const summaryContext = { sessionId, meta, signal };
       if (this.options.callbacks?.summarizeSegment) {
         try {
           summaryResult = await this.options.callbacks.summarizeSegment({
+            ...summaryContext,
             segmentEntries: activeEntries,
             coversFrom,
             coversTo,
             turnCount,
+            workingSet: this.options.callbacks.readActiveWorkingSet?.(
+              sessionId,
+              this.clock.now() - PA_RECENT_WORK_MS
+            ),
           });
         } catch {
           summaryResult = null;
@@ -2609,9 +2679,9 @@ export class PaRuntime {
       }
 
       const runId = `pa-fold-${crypto.randomBytes(4).toString('hex')}`;
-      const trigger = options?.trigger ?? 'manual';
+      const trigger = options.trigger ?? 'manual';
       const sealedNode = await this.options.lineStore.appendSegment(this.options.workspaceId, {
-        title: normalizePaLineTitle(summaryResult.title, `对话段 ${coversFrom.slice(0, 10)}`),
+        title: normalizePaLineTitle(summaryResult.title, `Segment ${coversFrom.slice(0, 10)}`),
         tags: normalizePaLineTags(summaryResult.tags),
         coversFrom,
         coversTo,
@@ -2626,34 +2696,24 @@ export class PaRuntime {
         summary: summaryResult.summary,
       });
 
+      await this.options.lineStore.writeState(this.options.workspaceId, {
+        activeSegmentAfterTurnId: sealedNode.meta.turnRange.endTurnId,
+      });
+
+      const summarizeFold = this.options.callbacks?.summarizeFold;
       const autoFoldedNodes = await this.options.lineStore.autoFoldIfNeeded(
-        this.options.workspaceId
+        this.options.workspaceId,
+        summarizeFold
+          ? (nodes, _level, targetLevel) => summarizeFold({ ...summaryContext, nodes, targetLevel })
+          : undefined
       );
       const latestFold = autoFoldedNodes.at(-1);
 
-      let nextActiveSegmentAfterTurnId = lastEntry.id;
-      if (options?.excludeTurnId) {
-        const lastIdx = history.findIndex((entry) => entry.id === lastEntry.id);
-        const excludeIdx = history.findIndex((entry) => entry.id === options.excludeTurnId);
-        if (excludeIdx > lastIdx) {
-          nextActiveSegmentAfterTurnId = options.excludeTurnId;
-        }
-      }
-
-      await this.options.lineStore.writeState(this.options.workspaceId, {
-        ...lineState,
-        activeSegmentAfterTurnId: nextActiveSegmentAfterTurnId,
-      });
-
-      const updatedTree = await this.options.lineStore.readTree(this.options.workspaceId);
-      const { recentUserMessages, recentExchanges } = extractRecentPaContext(history);
-      const openingText = buildPaFoldOpening({
-        tree: updatedTree,
-        paSessionId: sessionId,
-        recentUserMessages,
-        recentExchanges,
-        nowIso: new Date(this.clock.now()).toISOString(),
-        lastSegmentEndedAtIso: coversTo,
+      const openingText = await this.buildOpening({
+        tree: await this.options.lineStore.readTree(this.options.workspaceId),
+        sessionId,
+        history,
+        afterTurnId: sealedNode.meta.turnRange.endTurnId,
         usage: meta?.contextWindowUsage,
       });
       state.pendingOpeningText = openingText;
@@ -2723,6 +2783,7 @@ export class PaRuntime {
 
   /** Clear timers on daemon teardown. */
   dispose(): void {
+    this.summaryLifetime.abort();
     this.telegram?.stopTyping();
     for (const state of this.states.values()) {
       this.clearHoldTimer(state);
@@ -2732,19 +2793,19 @@ export class PaRuntime {
 
   private sliceActiveSegmentEntries(
     history: readonly SessionHistoryInput[],
-    afterTurnId?: string
+    afterTurnId?: string,
+    sealing?: { excludeTurnId?: string }
   ): SessionHistoryInput[] {
-    let startIndex = 0;
-    if (afterTurnId) {
-      const foundIndex = history.findIndex((entry) => entry.id === afterTurnId);
-      if (foundIndex >= 0) {
-        startIndex = foundIndex + 1;
-      }
+    const entries: SessionHistoryInput[] = [];
+    for (const index of paSegmentPositions(history, {
+      afterTurnId,
+      excludeTurnId: sealing?.excludeTurnId,
+      mode: sealing ? 'seal' : undefined,
+    })) {
+      const entry = history[index];
+      if (!entry || isPaRolloverCommand(entry)) continue;
+      entries.push(entry);
     }
-    return history.slice(startIndex).filter((entry) => {
-      if (entry.role === 'user') return true;
-      if (entry.role === 'assistant') return true;
-      return false;
-    });
+    return entries;
   }
 }

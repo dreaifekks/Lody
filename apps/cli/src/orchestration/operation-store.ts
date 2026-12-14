@@ -129,6 +129,12 @@ const OperationRowSchema = z
   })
   .strict();
 
+const OperationHandleSchema = OperationRowSchema.pick({
+  operation_id: true,
+  kind: true,
+  state: true,
+}).extend({ targets: z.string() });
+
 export class LodyOperationStoreError extends Error {
   constructor(
     readonly code: string,
@@ -737,6 +743,37 @@ export class LodyOperationStore {
       )
       .all(workspaceId, ownerMachineId);
     return rows.map((row) => this.decodeOperation(row));
+  }
+
+  /** Private handoff projection. Prompts, results and dispatch config stay in the store. */
+  listRequesterHandles(scope: {
+    workspaceId: WorkspaceId;
+    requesterSessionId: SessionId;
+    requesterUserId: string;
+    sinceMs: number;
+  }) {
+    return this.db
+      .prepare(`SELECT operation_id, kind, state,
+      (SELECT json_group_array(DISTINCT json_extract(value, '$.target.sessionId'))
+       FROM json_each(items_json) WHERE json_type(value, '$.target.sessionId') = 'text') AS targets
+      FROM operations WHERE workspace_id = ? AND requester_session_id = ? AND requester_user_id = ?
+        AND (state = 'active' OR finished_at >= ?)
+      ORDER BY state ASC, COALESCE(finished_at, created_at) DESC, operation_id LIMIT 64`)
+      .all(
+        scope.workspaceId,
+        scope.requesterSessionId,
+        scope.requesterUserId,
+        new Date(scope.sinceMs).toISOString()
+      )
+      .map((row) => {
+        const handle = OperationHandleSchema.parse(row);
+        return {
+          operationId: handle.operation_id,
+          kind: handle.kind,
+          status: handle.state,
+          sessionIds: parseJson(handle.targets, z.array(z.string()), 'operation targets'),
+        };
+      });
   }
 
   listForRequester(

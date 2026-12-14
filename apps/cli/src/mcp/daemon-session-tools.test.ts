@@ -721,6 +721,54 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
     });
   });
 
+  it('exposes an exhausted family in create options only when no other model is available', async () => {
+    const configId = await seedCreateOptionsCatalog('quota-project' as LocalProjectId);
+    stubCreateOptionsReaders();
+    const { flock } = await manager.repo.openFlockDoc(getMachineFlockDocId(workspaceId, machineId));
+    const resetsAtEpochSeconds = 4_102_444_800;
+    writeMachineFlockRowToFlock(flock, {
+      key: machineFlockKeys.rateLimit(configId, 'custom', 'family'),
+      value: {
+        scope: { providerId: 'mixed' },
+        limitId: 'family',
+        windows: [
+          {
+            label: 'Claude and GPT models',
+            usedPercent: 100,
+            windowDurationSeconds: 604800,
+            resetsAtEpochSeconds,
+          },
+        ],
+      },
+    });
+    const optionsFor = async (ids: string[]) => {
+      writeMachineFlockRowToFlock(flock, {
+        key: machineFlockKeys.acpCapability(configId),
+        value: {
+          cliType: 'custom',
+          agentType: 'claude',
+          modes: [],
+          fetchedAt: 1,
+          models: ids.map((modelId) => ({ modelId, name: modelId })),
+        },
+      });
+      await manager.repo.flush();
+      const result = await readCreateOptions();
+      expect(result.isError, JSON.stringify(result)).not.toBe(true);
+      return JSON.parse(result.content[0]?.text ?? '{}').agentConfigs[0];
+    };
+    expect(await optionsFor(['claude-opus-5-5', 'gemini-4-carbon'])).not.toHaveProperty(
+      'availability'
+    );
+    expect(await optionsFor(['claude-opus-5-5'])).toMatchObject({
+      availability: {
+        state: 'unavailable',
+        reason: 'quota_exhausted',
+        availableAt: new Date(resetsAtEpochSeconds * 1000).toISOString(),
+      },
+    });
+  });
+
   it('returns retryable SYNC_UNAVAILABLE when the unready local replica cannot validate create options', async () => {
     stubCreateOptionsReaders();
     vi.spyOn(manager, 'catalogBaselineReady').mockResolvedValue(false);

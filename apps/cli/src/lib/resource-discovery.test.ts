@@ -14,7 +14,11 @@ import {
   type WorkspaceMcpServerMeta,
 } from '@lody/shared';
 import { selectLocalProjectsBySelector } from '@/commands/session';
-import { ResourceDiscovery, type DiscoverySource } from './resource-discovery';
+import {
+  agentConfigQuotaResetAt,
+  ResourceDiscovery,
+  type DiscoverySource,
+} from './resource-discovery';
 import { OFFICIAL_MCP_TEMPLATES } from '@lody/shared';
 
 const machine = (id: string): MachineMeta => ({ id, name: id }) as MachineMeta;
@@ -87,6 +91,143 @@ const source = (overrides: Partial<DiscoverySource> = {}): DiscoverySource => ({
 });
 
 describe('resource discovery across MCP and CLI', () => {
+  it('keeps Antigravity available while only the shared Claude and GPT pool is exhausted', async () => {
+    const models = ['gemini-4-carbon', 'claude-opus-5-5', 'gpt-6'];
+    const claudeReset = 1_800_000_000;
+    const geminiReset = claudeReset - 600;
+    const windows = [
+      {
+        label: 'Claude and GPT models',
+        usedPercent: 100,
+        windowDurationSeconds: 604800,
+        resetsAtEpochSeconds: claudeReset,
+      },
+      {
+        label: 'Gemini Models',
+        usedPercent: 50.48,
+        windowDurationSeconds: 604800,
+        resetsAtEpochSeconds: geminiReset,
+      },
+      {
+        label: 'Gemini Models',
+        usedPercent: 19.79,
+        windowDurationSeconds: 18000,
+        resetsAtEpochSeconds: geminiReset - 300,
+      },
+    ];
+    let nowMs = (geminiReset - 1_000) * 1000;
+    const identity = { cliType: 'registry', agentType: 'antigravity-acp' } as const;
+    const discovery = new ResourceDiscovery(
+      source({
+        nowMs: () => nowMs,
+        configs: async (id) => (id === 'one' ? [{ ...config('agent'), ...identity }] : []),
+        capabilities: async () => ({
+          agent: {
+            ...identity,
+            fetchedAt: 1,
+            modes: [],
+            models: models.map((modelId) => ({ modelId, name: modelId })),
+          },
+        }),
+        roles: async () => [
+          role('gemini', { runConfig: { modelId: 'gemini-4-carbon' } }),
+          role('claude', { runConfig: { modelId: 'claude-opus-5-5' } }),
+          role('gpt', { runConfig: { configOptionValues: { model: 'gpt-6' } } }),
+        ],
+        rateLimits: async () => ({
+          'provider::agent::registry::agy': {
+            limitId: 'agy',
+            scope: { providerId: 'antigravity' },
+            windows,
+          },
+        }),
+      })
+    );
+    const exhausted = (reset: number) => ({
+      state: 'unavailable',
+      reason: 'quota_exhausted',
+      availableAt: new Date(reset * 1000).toISOString(),
+    });
+    const configStatus = async () => (await discovery.list('agent_config')).items[0]?.availability;
+    expect(await configStatus()).toEqual({ state: 'available' });
+    expect((await discovery.list('agent_role')).items).toMatchObject([
+      {
+        id: 'claude',
+        availability: exhausted(claudeReset),
+        targets: [{ availability: exhausted(claudeReset) }],
+      },
+      { id: 'gemini', availability: { state: 'available' } },
+      { id: 'gpt', availability: exhausted(claudeReset) },
+    ]);
+    for (const window of windows) window.usedPercent = 100;
+    expect(await configStatus()).toEqual(exhausted(geminiReset));
+    nowMs = geminiReset * 1000;
+    expect(await configStatus()).toEqual({ state: 'available' });
+    expect((await discovery.get('agent_role', 'claude')).item.availability).toEqual(
+      exhausted(claudeReset)
+    );
+  });
+
+  it('combines duration windows and honors scope, label, catalog and provider boundaries', () => {
+    const window = (usedPercent: number, resetsAtEpochSeconds: number, label?: string) => ({
+      usedPercent,
+      resetsAtEpochSeconds,
+      label,
+    });
+    const general = {
+      scope: { providerId: 'codex' },
+      windows: [window(0, 20, '5h'), window(100, 70, 'Weekly'), window(100, 30, 'Daily')],
+    };
+    const family = {
+      scope: { providerId: 'agy' },
+      limitName: 'Claude and GPT models',
+      windows: [window(100, 40, 'Session'), window(100, 60, '5-hour'), window(2, 70, 'rolling')],
+    };
+    const scoped = {
+      scope: { providerId: 'agy', modelId: 'custom-v2' },
+      windows: [window(100, 50)],
+    };
+    const reset = (row: unknown, modelId?: string, availableModelIds?: string[]) =>
+      agentConfigQuotaResetAt(
+        {
+          'provider::agent::builtin::current': row,
+          'provider::other::builtin::foreign': general,
+          legacy: general,
+        },
+        'agent',
+        10_000,
+        { modelId, availableModelIds }
+      );
+    expect(reset(general)).toBe(new Date(70_000).toISOString());
+    expect(reset(general, 'gpt-6')).toBe(new Date(70_000).toISOString());
+    expect(reset(family, 'opus')).toBe(new Date(60_000).toISOString());
+    expect(reset(family, 'gemini-4')).toBeUndefined();
+    expect(reset(family, undefined, ['claude-sonnet', 'gemini-4'])).toBeUndefined();
+    expect(reset(family, undefined, ['gpt-6', 'haiku'])).toBe(new Date(60_000).toISOString());
+    expect(reset(scoped, 'custom-v2')).toBe(new Date(50_000).toISOString());
+    expect(reset(scoped, 'custom-v3')).toBeUndefined();
+    const opus = { ...scoped, scope: { providerId: 'mixed', modelId: 'claude-opus-5-5' } };
+    expect(reset(opus, 'claude-opus-5-5')).toBe(new Date(50_000).toISOString());
+    expect(reset(opus, 'claude-sonnet-5')).toBeUndefined();
+    expect(reset(opus, undefined, ['claude-opus-5-5', 'claude-haiku-5'])).toBeUndefined();
+    expect(reset({ ...general, windows: [window(0, 20), window(100, 70)] })).toBe(
+      new Date(70_000).toISOString()
+    );
+    expect(reset({ ...general, windows: [window(100, 10), window(0, 30)] })).toBeUndefined();
+    const combined = {
+      'provider::agent::registry::family': family,
+      'provider::agent::registry::account': general,
+    };
+    for (const modelId of [undefined, 'gemini', 'claude']) {
+      expect(
+        agentConfigQuotaResetAt(combined, 'agent', 10_000, {
+          modelId,
+          availableModelIds: ['gemini', 'claude'],
+        })
+      ).toBe(new Date(70_000).toISOString());
+    }
+  });
+
   it('marks an Agent config unavailable until its scoped quota resets', async () => {
     const resetsAtEpochSeconds = 4_102_444_800;
     const discovery = new ResourceDiscovery(

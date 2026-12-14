@@ -1,4 +1,9 @@
+import { mkdtemp, rm } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import {
+  estimateTokenCount,
+  getSessionRoomId,
   getMachineFlockDocId,
   getMachineRoomId,
   getWorkspaceFlockDocId,
@@ -8,12 +13,18 @@ import {
   type AgentConfigId,
   type MachineId,
   type SessionId,
+  type SessionHistoryInput,
   type WorkspaceHebi8PaSetting,
   type WorkspaceId,
 } from '@lody/shared';
 import { describe, expect, it, vi } from 'vitest';
 import type { LoroDocumentManager } from '../src/lib/loro/doc';
 import { MessageHandler } from '../src/lib/message-handler';
+import { PaLineStore } from '../src/lib/pa-line-store';
+import type { PaRuntime } from '../src/session/pa-runtime';
+import type { LodyOperationCoordinator } from '../src/orchestration/operation-coordinator';
+import * as rollover from '../src/session/session-rollover-service';
+import { withHistoryPort } from './history-port-fixture';
 import type { SessionManager } from '../src/session/session-manager';
 import type { Logger } from '../src/utils/logger';
 import { createTestCloudPort } from './test-cloud-port';
@@ -174,8 +185,151 @@ describe('MessageHandler PA host eligibility and switch-host boundaries', () => 
       }
     );
 
-    return { handler, repo, getOrCreateFlock, transferPaLineDirectory };
+    return { handler, repo, getOrCreateFlock, transferPaLineDirectory, workspaceDocument };
   }
+
+  it('writes semantic PA segments and a five-child rollup and refreshes the handoff from live host state', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'lody-pa-host-'));
+    vi.stubEnv('LODY_DATA_DIR', root);
+    const sources: string[] = [];
+    const cold = vi
+      .spyOn(rollover, 'createIsolatedColdRolloverSummarizer')
+      .mockReturnValue(async ({ prompt }) => {
+        sources.push(prompt);
+        const children = prompt.match(/seg_[0-9a-f]{8}/g);
+        return JSON.stringify({
+          title: children ? 'Combined decisions' : 'Leaf decision',
+          tags: ['decision'],
+          summary: children
+            ? `Linked nodes ${children.join(', ')}`
+            : `Decision ${sources.length} in src/entry.ts`,
+        });
+      });
+    try {
+      const { handler, repo, workspaceDocument } = await setupHandler(hostA);
+      const { paRuntime: runtime, operationCoordinator } = handler as unknown as {
+        paRuntime: PaRuntime;
+        operationCoordinator: LodyOperationCoordinator;
+      };
+      const history: SessionHistoryInput[] = [];
+      const doc = withHistoryPort({
+        sessionId: paSessionId,
+        getHistory: () => history,
+        updateHistory: async (fn: (input: SessionHistoryInput[]) => SessionHistoryInput[]) => {
+          history.splice(0, history.length, ...fn(history));
+        },
+      });
+      workspaceDocument.getOrCreateSessionDoc.mockResolvedValue(doc);
+      await repo.upsertDocMeta(getSessionRoomId(paSessionId), {
+        id: paSessionId,
+        userId: 'user-1',
+        machineId: hostA,
+        cliType: 'registry',
+        agentType: 'antigravity-acp',
+        agentConfigId: 'agy',
+        contextWindowUsage: { used: 12000, size: 1000000 },
+      });
+      const peer = 'peer-session' as SessionId;
+      await repo.upsertDocMeta(getSessionRoomId(peer), {
+        id: peer,
+        title: 'Active peer',
+        machineId: hostB,
+        status: { type: 'idle' },
+        messageQueueUpdatedAt: 20,
+        messageQueueCheckedAt: 10,
+      });
+      let waitId = 'original-wait';
+      handler.getAutomationSessionAuthority().listWaitHandles = (sessionId) =>
+        sessionId === paSessionId
+          ? [{ waitId, key: 'activity', state: 'checking', registeredAt: 10 }]
+          : [];
+      const operations = vi
+        .spyOn(operationCoordinator, 'listRequesterHandles')
+        .mockImplementation((sid) =>
+          sid === paSessionId
+            ? [
+                {
+                  operationId: 'running-op',
+                  kind: 'session_chat',
+                  status: 'active',
+                  sessionIds: [peer],
+                },
+              ]
+            : []
+        );
+      for (let i = 1; i <= 8; i++) {
+        const timestamp = `2026-12-0${i}T10:00:00.000Z`;
+        history.push(
+          {
+            id: `u-${i}`,
+            role: 'user',
+            status: 'handled',
+            timestamp,
+            fileDiff: [],
+            items: [{ type: 'text', text: `Decision from user ${i}` }],
+          },
+          {
+            id: `a-${i}`,
+            role: 'assistant',
+            userTurnId: `u-${i}`,
+            finished: true,
+            timestamp,
+            fileDiff: [{ filePath: 'src/entry.ts', add: 2, del: 1 }],
+            items: [
+              { type: 'thought', text: 'PRIVATE_NOISE' },
+              { type: 'text', text: `Answer ${i}` },
+            ],
+          }
+        );
+        await runtime.foldCurrentSegment(paSessionId);
+      }
+      const tree = await new PaLineStore(() => root).readTree(workspaceId);
+      const children = tree.segments.slice(0, 5).map((child) => child.meta.id);
+      expect(tree.segments).toHaveLength(8);
+      expect(tree.segments.every((node) => node.meta.summaryQuality === 'written')).toBe(true);
+      expect(tree.folds).toMatchObject([
+        {
+          meta: { summaryQuality: 'written', level: 1, covers: children },
+          summary: `Linked nodes ${children.join(', ')}`,
+        },
+      ]);
+      expect(sources[0]).toContain('Decision from user 1');
+      expect(sources[0]).toContain('src/entry.ts');
+      expect(sources[0]).toContain('waitId=original-wait');
+      expect(sources[0]).toContain('operationId=running-op');
+      expect(sources[0]).not.toContain('PRIVATE_NOISE');
+      expect(sources[1]).not.toContain('Decision from user 1');
+      for (const n of [1, 2, 3, 4, 5])
+        expect(sources.at(-1)).toContain(`Decision ${n} in src/entry.ts`);
+      expect(sources.at(-1)).not.toContain('Decision 6 in src/entry.ts');
+      const round = await runtime.beginRound({
+        sessionId: paSessionId,
+        userTurnId: 'current',
+        assistantTurnId: 'reply',
+        rawPromptText: 'Current request',
+        freshAcpSession: true,
+      });
+      expect(round.prefixText?.match(/Active Working Set/g)).toHaveLength(1);
+      expect(round.prefixText).toContain('waitId=original-wait');
+      expect(round.prefixText).toContain('operationId=running-op');
+      expect(round.prefixText).toContain('sessionId=peer-session queued machine=mac-host-b');
+      expect(estimateTokenCount(round.prefixText ?? '')).toBeLessThanOrEqual(14000);
+      waitId = 'replacement-wait';
+      operations.mockImplementation(() => {
+        throw new Error('Inbox unavailable');
+      });
+      const rebuilt = await runtime.rebuildFoldOpening(paSessionId);
+      expect(rebuilt).toContain('waitId=replacement-wait');
+      expect(rebuilt).not.toContain('waitId=original-wait');
+      expect(rebuilt).toContain('Active peer');
+      expect(estimateTokenCount(rebuilt)).toBeLessThanOrEqual(14000);
+      runtime.dispose();
+    } finally {
+      cold.mockRestore();
+      vi.unstubAllEnvs();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 
   it('rejects --no-agent pure Hub in pa/ensure and pa/switch-host even when MachineFlock has stale agentConfigs', async () => {
     const { handler } = await setupHandler(hostA);

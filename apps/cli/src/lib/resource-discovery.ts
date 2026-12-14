@@ -4,6 +4,7 @@ import {
   getAgentRoleTargets,
   getAcpCapabilityCacheKey,
   summarizeAgentRunConfigCapabilities,
+  resolveCanonicalAgentRoleRunConfig,
   normalizeAgentRoleRunConfig,
   getReadableAcpCapabilityCacheEntryForRuntimeOverrides,
   parseRateLimitEntryKey,
@@ -327,7 +328,7 @@ export class ResourceDiscovery {
       for (const config of await source.configs(machine.id)) configs.set(config.id, config);
       for (const [key, capability] of Object.entries(await source.capabilities(machine.id)))
         capabilities.set(`${machine.id}:${key}`, capability);
-      if (resource === 'agent_config' && source.rateLimits) {
+      if (source.rateLimits) {
         const rateLimits = await source.rateLimits(machine.id).catch(() => undefined);
         if (rateLimits) rateLimitsByMachine.set(machine.id, rateLimits);
       }
@@ -341,21 +342,33 @@ export class ResourceDiscovery {
         ? entry
         : undefined;
     };
+    const nowMs = source.nowMs?.() ?? Date.now();
+    const quotaAvailability = (
+      base: DiscoveryAvailability,
+      config: AgentConfigMeta,
+      models: readonly { id: string }[],
+      modelId?: string
+    ): DiscoveryAvailability => {
+      if (base.state !== 'available') return base;
+      const availableAt = agentConfigQuotaResetAt(
+        rateLimitsByMachine.get(config.machineId) ?? {},
+        config.id,
+        nowMs,
+        { modelId, availableModelIds: models.map((model) => model.id) }
+      );
+      return availableAt ? { state: 'unavailable', reason: 'quota_exhausted', availableAt } : base;
+    };
     if (resource === 'agent_config')
       return [...configs.values()].map((config) => {
         const capability = capabilityOf(config);
-        const quotaResetAt = agentConfigQuotaResetAt(
-          rateLimitsByMachine.get(config.machineId) ?? {},
-          config.id
-        );
-        const base = availability(config.machineId);
-        const state: DiscoveryAvailability =
-          base.state === 'available' && quotaResetAt
-            ? { state: 'unavailable', reason: 'quota_exhausted', availableAt: quotaResetAt }
-            : base;
+        const summary = summarizeDiscoveryAgent(config, capability);
         return {
-          ...summarizeDiscoveryAgent(config, capability),
-          availability: state,
+          ...summary,
+          availability: quotaAvailability(
+            availability(config.machineId),
+            config,
+            summary.runConfig.models
+          ),
           capabilityStatus: capability ? 'reported' : 'unknown',
         };
       });
@@ -382,6 +395,18 @@ export class ResourceDiscovery {
           ? findAgentRoleRunConfigIssue(instance, capability)
           : undefined;
       if (runConfigIssue) state = { state: 'unavailable', reason: runConfigIssue };
+      if (state.state === 'available' && config && capability) {
+        const { canonicalModelId } = resolveCanonicalAgentRoleRunConfig(instance.runConfig, {
+          cliType: capability.cliType,
+          capability,
+        });
+        state = quotaAvailability(
+          state,
+          config,
+          canonicalModelId ? [] : summarizeAgentRunConfigCapabilities(capability).models,
+          canonicalModelId
+        );
+      }
       if (
         pending &&
         (state.reason === 'agent_config_missing' ||
@@ -642,26 +667,65 @@ const quotaResetMs = (window: RateLimit['windows'][number], nowMs: number): numb
   return reset * 1000 > nowMs ? reset * 1000 : undefined;
 };
 
-/**
- * The next instant at which an exhausted scoped quota for one Agent config
- * clears. Unscoped legacy rows cannot be attributed to a config and are skipped.
- */
+const quotaFamilies = (text?: string | null): string[] =>
+  typeof text === 'string'
+    ? (text.toLowerCase().match(/(?<![a-z])(?:gemini|claude|gpt|opus|sonnet|haiku)(?![a-z])/g) ??
+      [])
+    : [];
+
+const isClaudeVariant = (family: string) => ['opus', 'sonnet', 'haiku'].includes(family);
+
+function quotaPoolFamilies(limit: RateLimit, label?: string | null): string[] {
+  const model = typeof limit.scope.modelId === 'string' ? limit.scope.modelId.trim() : '';
+  let families = quotaFamilies(model || label);
+  if (!families.length) families = model ? [model.toLowerCase()] : quotaFamilies(limit.limitName);
+  if (families.some(isClaudeVariant)) families = families.filter((name) => name !== 'claude');
+  return [...new Set(families)].sort();
+}
+
+/** Duration windows constrain a pool together. Independent pools reopen separately. */
 export function agentConfigQuotaResetAt(
   rateLimits: Record<string, unknown>,
   agentConfigId: string,
-  nowMs = Date.now()
+  nowMs = Date.now(),
+  options?: { modelId?: string; availableModelIds?: readonly string[] }
 ): string | undefined {
-  let latest: number | undefined;
+  let generalReset = 0;
+  const pools = new Map<string, { families: string[]; resetMs: number }>();
   for (const [key, value] of Object.entries(rateLimits)) {
     if (!isCurrentRateLimit(value)) continue;
     if (parseRateLimitEntryKey(key).agentConfigId !== agentConfigId) continue;
     for (const window of value.windows) {
-      if (window.usedPercent < 100) continue;
-      const reset = quotaResetMs(window, nowMs);
-      if (reset !== undefined) latest = Math.max(latest ?? 0, reset);
+      if (windowExpired(window, nowMs)) continue;
+      const reset = window.usedPercent >= 100 ? (quotaResetMs(window, nowMs) ?? 0) : 0;
+      const families = quotaPoolFamilies(value, window.label);
+      if (!families.length) {
+        generalReset = Math.max(generalReset, reset);
+      } else {
+        const key = JSON.stringify(families);
+        const resetMs = Math.max(pools.get(key)?.resetMs ?? 0, reset);
+        pools.set(key, { families, resetMs });
+      }
     }
   }
-  return latest === undefined ? undefined : new Date(latest).toISOString();
+  const modelReset = (id: string) => {
+    const names = quotaFamilies(id);
+    if (names.some(isClaudeVariant)) names.push('claude');
+    names.push(id.toLowerCase());
+    let latest = 0;
+    for (const pool of pools.values()) {
+      if (pool.families.some((family) => names.includes(family)))
+        latest = Math.max(latest, pool.resetMs);
+    }
+    return latest;
+  };
+  let familyReset = 0;
+  if (options?.modelId) familyReset = modelReset(options.modelId);
+  else if (pools.size && !options?.availableModelIds?.some((id) => !modelReset(id))) {
+    familyReset = Math.min(...Array.from(pools.values(), (pool) => pool.resetMs));
+  }
+  const reset = Math.max(generalReset, familyReset);
+  return reset ? new Date(reset).toISOString() : undefined;
 }
 
 /**

@@ -127,6 +127,7 @@ import {
 } from '@lody/shared';
 import { getSharedPaLineStore, type PaLineStore } from './pa-line-store';
 import { PA_DEFAULT_CONTEXT_BUDGET, PaRuntime } from '@/session/pa-runtime';
+import { createPaSummarizers } from '@/session/pa-summarizer';
 import { PaTelegramBridge } from '@/session/pa-telegram-bridge';
 import { encodeSessionFilePath, resolveSessionPullRequests } from '@lody/shared';
 import { SessionAutomationAuthority } from '@/session/session-automation-authority';
@@ -4317,11 +4318,18 @@ export class MessageHandler {
     this.boardFiles = config.boardFiles;
     this.transferPaLineDirectory = config.transferPaLineDirectory;
     this.paLineStore = getSharedPaLineStore(getLodyDataDir);
+    const coldSummarizer = createIsolatedColdRolloverSummarizer({
+      workspaceDocument: this.workspaceDocument,
+      workspaceId: this.workspaceId,
+      machineId: this.machineId,
+      logger: this.logger,
+    });
     this.paRuntime = new PaRuntime({
       workspaceId: this.workspaceId,
       hostMachineId: this.machineId,
       lineStore: this.paLineStore,
       callbacks: {
+        ...createPaSummarizers(coldSummarizer),
         markUserTurnDelivery: async ({
           sessionId,
           userTurnId,
@@ -4390,25 +4398,31 @@ export class MessageHandler {
         readSessionHistory: async (sessionId) => {
           const doc = await this.workspaceDocument.getOrCreateSessionDoc(sessionId);
           const backend = await this.getSessionBackend(doc);
-          const count = await backend.readHistoryCount();
-          if (count <= 0) return [];
-          const directory = await backend.readHistoryDirectory(0, count);
-          const entries: SessionHistoryInput[] = [];
-          for (const row of directory) {
-            if (!row.turnId) continue;
-            const read = await backend.readTurn(row.turnId);
-            if (read.state === 'ready') {
-              entries.push(read.turn as SessionHistoryInput);
-            }
-          }
-          return entries;
+          return backend.readHistory();
         },
         readSessionMeta: async (sessionId) => {
           const row = await this.workspaceDocument.repo.getDocMeta(getSessionRoomId(sessionId));
           return row?.meta as SessionMeta | undefined;
         },
+        readActiveWorkingSet: (sessionId, sinceMs) => {
+          let waits, operations;
+          try {
+            waits = this.automationSessionAuthority?.listWaitHandles?.(sessionId, sinceMs);
+          } catch {
+            this.logger.warn('[pa] Wait handles unavailable for fold opening');
+          }
+          try {
+            operations = this.operationCoordinator.listRequesterHandles(sessionId, sinceMs);
+          } catch {
+            this.logger.warn('[pa] Operation handles unavailable for fold opening');
+          }
+          return { waits, operations };
+        },
         listWorkspaceSessions: async () => {
-          const docs = await this.workspaceDocument.repo.listDoc();
+          const docs = await this.workspaceDocument.repo.listDoc().catch(() => {
+            this.logger.warn('[pa] Workspace session snapshot unavailable');
+            return [];
+          });
           const summaries: Array<{
             id: SessionId;
             title?: string;
@@ -4437,7 +4451,10 @@ export class MessageHandler {
                   : meta.project?.kind === 'github'
                     ? meta.project.repoFullName
                     : undefined,
-              status: meta.status?.type,
+              status:
+                (meta.messageQueueUpdatedAt ?? 0) > (meta.messageQueueCheckedAt ?? 0)
+                  ? 'queued'
+                  : meta.status?.type,
               updatedAtMs,
               isArchived: meta.isArchived,
               parentSessionId: meta.parentSessionId,
@@ -4857,12 +4874,7 @@ export class MessageHandler {
       sessionRolloverStore: createFileSessionRolloverStore({ logger: this.logger }),
       paRuntime: this.paRuntime,
       readWorkspacePaSetting: () => this.readWorkspacePaSetting(),
-      sessionRolloverColdSummarizer: createIsolatedColdRolloverSummarizer({
-        workspaceDocument: this.workspaceDocument,
-        workspaceId: this.workspaceId,
-        machineId: this.machineId,
-        logger: this.logger,
-      }),
+      sessionRolloverColdSummarizer: coldSummarizer,
       getSessionLastActivity: (sessionId) => this.getLastActivity(sessionId),
       logger: this.logger,
       sessionManager: this.sessionManager,

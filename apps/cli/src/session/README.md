@@ -60,9 +60,39 @@ ACP session id exists. Create preserves workspace preparation and includes earli
 history as prompt context, excluding the current user turn and its assistant entry.
 When metadata or imported history proves earlier turns exist, it waits briefly for
 the local mirror to sync, then proceeds without replay if no replayable content
-arrives. A genuinely new turn skips that history read. The
+arrives. A genuinely new ordinary turn skips that history read. The
 [context recovery decision](../../../../.agents/notes/implemented/bug-fix/2026-09-09-oauth-expiry-context-loss.md)
 explains why missing native state does not imply an empty conversation.
+
+## PA fold and recovery
+
+`PaRuntime` owns the PA opening. Each new ACP conversation gets it once,
+including on an Agent switch, failed native resume, or a stale-transport retry
+that replaces the conversation. An exact native resume retains its own context.
+The retry preserves the prepared PA batch, reactions and network watermark.
+The opening's verbatim tail ends at the sealed boundary. The replay builder
+receives only unsealed turns before the incoming input. Immediately after a fold
+that interval is empty. Before the first fold all prior conversation is unsealed.
+Ordinary linear rollover retains its own bounded recovery opening.
+
+The immutable segment's last included turn is the exclusive cursor for the
+next segment. The tree supplies the boundary if a crash interrupts the state
+write. Repeated IDs retain their first position. Queued inputs stay with their
+replies, and the host's `/rollover` command contributes no conversation text.
+The existing isolated cold ACP runner summarizes visible text and merges the
+oldest five of eight eligible siblings. Its deadline covers configuration,
+startup and generation. It cancels the request and releases the temporary
+agent and directory even on failure. Unavailable, interrupted or malformed
+summaries use mechanical excerpts at the affected level. The stored quality
+distinguishes those excerpts from written summaries.
+
+Within the 14,000-token opening, the active working set targets 900 tokens.
+Active wait and operation IDs have priority over descriptions and may borrow
+space from history. The host reads only its own PA handles from the live
+automation ledger and operation coordinator. No program, command or result
+body enters the card. Recent records cover 15 minutes. Active work remains
+eligible regardless of age. Workspace titles and status are metadata snapshots
+of top-level, unarchived sessions. Missing services omit only their own rows.
 
 ## ACP command exit
 
@@ -163,7 +193,10 @@ A notification failure cannot replay Agent execution.
 - `session-rollover-store.ts` / `session-rollover-opening.ts` / `session-rollover-service.ts` —
   machine-local linear node rollover (`/rollover [hint]` and proactive end-of-turn warm `:seal`
   at `min(floor(size * 0.75), max(300_000, min(350_000, floor(size * 0.40))))` with `>= 80_000`
-  delta) for ordinary Sessions (excluding Board coordinators). Keeps `SessionMeta` CRDT untouched,
+  delta) for ordinary Sessions (excluding Board coordinators). A Session with
+  `openedBySessionId` relies on provider compaction until its first direct human
+  input. Both proactive and post-compact automatic seals observe this rule.
+  Explicit `/rollover` remains available throughout. Keeps `SessionMeta` CRDT untouched,
   builds a bounded `<= 7,500`-token opening with protected `lockedInvariants[]`, lazily runs a
   silent fresh `:renew` on the next normal user turn (temporarily lowering `thought_level` to `low`
   when supported), preserves `pendingSwitch` on failure/cancel with `preparedAcpSessionId` crash

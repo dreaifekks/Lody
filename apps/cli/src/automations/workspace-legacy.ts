@@ -300,6 +300,21 @@ export async function createAutomationWorkspaceLegacy(options: {
     authority.setPendingWork(
       (sessionId, excludingId) => !closing && ledger.hasSessionWork(sessionId, excludingId)
     );
+    authority.listWaitHandles = (sessionId, sinceMs) =>
+      ledger
+        .waits(auth.userId, sessionId)
+        .filter(
+          (wait) =>
+            wait.state === 'waiting' || wait.state === 'checking' || wait.updatedAt >= sinceMs
+        )
+        .sort((a, b) => b.updatedAt - a.updatedAt)
+        .map(({ id, key, state, reason, createdAt }) => ({
+          waitId: id,
+          key,
+          state,
+          reason,
+          registeredAt: createdAt,
+        }));
     authority.setObservations({
       stage: (fact) => {
         if (!closing) ledger.stageTurn(fact);
@@ -423,6 +438,7 @@ export async function createAutomationWorkspaceLegacy(options: {
       dispose: () =>
         (close ??= (async () => {
           closing = true;
+          authority.listWaitHandles = undefined;
           authority.setAdmission(undefined);
           authority.setObservations(undefined);
           authority.setPendingWork(undefined);

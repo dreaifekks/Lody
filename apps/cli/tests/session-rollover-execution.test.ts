@@ -11,6 +11,7 @@ import {
   sessionRolloverTurnId,
   workspaceFlockKeys,
   type ACPSessionId,
+  type AgentConfigId,
   type AcpConfigOptionSummary,
   type AcpConfigOptionValue,
   type BoardId,
@@ -35,6 +36,7 @@ import {
 import { findNextDispatchableUserTurn } from '../src/session/session-dispatch-logic';
 import { SessionDispatchWatcher } from '../src/session/session-dispatch-watcher';
 import { SessionExecutionService } from '../src/session/session-execution-service';
+import { nativeSessionCredentials } from '../src/session/session-credentials';
 import type { SessionManager } from '../src/session/session-manager';
 import { createMemorySessionRolloverStore } from '../src/session/session-rollover-store';
 import { TURN_BUDGETS } from '../src/session/turn-budgets';
@@ -170,6 +172,7 @@ function createRolloverExecutionHarness(
   ];
 
   const prompts: PromptRecord[] = [];
+  const replayTexts: string[] = [];
   const configApplies: ConfigApplyRecord[] = [];
   let activeAssistantEntryId: string | null = null;
   let promptCallIndex = 0;
@@ -269,6 +272,7 @@ function createRolloverExecutionHarness(
     acpSessionId,
     hasLiveAgentProcess: () => true,
     getMemoryBinding: () => null,
+    getGitHubCredentials: () => nativeSessionCredentials,
     getWorkdir: () => '/tmp',
     getHostWorkdir: () => '/tmp',
     getParentSessionId: () => undefined,
@@ -391,6 +395,7 @@ function createRolloverExecutionHarness(
     }),
     sessionManager: {
       getSession: () => live,
+      setSessionError: vi.fn(),
       getPendingSession: () => null,
       validateSessionCredentials: vi.fn(async () => undefined),
       retireSessionForReconfiguration: retireSpy,
@@ -412,6 +417,13 @@ function createRolloverExecutionHarness(
       },
     } as unknown as SessionManager,
     workspaceDocument: {
+      getAgentConfigById: async (id: AgentConfigId) => ({
+        id,
+        machineId: MACHINE_ID,
+        name: 'Test agent',
+        cliType: 'registry',
+        agentType: 'antigravity',
+      }),
       syncFlockDocOrThrow: vi.fn(async () => undefined),
       repo: {
         upsertDocMeta: vi.fn(async (roomId: string, patch: Partial<SessionMeta>) => {
@@ -433,8 +445,9 @@ function createRolloverExecutionHarness(
       getOrCreateSessionDoc: vi.fn(async () => sessionDoc),
       getOrOpenSessionCode: vi.fn(async () => null),
     } as unknown as LoroDocumentManager,
-    buildAcpPromptBlocks: async ({ inputBlocks, replayPromptText }) =>
-      [
+    buildAcpPromptBlocks: async ({ inputBlocks, replayPromptText }) => {
+      if (replayPromptText) replayTexts.push(replayPromptText);
+      return [
         ...(replayPromptText
           ? [{ type: 'text' as const, text: `${replayPromptText}\n\n=== Current Request ===` }]
           : []),
@@ -442,7 +455,8 @@ function createRolloverExecutionHarness(
           type: 'text' as const,
           text: block.type === 'text' ? block.text : `[${block.type}]`,
         })),
-      ] as ContentBlock[],
+      ] as ContentBlock[];
+    },
   });
 
   service = new SessionExecutionService(deps);
@@ -451,6 +465,8 @@ function createRolloverExecutionHarness(
     prompt: string,
     extra: {
       userTurnId?: string;
+      author?: SessionHistoryInput['author'];
+      agentConfigId?: AgentConfigId;
       reuseExistingHistoryEntry?: boolean;
       configOptionValues?: Record<string, AcpConfigOptionValue>;
       omitConfigOptionValues?: boolean;
@@ -463,7 +479,7 @@ function createRolloverExecutionHarness(
       history.push({
         id: userTurnId,
         role: 'user',
-        author: { v: 1, kind: 'human', userId: 'owner-user' },
+        author: extra.author ?? { v: 1, kind: 'human', userId: 'owner-user' },
         timestamp: '2026-11-27T02:00:00.000Z',
         status: 'pending',
         fileDiff: [],
@@ -482,6 +498,7 @@ function createRolloverExecutionHarness(
       userEmail: 'owner@example.com',
       acpSessionConfig: {
         prompt,
+        ...(extra.agentConfigId ? { agentConfigId: extra.agentConfigId } : {}),
         cliType: currentMeta.cliType ?? 'registry',
         agentType: currentMeta.agentType ?? 'antigravity',
         modelId: 'gemini-4-neon',
@@ -511,6 +528,7 @@ function createRolloverExecutionHarness(
     deps,
     sessionDoc,
     prompts,
+    replayTexts,
     configApplies,
     history,
     rolloverStore,
@@ -542,6 +560,61 @@ function createRolloverExecutionHarness(
 }
 
 describe('Session linear rollover end-to-end execution (Form B & hard-trap regressions)', () => {
+  const delegatedAuthor = {
+    v: 1,
+    kind: 'agent',
+    name: 'Coordinator',
+    sessionId: 'parent',
+    turnId: 'request',
+  } as const;
+  const workerMeta = { openedBySessionId: 'parent' as SessionId, parentConversationId: null };
+  it.each(['proactive_threshold', 'post_compact_recovery'] as const)(
+    'defers %s on a delegated worker until a human takes over',
+    async (reason) => {
+      const coldInputs: string[] = [];
+      const h = createRolloverExecutionHarness({
+        board: null,
+        initialHistory: [],
+        metaPatch: workerMeta,
+        coldSummarizer: async ({ prompt }) => {
+          coldInputs.push(prompt);
+          return null;
+        },
+        onPrompt: ({ callIndex, service, setUsage, writeActiveAssistantText }) => {
+          if (reason === 'post_compact_recovery' && callIndex === 0) {
+            service.noteContextWindowUsageUpdate(SESSION_ID, { size: 1_000_000, used: 520_000 });
+            service.noteContextWindowUsageUpdate(SESSION_ID, { size: 1_000_000, used: 40_000 });
+            setUsage(40_000);
+          }
+          writeActiveAssistantText('Worker response');
+        },
+      });
+      await h.sendContinue('Delegated task', { author: delegatedAuthor });
+      await h.sendContinue('Background result', { author: { v: 1, kind: 'system' } });
+      expect(h.prompts.map((prompt) => prompt.acpSessionId)).toEqual(['acp-1', 'acp-1']);
+      expect(coldInputs).toEqual([]);
+      expect((await h.rolloverStore.get(SESSION_ID))?.pendingSwitch).toBeUndefined();
+      if (reason === 'post_compact_recovery') {
+        expect((await h.rolloverStore.get(SESSION_ID))?.degradedByNativeCompact).toBe(true);
+      }
+      await h.sendContinue('Human takeover');
+      expect((await h.rolloverStore.get(SESSION_ID))?.pendingSwitch?.reason).toBe(reason);
+    }
+  );
+
+  it('still seals an explicit /rollover on a purely delegated worker', async () => {
+    const h = createRolloverExecutionHarness({
+      board: null,
+      initialHistory: [],
+      metaPatch: workerMeta,
+      onPrompt: ({ writeActiveAssistantText }) => writeActiveAssistantText('Worker response'),
+    });
+    await h.sendContinue('Delegated task', { author: delegatedAuthor });
+    await h.sendContinue('/rollover', { author: delegatedAuthor });
+    expect((await h.rolloverStore.get(SESSION_ID))?.pendingSwitch?.reason).toBe('manual_command');
+    expect(h.prompts.at(-1)?.text).toContain('[Lody Internal Handoff Seal');
+  });
+
   it('Form B lazy switch: /rollover seals without creating a new session; next user message retires -> session/new -> :renew (full project/board rules + low effort) -> restores xhigh -> pure user message M -> no false usage_drop (Hard Trap #6)', async () => {
     const h = createRolloverExecutionHarness({
       onPrompt: ({ callIndex, text, setUsage, writeActiveAssistantText, service }) => {
@@ -2475,6 +2548,193 @@ describe('Session linear rollover end-to-end execution (Form B & hard-trap regre
     expect(mismatchObservations).toEqual([true]);
   });
 
+  it.each([
+    'post-fold create',
+    'cold post-fold create',
+    'cold mid-segment create',
+    'missing pointers create',
+    'fresh continue',
+    'failed resume',
+    'failed resume without delta',
+    'replaced resume',
+    'agent switch',
+    'agent switch create',
+    'agent switch without delta',
+    'interrupted switch',
+    'native resume',
+    'before first fold',
+  ])('delivers exactly the PA context owned by %s', async (pathKind) => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'lody-pa-replay-'));
+    const lineStore = new PaLineStore(() => root);
+    const timestamp = '2026-12-01T10:00:00.000Z';
+    const pair = (id: string, text: string): SessionHistoryInput[] => [
+      {
+        id,
+        role: 'user',
+        status: 'handled',
+        timestamp,
+        fileDiff: [],
+        items: [{ type: 'text', text }],
+      },
+      {
+        id: `assistant:${id}`,
+        role: 'assistant',
+        userTurnId: id,
+        finished: true,
+        timestamp,
+        fileDiff: [],
+        items: [{ type: 'text', text: `Reply to ${id}` }],
+      },
+    ];
+    const neverFolded = pathKind === 'before first fold';
+    const starts = pathKind.endsWith('create') || neverFolded;
+    const switching = pathKind.startsWith('agent switch');
+    const hasDelta = !pathKind.includes('post-fold') && !pathKind.includes('without delta');
+    let h: ReturnType<typeof createRolloverExecutionHarness>;
+    const makePa = () =>
+      new PaRuntime({
+        workspaceId: WORKSPACE_ID,
+        lineStore,
+        callbacks: {
+          readSessionHistory: async () => h.history,
+          resetUnderlyingAcpSession: async (args) => {
+            h.history.push(pa.buildFoldDividerEntry(args));
+            h.setMeta({ acpSessionId: undefined, acpSessionReplaced: true });
+          },
+        },
+      });
+    const pa = makePa();
+    try {
+      h = createRolloverExecutionHarness({
+        board: null,
+        paRuntime: pa,
+        readWorkspacePaSetting: async () => ({
+          v: 1,
+          paSessionId: SESSION_ID,
+          hostMachineId: MACHINE_ID,
+          legacyBoardsMode: 'readonly',
+          holdMs: 0,
+        }),
+        metaPatch: {
+          project: undefined,
+          projectRun: undefined,
+          agentConfigId: 'original' as AgentConfigId,
+          contextWindowUsage: { size: 1_000_000, used: 1000 },
+          acpSessionId: undefined,
+          lastHandledUserMsgId: 'old-4',
+        },
+        initialHistory: neverFolded
+          ? []
+          : [
+              ...pair('old-0', 'SEALED_SENTINEL ' + 'x'.repeat(117 * 1024)),
+              ...[1, 2, 3, 4].flatMap((n) => pair(`old-${n}`, `prior ${n}`)),
+            ],
+        ...(pathKind.startsWith('failed resume')
+          ? { resumeError: new Error('[ACP_RESUME_FAILED] missing') }
+          : {}),
+        onPrompt: ({ writeActiveAssistantText }) => writeActiveAssistantText('Current reply'),
+      });
+      h.dropLiveAgent();
+      if (!neverFolded) {
+        const folding = pathKind === 'post-fold create' ? pa : makePa();
+        await folding.foldCurrentSegment(SESSION_ID);
+        if (folding !== pa) folding.dispose();
+        h.history.push(...pair('pa-fold:synthetic', 'DIVIDER_SENTINEL'));
+        h.history.push({
+          id: 'control',
+          role: 'user',
+          status: 'handled',
+          timestamp,
+          fileDiff: [],
+          items: [{ type: 'text', text: '/rollover' }],
+        });
+      }
+      if (hasDelta) {
+        h.history.push(...pair('delta', 'ONLY_UNSEALED_INPUT'));
+        h.setMeta({ lastHandledUserMsgId: 'delta' });
+      }
+      if (pathKind === 'missing pointers create') h.setMeta({ lastHandledUserMsgId: undefined });
+      if (!starts && (pathKind.includes('resume') || pathKind.includes('switch'))) {
+        h.setMeta({ acpSessionId: 'acp-previous' as ACPSessionId });
+      }
+      if (pathKind === 'replaced resume') {
+        const create = h.createSessionSpy.getMockImplementation();
+        if (!create) throw new Error('Missing fixture Agent');
+        h.createSessionSpy.mockImplementation((config) => create(config));
+      }
+      if (pathKind === 'interrupted switch') {
+        h.setMeta({
+          pendingAgentSwitchHandover: {
+            triggerUserTurnId: 'incoming',
+            acpSessionId: 'acp-previous' as ACPSessionId,
+            expectedPriorHistory: true,
+            stage: 'committed',
+          },
+        });
+      }
+      const prompt = 'CURRENT_USER_INPUT';
+      const userTurnId = 'incoming';
+      if (starts) {
+        h.history.push({
+          id: userTurnId,
+          role: 'user',
+          status: 'pending',
+          timestamp,
+          fileDiff: [],
+          items: [{ type: 'text', text: prompt }],
+        });
+        await h.service.startSession({
+          type: 'session/create',
+          sessionId: SESSION_ID,
+          machineId: MACHINE_ID,
+          workspaceId: WORKSPACE_ID,
+          userTurnId,
+          userId: 'owner-user',
+          userName: 'Owner',
+          userEmail: 'owner@example.com',
+          acpSessionConfig: {
+            prompt,
+            cliType: 'registry',
+            agentType: 'antigravity',
+            ...(switching ? { agentConfigId: 'replacement' as AgentConfigId } : {}),
+          },
+        });
+      } else {
+        await h.sendContinue(prompt, {
+          userTurnId,
+          ...(switching ? { agentConfigId: 'replacement' as AgentConfigId } : {}),
+        });
+      }
+      expect(h.deps.recordChatFailure).not.toHaveBeenCalled();
+      expect(h.prompts).toHaveLength(1);
+      const delivered = h.prompts[0]?.text ?? '';
+      const isNative = pathKind === 'native resume';
+      expect(delivered.match(/Trunk Identity/g) ?? []).toHaveLength(isNative ? 0 : 1);
+      expect(delivered.match(/CURRENT_USER_INPUT/g)).toHaveLength(1);
+      expect(delivered).not.toContain('DIVIDER_SENTINEL');
+      expect(delivered).not.toContain('x'.repeat(500));
+      if (isNative || !hasDelta) {
+        expect(h.replayTexts).toEqual([]);
+        expect(delivered).not.toContain('=== Current Request ===');
+      } else {
+        expect(h.replayTexts).toHaveLength(1);
+        expect(h.replayTexts[0]).not.toMatch(
+          /SEALED_SENTINEL|prior [1-4]|Reply to old|CURRENT_USER_INPUT|DIVIDER_SENTINEL|\/rollover/
+        );
+        expect(delivered.match(/ONLY_UNSEALED_INPUT/g)).toHaveLength(1);
+        expect(delivered.match(/Reply to delta/g)).toHaveLength(1);
+      }
+      if (switching) expect(h.getMeta().agentConfigId).toBe('replacement');
+      if (pathKind === 'post-fold create' || pathKind === 'cold mid-segment create') {
+        await h.sendContinue('Follow-up on live ACP');
+        expect(h.prompts[1]?.text).toBe('Follow-up on live ACP');
+      }
+    } finally {
+      pa.dispose();
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
   it('routes explicit /rollover on PA sessions to deterministic PaRuntime fold without creating linear rollover seals', async () => {
     const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lody-pa-rollover-cmd-'));
     try {
@@ -2602,6 +2862,7 @@ describe('Session linear rollover end-to-end execution (Form B & hard-trap regre
 
       expect(harness.prompts).toHaveLength(2);
       const retriedPromptText = harness.prompts[1]!.text;
+      expect(retriedPromptText.match(/Trunk Identity/g)).toHaveLength(1);
       expect(retriedPromptText).toContain('<network_delta');
       expect(retriedPromptText).toContain('Peer Regression Run');
       expect(retriedPromptText).toContain('COALESCED_SIBLING_SENTINEL');

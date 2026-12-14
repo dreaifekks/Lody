@@ -102,6 +102,8 @@ execution/consent rules. These rules also bind CLI callers outside that director
 - Child Sessions are one level deep. An independent Session created inside another persists exact
   provenance in `openedBySessionId`, plus `openedByRootSessionId` when the opener is a child Tab;
   never rewrite the exact opener to the root or treat either as `parentSessionId`.
+  Automatic linear seals exclude delegated workers until a direct human turn.
+  Manual rollover remains available regardless of opener.
 - INVARIANT: reasoning effort and fast mode are per MODEL. Apply mode, then model, then dependent
   options, for both top-level and config-option selections. A probe's `configOptions` describe only
   its current model; that model and every model a requested refresh read are also kept in

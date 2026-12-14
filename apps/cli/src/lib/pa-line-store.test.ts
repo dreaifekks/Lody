@@ -73,6 +73,27 @@ describe('PaLineStore', () => {
     expect(tree.pins).toEqual([segIds[1]!]);
   });
 
+  it('honors a new pin during summarization and keeps the selected children on a failed model call', async () => {
+    const ids: string[] = [];
+    for (let i = 1; i <= 8; i++) ids.push((await appendDummySegment(i)).meta.id);
+    const pinned = ids[0];
+    if (!pinned) throw new Error('Empty fixture');
+    const stale = await store.autoFoldIfNeeded(ws, async () => {
+      await store.setPinned(ws, pinned, true);
+      return { title: 'Obsolete', summary: 'Includes the new pin', summaryQuality: 'written' };
+    });
+    expect(stale).toEqual([]);
+    await appendDummySegment(9);
+    const folds = await store.autoFoldIfNeeded(ws, async () => {
+      throw new Error('Agent unavailable');
+    });
+    expect(folds).toMatchObject([
+      { meta: { summaryQuality: 'fallback', covers: ids.slice(1, 6) } },
+    ]);
+    expect(folds[0]?.summary).toContain('Summary for segment 2');
+    expect((await store.readTree(ws)).pins).toEqual([pinned]);
+  });
+
   it('enforces maximum 8 pins limit', async () => {
     const segIds: string[] = [];
     for (let i = 1; i <= PA_LINE_MAX_PINS + 1; i++) {

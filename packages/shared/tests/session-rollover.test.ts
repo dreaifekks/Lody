@@ -221,6 +221,10 @@ describe('session-rollover shared contracts', () => {
       shouldRollover: false,
       reason: 'coordinator',
     });
+    expect(decideSessionAutoRollover({ ...base, isDelegatedWorker: true })).toEqual({
+      shouldRollover: false,
+      reason: 'delegated_worker',
+    });
     expect(decideSessionAutoRollover({ ...base, isGoalActive: true })).toMatchObject({
       shouldRollover: false,
       reason: 'goal_active',

@@ -82,6 +82,44 @@ afterEach(async () => {
 });
 
 describe('LodyOperationStore', () => {
+  it('projects active and recently finished handles only for the exact workspace, user and requester', async () => {
+    const store = await makeStore();
+    const input = baseInput();
+    const scope = {
+      workspaceId: input.workspaceId,
+      requesterSessionId: input.requesterSessionId,
+      requesterUserId: input.requesterUserId,
+      sinceMs: Date.parse('2026-07-20T00:00:00Z'),
+    };
+    try {
+      store.accept(input);
+      store.accept({ ...input, operationId: 'done' });
+      store.finish(input.requesterSessionId, 'done', { type: 'cancelled' });
+      const active = {
+        operationId: input.operationId,
+        kind: 'session_chat',
+        status: 'active',
+        sessionIds: ['target-1'],
+      };
+      expect(store.listRequesterHandles(scope)).toEqual([
+        active,
+        { ...active, operationId: 'done', status: 'finished' },
+      ]);
+      expect(store.listRequesterHandles({ ...scope, sinceMs: scope.sinceMs + 1 })).toEqual([
+        active,
+      ]);
+      expect(store.listRequesterHandles({ ...scope, requesterUserId: 'foreign' })).toEqual([]);
+      expect(
+        store.listRequesterHandles({ ...scope, workspaceId: 'elsewhere' as WorkspaceId })
+      ).toEqual([]);
+      expect(
+        store.listRequesterHandles({ ...scope, requesterSessionId: 'other' as SessionId })
+      ).toEqual([]);
+    } finally {
+      store.close();
+    }
+  });
+
   it('reports the remaining delegation chain budget once a dispatch passes the soft limit', async () => {
     const store = await makeStore();
     try {

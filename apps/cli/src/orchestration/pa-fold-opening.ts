@@ -29,6 +29,7 @@ import {
   type CoordinatorQaExchange,
   type CoordinatorUserUtterance,
 } from './board-fold-opening';
+import { isPaRolloverCommand, paSegmentPositions } from './pa-segment-history';
 
 const isPaHumanUserTurn = (entry: SessionHistoryInput): boolean =>
   entry.role === 'user' && classifyPaUserTurn(entry).kind === 'human';
@@ -45,10 +46,29 @@ const PA_SECTION_TREE_OVERVIEW_BUDGET = 2_400;
 const PA_SECTION_RECENT_SEGMENTS_BUDGET = 3_600;
 const PA_SECTION_VERBATIM_BUDGET = 3_900;
 const PA_SECTION_EXPAND_GUIDE_BUDGET = 500;
+const PA_WORKING_SET_BUDGET = 900;
+export const PA_RECENT_WORK_MS = 15 * 60_000;
 
 export const PA_RECENT_FULL_SEGMENTS = 2;
 export const PA_RECENT_USER_COUNT = 4;
 export const PA_RECENT_QA_ROUNDS = 2;
+
+export type PaActiveWorkingSetInput = {
+  readonly waits?: readonly {
+    waitId: string;
+    key?: string;
+    state: string;
+    reason?: string;
+    registeredAt: number;
+  }[];
+  readonly operations?: readonly {
+    operationId: string;
+    kind: string;
+    status: string;
+    sessionIds: readonly string[];
+  }[];
+  readonly sessions?: readonly PaNetworkDeltaSession[];
+};
 
 export type BuildPaFoldOpeningInput = {
   readonly paSessionId: SessionId;
@@ -58,6 +78,7 @@ export type BuildPaFoldOpeningInput = {
   readonly nowIso: string;
   readonly lastSegmentEndedAtIso?: string;
   readonly usage?: SessionMeta['contextWindowUsage'];
+  readonly workingSet?: PaActiveWorkingSetInput;
 };
 
 /**
@@ -210,13 +231,9 @@ function buildIdentitySection(paSessionId: SessionId, budget: number): string {
       `## 1. ${HEBI8_PA_TITLE} Trunk Identity & Full-Duplex Contract`,
       `You are ${HEBI8_PA_TITLE}, the workspace singleton Personal Assistant running on session ${paSessionId}.`,
       'Your Loro conversation continues uninterrupted across fold rollovers; this opening replaces the underlying ACP context.',
-      'Full-duplex protocol:',
-      '- Use `lody_pa_say({ parts, replyTo?, react?, end? })` to deliver concise user-facing message bubbles (and optional emoji reaction / quote target). Everything outside `lody_pa_say` (thoughts, tool calls, scratch text) folds into the collapsed work summary.',
-      '- [tg:<id>] marks external Telegram. Use `replyTo: "tg:<id>"`, `react` from Telegram’s 73-emoji whitelist, or `sticker: "<file_id>"` with or without parts.',
-      '- Keep an IM bubble rhythm: split replies into multiple short 1–3 sentence strings inside `parts: ["...", "..."]` instead of one large wall of text.',
-      '- Speak while working on longer tasks: for multi-step searches, cross-file investigations, or longer reasoning, do not stay silent until turn end — open with a brief `lody_pa_say` acknowledging takeover or initial direction, interleave concise `lody_pa_say` updates as meaningful clues, facts, or milestones emerge mid-round, and close concisely.',
-      '- Mid-round user messages queue without cancelling your turn. When a tool output reports unread messages, call `lody_pa_read({})` to drain them (<= 16 KiB per page) and adapt your response.',
-      '- Dispatch concrete repo/project tasks as independent top-level sessions with `lody_session_create` targeting the appropriate machine and project.',
+      'Visible replies and mid-round updates are lody_pa_say parts (1–3 sentence bubbles). Other work collapses in the conversation.',
+      '[tg:<id>] identifies a Telegram reply target. A sticker is a Telegram file_id.',
+      'Mid-round messages queue without cancellation. lody_pa_read consumes up to 16 KiB per page.',
     ].join('\n'),
     budget,
     'tail'
@@ -443,11 +460,92 @@ function buildExpandGuideSection(input: {
       '## 6. Line Expand Guide',
       `Current time: ${input.nowIso} · Interval since previous segment: ${interval}.`,
       usageLine,
-      'Summaries above are compact indexes over immutable Loro history. Call `lody_pa_line_expand({ nodeId })` to inspect covered child nodes or verbatim turns, and `lody_pa_line_pin({ nodeId, pinned })` (max 8) to keep key anchors across rollovers.',
+      'Summaries index immutable history. lody_pa_line_expand returns children or verbatim turns. lody_pa_line_pin retains up to 8 anchors.',
     ].join('\n'),
     PA_SECTION_EXPAND_GUIDE_BUDGET,
     'tail'
   );
+}
+
+const PA_TOOL_SIGNATURES = [
+  'lody_pa_say({parts?:string[],replyTo?,quote?,react?,sticker?,end?:boolean})',
+  'lody_pa_read({})',
+  'lody_pa_line_expand({nodeId,offset?,limit?,charOffset?})',
+  'lody_pa_line_pin({nodeId,pinned:boolean})',
+  'lody_session_create_options({machineId?,agentConfigQuery?,localProjectQuery?,repoQuery?})',
+  'lody_session_create({operationId,prompt,title?,agentRoleId?,agentRoleInstanceId?,machineId?,agentConfigId?,modelId?,modeId?,reasoningEffort?,workContext?:{kind:"chat"}|{kind:"local",projectId,worktree?,branch?}|{kind:"github",repo,branch?},standalone?})',
+  'lody_session_chat({operationId,sessionId,prompt,deliveryMode?:"queue"|"steer"})',
+  'lody_session_history({sessionId?,turnId?,offset?,limit?,cursor?,direction?,role?,maxChars?,maxTokens?,format?:"json"|"compact"})',
+  'lody_session_status_many({sessionIds:string[]})',
+  'lody_automation({command:{type:"register",program,key?,reason?,intervalMs?,expiresAt?,sessionId?}|{type:"list",sessionId?}|{type:"show"|"cancel",id}})',
+  'lody_catalog({action:"machines"|"projects"|"agent_configs"|"agent_roles"|"mcp_servers",arguments?})',
+  'call_mcp_tool Arguments accepts raw tool parameters without wrapper toolSummary.',
+].join('\n');
+
+function buildActiveWorkingSet(input: BuildPaFoldOpeningInput): string {
+  const { waits = [], operations = [], sessions = [] } = input.workingSet ?? {};
+  const heading = '### Active Working Set';
+  const quote = (value: string) =>
+    JSON.stringify(truncateToTokenBudget(value.replace(/\s+/g, ' '), 24, 'tail'));
+  const active: { handle: string; detail: string }[] = [];
+  const recent: string[] = [];
+  for (const wait of waits) {
+    const handle = `waitId=${wait.waitId} ${wait.state}`;
+    const detail =
+      ` key=${wait.key ? JSON.stringify(wait.key) : '(default)'} registeredAt=${new Date(wait.registeredAt).toISOString()}` +
+      (wait.reason ? ` reason=${quote(wait.reason)}` : '');
+    if (wait.state === 'waiting' || wait.state === 'checking') active.push({ handle, detail });
+    else recent.push(handle + detail);
+  }
+  for (const op of operations) {
+    const handle = `operationId=${op.operationId} ${op.kind} ${op.status}`;
+    const detail = op.sessionIds.length ? ` sessionIds=${op.sessionIds.join(',')}` : '';
+    if (op.status === 'active') active.push({ handle, detail });
+    else recent.push(handle + detail);
+  }
+  const liveHandleCount = active.length;
+  const since = Date.parse(input.nowIso) - PA_RECENT_WORK_MS;
+  for (const session of sessions
+    .filter((s) => !s.isArchived && !s.parentSessionId && s.id !== input.paSessionId)
+    .sort((a, b) => b.updatedAtMs - a.updatedAtMs || a.id.localeCompare(b.id))) {
+    const live = ['busy', 'running', 'queued', 'initializing', 'requestPermission'].includes(
+      session.status ?? ''
+    );
+    if (!live && session.updatedAtMs < since) continue;
+    const handle = `sessionId=${session.id} ${session.status ?? 'unknown'}`;
+    const detail =
+      ` machine=${session.machineName ?? session.machineId ?? 'unknown'} updatedAt=${new Date(session.updatedAtMs).toISOString()}` +
+      (session.title ? ` title=${quote(session.title)}` : '');
+    if (live) active.push({ handle, detail });
+    else recent.push(handle + detail);
+  }
+
+  // Reserve every active handle before spending space on descriptions or recent work.
+  const lines = [heading];
+  const reference = `### Lody tool parameters\n${PA_TOOL_SIGNATURES}`;
+  const cost = (line: string) => estimateTokenCount(`${line}\n`);
+  const fixed = cost(heading) + cost(reference);
+  const liveCost = active.slice(0, liveHandleCount).reduce((sum, row) => sum + cost(row.handle), 0);
+  const maxCard =
+    PA_FOLD_OPENING_MAX_TOKENS - PA_SECTION_IDENTITY_BUDGET - PA_SECTION_EXPAND_GUIDE_BUDGET - 8;
+  let room = Math.min(maxCard, Math.max(PA_WORKING_SET_BUDGET, fixed + liveCost)) - fixed;
+  const reserved = active.filter(({ handle }) => {
+    const tokens = cost(handle);
+    if (tokens > room) return false;
+    room -= tokens;
+    return true;
+  });
+  for (const { handle, detail } of reserved) {
+    const extra = cost(handle + detail) - cost(handle);
+    lines.push(extra <= room ? handle + detail : handle);
+    if (extra <= room) room -= extra;
+  }
+  for (const row of recent) {
+    if (cost(row) > room) continue;
+    lines.push(row);
+    room -= cost(row);
+  }
+  return [...lines, reference].join('\n');
 }
 
 /**
@@ -456,11 +554,7 @@ function buildExpandGuideSection(input: {
  */
 export function buildPaFoldOpening(input: BuildPaFoldOpeningInput): string {
   const s1 = buildIdentitySection(input.paSessionId, PA_SECTION_IDENTITY_BUDGET);
-  const s6 = buildExpandGuideSection({
-    nowIso: input.nowIso,
-    lastSegmentEndedAtIso: input.lastSegmentEndedAtIso,
-    usage: input.usage,
-  });
+  const s6 = [buildExpandGuideSection(input), buildActiveWorkingSet(input)].join('\n\n');
 
   const fixedTokens = estimateTokenCount(`${s1}\n\n${s6}\n\n`);
   const availableMiddle = Math.max(0, PA_FOLD_OPENING_MAX_TOKENS - fixedTokens);
@@ -788,35 +882,17 @@ export async function expandPaLineNode(args: {
     const historyCount = await reader.readHistoryCount();
     if (historyCount > 0) {
       const directory = await reader.readHistoryDirectory(0, historyCount);
-      let startIdx = -1;
-      let endIdx = -1;
-      for (let idx = 0; idx < directory.length; idx++) {
-        const rowId = directory[idx]!.scalars?.id ?? directory[idx]!.turnId;
-        if (rowId === node.meta.turnRange.startTurnId && startIdx === -1) startIdx = idx;
-        if (rowId === node.meta.turnRange.endTurnId) endIdx = idx;
-      }
-      if (startIdx !== -1 && endIdx !== -1 && endIdx >= startIdx) {
-        for (let idx = startIdx; idx <= endIdx; idx++) {
-          const row = directory[idx]!;
-          const rowId = row.scalars?.id ?? row.turnId;
-          if (!rowId || row.state !== 'ready') continue;
-          if (
-            isPaFoldTurnId(rowId) ||
-            isBoardMaintenanceTurnId(rowId) ||
-            isSessionRolloverTurnId(rowId)
-          ) {
-            continue;
-          }
-          if (
-            row.scalars?.role === 'assistant' &&
-            (isPaFoldTurnId(row.scalars.userTurnId) ||
-              isBoardMaintenanceTurnId(row.scalars.userTurnId) ||
-              isSessionRolloverTurnId(row.scalars.userTurnId))
-          ) {
-            continue;
-          }
-          rangeIds.push(rowId);
-        }
+      const rows = directory.map((row) => ({ ...row.scalars, id: row.scalars?.id ?? row.turnId }));
+      const segmentIndex = args.tree.segments.findIndex(
+        (segment) => segment.meta.id === node.meta.id
+      );
+      const previous = args.tree.segments[segmentIndex - 1];
+      for (const idx of paSegmentPositions(rows, {
+        ...node.meta.turnRange,
+        afterTurnId: previous?.meta.turnRange.endTurnId,
+      })) {
+        const id = rows[idx]?.id;
+        if (id && directory[idx]?.state === 'ready') rangeIds.push(id);
       }
     }
   }
@@ -900,7 +976,12 @@ export async function expandPaLineNode(args: {
         continue;
       }
       const entry = read.turn as SessionHistoryInput;
-      if (isPaFoldEntry(entry) || isBoardMaintenanceEntry(entry) || isSessionRolloverEntry(entry)) {
+      if (
+        isPaRolloverCommand(entry) ||
+        isPaFoldEntry(entry) ||
+        isBoardMaintenanceEntry(entry) ||
+        isSessionRolloverEntry(entry)
+      ) {
         nextIndex = idx + 1;
         continue;
       }

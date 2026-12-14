@@ -4479,7 +4479,9 @@ const buildSessionCreateOptions = async (
           config,
           acpCapabilities[getAcpCapabilityCacheKey(config.id)]
         );
-        const availableAt = agentConfigQuotaResetAt(rateLimits, config.id);
+        const availableAt = agentConfigQuotaResetAt(rateLimits, config.id, Date.now(), {
+          availableModelIds: summary.runConfig.models.map((model) => model.id),
+        });
         return availableAt
           ? {
               ...summary,

@@ -1,6 +1,7 @@
 import {
   estimateTokenCount,
   type ACPSessionId,
+  type AgentConfigId,
   type SessionHistoryInput,
   type SessionId,
   type SessionMeta,
@@ -975,6 +976,13 @@ describe('SessionRolloverService warm/cold mode, fallback, and crash recovery', 
       },
     });
 
+    const withoutBinding = await summarizer({
+      sessionId: SESSION_ID,
+      meta: makeMeta({ agentConfigId: 'deleted-agent' as AgentConfigId }),
+      prompt: 'Synthetic PA text',
+      requireAgentConfig: true,
+    });
+    expect(withoutBinding).toBeNull();
     const result = await summarizer({
       sessionId: SESSION_ID,
       meta: makeMeta(),

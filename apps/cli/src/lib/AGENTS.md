@@ -79,6 +79,9 @@ receive cloud status as local health.
 
 ## Sessions and turns
 
+- [PA recovery](../session/README.md#pa-fold-and-recovery) keeps the opening in `PaRuntime`.
+  On every fresh ACP path, replay only unsealed history before the incoming input.
+  The segment cursor and the sealed node's last turn must match.
 - Manual terminal PTYs belong to Fleet, not the agent runtime. Agent termination,
   cancellation, and idle or memory-pressure GC must preserve them. Close them on
   explicit terminal close, conversation archive/delete, or Fleet shutdown. ACP
@@ -114,6 +117,8 @@ receive cloud status as local health.
 
 ## Projects, providers, tasks
 
+- Discovery and MCP create options share `agentConfigQuotaResetAt`.
+  Keep model-family limits scoped to their pools and resolve Role pins using the canonical run config.
 - Codex/DeepSeek history import requires `_meta.lody.sessionHistory` v1 and the Core
   read method, never `loadSession`. Publish only after history/cursor durability;
   legacy metadata shells remain selectable for hydration.

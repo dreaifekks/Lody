@@ -1,7 +1,8 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, assert, beforeEach, describe, expect, it, vi } from 'vitest';
+import { estimateTokenCount } from '@lody/shared';
 import type {
   MachineId,
   PaDeliveryState,
@@ -17,6 +18,8 @@ import type { Logger } from '@/utils/logger';
 import { PaLineStore } from '@/lib/pa-line-store';
 import { findNextDispatchableUserTurn } from './session-dispatch-logic';
 import { PA_READ_MAX_BYTES, PaRuntime } from './pa-runtime';
+import { createPaSummarizers } from './pa-summarizer';
+import { createIsolatedColdRolloverSummarizer } from './session-rollover-service';
 
 describe('PaRuntime deterministic full-duplex lifecycle', () => {
   let tmpDir: string;
@@ -257,6 +260,269 @@ describe('PaRuntime deterministic full-duplex lifecycle', () => {
     expect(dispatches).toEqual(['u_missed']);
     runtime.dispose();
   });
+
+  it.each(['excluded', 'queued_mid_round', 'holding'] as const)(
+    'leaves a %s input and its reply in the next segment without duplicate boundary rows',
+    async (boundary) => {
+      const timestamp = '2026-12-07T09:00:00.000Z';
+      const turn = (id: string, userTurnId?: string): SessionHistoryInput => ({
+        id,
+        role: userTurnId ? 'assistant' : 'user',
+        userTurnId,
+        timestamp,
+        fileDiff: [],
+        items: [{ type: 'text', text: `Content of ${id}` }],
+      });
+      const next = turn('u2');
+      if (boundary !== 'excluded') next.paDelivery = boundary;
+      const history = [turn('u1'), turn('a1', 'u1'), next, turn('a1', 'u1')];
+      const runtime = new PaRuntime({
+        workspaceId,
+        lineStore: store,
+        callbacks: { readSessionHistory: async () => history },
+      });
+      const first = await runtime.foldCurrentSegment(
+        paSessionId,
+        boundary === 'excluded' ? { excludeTurnId: next.id } : undefined
+      );
+      expect((await store.readState(workspaceId)).activeSegmentAfterTurnId).toBe('a1');
+      expect((await runtime.readLineTree(paSessionId)).headTurns).toBe(1);
+      expect(await runtime.rebuildFoldOpening(paSessionId)).not.toContain('Content of u2');
+      next.status = 'handled';
+      next.paDelivery = 'delivered';
+      history.push(turn('u1'), turn('late', 'u1'), turn('u2'), turn('a2', 'u2'), turn('a2', 'u2'));
+      const second = await runtime.foldCurrentSegment(paSessionId);
+      const tree = await store.readTree(workspaceId);
+      expect(tree.segments.map((seg) => seg.meta.turnRange)).toEqual([
+        { startTurnId: 'u1', endTurnId: 'a1', turnCount: 1 },
+        { startTurnId: 'u2', endTurnId: 'a2', turnCount: 1 },
+      ]);
+      expect((await store.readState(workspaceId)).activeSegmentAfterTurnId).toBe('a2');
+      for (const [nodeId, user, reply] of [
+        [first.nodeId, 'u1', 'a1'],
+        [second.nodeId, 'u2', 'a2'],
+      ] as const) {
+        assert.isDefined(nodeId);
+        expect(await runtime.expandNode({ sessionId: paSessionId, nodeId })).toMatchObject({
+          totalTurns: 2,
+          turns: [{ id: user }, { id: reply, userTurnId: user }],
+        });
+      }
+      await expect(runtime.foldCurrentSegment(paSessionId)).rejects.toThrow('PA_NOTHING_TO_FOLD');
+      runtime.dispose();
+    }
+  );
+
+  it('keeps a reply after an incoming turn with its own user and trims an overlapping legacy start', async () => {
+    const timestamp = '2026-12-07T09:00:00.000Z';
+    const turn = (id: string, userTurnId?: string): SessionHistoryInput => ({
+      id,
+      role: userTurnId ? 'assistant' : 'user',
+      userTurnId,
+      timestamp,
+      fileDiff: [],
+      items: [{ type: 'text', text: id }],
+    });
+    const history = [turn('u0'), turn('a0', 'u0'), turn('u1'), turn('u2'), turn('a1', 'u1')];
+    const runtime = new PaRuntime({
+      workspaceId,
+      lineStore: store,
+      callbacks: { readSessionHistory: async () => history },
+    });
+    const segment = await runtime.foldCurrentSegment(paSessionId, { excludeTurnId: 'u2' });
+    assert.isDefined(segment.nodeId);
+    expect((await store.readState(workspaceId)).activeSegmentAfterTurnId).toBe('a0');
+    expect(
+      await runtime.expandNode({ sessionId: paSessionId, nodeId: segment.nodeId })
+    ).toMatchObject({
+      turns: [{ id: 'u0' }, { id: 'a0' }],
+    });
+    history.push(turn('a2', 'u2'));
+    const overlapping = await store.appendSegment(workspaceId, {
+      title: 'Legacy',
+      tags: [],
+      coversFrom: timestamp,
+      coversTo: timestamp,
+      summary: 'Old range',
+      summaryQuality: 'fallback',
+      outcome: 'fallback',
+      turnRange: { startTurnId: 'a0', endTurnId: 'a2', turnCount: 2 },
+    });
+    expect(
+      await runtime.expandNode({ sessionId: paSessionId, nodeId: overlapping.meta.id })
+    ).toMatchObject({
+      totalTurns: 4,
+      turns: [
+        { id: 'u1' },
+        { id: 'u2' },
+        { id: 'a1', userTurnId: 'u1' },
+        { id: 'a2', userTurnId: 'u2' },
+      ],
+    });
+    expect((await runtime.readLineTree(paSessionId)).headTurns).toBe(0);
+    runtime.dispose();
+  });
+
+  it.each(['unconfigured', 'malformed'] as const)(
+    'uses a bounded visible source and a fallback leaf when %s',
+    async (failure) => {
+      const prompts: string[] = [];
+      const timestamp = '2026-12-07T09:00:00.000Z';
+      const runtime = new PaRuntime({
+        workspaceId,
+        lineStore: store,
+        callbacks: {
+          ...createPaSummarizers(async ({ prompt }) => {
+            prompts.push(prompt);
+            return '{"title":"Invalid","tags":[],"summary":false}';
+          }),
+          readSessionMeta: async () =>
+            failure === 'unconfigured'
+              ? undefined
+              : ({ cliType: 'registry', agentType: 'antigravity-acp' } as SessionMeta),
+          readSessionHistory: async () => [
+            {
+              id: 'human',
+              role: 'user',
+              timestamp,
+              fileDiff: [],
+              items: [{ type: 'text', text: 'Original request ' + 'large source '.repeat(7000) }],
+            },
+            {
+              id: 'reply',
+              role: 'assistant',
+              userTurnId: 'human',
+              timestamp,
+              fileDiff: [],
+              items: [
+                { type: 'thought', text: 'PRIVATE' },
+                { type: 'text', text: 'Visible reply' },
+              ],
+            },
+          ],
+        },
+      });
+      await runtime.foldCurrentSegment(paSessionId);
+      if (failure === 'malformed') {
+        const source = prompts[0] ?? '';
+        expect(estimateTokenCount(source)).toBeLessThan(18_000);
+        expect(source).toContain('Original request');
+        expect(source).toContain('Visible reply');
+        expect(source).not.toContain('PRIVATE');
+      } else {
+        expect(prompts).toEqual([]);
+      }
+      const tree = await store.readTree(workspaceId);
+      expect(tree.segments[0]?.meta.summaryQuality).toBe('fallback');
+      expect(tree.segments[0]?.summary).toContain('Visible reply');
+      runtime.dispose();
+    }
+  );
+
+  it.each(['timeout', 'abort'] as const)(
+    'releases an isolated summary agent on %s and persists both fallback levels',
+    async (failure) => {
+      const timestamp = '2026-12-07T09:00:00.000Z';
+      const history: SessionHistoryInput[] = [];
+      for (let i = 0; i < 8; i++) {
+        const id = `u-${i}`;
+        history.push({
+          id,
+          role: 'user',
+          timestamp,
+          fileDiff: [],
+          items: [{ type: 'text', text: `User input ${i}` }],
+        });
+        if (i < 7)
+          await store.appendSegment(workspaceId, {
+            title: `Prior ${i}`,
+            summary: `Prior decision ${i}`,
+            summaryQuality: 'written',
+            tags: [],
+            outcome: 'rolled',
+            coversFrom: timestamp,
+            coversTo: timestamp,
+            turnRange: { startTurnId: id, endTurnId: id, turnCount: 1 },
+          });
+      }
+      let notifyStarted: (signal: AbortSignal) => void = () => {};
+      const started = new Promise<AbortSignal>((resolve) => {
+        notifyStarted = resolve;
+      });
+      const resources = new Set<string>();
+      const attempts: string[] = [];
+      const cold = createIsolatedColdRolloverSummarizer({
+        workspaceDocument: {} as never,
+        workspaceId,
+        machineId: hostMachineId,
+        logger: { debug: () => {}, warn: () => {} } as Logger,
+        timeoutMs: 200,
+        resolveLaunchConfig: async () => ({ config: undefined, source: 'agent-config' }),
+        prepareIsolation: async () => {
+          resources.add('isolation');
+          return {
+            workdir: tmpDir,
+            effectiveReadOnlyTools: false,
+            usedSessionWorkdir: false,
+            env: {},
+            envTransform: (env) => env,
+            terminalManager: {} as never,
+            tempDirs: [],
+            onRequestPermission: async () => ({ outcome: { outcome: 'cancelled' } }),
+            cleanup: () => resources.delete('isolation'),
+          };
+        },
+        startAgent: async (options) => {
+          resources.add('agent');
+          return {
+            acpSessionId: 'cold',
+            agentProcess: {},
+            sessionResponse: {},
+            client: {
+              cancel: async () => {},
+              prompt: async (_id: string, blocks: { text: string }[]) => {
+                attempts.push(blocks[0]?.text ?? '');
+                if (attempts.length > 1) return { stopReason: 'end_turn', text: 'invalid JSON' };
+                if (options.signal) notifyStarted(options.signal);
+                return new Promise(() => {});
+              },
+            },
+          } as never;
+        },
+        shutdownAgent: async () => {
+          resources.delete('agent');
+        },
+      });
+      const runtime = new PaRuntime({
+        workspaceId,
+        lineStore: store,
+        callbacks: {
+          ...createPaSummarizers(cold),
+          readSessionHistory: async () => history,
+          readSessionMeta: async () =>
+            ({ cliType: 'registry', agentType: 'antigravity-acp' }) as SessionMeta,
+        },
+      });
+      const abort = new AbortController();
+      const folding = runtime.foldCurrentSegment(paSessionId, { signal: abort.signal });
+      const signal = await started;
+      expect(resources).toEqual(new Set(['agent', 'isolation']));
+      if (failure === 'abort') abort.abort();
+      else await vi.advanceTimersByTimeAsync(200);
+      expect((await folding).ok).toBe(true);
+      expect(signal.aborted).toBe(true);
+      expect(resources.size).toBe(0);
+      const tree = await store.readTree(workspaceId);
+      expect(tree.segments.at(-1)?.meta.summaryQuality).toBe('fallback');
+      expect(tree.segments.at(-1)?.summary).toContain('User input 7');
+      expect(tree.folds).toMatchObject([
+        { meta: { summaryQuality: 'fallback', coveredSegments: 5 } },
+      ]);
+      expect(tree.folds[0]?.summary).toContain('Prior decision 0');
+      if (failure === 'timeout') expect(attempts.at(-1)).toContain('Prior decision 4');
+      runtime.dispose();
+    }
+  );
 
   it('seals active segment into seg_ node, resets headTurns to 0, and injects 6-section opening on next turn', async () => {
     const history: SessionHistoryInput[] = [

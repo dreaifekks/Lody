@@ -18,7 +18,10 @@ import {
   type RemoteAutomationIntent,
   type RemoteAutomationOperation,
 } from '@lody/shared/automations';
-import type { AutomationSessionAdmission } from '@/session/session-automation-authority';
+import type {
+  AutomationSessionAdmission,
+  SessionAutomationAuthority,
+} from '@/session/session-automation-authority';
 import type { SessionTurnInputConfig } from '@lody/shared';
 import { providerBindingFingerprint } from '@/session/automation-observations';
 import { pullRequestCheckpointId } from './sources/pull-requests';
@@ -91,6 +94,7 @@ async function workspaceFixture(
   const editors = new Set(['user']);
   const authors = new Map([['session-a', 'user']]);
   const authority = {
+    listWaitHandles: undefined as SessionAutomationAuthority['listWaitHandles'],
     author: (sessionId: string) => authors.get(sessionId),
     canEdit: async (_sessionId: string, userId: string) =>
       editors.has(userId) ? ('yes' as const) : ('no' as const),
@@ -193,6 +197,7 @@ async function workspaceFixture(
   });
   owners.push(handle);
   return Object.assign(handle, {
+    testAuthority: authority,
     testRoot: root,
     testRepo: repo,
     testDocument: doc,
@@ -265,6 +270,42 @@ async function archiveAfterMergeFixture() {
 }
 
 describe('Automation control authority', () => {
+  it('projects only local owner wait handles, with a cutoff for terminal waits and teardown', async () => {
+    const host = await workspaceFixture();
+    const id = 'session-a' as SessionId;
+    const register = (key: string, reason: string, now: number, user = 'user', session = id) =>
+      host.ledger.registerWait(
+        { key, reason, program: 'async () => false', intervalMs: 30000 },
+        session,
+        user,
+        now
+      ).wait;
+    const expired = register('old', 'old', 1);
+    host.ledger.cancelWait(expired.id, 2);
+    const checking = register('busy', 'keep', 5);
+    host.ledger.updateWait(checking.id, 'waiting', { state: 'checking' }, 6);
+    const prior = register('slot', 'previous', 10);
+    const latest = register('slot', 'current', 20);
+    register('other', 'foreign', 30, 'foreign');
+    register('elsewhere', 'foreign', 30, 'user', 'other-session' as SessionId);
+    expect(host.testAuthority.listWaitHandles?.(id, 15)).toEqual(
+      expect.arrayContaining([
+        {
+          waitId: prior.id,
+          state: 'superseded',
+          reason: 'previous',
+          key: 'slot',
+          registeredAt: 10,
+        },
+        { waitId: latest.id, state: 'waiting', reason: 'current', key: 'slot', registeredAt: 20 },
+        { waitId: checking.id, state: 'checking', reason: 'keep', key: 'busy', registeredAt: 5 },
+      ])
+    );
+    expect(host.testAuthority.listWaitHandles?.(id, 15)).toHaveLength(3);
+    await host.dispose();
+    expect(host.testAuthority.listWaitHandles).toBeUndefined();
+  });
+
   it('freezes the causal depth of the driving input at registration', async () => {
     const meta = {
       id: 'session-a',

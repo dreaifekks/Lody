@@ -206,6 +206,7 @@ export function sessionRolloverThreshold(
 export type SessionAutoRolloverSkipReason =
   | 'disabled'
   | 'coordinator'
+  | 'delegated_worker'
   | 'goal_active'
   | 'pinned_native_session'
   | 'pending_native_work'
@@ -234,6 +235,8 @@ export type SessionAutoRolloverInput = {
   readonly usage: SessionContextWindowUsage | undefined;
   readonly usedAfterLastRollover?: number;
   readonly isBoardCoordinator?: boolean;
+  /** Opened by another Session with no direct human input in its history. */
+  readonly isDelegatedWorker?: boolean;
   readonly isGoalActive?: boolean;
   readonly hasPinnedNativeSessionId?: boolean;
   readonly hasPendingNativeWork?: boolean;
@@ -255,6 +258,9 @@ export function decideSessionAutoRollover(
   }
   if (input.isBoardCoordinator) {
     return { shouldRollover: false, reason: 'coordinator' };
+  }
+  if (input.isDelegatedWorker) {
+    return { shouldRollover: false, reason: 'delegated_worker' };
   }
   if (input.isGoalActive) {
     return { shouldRollover: false, reason: 'goal_active' };

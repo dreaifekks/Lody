@@ -110,6 +110,110 @@ describe('PA fold opening, network_delta watermark, and <=32KiB node expand', ()
     expect(opening).not.toContain('SECRET_THOUGHT_NOISE');
   });
 
+  it('reserves live handles and factual signatures ahead of recent data within the opening budget', async () => {
+    const nowIso = '2026-12-07T10:00:00.000Z';
+    const now = Date.parse(nowIso);
+    const waits = Array.from({ length: 9 }, (_, i) => ({
+      waitId: `00000000-0000-4000-8000-00000000000${i}`,
+      key: `slot-${i}`,
+      state: i === 0 ? 'checking' : 'waiting',
+      reason: 'Observe job',
+      registeredAt: now - 60_000,
+    }));
+    const session = {
+      id: 'peer' as SessionId,
+      machineId: 'mini',
+      status: 'running',
+      title: 'Active peer',
+      updatedAtMs: 1,
+    };
+    const tree = await store.readTree(ws);
+    const input = {
+      tree,
+      paSessionId,
+      nowIso,
+      recentExchanges: [],
+      recentUserMessages: [{ turnId: 'u', timestamp: nowIso, text: 'History '.repeat(4000) }],
+    };
+    const opening = buildPaFoldOpening({
+      ...input,
+      workingSet: {
+        waits: [...waits, { waitId: 'past', state: 'superseded', registeredAt: now }],
+        operations: [
+          {
+            operationId: 'current-op',
+            kind: 'session_chat',
+            status: 'active',
+            sessionIds: ['target-1'],
+          },
+        ],
+        sessions: [
+          session,
+          { ...session, id: paSessionId, title: 'Excluded self' },
+          {
+            ...session,
+            id: 'tab' as SessionId,
+            parentSessionId: session.id,
+            title: 'Excluded tab',
+          },
+          { ...session, id: 'archived' as SessionId, isArchived: true, title: 'Excluded archived' },
+          { ...session, id: 'old' as SessionId, status: 'idle', title: 'Excluded quiet' },
+          {
+            ...session,
+            id: 'recent' as SessionId,
+            status: 'idle',
+            updatedAtMs: now,
+            title: 'Recent peer',
+          },
+        ],
+      },
+    });
+    const card = opening.slice(opening.indexOf('### Active Working Set'));
+    for (const wait of waits) expect(card).toContain(`waitId=${wait.waitId} ${wait.state}`);
+    expect(card).toContain(
+      'key="slot-0" registeredAt=2026-12-07T09:59:00.000Z reason="Observe job"'
+    );
+    expect(card).toContain('waitId=past superseded');
+    expect(card).toContain('operationId=current-op session_chat active sessionIds=target-1');
+    expect(card).toContain('sessionId=peer running machine=mini');
+    expect(card).toContain('Recent peer');
+    expect(card).not.toContain('Excluded');
+    for (const name of [
+      'pa_say',
+      'pa_read',
+      'pa_line_expand',
+      'pa_line_pin',
+      'session_create_options',
+      'session_create',
+      'session_chat',
+      'session_history',
+      'session_status_many',
+      'automation',
+      'catalog',
+    ]) {
+      expect(card).toContain(`lody_${name}({`);
+    }
+    expect(card).toContain(
+      'call_mcp_tool Arguments accepts raw tool parameters without wrapper toolSummary'
+    );
+    expect(estimateTokenCount(card)).toBeLessThanOrEqual(900);
+    expect(estimateTokenCount(opening)).toBeLessThanOrEqual(PA_FOLD_OPENING_MAX_TOKENS);
+
+    const large = buildPaFoldOpening({
+      ...input,
+      workingSet: {
+        waits: waits.map((wait) => ({ ...wait, reason: 'Large reason '.repeat(200) })),
+        sessions: Array.from({ length: 1500 }, (_, i) => ({
+          ...session,
+          id: `session-${i}` as SessionId,
+        })),
+      },
+    });
+    expect(estimateTokenCount(large)).toBeLessThanOrEqual(PA_FOLD_OPENING_MAX_TOKENS);
+    for (const wait of waits) expect(large).toContain(wait.waitId);
+    expect(large).toContain('lody_catalog({');
+  });
+
   it('generates <= 4,000 token <network_delta> only for updated non-PA top-level sessions', () => {
     const empty = buildPaNetworkDelta({
       paSessionId,

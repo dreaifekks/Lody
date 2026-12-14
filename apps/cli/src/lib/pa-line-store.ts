@@ -65,6 +65,8 @@ export type PaLineTree = BoardLineTree;
 
 const PATH_SEGMENT_RE = /^[A-Za-z0-9_-]{1,128}$/;
 
+class FoldCandidateChanged extends Error {}
+
 const outside = (detail = 'the path leaves the PA line directory') =>
   new Error(`PA_PATH_OUTSIDE:${detail}`);
 
@@ -616,10 +618,10 @@ export class PaLineStore {
         const child = tree.byId.get(childId);
         if (!child) throw new Error(`PA_LINE_NODE_NOT_FOUND:${childId}`);
         if (pinnedSet.has(childId)) {
-          throw new Error(`PA_LINE_FOLD_PINNED_CONFLICT:${childId}`);
+          throw new FoldCandidateChanged(`PA_LINE_FOLD_PINNED_CONFLICT:${childId}`);
         }
         if (tree.coveredBy.has(childId)) {
-          throw new Error(`PA_LINE_FOLD_ALREADY_COVERED:${childId}`);
+          throw new FoldCandidateChanged(`PA_LINE_FOLD_ALREADY_COVERED:${childId}`);
         }
         children.push(child);
       }
@@ -681,24 +683,33 @@ export class PaLineStore {
       tags?: string[];
       summary: string;
       summaryQuality?: 'written' | 'fallback';
-    }>
+    } | null>
   ): Promise<PaLineFoldNode[]> {
     const created: PaLineFoldNode[] = [];
     for (let guard = 0; guard < 16; guard++) {
       const tree = await this.readTree(workspaceId);
       const candidates = findFoldCandidates(tree);
       if (!candidates) break;
-      const summaryResult = summarize
-        ? await summarize(candidates.nodes, candidates.level, candidates.targetLevel)
-        : buildMechanicalFoldSummary(candidates.nodes);
-      const fold = await this.appendFold(workspaceId, {
-        covers: candidates.nodes.map((node) => node.meta.id),
-        title: summaryResult.title,
-        tags: summaryResult.tags,
-        summary: summaryResult.summary,
-        summaryQuality: summaryResult.summaryQuality ?? 'fallback',
-      });
-      created.push(fold);
+      let written;
+      try {
+        written = await summarize?.(candidates.nodes, candidates.level, candidates.targetLevel);
+      } catch {
+        this.logger?.warn('[pa-line] Fold summarizer failed, using child excerpts');
+      }
+      const summaryResult = written ?? buildMechanicalFoldSummary(candidates.nodes);
+      try {
+        const fold = await this.appendFold(workspaceId, {
+          covers: candidates.nodes.map((node) => node.meta.id),
+          title: summaryResult.title,
+          tags: summaryResult.tags,
+          summary: summaryResult.summary,
+          summaryQuality: summaryResult.summaryQuality ?? 'fallback',
+        });
+        created.push(fold);
+      } catch (error) {
+        if (!(error instanceof FoldCandidateChanged)) throw error;
+        // A pin changed while the model ran. Re-select children from the next tree snapshot.
+      }
     }
     return created;
   }

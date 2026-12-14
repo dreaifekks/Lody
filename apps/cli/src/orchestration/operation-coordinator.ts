@@ -352,6 +352,16 @@ export class LodyOperationCoordinator {
     );
   }
 
+  listRequesterHandles(sessionId: SessionId, sinceMs: number) {
+    if (!this.started || !this.store) return [];
+    return this.store.listRequesterHandles({
+      workspaceId: this.options.workspaceId,
+      requesterSessionId: sessionId,
+      requesterUserId: this.options.userId,
+      sinceMs,
+    });
+  }
+
   hasTurnWorkForRequester(sessionId: SessionId): boolean {
     // A degraded Inbox runs no turn work; reporting it busy would hold every scheduled
     // message until the database recovers, or forever for an incompatible schema.
