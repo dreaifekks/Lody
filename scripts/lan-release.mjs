@@ -17,6 +17,7 @@
 //   node scripts/lan-release.mjs promote --from <lan-dev files> --version 0.103.0-lan.1 \
 //     --commit <sha> --repository owner/repo --tag lan-latest --out <dir> \
 //     --stable-manifest <lan-latest manifest.json>
+//   node scripts/lan-release.mjs stage-cli --out apps/cli/.lan-pack
 //   node scripts/lan-release.mjs signing --certificate <pem>
 import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
@@ -179,6 +180,76 @@ export function resolvePublishedName(fileName) {
 }
 
 const CLI_ASSET_NAME = 'lody-lan-cli.tgz';
+const DEPENDENCY_BLOCKS = [
+  'dependencies',
+  'devDependencies',
+  'optionalDependencies',
+  'peerDependencies',
+];
+
+/**
+ * Stages `apps/cli` into a directory inside the pnpm workspace so `pnpm pack`
+ * resolves `catalog:` ranges while bundling the private `@lody/plugin-sdk`
+ * workspace package into `node_modules/@lody/plugin-sdk` (matching
+ * `apps/cli/prepare-publish.js`, without requiring a cloud review-viewer build).
+ */
+export function stageCliPackage({ outDir, root = repositoryRoot }) {
+  const cliDir = path.join(root, 'apps', 'cli');
+  const sdkDir = path.join(root, 'packages', 'plugin-sdk');
+  const distDir = path.join(cliDir, 'dist');
+  const sdkDistDir = path.join(sdkDir, 'dist');
+  if (!fs.existsSync(distDir)) {
+    throw new Error(`CLI dist does not exist at ${distDir}; build apps/cli first`);
+  }
+  if (!fs.existsSync(sdkDistDir)) {
+    throw new Error(`@lody/plugin-sdk dist does not exist at ${sdkDistDir}; build it first`);
+  }
+
+  const cliPackage = JSON.parse(fs.readFileSync(path.join(cliDir, 'package.json'), 'utf8'));
+  const sdkPackage = JSON.parse(fs.readFileSync(path.join(sdkDir, 'package.json'), 'utf8'));
+
+  cliPackage.dependencies = {
+    ...cliPackage.dependencies,
+    '@lody/plugin-sdk': `^${sdkPackage.version}`,
+  };
+  cliPackage.bundleDependencies = ['@lody/plugin-sdk'];
+
+  for (const block of DEPENDENCY_BLOCKS) {
+    const dependencies = cliPackage[block];
+    if (!dependencies) continue;
+    for (const [name, range] of Object.entries(dependencies)) {
+      if (typeof range === 'string' && range.startsWith('workspace:')) {
+        delete dependencies[name];
+      }
+    }
+    if (Object.keys(dependencies).length === 0) {
+      delete cliPackage[block];
+    }
+  }
+
+  fs.rmSync(outDir, { recursive: true, force: true });
+  fs.mkdirSync(outDir, { recursive: true });
+  fs.writeFileSync(path.join(outDir, '.npmrc'), 'node-linker=hoisted\n');
+  fs.writeFileSync(path.join(outDir, 'package.json'), `${JSON.stringify(cliPackage, null, 2)}\n`);
+
+  const bundledSdkDir = path.join(outDir, 'node_modules', '@lody', 'plugin-sdk');
+  fs.mkdirSync(bundledSdkDir, { recursive: true });
+  const bundledSdkPackage = { ...sdkPackage };
+  delete bundledSdkPackage.devDependencies;
+  delete bundledSdkPackage.scripts;
+  fs.writeFileSync(
+    path.join(bundledSdkDir, 'package.json'),
+    `${JSON.stringify(bundledSdkPackage, null, 2)}\n`
+  );
+  fs.cpSync(sdkDistDir, path.join(bundledSdkDir, 'dist'), { recursive: true });
+
+  fs.cpSync(distDir, path.join(outDir, 'dist'), { recursive: true });
+  fs.cpSync(path.join(cliDir, 'README.md'), path.join(outDir, 'README.md'));
+  const licensePath = path.join(cliDir, 'LICENSE');
+  if (fs.existsSync(licensePath)) {
+    fs.cpSync(licensePath, path.join(outDir, 'LICENSE'));
+  }
+}
 
 export function isDesktopAssetName(name) {
   const published = resolvePublishedName(name);
@@ -650,6 +721,11 @@ function main(argv) {
     for (const asset of manifest.assets) console.log(`${asset.sha256}  ${asset.name}`);
     return;
   }
+  if (command === 'stage-cli') {
+    const { values } = parseArgs({ args: rest, options: { out: { type: 'string' } } });
+    stageCliPackage({ outDir: path.resolve(requireOption(values, 'out')) });
+    return;
+  }
   if (command === 'signing') {
     const { values } = parseArgs({ args: rest, options: { certificate: { type: 'string' } } });
     const { name, teamId, selfSigned } = describeSigningCertificate(
@@ -674,7 +750,9 @@ function main(argv) {
     );
     return;
   }
-  throw new Error('Usage: lan-release.mjs <version|plan|assemble|promote|signing> [options]');
+  throw new Error(
+    'Usage: lan-release.mjs <version|plan|assemble|promote|stage-cli|signing> [options]'
+  );
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

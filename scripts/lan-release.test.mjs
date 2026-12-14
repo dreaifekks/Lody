@@ -21,6 +21,7 @@ import {
   renderReleaseNotes,
   resolveTagVersion,
   resolvePublishedName,
+  stageCliPackage,
   writeVersion,
   LAN_CHANNELS,
   resolveTagChannel,
@@ -698,4 +699,66 @@ test('a CLI tarball is stamped again only where its one stamp is', async (t) => 
   assert.throws(() => restampCliTarball(twice, from, to), /stamp 2 times/u);
   const none = await packCli(root, 'none.tgz', { 'dist/index.js': 'a(null);\n' });
   assert.throws(() => restampCliTarball(none, from, to), /stamp 0 times/u);
+});
+
+test('staging the CLI for packing bundles @lody/plugin-sdk and strips workspace dependencies', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'lan-stage-cli-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const cliDir = path.join(root, 'apps', 'cli');
+  const sdkDir = path.join(root, 'packages', 'plugin-sdk');
+  await mkdir(path.join(cliDir, 'dist'), { recursive: true });
+  await mkdir(path.join(sdkDir, 'dist'), { recursive: true });
+  await writeFile(path.join(cliDir, 'dist', 'index.js'), 'export {};\n');
+  await writeFile(path.join(cliDir, 'README.md'), '# Lody CLI\n');
+  await writeFile(
+    path.join(cliDir, 'package.json'),
+    JSON.stringify({
+      name: 'lody',
+      version: '0.121.0-lan.4',
+      dependencies: {
+        '@lody/plugin-sdk': 'workspace:^',
+        'better-sqlite3': 'catalog:',
+      },
+      devDependencies: {
+        '@lody/shared': 'workspace:*',
+      },
+    })
+  );
+  await writeFile(path.join(sdkDir, 'dist', 'index.js'), 'export const ok = true;\n');
+  await writeFile(
+    path.join(sdkDir, 'package.json'),
+    JSON.stringify({
+      name: '@lody/plugin-sdk',
+      version: '1.0.0',
+      private: true,
+      exports: { '.': { import: './dist/index.js' } },
+      devDependencies: { '@lody/ui': 'workspace:*' },
+      scripts: { build: 'tsc' },
+    })
+  );
+
+  const outDir = path.join(cliDir, '.lan-pack');
+  stageCliPackage({ outDir, root });
+
+  const stagedPkg = JSON.parse(await readFile(path.join(outDir, 'package.json'), 'utf8'));
+  assert.deepEqual(stagedPkg.dependencies, {
+    '@lody/plugin-sdk': '^1.0.0',
+    'better-sqlite3': 'catalog:',
+  });
+  assert.deepEqual(stagedPkg.bundleDependencies, ['@lody/plugin-sdk']);
+  assert.equal(stagedPkg.devDependencies, undefined);
+  assert.equal(await readFile(path.join(outDir, '.npmrc'), 'utf8'), 'node-linker=hoisted\n');
+
+  const bundledSdkPkg = JSON.parse(
+    await readFile(path.join(outDir, 'node_modules', '@lody', 'plugin-sdk', 'package.json'), 'utf8')
+  );
+  assert.equal(bundledSdkPkg.devDependencies, undefined);
+  assert.equal(bundledSdkPkg.scripts, undefined);
+  assert.equal(
+    await readFile(
+      path.join(outDir, 'node_modules', '@lody', 'plugin-sdk', 'dist', 'index.js'),
+      'utf8'
+    ),
+    'export const ok = true;\n'
+  );
 });

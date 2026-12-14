@@ -155,7 +155,10 @@ jobs:
         run: node scripts/check-electron-bundle-entries.mjs
 
       - name: Pack CLI
-        run: pnpm --dir apps/cli pack --pack-destination "$RUNNER_TEMP/lan-cli"
+        run: |
+          node scripts/lan-release.mjs stage-cli --out apps/cli/.lan-pack
+          pnpm --dir apps/cli/.lan-pack pack --pack-destination "$RUNNER_TEMP/lan-cli"
+          rm -rf apps/cli/.lan-pack
 
       - name: Upload bundles
         uses: actions/upload-artifact@v4
