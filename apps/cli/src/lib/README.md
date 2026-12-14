@@ -65,8 +65,10 @@ embedded clients pass them at startup, while local builds do not require them.
   List inputs are validated here against resource-specific allowlists derived from
   the shared query schema; the CLI only translates flags and resolves selectors.
   Agent configs and create options share the same quota calculation. A general
-  limit constrains every model. Model scopes and family labels such as
-  `Claude and GPT models` identify independent pools. Duration labels such as
+  limit constrains every model. Explicit model IDs and slugs such as
+  `GPT-5.3-Codex-Spark` match exactly. Family labels such as `Claude and GPT models`
+  can cover several models. Argon uses its own pool when present. Unrecognized
+  group names stay scoped to the named pool. Duration labels such as
   `Weekly` carry no family information. Within a pool the latest future reset
   of an exhausted window controls availability. A Role follows its pinned model.
   An unpinned config remains usable while a reported pool or an uncovered model

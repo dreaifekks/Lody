@@ -18,6 +18,9 @@ type PaHistoryIdentity = {
 const isMaintenanceId = (id: string) =>
   isPaFoldTurnId(id) || isBoardMaintenanceTurnId(id) || isSessionRolloverTurnId(id);
 
+export const isPendingPaInput = (row: PaHistoryIdentity) =>
+  row.role === 'user' && (row.paDelivery === 'holding' || row.paDelivery === 'queued_mid_round');
+
 /** A slash command is control input. It never advances the sealed conversation boundary. */
 export function isPaRolloverCommand(entry: SessionHistoryInput): boolean {
   return (
@@ -61,8 +64,7 @@ export function paSegmentPositions(
       const row = rows[i];
       if (row?.role !== 'user' || typeof row.id !== 'string' || first.get(row.id) !== i) continue;
       if (
-        row.paDelivery === 'holding' ||
-        row.paDelivery === 'queued_mid_round' ||
+        isPendingPaInput(row) ||
         row.status === 'pending' ||
         row.status === 'seen' ||
         row.status === 'prepared' ||

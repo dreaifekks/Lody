@@ -4,6 +4,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { z } from 'zod';
 import {
+  getRateLimitEntryKey,
   legacyAgentRoleInstanceId,
   withAgentRoleTargets,
   type AgentConfigMeta,
@@ -91,6 +92,83 @@ const source = (overrides: Partial<DiscoverySource> = {}): DiscoverySource => ({
 });
 
 describe('resource discovery across MCP and CLI', () => {
+  it.each([
+    {
+      provider: 'codex',
+      limited: 'gpt-5.3-codex-spark',
+      available: 'gpt-6.3-astra',
+      limit: { limitId: 'codex_bengalfox', limitName: 'GPT-5.3-Codex-Spark' },
+    },
+    {
+      provider: 'antigravity',
+      limited: 'gemini-3.8-flash',
+      available: 'gemini-4-carbon',
+      limit: { modelId: ' Gemini-3.8-Flash ', label: 'Gemini Models' },
+    },
+    {
+      provider: 'antigravity',
+      limited: 'gemini-4-argon-high',
+      available: 'gemini-4-carbon',
+      limit: { label: 'Argon Models' },
+    },
+  ])(
+    'keeps $available and its provider available when $limited is exhausted',
+    async ({ provider, limited, available, limit }) => {
+      const identity =
+        provider === 'codex'
+          ? ({ cliType: 'builtin', agentType: 'codex' } as const)
+          : ({ cliType: 'registry', agentType: 'antigravity-acp' } as const);
+      const models = [available, limited];
+      const scope = { providerId: provider };
+      const key = (id: string) => getRateLimitEntryKey(identity.cliType, id, config('agent').id);
+      const healthy = { usedPercent: 20, resetsAtEpochSeconds: 30, windowDurationSeconds: 18000 };
+      const exhausted = {
+        usedPercent: 100,
+        resetsAtEpochSeconds: 60,
+        windowDurationSeconds: 18000,
+      };
+      const discovery = new ResourceDiscovery(
+        source({
+          nowMs: () => 10_000,
+          configs: async (id) => (id === 'one' ? [{ ...config('agent'), ...identity }] : []),
+          capabilities: async () => ({
+            agent: {
+              ...identity,
+              fetchedAt: 1,
+              modes: [],
+              models: models.map((modelId) => ({ modelId, name: modelId })),
+            },
+          }),
+          roles: async () => models.map((modelId) => role(modelId, { runConfig: { modelId } })),
+          rateLimits: async () => ({
+            [key(provider)]: {
+              limitId: provider,
+              scope,
+              windows: [provider === 'codex' ? healthy : { ...healthy, label: 'Gemini Models' }],
+            },
+            [key(limit.limitId ?? 'scoped')]: {
+              limitId: limit.limitId ?? 'scoped',
+              limitName: limit.limitName,
+              scope: { ...scope, modelId: limit.modelId },
+              windows: [{ ...exhausted, label: limit.label }],
+            },
+          }),
+        })
+      );
+      expect((await discovery.get('agent_config', 'agent')).item.availability).toEqual({
+        state: 'available',
+      });
+      expect((await discovery.get('agent_role', available)).item.availability).toEqual({
+        state: 'available',
+      });
+      expect((await discovery.get('agent_role', limited)).item.availability).toEqual({
+        state: 'unavailable',
+        reason: 'quota_exhausted',
+        availableAt: new Date(60_000).toISOString(),
+      });
+    }
+  );
+
   it('keeps Antigravity available while only the shared Claude and GPT pool is exhausted', async () => {
     const models = ['gemini-4-carbon', 'claude-opus-5-5', 'gpt-6'];
     const claudeReset = 1_800_000_000;
@@ -206,6 +284,51 @@ describe('resource discovery across MCP and CLI', () => {
     expect(reset(family, undefined, ['gpt-6', 'haiku'])).toBe(new Date(60_000).toISOString());
     expect(reset(scoped, 'custom-v2')).toBe(new Date(50_000).toISOString());
     expect(reset(scoped, 'custom-v3')).toBeUndefined();
+    const named = (label?: string, limitName?: string) => ({
+      scope: { providerId: 'codex' },
+      limitName,
+      windows: [window(100, 50, label)],
+    });
+    const until = new Date(50_000).toISOString();
+    for (const label of [
+      '5h',
+      '5-hour',
+      '7d',
+      'daily',
+      'weekly',
+      'monthly',
+      'rolling',
+      'session',
+      'current session',
+      'all models',
+      'Codex',
+    ]) {
+      expect(reset(named(label), 'gpt-6')).toBe(until);
+    }
+    for (const label of ['Fable', 'Unannounced Models', 'Weekly (Sonnet only)']) {
+      expect(reset(named(label), 'claude-opus-5')).toBeUndefined();
+      expect(reset(named('weekly', label), 'gemini-4-carbon')).toBeUndefined();
+    }
+    expect(reset(named('Fable'), 'claude-fable-5')).toBe(until);
+    expect(reset(named('Weekly (Sonnet only)'), 'claude-sonnet-5')).toBe(until);
+    expect(reset(named('Claude / GPT'), 'gpt-6')).toBe(until);
+    expect(reset(named('gemini-3.8-flash'), 'gemini-4-carbon')).toBeUndefined();
+    expect(reset(named('gemini-3.8-flash'), 'gemini-3.8-flash')).toBe(until);
+    const spark = { ...named(), limitId: 'codex_bengalfox' };
+    expect(reset(spark, 'gpt-6')).toBeUndefined();
+    expect(reset(spark, 'gpt-5.3-codex-spark')).toBe(until);
+    expect(reset(spark)).toBeUndefined();
+    expect(reset(named('Unannounced Models'), undefined, [])).toBeUndefined();
+    const exact = { ...scoped, scope: { providerId: 'mixed', modelId: 'GPT' } };
+    expect(reset(exact, 'gpt')).toBe(until);
+    expect(reset(exact, 'gpt-6')).toBeUndefined();
+    const gemini = {
+      scope: { providerId: 'antigravity' },
+      windows: [window(100, 50, 'Gemini Models'), window(20, 40, 'Argon Models')],
+    };
+    expect(reset(gemini, 'gemini-4-argon-high')).toBeUndefined();
+    expect(reset(gemini, 'gemini-4-carbon')).toBe(until);
+    expect(reset(gemini)).toBeUndefined();
     const opus = { ...scoped, scope: { providerId: 'mixed', modelId: 'claude-opus-5-5' } };
     expect(reset(opus, 'claude-opus-5-5')).toBe(new Date(50_000).toISOString());
     expect(reset(opus, 'claude-sonnet-5')).toBeUndefined();

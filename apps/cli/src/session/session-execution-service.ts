@@ -22,7 +22,11 @@ import {
 } from './board-compact-reinject';
 import { extractTextFromAgentResponse } from '@/agent/response-utils';
 import { extractVisibleTurnText } from '@/orchestration/board-fold-opening';
-import { isPaRolloverCommand, paSegmentPositions } from '@/orchestration/pa-segment-history';
+import {
+  isPaRolloverCommand,
+  isPendingPaInput,
+  paSegmentPositions,
+} from '@/orchestration/pa-segment-history';
 import {
   createMemorySessionRolloverStore,
   type SessionRolloverState,
@@ -7288,6 +7292,8 @@ export class SessionExecutionService {
                             }
                             runtime.rawPromptCompletion = raw.then(
                               (result) => {
+                                if (result !== undefined)
+                                  self.deps.paRuntime?.confirmAcpOpening(sessionId, acpSessionId);
                                 const stopReason = (result as { stopReason?: unknown } | undefined)
                                   ?.stopReason;
                                 if (typeof stopReason === 'string') {
@@ -7360,6 +7366,14 @@ export class SessionExecutionService {
                       Effect.catch((error) =>
                         Effect.sync(() => {
                           runtime.promptFailed = true;
+                          if (
+                            runtime.promptStarted &&
+                            self.deps.paRuntime?.pendingAcpOpening(sessionId, acpSessionId) &&
+                            (runtime.submissionOutcome?.status === 'inserted' ||
+                              self.deps.hasPromptEventsForTurn?.(sessionId, runtime.turnId))
+                          ) {
+                            self.deps.paRuntime.confirmAcpOpening(sessionId, acpSessionId);
+                          }
                           self.deps.paRuntime?.stopRoundTyping(runtime.sessionId, runtime.turnId);
                         }).pipe(Effect.flatMap(() => Effect.fail(error)))
                       )
@@ -8453,7 +8467,8 @@ export class SessionExecutionService {
       const { builder } = await backend.foldHistory(
         () => ({ builder: createBuilder(), remaining: new Set(ids) }),
         ({ builder, remaining }, entry) => {
-          if (remaining.delete(entry.id) && !isPaRolloverCommand(entry)) builder.add(entry);
+          if (remaining.delete(entry.id) && !isPendingPaInput(entry) && !isPaRolloverCommand(entry))
+            builder.add(entry);
         }
       );
       return { ...builder.finish(), hasPaOpening };
@@ -9741,10 +9756,23 @@ export class SessionExecutionService {
           };
         }
       });
+      const isPaContinueSession = yield* self.tryPromise(() => self.isPaSessionId(sessionId));
       const bindReadySession = (nextSession: ISession): void => {
         activeSession = nextSession;
         session = nextSession;
         ctx.bindSession(nextSession);
+        const pa = self.deps.paRuntime;
+        if (isPaContinueSession && pa && nextSession.acpSessionId) {
+          if (restoredFreshAcpSession || freshAgentSession || justRolledOverInThisTurn) {
+            pa.stageAcpOpening(sessionId, nextSession.acpSessionId, replayPromptResult);
+          } else {
+            const pending = pa.pendingAcpOpening(sessionId, nextSession.acpSessionId);
+            if (pending) {
+              replayPromptResult = pending.replay;
+              usedHistoryReplay = !!pending.replay;
+            }
+          }
+        }
         nextSession.updateGitIdentity(userName, userEmail, message.userId, gitIdentityOptions);
       };
 
@@ -10092,7 +10120,6 @@ export class SessionExecutionService {
 
       yield* abortIfCancelled();
 
-      const isPaContinueSession = yield* self.tryPromise(() => self.isPaSessionId(sessionId));
       if (isPaContinueSession && isUserExplicitCompactTurn) {
         const backend = yield* self.tryPromise(() => self.getSessionBackend(sessionDoc, sessionId));
         yield* self.tryPromise(() =>
@@ -10143,6 +10170,7 @@ export class SessionExecutionService {
             userTurnId: executionUserTurnId ?? runtime.turnId,
             assistantTurnId: runtime.turnId,
             rawPromptText: turnInputText,
+            acpSessionId: activeSession.acpSessionId,
             paReplyTo: runtime.invocation?.inputConfig?.paReplyTo,
             channel: runtime.invocation?.inputConfig?.paChannel,
             tgMessageId: runtime.invocation?.inputConfig?.paTgMessageId,
@@ -12036,6 +12064,13 @@ export class SessionExecutionService {
           yield* abortIfCancelled({ terminateSession: true });
           // Use the live initialize result, including on the first uncached launch.
           const isPaStartSession = yield* self.tryPromise(() => self.isPaSessionId(sessionId));
+          if (isPaStartSession && session.acpSessionId) {
+            self.deps.paRuntime?.stageAcpOpening(
+              sessionId,
+              session.acpSessionId,
+              replayPromptResult ?? null
+            );
+          }
           if (
             !isPaStartSession &&
             !acpOwnsSessionTitleGeneration(
@@ -12160,6 +12195,13 @@ export class SessionExecutionService {
               ? self.withRebuiltUnderlyingSessionGuard(sessionId, createReplacement)
               : createReplacement;
             bindSession(session);
+            if (isPaStartSession && session.acpSessionId) {
+              self.deps.paRuntime?.stageAcpOpening(
+                sessionId,
+                session.acpSessionId,
+                replayPromptResult ?? null
+              );
+            }
             yield* abortIfCancelled({ terminateSession: true });
             yield* configurePrompt(session);
             promptBlocks = yield* self.tryPromise(() => startPromptBlocksBuild(session));
@@ -12229,6 +12271,7 @@ export class SessionExecutionService {
                 userTurnId: userTurnId ?? runtime.turnId,
                 assistantTurnId: runtime.turnId,
                 rawPromptText: startInputText,
+                acpSessionId: session.acpSessionId,
                 paReplyTo: runtime.invocation?.inputConfig?.paReplyTo,
                 channel: runtime.invocation?.inputConfig?.paChannel,
                 tgMessageId: runtime.invocation?.inputConfig?.paTgMessageId,

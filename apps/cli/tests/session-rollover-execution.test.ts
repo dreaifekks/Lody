@@ -110,7 +110,7 @@ function createRolloverExecutionHarness(
       setUsage: (used: number, size?: number) => void;
       writeActiveAssistantText: (text: string) => void;
       service: SessionExecutionService;
-    }) => Promise<{ stopReason?: string } | void> | { stopReason?: string } | void;
+    }) => Promise<{ stopReason?: string } | void> | { stopReason?: string } | void | null;
   } = {}
 ) {
   const sessionId = SESSION_ID;
@@ -257,7 +257,7 @@ function createRolloverExecutionHarness(
             writeActiveAssistantText,
             service,
           });
-          return outcome ?? { stopReason: 'end_turn' };
+          return outcome === null ? undefined : (outcome ?? { stopReason: 'end_turn' });
         } finally {
           promptOptions?.signal?.removeEventListener('abort', onExternalAbort);
           if (activePromptAbortController === controller) {
@@ -2552,6 +2552,13 @@ describe('Session linear rollover end-to-end execution (Form B & hard-trap regre
     'post-fold create',
     'cold post-fold create',
     'cold mid-segment create',
+    'compact create',
+    'compact continue',
+    'rejected create',
+    'rejected continue',
+    'disconnected before submission',
+    'interrupted after output',
+    'pending inputs',
     'missing pointers create',
     'fresh continue',
     'failed resume',
@@ -2589,6 +2596,10 @@ describe('Session linear rollover end-to-end execution (Form B & hard-trap regre
     const neverFolded = pathKind === 'before first fold';
     const starts = pathKind.endsWith('create') || neverFolded;
     const switching = pathKind.startsWith('agent switch');
+    const compact = pathKind.startsWith('compact');
+    const disconnected = pathKind === 'disconnected before submission';
+    const rejected = pathKind.startsWith('rejected') || disconnected;
+    const afterOutput = pathKind === 'interrupted after output';
     const hasDelta = !pathKind.includes('post-fold') && !pathKind.includes('without delta');
     let h: ReturnType<typeof createRolloverExecutionHarness>;
     const makePa = () =>
@@ -2632,7 +2643,14 @@ describe('Session linear rollover end-to-end execution (Form B & hard-trap regre
         ...(pathKind.startsWith('failed resume')
           ? { resumeError: new Error('[ACP_RESUME_FAILED] missing') }
           : {}),
-        onPrompt: ({ writeActiveAssistantText }) => writeActiveAssistantText('Current reply'),
+        hasPromptEventsForTurn: () => afterOutput,
+        onPrompt: ({ callIndex, writeActiveAssistantText }) => {
+          if (disconnected && callIndex === 0) return null;
+          if (rejected && callIndex === 0) throw new Error('429 Too Many Requests');
+          writeActiveAssistantText('Current reply');
+          if (afterOutput && callIndex === 0) throw new Error('Interrupted after output');
+          return { stopReason: 'end_turn' };
+        },
       });
       h.dropLiveAgent();
       if (!neverFolded) {
@@ -2648,6 +2666,19 @@ describe('Session linear rollover end-to-end execution (Form B & hard-trap regre
           fileDiff: [],
           items: [{ type: 'text', text: '/rollover' }],
         });
+      }
+      if (pathKind === 'pending inputs') {
+        for (const paDelivery of ['holding', 'queued_mid_round'] as const) {
+          h.history.push({
+            id: paDelivery,
+            role: 'user',
+            status: 'pending',
+            paDelivery,
+            timestamp,
+            fileDiff: [],
+            items: [{ type: 'text', text: 'UNREAD_' + paDelivery }],
+          });
+        }
       }
       if (hasDelta) {
         h.history.push(...pair('delta', 'ONLY_UNSEALED_INPUT'));
@@ -2672,7 +2703,7 @@ describe('Session linear rollover end-to-end execution (Form B & hard-trap regre
           },
         });
       }
-      const prompt = 'CURRENT_USER_INPUT';
+      const prompt = compact ? '/compact' : rejected ? 'FAILED_INPUT' : 'CURRENT_USER_INPUT';
       const userTurnId = 'incoming';
       if (starts) {
         h.history.push({
@@ -2705,29 +2736,47 @@ describe('Session linear rollover end-to-end execution (Form B & hard-trap regre
           ...(switching ? { agentConfigId: 'replacement' as AgentConfigId } : {}),
         });
       }
-      expect(h.deps.recordChatFailure).not.toHaveBeenCalled();
-      expect(h.prompts).toHaveLength(1);
-      const delivered = h.prompts[0]?.text ?? '';
+      if (!rejected && !afterOutput) expect(h.deps.recordChatFailure).not.toHaveBeenCalled();
+      if (compact || rejected) {
+        const freshId = h.getMeta().acpSessionId;
+        expect(freshId).toBe('acp-fresh-1');
+        if (compact) expect(h.prompts).toEqual([]);
+        if (rejected) expect(h.prompts[0]?.text).toContain('Trunk Identity');
+        await h.sendContinue('CURRENT_USER_INPUT');
+        expect(h.prompts.at(-1)?.acpSessionId).toBe(freshId);
+      }
+      expect(h.prompts).toHaveLength(rejected ? 2 : 1);
+      const delivered = h.prompts.at(-1)?.text ?? '';
       const isNative = pathKind === 'native resume';
       expect(delivered.match(/Trunk Identity/g) ?? []).toHaveLength(isNative ? 0 : 1);
       expect(delivered.match(/CURRENT_USER_INPUT/g)).toHaveLength(1);
       expect(delivered).not.toContain('DIVIDER_SENTINEL');
+      expect(delivered).not.toMatch(/UNREAD_|FAILED_INPUT|\/compact/);
       expect(delivered).not.toContain('x'.repeat(500));
       if (isNative || !hasDelta) {
         expect(h.replayTexts).toEqual([]);
         expect(delivered).not.toContain('=== Current Request ===');
       } else {
-        expect(h.replayTexts).toHaveLength(1);
-        expect(h.replayTexts[0]).not.toMatch(
-          /SEALED_SENTINEL|prior [1-4]|Reply to old|CURRENT_USER_INPUT|DIVIDER_SENTINEL|\/rollover/
-        );
+        expect(h.replayTexts).toHaveLength(compact || rejected ? 2 : 1);
+        for (const replay of h.replayTexts) {
+          expect(replay).not.toMatch(
+            /SEALED_SENTINEL|prior [1-4]|Reply to old|CURRENT_USER_INPUT|DIVIDER_SENTINEL|\/rollover|UNREAD_|FAILED_INPUT|\/compact/
+          );
+        }
         expect(delivered.match(/ONLY_UNSEALED_INPUT/g)).toHaveLength(1);
         expect(delivered.match(/Reply to delta/g)).toHaveLength(1);
       }
       if (switching) expect(h.getMeta().agentConfigId).toBe('replacement');
-      if (pathKind === 'post-fold create' || pathKind === 'cold mid-segment create') {
+      if (
+        compact ||
+        rejected ||
+        afterOutput ||
+        pathKind === 'post-fold create' ||
+        pathKind === 'cold mid-segment create'
+      ) {
         await h.sendContinue('Follow-up on live ACP');
-        expect(h.prompts[1]?.text).toBe('Follow-up on live ACP');
+        expect(h.prompts.at(-1)?.acpSessionId).toBe(h.prompts[0]?.acpSessionId);
+        expect(h.prompts.at(-1)?.text).toBe('Follow-up on live ACP');
       }
     } finally {
       pa.dispose();

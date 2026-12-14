@@ -4,6 +4,7 @@ import path from 'node:path';
 import { afterEach, assert, beforeEach, describe, expect, it, vi } from 'vitest';
 import { estimateTokenCount } from '@lody/shared';
 import type {
+  ACPSessionId,
   MachineId,
   PaDeliveryState,
   PaSayPayload,
@@ -452,12 +453,21 @@ describe('PaRuntime deterministic full-duplex lifecycle', () => {
       const resources = new Set<string>();
       const attempts: string[] = [];
       const cold = createIsolatedColdRolloverSummarizer({
-        workspaceDocument: {} as never,
+        workspaceDocument: {
+          getAgentConfigForMachineLaunch: async (id, machineId) => ({
+            id,
+            machineId,
+            name: 'Test',
+            description: undefined,
+            cliType: 'registry',
+            agentType: 'antigravity-acp',
+            env: {},
+          }),
+        },
         workspaceId,
         machineId: hostMachineId,
         logger: { debug: () => {}, warn: () => {} } as Logger,
         timeoutMs: 200,
-        resolveLaunchConfig: async () => ({ config: undefined, source: 'agent-config' }),
         prepareIsolation: async () => {
           resources.add('isolation');
           return {
@@ -500,7 +510,11 @@ describe('PaRuntime deterministic full-duplex lifecycle', () => {
           ...createPaSummarizers(cold),
           readSessionHistory: async () => history,
           readSessionMeta: async () =>
-            ({ cliType: 'registry', agentType: 'antigravity-acp' }) as SessionMeta,
+            ({
+              cliType: 'registry',
+              agentType: 'antigravity-acp',
+              agentConfigId: 'agy',
+            }) as SessionMeta,
         },
       });
       const abort = new AbortController();
@@ -946,6 +960,33 @@ describe('PaRuntime deterministic full-duplex lifecycle', () => {
     expect(tailRound.primaryOverrideText).not.toContain(prefixMarker);
     expect(tailRound.primaryOverrideText).toContain(tailMarker);
     runtime2.dispose();
+  });
+
+  it('keeps a replacement opening pending across late delivery from the previous ACP', async () => {
+    const runtime = new PaRuntime({ workspaceId, lineStore: store });
+    const old = 'old' as ACPSessionId;
+    const active = 'active' as ACPSessionId;
+    const begin = (acpSessionId: ACPSessionId) =>
+      runtime.beginRound({
+        sessionId: paSessionId,
+        acpSessionId,
+        freshAcpSession: false,
+        userTurnId: 'input',
+        assistantTurnId: 'reply',
+        rawPromptText: 'Current input',
+      });
+    runtime.stageAcpOpening(paSessionId, old, null);
+    runtime.stageAcpOpening(paSessionId, active, null);
+    runtime.confirmAcpOpening(paSessionId, old);
+    expect((await begin(old)).injectedOpening).toBe(false);
+    await runtime.finishRound({ sessionId: paSessionId, cancelled: false });
+    expect((await begin(active)).injectedOpening).toBe(true);
+    await runtime.finishRound({ sessionId: paSessionId, cancelled: false, promptFailed: true });
+    expect((await begin(active)).injectedOpening).toBe(true);
+    runtime.confirmAcpOpening(paSessionId, active);
+    await runtime.finishRound({ sessionId: paSessionId, cancelled: false });
+    expect((await begin(active)).injectedOpening).toBe(false);
+    runtime.dispose();
   });
 
   it('commits network_delta watermark only after confirmRoundDispatched and leaves it untouched on promptFailed', async () => {

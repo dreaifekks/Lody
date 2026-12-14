@@ -1,4 +1,5 @@
 import {
+  CODEX_SPARK_LIMIT_ID,
   canReadAgentRole,
   findAgentRoleRunConfigIssue,
   getAgentRoleTargets,
@@ -667,20 +668,36 @@ const quotaResetMs = (window: RateLimit['windows'][number], nowMs: number): numb
   return reset * 1000 > nowMs ? reset * 1000 : undefined;
 };
 
-const quotaFamilies = (text?: string | null): string[] =>
-  typeof text === 'string'
-    ? (text.toLowerCase().match(/(?<![a-z])(?:gemini|claude|gpt|opus|sonnet|haiku)(?![a-z])/g) ??
-      [])
-    : [];
+const quotaFamilies = (text: string): string[] =>
+  text.match(/(?<![a-z])(?:gemini|argon|claude|gpt|opus|sonnet|haiku|fable)(?![a-z])/g) ?? [];
 
-const isClaudeVariant = (family: string) => ['opus', 'sonnet', 'haiku'].includes(family);
+const isClaudeVariant = (family: string) => ['opus', 'sonnet', 'haiku', 'fable'].includes(family);
+const generalQuotaLabel =
+  /^(?:\d+[\s-]*(?:s|m|h|d|w|mo|seconds?|minutes?|hours?|days?|weeks?|months?)|hourly|daily|weekly|monthly|rolling|(?:current )?session|all models|codex)$/;
 
-function quotaPoolFamilies(limit: RateLimit, label?: string | null): string[] {
-  const model = typeof limit.scope.modelId === 'string' ? limit.scope.modelId.trim() : '';
-  let families = quotaFamilies(model || label);
-  if (!families.length) families = model ? [model.toLowerCase()] : quotaFamilies(limit.limitName);
+function quotaPool(
+  limit: RateLimit,
+  label?: string | null
+): { model: string } | { families: string[] } | null {
+  const model = limit.scope.modelId;
+  if (typeof model === 'string' && model.trim()) return { model: model.trim().toLowerCase() };
+  const labels = [label, limit.limitName]
+    .map((value) => (typeof value === 'string' ? value.trim().toLowerCase() : ''))
+    .filter(
+      (name) =>
+        name && name !== limit.scope.providerId.toLowerCase() && !generalQuotaLabel.test(name)
+    );
+  const slug = labels.find(
+    (name) => name !== CODEX_SPARK_LIMIT_ID && /^[a-z0-9]+(?:[._-][a-z0-9]+)+$/.test(name)
+  );
+  if (slug) return { model: slug };
+  if (limit.limitId === CODEX_SPARK_LIMIT_ID) return { model: 'gpt-5.3-codex-spark' };
+  const name = labels[0];
+  if (!name) return null;
+  let families = quotaFamilies(name);
+  if (!families.length) return { model: name };
   if (families.some(isClaudeVariant)) families = families.filter((name) => name !== 'claude');
-  return [...new Set(families)].sort();
+  return { families };
 }
 
 /** Duration windows constrain a pool together. Independent pools reopen separately. */
@@ -691,40 +708,43 @@ export function agentConfigQuotaResetAt(
   options?: { modelId?: string; availableModelIds?: readonly string[] }
 ): string | undefined {
   let generalReset = 0;
-  const pools = new Map<string, { families: string[]; resetMs: number }>();
+  const models = new Map<string, number>();
+  const families = new Map<string, number>();
   for (const [key, value] of Object.entries(rateLimits)) {
     if (!isCurrentRateLimit(value)) continue;
     if (parseRateLimitEntryKey(key).agentConfigId !== agentConfigId) continue;
     for (const window of value.windows) {
       if (windowExpired(window, nowMs)) continue;
       const reset = window.usedPercent >= 100 ? (quotaResetMs(window, nowMs) ?? 0) : 0;
-      const families = quotaPoolFamilies(value, window.label);
-      if (!families.length) {
+      const pool = quotaPool(value, window.label);
+      if (!pool) {
         generalReset = Math.max(generalReset, reset);
+      } else if ('model' in pool) {
+        models.set(pool.model, Math.max(models.get(pool.model) ?? 0, reset));
       } else {
-        const key = JSON.stringify(families);
-        const resetMs = Math.max(pools.get(key)?.resetMs ?? 0, reset);
-        pools.set(key, { families, resetMs });
+        for (const family of pool.families) {
+          families.set(family, Math.max(families.get(family) ?? 0, reset));
+        }
       }
     }
   }
   const modelReset = (id: string) => {
-    const names = quotaFamilies(id);
+    const slug = id.trim().toLowerCase();
+    let names = quotaFamilies(slug);
     if (names.some(isClaudeVariant)) names.push('claude');
-    names.push(id.toLowerCase());
-    let latest = 0;
-    for (const pool of pools.values()) {
-      if (pool.families.some((family) => names.includes(family)))
-        latest = Math.max(latest, pool.resetMs);
-    }
-    return latest;
+    if (names.includes('argon') && families.has('argon'))
+      names = names.filter((name) => name !== 'gemini');
+    return Math.max(models.get(slug) ?? 0, ...names.map((name) => families.get(name) ?? 0));
   };
-  let familyReset = 0;
-  if (options?.modelId) familyReset = modelReset(options.modelId);
-  else if (pools.size && !options?.availableModelIds?.some((id) => !modelReset(id))) {
-    familyReset = Math.min(...Array.from(pools.values(), (pool) => pool.resetMs));
+  let scopedReset = 0;
+  if (options?.modelId) scopedReset = modelReset(options.modelId);
+  else if (
+    (families.size || (models.size && options?.availableModelIds?.length)) &&
+    !options?.availableModelIds?.some((id) => !modelReset(id))
+  ) {
+    scopedReset = Math.min(...families.values(), ...models.values());
   }
-  const reset = Math.max(generalReset, familyReset);
+  const reset = Math.max(generalReset, scopedReset);
   return reset ? new Date(reset).toISOString() : undefined;
 }
 

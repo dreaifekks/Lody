@@ -16,6 +16,7 @@ import {
   paFoldRolloverTurn,
   parseCanonicalTelegramMsgId,
   splitOversizedPaSayParts,
+  type ACPSessionId,
   type MachineId,
   type PaChannel,
   type PaDeliveryState,
@@ -27,6 +28,7 @@ import {
   type PaReplyTo,
   type PaSayPayload,
   type PaStickerMeta,
+  type ReplayPromptResult,
   type SessionHistoryInput,
   type SessionId,
   type SessionMeta,
@@ -290,8 +292,11 @@ type PaSessionState = {
   pendingReactionWakes: PaPendingReactionWake[];
   wokenReactionTurnIds: Set<string>;
   canceledReactionWakeTurnIds: Set<string>;
-  /** Prepared 6-section opening text to inject at the start of the next fresh ACP round. */
-  pendingOpeningText: string | null;
+  pendingOpening?: {
+    acpSessionId?: ACPSessionId;
+    text?: string;
+    replay: ReplayPromptResult | null;
+  };
   /** Serialized async lock chain per session (prevents HoldMS expiry / ingress races). */
   serialChain: Promise<void>;
 };
@@ -332,7 +337,6 @@ function createEmptySessionState(): PaSessionState {
     pendingReactionWakes: [],
     wokenReactionTurnIds: new Set(),
     canceledReactionWakeTurnIds: new Set(),
-    pendingOpeningText: null,
     serialChain: Promise.resolve(),
   };
 }
@@ -1641,6 +1645,27 @@ export class PaRuntime {
     return { tree, afterTurnId };
   }
 
+  /** Keep only the original bounded delta, never the failed request or a host command. */
+  stageAcpOpening(
+    sessionId: SessionId,
+    acpSessionId: ACPSessionId,
+    replay: ReplayPromptResult | null
+  ): void {
+    const state = this.getState(sessionId);
+    const text = state.pendingOpening?.acpSessionId ? undefined : state.pendingOpening?.text;
+    state.pendingOpening = { acpSessionId, text, replay };
+  }
+
+  pendingAcpOpening(sessionId: SessionId, acpSessionId: ACPSessionId) {
+    const pending = this.states.get(sessionId)?.pendingOpening;
+    return pending?.acpSessionId === acpSessionId ? pending : undefined;
+  }
+
+  confirmAcpOpening(sessionId: SessionId, acpSessionId: ACPSessionId): void {
+    const state = this.states.get(sessionId);
+    if (state?.pendingOpening?.acpSessionId === acpSessionId) state.pendingOpening = undefined;
+  }
+
   /** Only the sealed tail belongs in the opening. Replay owns the unsealed delta. */
   async rebuildFoldOpening(
     sessionId: SessionId,
@@ -1697,6 +1722,7 @@ export class PaRuntime {
     channel?: PaChannel;
     tgMessageId?: string;
     isNonHumanWake?: boolean;
+    acpSessionId?: ACPSessionId | null;
     freshAcpSession: boolean;
   }): Promise<{
     promptText: string;
@@ -1715,8 +1741,11 @@ export class PaRuntime {
       }
 
       const sessions = await this.options.callbacks?.listWorkspaceSessions?.();
-      let openingText = state.pendingOpeningText;
-      if (!openingText && args.freshAcpSession) {
+      const pending = state.pendingOpening;
+      const opening =
+        !pending?.acpSessionId || pending.acpSessionId === args.acpSessionId ? pending : undefined;
+      let openingText = opening?.text;
+      if (!openingText && (opening || args.freshAcpSession)) {
         openingText = await this.rebuildFoldOpening(args.sessionId, sessions);
       }
 
@@ -1829,7 +1858,6 @@ export class PaRuntime {
         state.checkedUnreadIdentityTurnIds.add(msg.userTurnId);
       }
 
-      const prevPendingOpeningText = state.pendingOpeningText;
       const prevHoldingBatch = [...state.holdingBatch];
       const prevHoldExpectedNewestId = state.holdExpectedNewestId;
       const prevUnreadQueue = [...state.unreadQueue];
@@ -1897,9 +1925,7 @@ export class PaRuntime {
         for (const msg of promotedMessages) {
           state.seenOrConsumedTurnIds.add(msg.userTurnId);
         }
-        if (openingText) {
-          state.pendingOpeningText = null;
-        }
+        if (openingText) state.pendingOpening = { replay: null, ...opening, text: openingText };
       } catch (error) {
         state.inRound = false;
         this.resetRoundOrigin(state);
@@ -1909,7 +1935,6 @@ export class PaRuntime {
         state.pendingWatermark = null;
         state.roundSayCount = 0;
         state.remindedCount = 0;
-        state.pendingOpeningText = prevPendingOpeningText;
         state.holdingBatch = prevHoldingBatch;
         state.holdExpectedNewestId = prevHoldExpectedNewestId;
         state.unreadQueue = prevUnreadQueue;
@@ -1952,6 +1977,7 @@ export class PaRuntime {
     state: PaSessionState,
     explicitTurnId?: string
   ): Promise<void> {
+    if (state.inRound && !state.pendingOpening?.acpSessionId) state.pendingOpening = undefined;
     const watermark = state.pendingWatermark;
     if (watermark) {
       state.pendingWatermark = null;
@@ -2716,7 +2742,7 @@ export class PaRuntime {
         afterTurnId: sealedNode.meta.turnRange.endTurnId,
         usage: meta?.contextWindowUsage,
       });
-      state.pendingOpeningText = openingText;
+      state.pendingOpening = { text: openingText, replay: null };
 
       const usedAfter = estimateTokenCount(openingText);
       const usedBefore =

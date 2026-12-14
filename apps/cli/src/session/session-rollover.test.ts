@@ -2,15 +2,20 @@ import {
   estimateTokenCount,
   type ACPSessionId,
   type AgentConfigId,
+  type AgentConfigMeta,
   type SessionHistoryInput,
   type SessionId,
   type SessionMeta,
   type SessionRolloverNoticeMeta,
+  type WorkspaceId,
 } from '@lody/shared';
 import { chmod, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import * as codexProfiles from '@/agent/codex-profile-store';
+import * as agentProfiles from '@/agent/agent-profile-store';
+import { prepareBtwIsolation } from '@/btw/btw-isolation';
 import type { Logger } from '@/utils/logger';
 import { BOARD_CONTEXT_REMINDER_HEADER } from './board-compact-reinject';
 import {
@@ -913,6 +918,113 @@ describe('SessionRolloverService warm/cold mode, fallback, and crash recovery', 
     ]);
   });
 
+  it.each(['chatgpt', 'api-key', 'oauth'] as const)(
+    'uses the bound %s account for cold summaries and never starts with a missing or unready binding',
+    async (mode) => {
+      const root = await mkdtemp(path.join(os.tmpdir(), 'lody-cold-profile-'));
+      const workspaceId = 'ws-1' as WorkspaceId;
+      const machineId = 'machine-1' as AgentConfigMeta['machineId'];
+      const profileId = '8a851b2c-4c62-4328-b5ce-0379005c8241';
+      const provider: AgentConfigMeta = {
+        id: 'agent-1' as AgentConfigId,
+        machineId,
+        name: 'Isolated',
+        description: undefined,
+        cliType: 'builtin',
+        env: { LANG: 'en_US.UTF-8' },
+        ...(mode === 'oauth'
+          ? { agentType: 'claude', accountProfile: { mode, profileId } }
+          : {
+              agentType: 'codex',
+              codexAuth:
+                mode === 'chatgpt'
+                  ? { mode, profileId }
+                  : { mode, profileId, baseUrl: 'https://test.invalid/v1' },
+            }),
+      };
+      const codex = new codexProfiles.CodexProfileStore(path.join(root, 'codex'), {
+        get: async () => undefined,
+        set: async () => {},
+        delete: async () => {},
+      });
+      const agents = new agentProfiles.AgentProfileStore(path.join(root, 'agents'));
+      const codexSpy = vi.spyOn(codexProfiles, 'getCodexProfileStore').mockReturnValue(codex);
+      const agentSpy = vi.spyOn(agentProfiles, 'getAgentProfileStore').mockReturnValue(agents);
+      try {
+        let current: AgentConfigMeta | null = provider;
+        const launches: unknown[] = [];
+        const summarize = createIsolatedColdRolloverSummarizer({
+          workspaceDocument: {
+            getAgentConfigForMachineLaunch: async (id, host) =>
+              id === provider.id && host === machineId ? current : null,
+          },
+          workspaceId,
+          machineId,
+          logger: noopLogger,
+          prepareIsolation: (options) => {
+            launches.push(options.codexProfile);
+            return prepareBtwIsolation({
+              ...options,
+              homeDir: root,
+              tmpDir: root,
+              initGitRepo: async () => true,
+            });
+          },
+          startAgent: async ({ managedProfile, userExplicitEnv }) => {
+            launches.push({ managedProfile, userExplicitEnv });
+            return {
+              acpSessionId: 'cold',
+              client: { prompt: async () => ({ text: 'summary' }) },
+            } as never;
+          },
+          shutdownAgent: async () => {},
+        });
+        const run = () =>
+          summarize({
+            sessionId: SESSION_ID,
+            meta: makeMeta({
+              cliType: provider.cliType,
+              agentType: provider.agentType,
+              agentConfigId: provider.id,
+            }),
+            prompt: 'Synthetic input',
+            requireAgentConfig: true,
+          });
+        if (mode === 'oauth') {
+          const profile = await agents.resolve(workspaceId, provider, true);
+          if (!profile) throw new Error('Missing fixture profile');
+          await agents.markReady(profile);
+        } else {
+          const profile = await codex.resolve(workspaceId, provider, true);
+          if (!profile) throw new Error('Missing fixture profile');
+          if (mode === 'chatgpt') await codex.markChatgptReady(profile);
+          else await codex.withApiKeyCandidate(profile, 'synthetic', async () => {});
+        }
+        current = null;
+        expect(await run()).toBeNull();
+        current = { ...provider, codexAuth: undefined, accountProfile: undefined };
+        expect(await run()).toBeNull();
+        current = provider;
+        vi.spyOn(mode === 'oauth' ? agents : codex, 'isReady').mockResolvedValueOnce(false);
+        expect(await run()).toBeNull();
+        expect(launches).toEqual([]);
+        expect(await run()).toBe('summary');
+        const expected = {
+          kind: mode === 'oauth' ? 'agent-oauth' : 'codex-' + mode,
+          profile: { workspaceId, machineId, configId: provider.id, profile: { profileId } },
+        };
+        expect(launches).toMatchObject([
+          mode === 'oauth' ? undefined : expected,
+          { managedProfile: expected, userExplicitEnv: provider.env },
+        ]);
+      } finally {
+        codexSpy.mockRestore();
+        agentSpy.mockRestore();
+        await rm(root, { recursive: true, force: true });
+      }
+    }
+  );
+
   it('createIsolatedColdRolloverSummarizer disables ACP fs/MCP/terminal/provider tools, enforces full-lifecycle timeout across startup/config/prompt, and always cleans up', async () => {
     const seenWorkdirs: string[] = [];
     const startOptionsSeen: Array<Record<string, unknown>> = [];
@@ -920,11 +1032,10 @@ describe('SessionRolloverService warm/cold mode, fallback, and crash recovery', 
     const shutdownCalls: number[] = [];
 
     const summarizer = createIsolatedColdRolloverSummarizer({
-      workspaceDocument: {} as never,
+      workspaceDocument: { getAgentConfigForMachineLaunch: async () => null },
       workspaceId: 'ws-1' as never,
       machineId: 'machine-1' as never,
       logger: noopLogger,
-      resolveLaunchConfig: async () => ({ config: undefined, source: 'none' }),
       startAgent: (async (opts: Record<string, unknown>) => {
         startOptionsSeen.push(opts);
         seenWorkdirs.push(opts.workdir as string);
@@ -1003,11 +1114,10 @@ describe('SessionRolloverService warm/cold mode, fallback, and crash recovery', 
 
     // Error path returns null and STILL shuts down and cleans up temp dir.
     const failingSummarizer = createIsolatedColdRolloverSummarizer({
-      workspaceDocument: {} as never,
+      workspaceDocument: { getAgentConfigForMachineLaunch: async () => null },
       workspaceId: 'ws-1' as never,
       machineId: 'machine-1' as never,
       logger: noopLogger,
-      resolveLaunchConfig: async () => ({ config: undefined, source: 'none' }),
       startAgent: (async (opts: { workdir: string }) => {
         seenWorkdirs.push(opts.workdir);
         return {
@@ -1044,12 +1154,11 @@ describe('SessionRolloverService warm/cold mode, fallback, and crash recovery', 
       const startupTimedOutShutdowns: string[] = [];
 
       const startupTimeoutSummarizer = createIsolatedColdRolloverSummarizer({
-        workspaceDocument: {} as never,
+        workspaceDocument: { getAgentConfigForMachineLaunch: async () => null },
         workspaceId: 'ws-1' as never,
         machineId: 'machine-1' as never,
         logger: noopLogger,
         timeoutMs: 250,
-        resolveLaunchConfig: async () => ({ config: undefined, source: 'none' }),
         prepareIsolation: async () => ({
           workdir: '/tmp/fake-cold-iso-1',
           effectiveReadOnlyTools: false,
@@ -1098,12 +1207,11 @@ describe('SessionRolloverService warm/cold mode, fallback, and crash recovery', 
       // Hung `setSessionConfigOption` also respects the same full-lifecycle timeout.
       const configTimeoutShutdowns: string[] = [];
       const configTimeoutSummarizer = createIsolatedColdRolloverSummarizer({
-        workspaceDocument: {} as never,
+        workspaceDocument: { getAgentConfigForMachineLaunch: async () => null },
         workspaceId: 'ws-1' as never,
         machineId: 'machine-1' as never,
         logger: noopLogger,
         timeoutMs: 250,
-        resolveLaunchConfig: async () => ({ config: undefined, source: 'none' }),
         prepareIsolation: async () => ({
           workdir: '/tmp/fake-cold-iso-2',
           effectiveReadOnlyTools: false,

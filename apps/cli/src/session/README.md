@@ -68,10 +68,15 @@ explains why missing native state does not imply an empty conversation.
 
 `PaRuntime` owns the PA opening. Each new ACP conversation gets it once,
 including on an Agent switch, failed native resume, or a stale-transport retry
-that replaces the conversation. An exact native resume retains its own context.
+that replaces the conversation. The live host holds the opening and bounded
+replay for that ACP ID until a prompt response, insertion receipt or prompt
+event confirms delivery. A local `/compact` or rejection before output leaves
+both for the next prompt on the same ACP. An exact native resume otherwise
+retains its own context.
 The retry preserves the prepared PA batch, reactions and network watermark.
 The opening's verbatim tail ends at the sealed boundary. The replay builder
-receives only unsealed turns before the incoming input. Immediately after a fold
+receives only unsealed turns before the incoming input. Held and mid-round
+queued messages stay with the PA queue until delivery. Immediately after a fold
 that interval is empty. Before the first fold all prior conversation is unsealed.
 Ordinary linear rollover retains its own bounded recovery opening.
 
@@ -80,7 +85,9 @@ next segment. The tree supplies the boundary if a crash interrupts the state
 write. Repeated IDs retain their first position. Queued inputs stay with their
 replies, and the host's `/rollover` command contributes no conversation text.
 The existing isolated cold ACP runner summarizes visible text and merges the
-oldest five of eight eligible siblings. Its deadline covers configuration,
+oldest five of eight eligible siblings. It resolves the named Provider on the
+execution machine and uses its managed account and explicit environment.
+Missing or unready bindings yield mechanical excerpts. The deadline covers configuration,
 startup and generation. It cancels the request and releases the temporary
 agent and directory even on failure. Unavailable, interrupted or malformed
 summaries use mechanical excerpts at the affected level. The stored quality

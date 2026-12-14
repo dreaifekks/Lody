@@ -6,6 +6,7 @@ import type {
 } from '@/agent/drivers/protocol-driver';
 import {
   buildReplayPromptFromHistory,
+  buildSessionLaunchConfig,
   sessionRolloverStepId,
   type ACPSessionId,
   type AcpConfigOptionSummary,
@@ -24,6 +25,12 @@ import { randomUUID } from 'node:crypto';
 import { access } from 'node:fs/promises';
 import path from 'node:path';
 import { shutdownLocalAcpAgent, startLocalAcpAgent } from '@/agent/acp-runner';
+import {
+  isProfileReady,
+  MissingBoundAccountProfileError,
+  resolveProfileForProvider,
+  toProfileExecution,
+} from '@/agent/managed-profile';
 import { parseLodyMessagePhase } from '@lody/shared';
 import { extractTextFromAgentResponse } from '@/agent/response-utils';
 import { extractTitleChunkFromNotification } from '@/agent/title-generator';
@@ -31,7 +38,6 @@ import { prepareBtwIsolation } from '@/btw/btw-isolation';
 import type { LoroDocumentManager } from '@/lib/loro/doc';
 import type { Logger } from '@/utils/logger';
 import type { AcpSessionRunConfig } from './acp-session-config-applier';
-import { resolveSessionLaunchConfig } from './session-launch-config-resolver';
 import {
   buildColdSealPrompt,
   buildColdTextStreamForSeal,
@@ -285,17 +291,15 @@ const COLD_ROLLOVER_SUMMARY_TIMEOUT_MS = 45_000;
  *   and returning `null` so `sealNode` degrades cleanly to `buildFallbackRolloverCard`.
  */
 export function createIsolatedColdRolloverSummarizer(deps: {
-  readonly workspaceDocument: LoroDocumentManager;
+  readonly workspaceDocument: Pick<LoroDocumentManager, 'getAgentConfigForMachineLaunch'>;
   readonly workspaceId: WorkspaceId;
   readonly machineId: MachineId;
   readonly logger: Logger;
   readonly timeoutMs?: number;
-  readonly resolveLaunchConfig?: typeof resolveSessionLaunchConfig;
   readonly prepareIsolation?: typeof prepareBtwIsolation;
   readonly startAgent?: typeof startLocalAcpAgent;
   readonly shutdownAgent?: typeof shutdownLocalAcpAgent;
 }): SessionRolloverColdSummarizer {
-  const resolveLaunch = deps.resolveLaunchConfig ?? resolveSessionLaunchConfig;
   const prepareIsolation = deps.prepareIsolation ?? prepareBtwIsolation;
   const startAgent = deps.startAgent ?? startLocalAcpAgent;
   const shutdownAgent = deps.shutdownAgent ?? shutdownLocalAcpAgent;
@@ -351,27 +355,28 @@ export function createIsolatedColdRolloverSummarizer(deps: {
     let collectedUnphasedText = '';
 
     try {
-      let launchConfig: Awaited<ReturnType<typeof resolveSessionLaunchConfig>>['config'];
-      try {
-        const resolved = await raceAbort(
-          resolveLaunch({
-            workspaceDocument: deps.workspaceDocument,
-            machineId: deps.machineId,
-            sessionId,
-            sessionMeta: meta,
-            logger: deps.logger,
-          })
-        );
-        if (requireAgentConfig && resolved.source !== 'agent-config') return null;
-        launchConfig = resolved.config;
-      } catch (error) {
-        if (!localAbort.signal.aborted) {
-          deps.logger.debug(
-            `[${sessionId}] Cold rollover summarizer could not resolve launch config: ${formatError(error)}`
-          );
-        }
+      const providerConfig = meta.agentConfigId
+        ? await raceAbort(
+            deps.workspaceDocument.getAgentConfigForMachineLaunch(
+              meta.agentConfigId,
+              deps.machineId
+            )
+          )
+        : null;
+      if (!providerConfig && (requireAgentConfig || meta.agentConfigId)) return null;
+      if (
+        providerConfig &&
+        (providerConfig.cliType !== meta.cliType || providerConfig.agentType !== meta.agentType)
+      )
         return null;
-      }
+      const launchConfig = buildSessionLaunchConfig(providerConfig);
+      const managedProfile = await raceAbort(
+        resolveProfileForProvider(
+          { workspaceId: deps.workspaceId, machineId: deps.machineId },
+          providerConfig
+        )
+      );
+      if (managedProfile && !(await raceAbort(isProfileReady(managedProfile)))) return null;
 
       const isolationPromise = prepareIsolation({
         cliType: meta.cliType,
@@ -379,6 +384,10 @@ export function createIsolatedColdRolloverSummarizer(deps: {
         readOnlyTools: false,
         sessionWorkdir: null,
         baseEnv: { ...process.env, ...launchConfig?.env },
+        codexProfile:
+          managedProfile?.kind === 'codex-chatgpt' || managedProfile?.kind === 'codex-api-key'
+            ? managedProfile
+            : undefined,
         logger: deps.logger,
       });
       void isolationPromise.then(
@@ -397,6 +406,8 @@ export function createIsolatedColdRolloverSummarizer(deps: {
         customAcp: launchConfig?.customAcp,
         runtimeOverrides: launchConfig?.runtimeOverrides,
         agentConfigId: meta.agentConfigId,
+        managedProfile: managedProfile ? toProfileExecution(managedProfile) : undefined,
+        userExplicitEnv: providerConfig?.env,
         magpieGatewayUrl: launchConfig?.magpieGatewayUrl,
         workdir: isolation.workdir,
         env: { ...isolation.env, LODY_ROLLOVER_COLD_SEAL: '1' },
@@ -480,7 +491,7 @@ export function createIsolatedColdRolloverSummarizer(deps: {
       const inline = extractTextFromAgentResponse(response)?.trim();
       return inline || null;
     } catch (error) {
-      if (!signal?.aborted) {
+      if (!signal?.aborted && !(error instanceof MissingBoundAccountProfileError)) {
         deps.logger.warn(
           `[${sessionId}] Isolated cold rollover summary failed; degrading to fallback: ${formatError(error)}`
         );
