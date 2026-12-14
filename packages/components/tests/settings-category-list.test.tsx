@@ -28,7 +28,9 @@ import { MobileStatsSettings } from '../src/components/mobile/mobile-stats-setti
 
 import { MobileSettingsLayout } from '../src/components/mobile/mobile-settings-layout';
 import { initI18n } from '../src/i18n';
-import { TestCloudPlatformProvider } from './test-platform';
+import { createLocalPlatformProvider } from '@lody/platform';
+import { PlatformContext } from '@lody/platform/react';
+import { TEST_CLOUD_PLATFORM, TestCloudPlatformProvider } from './test-platform';
 
 const usageCache = vi.hoisted(() => ({
   value: null as null | {
@@ -120,7 +122,8 @@ describe('SettingsCategoryList', () => {
   });
 
   async function renderList(
-    fold: { messageHeight: number; lowerTop: number; gapHeight: number } | null = null
+    fold: { messageHeight: number; lowerTop: number; gapHeight: number } | null = null,
+    platform = TEST_CLOUD_PLATFORM
   ) {
     if (!store) throw new Error('Missing test store');
     container = document.createElement('div');
@@ -130,8 +133,8 @@ describe('SettingsCategoryList', () => {
     await act(async () => {
       root?.render(
         createElement(
-          TestCloudPlatformProvider,
-          null,
+          PlatformContext.Provider,
+          { value: platform },
           createElement(
             Provider,
             { store },
@@ -371,6 +374,24 @@ describe('SettingsCategoryList', () => {
       params: { workspaceName: 'acme' },
       search: expect.any(Function),
     });
+  });
+
+  it('links LAN shares directly on mobile without exposing desktop data tools', async () => {
+    await renderList(
+      null,
+      createLocalPlatformProvider({
+        session: TEST_CLOUD_PLATFORM.identity.session,
+        workspaces: TEST_CLOUD_PLATFORM.workspaces.state,
+      })
+    );
+    expect(container!.querySelector('[data-settings-tab-id="workspace"]')).toBeNull();
+    expect(container!.querySelector('[data-settings-tab-id="data"]')).toBeNull();
+    await act(async () =>
+      container!.querySelector<HTMLElement>('[data-settings-tab-id="shares"]')!.click()
+    );
+    expect(navigateMock).toHaveBeenCalledWith(
+      expect.objectContaining({ to: '/$workspaceName/settings/shares' })
+    );
   });
 
   it('groups the mobile list like the desktop nav, without sub-pages', async () => {

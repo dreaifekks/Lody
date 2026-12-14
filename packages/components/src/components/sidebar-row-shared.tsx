@@ -1406,7 +1406,9 @@ export function SidebarRowEndSlot({
   const backgroundOnly = familyActivity
     ? familyActivity.working === 0 && (familyActivity.background ?? 0) > 0
     : isBackgroundWorking === true;
-  const foldedDescription = useSidebarGroupActivityDescription(foldedChildrenActivity);
+  const groupDescription = useSidebarGroupActivityDescription(
+    familyActivity ?? foldedChildrenActivity
+  );
   const foldedFlags = sidebarGroupActivityToStatusFlags(foldedChildrenActivity);
 
   const effectiveFailedTurn = familyActivity
@@ -1414,7 +1416,11 @@ export function SidebarRowEndSlot({
     : hasFailedTurn === true || foldedFlags.hasFailedTurn;
   // The end slot outlives the status mark, so the hand-over hold lives here.
   // Hold only foreground working so a silent background wait never flashes WorkingGrid.
-  const drawForegroundWorking = useWorkingHandOver(foregroundWorking, unread === true);
+  const drawForegroundWorking = useWorkingHandOver(
+    foregroundWorking,
+    unread === true,
+    effectiveFailedTurn
+  );
   const workingStill = useStillWorkingMark(sessionId, foregroundWorking || backgroundOnly);
   const sendStatus = useAtomValue(sessionSendStatusAtomFamily(sessionId ?? ''));
   const prMergeStatus = useAtomValue(sessionPrMergeStatusAtomFamily(sessionId ?? ''));
@@ -1448,8 +1454,8 @@ export function SidebarRowEndSlot({
   });
   const foldedPriority = sessionRowStatusPriority(foldedFlags);
   const statusLabel =
-    foldedDescription && foldedPriority > 0 && foldedPriority >= ownPriority
-      ? foldedDescription
+    familyActivity || (foldedPriority > 0 && foldedPriority >= ownPriority)
+      ? (groupDescription ?? undefined)
       : undefined;
   const showStatus =
     !shortcut &&
@@ -1611,25 +1617,10 @@ function sessionRowStatusPriority(flags: SessionRowStatusFlags): number {
 export function mergeSidebarGroupActivities(
   ...activities: ReadonlyArray<SidebarGroupActivity | null | undefined>
 ): SidebarGroupActivity {
-  let failed = 0;
-  let waiting = 0;
-  let working = 0;
-  let sending = 0;
-  let failedTurn = 0;
-  let unread = 0;
-  for (const activity of activities) {
-    if (!activity) continue;
-    failed += activity.failed;
-    waiting += activity.waiting;
-    working += activity.working;
-    sending += activity.sending;
-    failedTurn += activity.failedTurn;
-    unread += activity.unread;
-  }
-  if (!failed && !waiting && !working && !sending && !failedTurn && !unread) {
-    return EMPTY_SIDEBAR_GROUP_ACTIVITY;
-  }
-  return { failed, waiting, working, sending, failedTurn, unread };
+  return (
+    activities.reduce<SidebarGroupActivity | null>(addSidebarGroupActivity, null) ??
+    EMPTY_SIDEBAR_GROUP_ACTIVITY
+  );
 }
 
 export function summarizeSidebarGroupActivity<Row extends SessionRowStatusFlags>(

@@ -112,6 +112,7 @@ describe('sidebar local project row', () => {
     childSessionsByParent?: Map<string, SessionMeta[]>;
     sessionSharingById?: Map<string, SessionSharingState>;
     onRenameSession?: (id: string, title: string) => void;
+    onSetSessionParentConversation?: (id: string, parentId: string | null) => void;
   }) {
     const item = (
       <LocalProjectItem
@@ -146,6 +147,7 @@ describe('sidebar local project row', () => {
         onNavigateSession={() => undefined}
         onArchive={() => undefined}
         onRenameSession={options.onRenameSession}
+        onSetSessionParentConversation={options.onSetSessionParentConversation}
         sessionSharingById={options.sessionSharingById}
         collapsedOpenedBySessionIds={{}}
         onToggleOpenedBySessions={() => undefined}
@@ -189,6 +191,42 @@ describe('sidebar local project row', () => {
     });
     return container?.querySelector<HTMLElement>(`[data-id="project:${machineId}:${project.id}"]`);
   }
+
+  it.each([false, true])(
+    'lets a local conversation detach from its parent (pinned %s)',
+    async (isPinned) => {
+      const changed: [string, string | null][] = [];
+      render({
+        onNavigateProject: () => {},
+        onNewChatInProject: () => {},
+        isPinned,
+        inPinnedSection: isPinned,
+        sessions: [localSession('child', { parentConversationId: 'parent' as SessionId })],
+        onSetSessionParentConversation: (id, parent) => {
+          changed.push([id, parent]);
+        },
+      });
+      const row = container!.querySelector('[data-sidebar-session-id="child"]')!;
+      await act(async () => {
+        row.dispatchEvent(
+          new MouseEvent('contextmenu', {
+            bubbles: true,
+            cancelable: true,
+            clientX: 10,
+            clientY: 10,
+          })
+        );
+      });
+      const actions = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')];
+      expect(actions.some((item) => item.textContent?.includes('Change parent conversation'))).toBe(
+        true
+      );
+      await act(async () =>
+        actions.find((item) => item.textContent?.includes('Detach as standalone'))!.click()
+      );
+      expect(changed).toEqual([['child', null]]);
+    }
+  );
 
   it('hides management and inline archive controls for a read-only local conversation', async () => {
     const id = 'read-only-local';

@@ -19,6 +19,7 @@ import {
   type ScheduleTrigger,
   getDeviceTimeZone,
   scheduleContentRevision,
+  defaultScheduleDestination,
   scheduleProposalRuleToRecurrence,
   scheduleProposalRuleToTrigger,
   getSessionRoomId,
@@ -59,7 +60,7 @@ import { settingsCard } from '@/components/settings/compact-layout';
 import type { AgentRunRef } from '@/components/shared/agent-run-ref';
 import { MarkdownRenderer } from '@/components/ai-gui/markdown-renderer';
 import {
-  describeDestination,
+  scheduleDestinationLabels,
   describeMcpSelection,
   describeRecurrence,
   describeTrigger,
@@ -648,6 +649,11 @@ export function ScheduleProposalNotice({
     ),
   };
   const reasons = problem ? [problemText[problem]] : [...editProblems, ...blockers];
+  const destinationKind =
+    target?.destination.kind ??
+    meta.destination?.kind ??
+    defaultScheduleDestination(meta.boardId).kind;
+  const destinationLabel = scheduleDestinationLabels(t, Boolean(meta.boardId))[destinationKind];
   const rows: [string, string][] = [
     // While editing, the rule has its own controls above.
     ...(editing
@@ -662,7 +668,7 @@ export function ScheduleProposalNotice({
         ]),
     [
       t('schedules.sendTo', 'Send to'),
-      describeDestination(target?.destination ?? { kind: 'new_session' }, t),
+      meta.boardId ? `${board?.name || meta.boardId} · ${destinationLabel}` : destinationLabel,
     ],
     [
       t('schedules.agent', 'Agent'),

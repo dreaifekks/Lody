@@ -6,6 +6,7 @@ import type { ScheduleDestination } from '@lody/shared';
 import { Button } from '@lody/ui/button';
 import { Combobox } from '@lody/ui/combobox';
 import { Select } from '@lody/ui/select';
+import { scheduleDestinationLabels } from './schedule-format';
 import { PropertyRow } from './schedule-property-row';
 import { FieldIssueMark } from './schedule-field-issue-mark';
 
@@ -85,17 +86,7 @@ export function ScheduleDestinationRows({
   // A picked chat is where a mismatch is fixed; otherwise the Send to row.
   const chatIssues = value.kind === 'existing_session' ? issues : [];
   const sendToIssues = value.kind === 'existing_session' ? [] : issues;
-  const labels: Record<ScheduleDestination['kind'], string> = {
-    new_session: board
-      ? t('boards.schedules.newThread', 'New thread each run')
-      : t('schedules.destination.newSession', 'New chat each run'),
-    own_session: board
-      ? t('boards.schedules.ownThread', 'Dedicated thread')
-      : t('schedules.destination.ownSession', 'One chat for this task'),
-    existing_session: board
-      ? t('boards.schedules.existingThread', 'An existing Board thread')
-      : t('schedules.destination.existingSession', 'An existing chat'),
-  };
+  const labels = scheduleDestinationLabels(t, board);
   return (
     <>
       <PropertyRow label={t('schedules.sendTo', 'Send to')}>

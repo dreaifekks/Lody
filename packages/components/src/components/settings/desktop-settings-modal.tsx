@@ -29,6 +29,7 @@ import {
   useId,
   useLayoutEffect,
   useMemo,
+  useRef,
   useState,
   type ComponentProps,
   type CSSProperties,
@@ -60,7 +61,8 @@ import { useAppCapability } from '@/lib/app-platform';
 import { useStableSession } from '@/hooks/useStableSession';
 import { SettingsDataCacheProvider } from './settings-data-cache';
 import {
-  getSettingsNavTabId,
+  getSettingsNavTabs,
+  getVisibleSettingsParent,
   SETTINGS_NAV_SECTIONS,
   useVisibleSettingsTabs,
   type SettingsTabConfig,
@@ -340,6 +342,10 @@ function SettingsModalBody() {
 
   const activeTabConfig = visibleTabs.find((tab) => tab.id === activeTab) ?? visibleTabs[0];
   const resolvedActiveTab = activeTabConfig.id;
+  const viewportRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (viewportRef.current) viewportRef.current.scrollTop = 0;
+  }, [resolvedActiveTab]);
   const selectTab = useCallback(
     (tabId: SettingsTabId) => {
       resetPlugin(null);
@@ -472,7 +478,7 @@ function SettingsModalBody() {
                         </div>
                       </div>
                     ) : (
-                      <ScrollArea {...stylex.props(styles.fill)}>
+                      <ScrollArea viewportRef={viewportRef} {...stylex.props(styles.fill)}>
                         <div {...stylex.props(styles.paneInset)}>
                           <div {...stylex.props(styles.paneColumn)}>
                             <Suspense fallback={null}>
@@ -507,7 +513,7 @@ export function SettingsPaneTitle({
   onSelect: (tabId: SettingsTabId) => void;
 }) {
   const { t } = useTranslation();
-  const parent = tab.parent ? tabs.find((candidate) => candidate.id === tab.parent) : undefined;
+  const parent = getVisibleSettingsParent(tab, tabs);
   if (!parent) return <span {...stylex.props(surface.pageTitle)}>{t(tab.labelKey)}</span>;
   return (
     <span {...stylex.props(styles.breadcrumbRow)}>
@@ -526,8 +532,7 @@ export function SettingsPaneTitle({
 
 /**
  * The settings nav: the account entry, then the nav groups of
- * `SETTINGS_NAV_SECTIONS`. Sub-pages (`parent`) are not entries; while one is
- * open its parent is the current entry.
+ * `SETTINGS_NAV_SECTIONS`. Sub-pages share the visible parent's entry.
  */
 export function SettingsModalNav({
   tabs,
@@ -544,9 +549,10 @@ export function SettingsModalNav({
 }) {
   const { t } = useTranslation();
   const activeConfig = tabs.find((tab) => tab.id === activeTab);
-  const currentNavTab = activeConfig ? getSettingsNavTabId(activeConfig) : activeTab;
+  const currentNavTab =
+    (activeConfig && getVisibleSettingsParent(activeConfig, tabs)?.id) ?? activeTab;
   const accountTab = tabs.find((tab) => tab.section === 'account') ?? null;
-  const navTabs = tabs.filter((tab) => tab.parent === undefined);
+  const navTabs = getSettingsNavTabs(tabs);
   const [navScroller, setNavScroller] = useState<HTMLElement | null>(null);
   /** Below the rail threshold the nav answers with icons; labels hide in CSS. */
   const [navIsRail, setNavIsRail] = useState(false);

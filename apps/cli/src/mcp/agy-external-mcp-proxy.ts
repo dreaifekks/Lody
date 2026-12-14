@@ -4,7 +4,11 @@ import type { IncomingMessage } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import type { ResolvedMcpServer } from '@lody/shared';
-import type { McpAuthenticationIO, McpRelayRequest } from './authentication/io';
+import {
+  handleMcpForwardFailure,
+  type McpAuthenticationIO,
+  type McpRelayRequest,
+} from './authentication/io';
 
 /** Internal loopback header sent only by `AgentClient` for `agy` sessions; never forwarded upstream. */
 export const AGY_MCP_PROXY_HEADER = 'x-lody-mcp-proxy';
@@ -1934,7 +1938,7 @@ export function withAgyMcpBudgetProxy(
         },
       };
     },
-    forward: async (job, url, credentials, signal) => {
+    forward: async (job, url, credentials, signal, failureHandling = 'relay') => {
       const directive = parseAgyMcpProxyHeader(job.request.headers[AGY_MCP_PROXY_HEADER]);
       const lease = requestLeases.get(job.request);
       const reqSessionKey = getRequestSessionKey(job.request);
@@ -1944,23 +1948,32 @@ export function withAgyMcpBudgetProxy(
       }
 
       if (!directive || job.request.method !== 'POST' || !lease) {
-        return base.forward(job, url, credentials, signal);
+        return base.forward(job, url, credentials, signal, failureHandling);
       }
+
+      const handleFailure = (response: Response) => {
+        if (response.status === 404) lease.deleteSnapshot(reqSessionKey);
+        return handleMcpForwardFailure(job.response, response, failureHandling);
+      };
+      const forward = async (request = job) => {
+        const response = await base.forward(request, url, credentials, signal, 'caller');
+        return response && handleFailure(response);
+      };
 
       const body = await readBoundedRequestBody(job);
       let parsed: unknown;
       try {
         parsed = JSON.parse(body.toString('utf8'));
       } catch {
-        return base.forward(job, url, credentials, signal);
+        return forward();
       }
       if (!isPlainObject(parsed)) {
-        return base.forward(job, url, credentials, signal);
+        return forward();
       }
 
       const rpc = parsed as JsonRpcRequest;
       if (!isJsonRpcId(rpc.id) || typeof rpc.method !== 'string') {
-        return base.forward(job, url, credentials, signal);
+        return forward();
       }
 
       const permissionLoad = loadRules(relayContexts.get(lease.endpointUrl));
@@ -1970,7 +1983,7 @@ export function withAgyMcpBudgetProxy(
       if (rpc.method === 'tools/list') {
         const params = isPlainObject(rpc.params) ? rpc.params : undefined;
         if (typeof params?.cursor === 'string' && params.cursor.length > 0) {
-          return base.forward(job, url, credentials, signal);
+          return forward();
         }
         const fetched = await fetchAllUpstreamTools({
           baseFetch: base.fetch,
@@ -1981,10 +1994,7 @@ export function withAgyMcpBudgetProxy(
           signal,
           delay,
         });
-        if (fetched.kind === 'http_error') {
-          if (fetched.response.status === 404) lease.deleteSnapshot(reqSessionKey);
-          return fetched.response;
-        }
+        if (fetched.kind === 'http_error') return handleFailure(fetched.response);
         if (fetched.kind === 'rpc_error') {
           writeJsonRpcResponse(job, fetched.errorResponse, fetched.protocolHeaders);
           return undefined;
@@ -2028,7 +2038,7 @@ export function withAgyMcpBudgetProxy(
         const params = isPlainObject(rpc.params) ? rpc.params : undefined;
         const invokedName = typeof params?.name === 'string' ? params.name : '';
         if (!invokedName) {
-          return base.forward(job, url, credentials, signal);
+          return forward();
         }
 
         // Enforce explicit agy deny rules before any upstream forwarding or warmup.
@@ -2087,10 +2097,7 @@ export function withAgyMcpBudgetProxy(
             signal,
             delay,
           });
-          if (fetched.kind === 'http_error') {
-            if (fetched.response.status === 404) lease.deleteSnapshot(reqSessionKey);
-            return fetched.response;
-          }
+          if (fetched.kind === 'http_error') return handleFailure(fetched.response);
           if (fetched.kind === 'rpc_error') {
             writeJsonRpcResponse(
               job,
@@ -2130,9 +2137,7 @@ export function withAgyMcpBudgetProxy(
         }
 
         if (!snapshot || snapshot.mode === 'raw') {
-          const response = await base.forward(job, url, credentials, signal);
-          if (response?.status === 404) lease.deleteSnapshot(reqSessionKey);
-          return response;
+          return forward();
         }
 
         if (invokedName === snapshot.helpToolName) {
@@ -2177,24 +2182,13 @@ export function withAgyMcpBudgetProxy(
             'utf8'
           );
           // Pass a shallow copy with rewritten body so `job.body` stays intact for 401 retry.
-          const response = await base.forward(
-            { ...job, body: rewrittenBody },
-            url,
-            credentials,
-            signal
-          );
-          if (response?.status === 404) lease.deleteSnapshot(reqSessionKey);
-          return response;
+          return forward({ ...job, body: rewrittenBody });
         }
 
-        const response = await base.forward(job, url, credentials, signal);
-        if (response?.status === 404) lease.deleteSnapshot(reqSessionKey);
-        return response;
+        return forward();
       }
 
-      const response = await base.forward(job, url, credentials, signal);
-      if (response?.status === 404) lease.deleteSnapshot(reqSessionKey);
-      return response;
+      return forward();
     },
   };
 }

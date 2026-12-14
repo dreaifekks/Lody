@@ -210,7 +210,7 @@ export class LocalPreviewProxyManager {
         t.protocol === o.target.protocol &&
         t.host === o.target.host &&
         t.port === o.target.port &&
-        (!o.connectTo || Number(cur.localOrigin.port) === o.connectTo.port)
+        cur.localOrigin.origin === new URL(originKeyFor(o.connectTo ?? o.target)).origin
       ) {
         sessionRecords.delete(originKey);
         sessionRecords.set(originKey, cur);
@@ -341,9 +341,7 @@ export class LocalPreviewProxyManager {
     const token = randomBytes(32).toString('base64url');
     const reqTok = o.requireToken ?? true;
     const t = o.connectTo ?? o.target;
-    const localOrigin = new URL(
-      `${t.protocol}://${t.host.includes(':') ? `[${t.host}]` : t.host}:${t.port}`
-    );
+    const localOrigin = new URL(originKeyFor(t));
     const scope = o.remote
       ? eid
       : createHash('sha256')

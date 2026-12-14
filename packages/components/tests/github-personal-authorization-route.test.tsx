@@ -57,6 +57,10 @@ vi.mock('../src/hooks/use-mobile', () => ({ useIsMobile: () => false }));
 vi.mock('../src/lib/native-platform', () => ({ isNativeAppShell: () => false }));
 vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
 vi.mock('../src/components/app-theme-shell', () => ({ AppThemeShell: () => null }));
+vi.mock('../src/components/settings/settings-tabs', async (original) => ({
+  ...(await original<typeof import('../src/components/settings/settings-tabs')>()),
+  useMobileSettingsTabs: () => [],
+}));
 vi.mock('../src/components/settings/settings-data-cache', () => ({
   SettingsDataCacheProvider: () => null,
 }));

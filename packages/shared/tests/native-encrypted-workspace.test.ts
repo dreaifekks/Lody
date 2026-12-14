@@ -653,6 +653,41 @@ describe('native encrypted workspace', () => {
       .toContain('from-a');
   }, 60_000);
 
+  it('joins live room release when a wipe follows close', async () => {
+    const a = await device('a', await streamsServer());
+    const opened = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const events: string[] = [];
+    const begin = a.client.beginFlockChangesSubscription.bind(a.client);
+    vi.spyOn(a.client, 'beginFlockChangesSubscription').mockImplementationOnce((...args) => {
+      const subscription = begin(...args);
+      const release = subscription.handle.release.bind(subscription.handle);
+      vi.spyOn(subscription.handle, 'release').mockImplementation(async () => {
+        await resume.promise;
+        const result = await release();
+        events.push('released');
+        return result;
+      });
+      opened.resolve();
+      return subscription;
+    });
+    const marker = memoryWipe();
+    const handle = await a.attach({
+      ...marker,
+      write: async () => {
+        events.push('wipe');
+        await marker.write();
+      },
+    });
+    await opened.promise;
+    const closing = handle.close();
+    expect(handle.close()).toBe(closing);
+    const wiping = handle.wipe();
+    resume.resolve();
+    await Promise.all([closing, wiping]);
+    expect(events).toEqual(['released', 'wipe']);
+  });
+
   it('a removal while the host is down finishes once the host is back', async () => {
     const baseUrl = await streamsServer();
     const a = await device('a', baseUrl);

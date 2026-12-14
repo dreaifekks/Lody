@@ -23,6 +23,7 @@ import {
   type AgyMcpPermissionRules,
   type UpstreamMcpTool,
 } from './agy-external-mcp-proxy';
+import { McpAuthenticationLegacy } from './authentication/legacy';
 import { makeMcpAuthenticationIO, type McpRelayEndpoint } from './authentication/io';
 
 function decodeFetchBody(body: RequestInit['body']): string {
@@ -57,6 +58,7 @@ async function startProxyRelay(
   upstreamFetch: typeof fetch,
   options: {
     readonly upstreamUrl?: string;
+    readonly failureHandling?: 'relay' | 'caller';
     readonly permissionRules?: AgyMcpPermissionRules | (() => AgyMcpPermissionRules);
     readonly useProductionPermissionLoader?: boolean;
     readonly delay?: (ms: number, signal: AbortSignal) => Promise<void>;
@@ -81,7 +83,13 @@ async function startProxyRelay(
   const endpoint = await io.relay((job) => {
     void (async () => {
       try {
-        let response = await io.forward(job, upstreamUrl, activeHeaders, controller.signal);
+        let response = await io.forward(
+          job,
+          upstreamUrl,
+          activeHeaders,
+          controller.signal,
+          options.failureHandling
+        );
         if (response?.status === 401 && options.onNonOk) {
           const refreshed = await options.onNonOk(401);
           if (refreshed) {
@@ -730,6 +738,112 @@ describe('withAgyMcpBudgetProxy over loopback relay', () => {
     expect(callJson.result.content[0]?.text).toBe('ok:notion-fetch');
   });
 
+  async function prepareNotion(
+    auth: LanMcpAuthentication | McpAuthenticationLegacy,
+    requesterUserId: string
+  ) {
+    const serverMeta: WorkspaceMcpServerMeta = {
+      id: 'srv-notion',
+      name: 'notion',
+      connection: {
+        transport: 'http',
+        url: 'https://mcp.example.test/mcp',
+        authentication: 'none',
+      },
+    };
+    const resolved: ResolvedMcpServer = {
+      type: 'http',
+      name: 'notion',
+      url: 'https://mcp.example.test/mcp',
+      headers: [],
+    };
+    const prepared = await auth.prepare(serverMeta, resolved, 'session-1', requesterUserId);
+    if (!('type' in prepared)) throw new Error('Expected an HTTP relay');
+    return prepared;
+  }
+
+  it.each([404, 405])(
+    'relays tools/list HTTP %i through the local authentication service',
+    async (status) => {
+      const auth = new McpAuthenticationLegacy({
+        userId: 'owner',
+        machineId: 'machine',
+        workspaceId: 'workspace',
+        io: withAgyMcpBudgetProxy(
+          makeMcpAuthenticationIO(
+            async () => new Response('private', { status, headers: { allow: 'POST' } })
+          ),
+          { loadPermissionRules: () => OK_EMPTY_LOAD }
+        ),
+      });
+      cleanups.push(() => auth.close());
+      const relay = await prepareNotion(auth, 'guest');
+      const response = await fetch(relay.url, {
+        method: 'POST',
+        headers: {
+          ...Object.fromEntries(relay.headers.map((h) => [h.name, h.value])),
+          'Content-Type': 'application/json',
+          [AGY_MCP_PROXY_HEADER]: formatAgyMcpProxyHeader({ share: 2000, serverName: 'notion' }),
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+      });
+      expect(response.status).toBe(status);
+      expect(response.headers.get('allow')).toBe('POST');
+      expect(await response.text()).toBe(`MCP upstream responded with HTTP ${status}.`);
+    }
+  );
+
+  it.each(['relay', 'caller'] as const)(
+    'invalidates the catalog on tools/call 404 in %s mode',
+    async (failureHandling) => {
+      let toolCount = 30;
+      const relay = await startProxyRelay(
+        async (_, init) => {
+          const rpc = JSON.parse(decodeFetchBody(init?.body));
+          if (rpc.method === 'tools/call') return new Response('expired', { status: 404 });
+          return Response.json({
+            jsonrpc: '2.0',
+            id: rpc.id,
+            result: { tools: makeSyntheticTools(toolCount, 1200) },
+          });
+        },
+        { failureHandling }
+      );
+      cleanups.push(relay.close);
+      const call = (id: number, name: string) =>
+        fetch(relay.endpoint.url, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${relay.endpoint.capability}`,
+            'Content-Type': 'application/json',
+            'mcp-session-id': 'cached',
+            [AGY_MCP_PROXY_HEADER]: formatAgyMcpProxyHeader({ share: 2000, serverName: 'notion' }),
+          },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id,
+            method: 'tools/call',
+            params: { name, arguments: {} },
+          }),
+        });
+      const catalogSize = async (id: number) => {
+        const help = (await (await call(id, 'tools_help')).json()) as {
+          result: { content: { text: string }[] };
+        };
+        return JSON.parse(help.result.content[0]!.text).totalTools;
+      };
+      expect(await catalogSize(1)).toBe(30);
+      toolCount = 32;
+      expect(await catalogSize(2)).toBe(30);
+      const expired = await call(3, 'regular_tool');
+      expect(expired.status).toBe(404);
+      expect(await expired.text()).toBe(
+        failureHandling === 'caller' ? 'status:404' : 'MCP upstream responded with HTTP 404.'
+      );
+      expect(await catalogSize(4)).toBe(32);
+    }
+  );
+
   it('warms a cold lease on tools_help and propagates upstream 404 protocol errors', async () => {
     const tools = makeSyntheticTools(30, 1200);
     let fail404 = false;
@@ -1333,9 +1447,9 @@ describe('withAgyMcpBudgetProxy over loopback relay', () => {
           headers: { allow: 'POST' },
         });
       }
-      if (nextStatus === 404) {
-        return new Response('session expired', {
-          status: 404,
+      if (nextStatus !== 200) {
+        return new Response('private upstream failure', {
+          status: nextStatus,
           headers: { 'mcp-session-id': 'expired-lan' },
         });
       }
@@ -1372,22 +1486,7 @@ describe('withAgyMcpBudgetProxy over loopback relay', () => {
     });
     cleanups.push(() => auth.close());
 
-    const serverMeta: WorkspaceMcpServerMeta = {
-      id: 'srv-notion',
-      name: 'notion',
-      connection: {
-        transport: 'http',
-        url: 'https://mcp.example.test/mcp',
-        authentication: 'none',
-      },
-    };
-    const resolved: ResolvedMcpServer = {
-      type: 'http',
-      name: 'notion',
-      url: 'https://mcp.example.test/mcp',
-      headers: [],
-    };
-    const prepared = await auth.prepare(serverMeta, resolved, 'session-1', 'user-1');
+    const prepared = await prepareNotion(auth, 'user-1');
     const budgeted = applyAgyExternalMcpProxyHeaders([prepared], 5_500)[0]!;
     expect(budgeted).toHaveProperty('type', 'http');
     const httpServer = budgeted as Extract<ResolvedMcpServer, { type: 'http' }>;
@@ -1403,23 +1502,37 @@ describe('withAgyMcpBudgetProxy over loopback relay', () => {
     const listJson = (await listRes.json()) as { result: { tools: Array<{ name: string }> } };
     expect(listJson.result.tools.map((t) => t.name)).toEqual(['tools_help', 'tools_call']);
 
-    // 2. GET 405 passes through LanMcpAuthentication's real writeProtocolStatusError.
-    const get405 = await fetch(httpServer.url, {
-      method: 'GET',
-      headers: { ...headers, Accept: 'text/event-stream' },
-    });
-    expect(get405.status).toBe(405);
-    expect(get405.headers.get('allow')).toBe('POST');
+    for (const agy of [true, false]) {
+      const requestHeaders = new Headers(headers);
+      if (!agy) requestHeaders.delete(AGY_MCP_PROXY_HEADER);
+      const get405 = await fetch(httpServer.url, { headers: requestHeaders });
+      expect(get405.status).toBe(405);
+      expect(get405.headers.get('allow')).toBe('POST');
 
-    // 3. POST 404 passes through LanMcpAuthentication's real writeProtocolStatusError.
-    nextStatus = 404;
-    const post404 = await fetch(httpServer.url, {
-      method: 'POST',
-      headers: { ...headers, 'Content-Type': 'application/json', 'mcp-session-id': 'lan-sess-1' },
-      body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' }),
-    });
-    expect(post404.status).toBe(404);
-    expect(post404.headers.get('mcp-session-id')).toBe('expired-lan');
+      requestHeaders.set('content-type', 'application/json');
+      requestHeaders.set('mcp-session-id', 'lan-sess-1');
+      for (const status of [403, 500, 404, 405]) {
+        nextStatus = status;
+        for (const method of ['tools/list', 'tools/call']) {
+          const response = await fetch(httpServer.url, {
+            method: 'POST',
+            headers: requestHeaders,
+            body: JSON.stringify({
+              jsonrpc: '2.0',
+              id: 2,
+              method,
+              params: { name: 'regular_tool', arguments: {} },
+            }),
+          });
+          const protocolFailure = status === 404 || status === 405;
+          expect(response.status).toBe(protocolFailure ? status : 503);
+          expect(response.headers.get('mcp-session-id')).toBe(
+            protocolFailure ? 'expired-lan' : null
+          );
+          expect(await response.text()).not.toContain('private upstream failure');
+        }
+      }
+    }
   });
 
   it('loads permission rules from custom --gemini-dir via production loader and fails safe on corrupt files', async () => {

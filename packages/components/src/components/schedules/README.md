@@ -21,6 +21,9 @@ from never-created ids. List links and save checks share this result. Existing d
 that Board's threads when scoped. `schedule-save-blockers.ts` also rejects a
 selected target that was archived or removed while editing.
 
+A Board proposal names the Board (or its id while unavailable) alongside the
+thread destination. The confirmation card and editor use the same labels.
+
 `schedule-navigation.ts` routes provenance and confirmed-proposal links to the
 owning Board with a one-time `boardSchedule` search parameter. Both desktop and
 mobile pass that request into the panel. The workspace Registry remains complete

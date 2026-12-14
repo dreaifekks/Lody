@@ -1,5 +1,5 @@
 import { readGitHubInstallError } from '@/lib/github-installation-recovery';
-import { useCallback, useEffect, useMemo } from 'react';
+import { useCallback, useEffect } from 'react';
 import { Outlet, createFileRoute, useLocation, useNavigate } from '@tanstack/react-router';
 import { useTranslation } from 'react-i18next';
 import { useSetAtom } from 'jotai';
@@ -23,7 +23,8 @@ import { SettingsDataCacheProvider } from '@/components/settings/settings-data-c
 import {
   getActiveSettingsTabId,
   SETTINGS_DEFAULT_TAB,
-  SETTINGS_TAB_CONFIGS,
+  getVisibleSettingsParent,
+  useMobileSettingsTabs,
 } from '@/components/settings/settings-tabs';
 import { MobileSettingsLayout } from '@/components/mobile/mobile-settings-layout';
 import type { MobileWorkspaceTab } from '@/components/mobile/mobile-workspace-tabbar';
@@ -58,10 +59,9 @@ export function SettingsLayoutComponent() {
 
   const settingsListPage = isSettingsListPath(location.pathname, workspaceName);
   const activeTabId = getActiveSettingsTabId(location.pathname);
-  const activeTab = useMemo(
-    () => SETTINGS_TAB_CONFIGS.find((tab) => tab.id === activeTabId) ?? null,
-    [activeTabId]
-  );
+  const tabs = useMobileSettingsTabs();
+  const activeTab = tabs.find((tab) => tab.id === activeTabId);
+  const parentPath = activeTab && getVisibleSettingsParent(activeTab, tabs)?.path;
 
   // The mobile Machines detail view (URL has ?machine=<id>) swaps the settings
   // header for a back-only bar that returns to the machine list. Agents uses
@@ -84,9 +84,6 @@ export function SettingsLayoutComponent() {
       return;
     }
 
-    const parentPath = activeTab?.parent
-      ? SETTINGS_TAB_CONFIGS.find((tab) => tab.id === activeTab.parent)?.path
-      : undefined;
     const destination = getSettingsBackDestination({
       isMobile,
       settingsListPage,
@@ -125,7 +122,7 @@ export function SettingsLayoutComponent() {
       params: { workspaceName },
     });
   }, [
-    activeTab,
+    parentPath,
     isMobile,
     isMobileMachineDetail,
     navigate,

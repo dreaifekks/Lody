@@ -21,7 +21,10 @@ import {
   type SettingsTabId,
 } from '../src/components/settings/settings-tabs';
 import { initI18n } from '../src/i18n';
-import { TestCloudPlatformProvider } from './test-platform';
+import { createLocalPlatformProvider } from '@lody/platform';
+import { PlatformContext } from '@lody/platform/react';
+import { setElectronIpcBridgeOverride } from '../src/lib/electron-ipc-client';
+import { TEST_CLOUD_PLATFORM, TestCloudPlatformProvider } from './test-platform';
 
 vi.mock('@tanstack/react-router', () => ({
   useRouter: () => ({ navigate: vi.fn() }),
@@ -146,6 +149,39 @@ describe('desktop settings navigation', () => {
     const tab = tabs.find((candidate) => candidate.id === tabId)!;
     return <SettingsPaneTitle tab={tab} tabs={tabs} onSelect={onSelect} />;
   }
+
+  it.each(['shares', 'data'] as const)(
+    'opens %s directly on a local desktop with LAN sharing',
+    async (tabId) => {
+      const platform = createLocalPlatformProvider({
+        session: TEST_CLOUD_PLATFORM.identity.session,
+        workspaces: TEST_CLOUD_PLATFORM.workspaces.state,
+      });
+      setElectronIpcBridgeOverride({ invoke: async () => undefined });
+      const selected: SettingsTabId[] = [];
+      try {
+        await renderInPlatform(
+          <PlatformContext.Provider value={platform}>
+            <Nav activeTab={tabId} onSelect={(id) => selected.push(id)} />
+            <header>
+              <TitleFor tabId={tabId} onSelect={() => {}} />
+            </header>
+          </PlatformContext.Provider>
+        );
+        expect(container!.querySelector('[data-settings-tab-id="workspace"]')).toBeNull();
+        const active = container!.querySelector<HTMLElement>('[aria-current="page"]')!;
+        expect(active.dataset.settingsTabId).toBe(tabId);
+        expect(container!.querySelector('header button')).toBeNull();
+        expect(container!.querySelector('header')?.textContent).toBe(
+          active.getAttribute('aria-label')
+        );
+        await act(async () => active.click());
+        expect(selected).toEqual([tabId]);
+      } finally {
+        setElectronIpcBridgeOverride(null);
+      }
+    }
+  );
 
   it('titles a sub-page under its parent, and the parent goes back', async () => {
     const selected: SettingsTabId[] = [];

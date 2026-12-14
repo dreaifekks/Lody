@@ -27,7 +27,8 @@ import {
 
 const storyLayout = stylex.create({
   frame: {
-    width: '640px',
+    width: '100%',
+    maxWidth: '640px',
     'background-color': 'hsl(var(--background) / 1)',
     padding: 'calc(var(--spacing) * 4)',
   },

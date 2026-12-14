@@ -14,6 +14,8 @@ import { isNativeAppShell } from '@/lib/native-platform';
 import { useAppCapability } from '@/lib/app-platform';
 import { useOrganization } from '@/hooks/useOrganization';
 import {
+  getSettingsNavTabs,
+  useMobileSettingsTabs,
   useVisibleSettingsTabs,
   type SettingsTabConfig,
   SETTINGS_NAV_SECTIONS,
@@ -274,8 +276,7 @@ type SettingsCategoryListProps = {
 
 /* iOS-style grouped layout for the mobile settings list: the same nav groups
    as the desktop settings nav (`SETTINGS_NAV_SECTIONS`), each a rounded card
-   with inter-row dividers. Sub-pages (`parent`) are reached from their parent
-   page, not listed here. */
+   with inter-row dividers. Sub-pages are listed here when their parent is hidden. */
 export function SettingsCategoryList({ workspaceName }: SettingsCategoryListProps) {
   const { t, i18n } = useTranslation();
   const fold = useMobileSettingsFold();
@@ -291,8 +292,8 @@ export function SettingsCategoryList({ workspaceName }: SettingsCategoryListProp
   const canReportBug = useAppCapability('bugReport');
   const { activeOrganization } = useOrganization();
   const user = useAtomValue(userAtom);
-  const visibleTabs = useVisibleSettingsTabs().filter((tab) => tab.desktopOnly !== true);
-  const navTabs = visibleTabs.filter((tab) => tab.parent === undefined);
+  const visibleTabs = useMobileSettingsTabs();
+  const navTabs = getSettingsNavTabs(visibleTabs);
   const resolvedWorkspaceName = workspaceName ?? workspaceSlug ?? null;
   const isNativeApp = isNativeAppShell();
   const accountTab = visibleTabs.find((tab) => tab.section === 'account') ?? null;

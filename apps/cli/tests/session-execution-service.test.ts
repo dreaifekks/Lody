@@ -2737,8 +2737,13 @@ describe('SessionExecutionService Board maintenance turns', () => {
       terminate: async () => {},
     });
     let live: ReturnType<typeof agent> | null = liveAgent ? agent('acp-old') : null;
+    const draft = { $cid: 'queued-draft', paused: false };
     const sessionDoc = withHistoryPort({
       sessionId,
+      getMessageQueue: async () => [draft],
+      pauseMessageQueueItems: async (cids: string[]) => {
+        if (cids.includes(draft.$cid)) draft.paused = true;
+      },
       getMetaState: async () => current,
       setAgentConfig: async (agent: Record<string, unknown>) => {
         metaWrites.push(agent);
@@ -2784,6 +2789,7 @@ describe('SessionExecutionService Board maintenance turns', () => {
             },
           }),
         },
+        sessions: new Map([[sessionId, sessionDoc]]),
         getOrCreateSessionDoc: async () => sessionDoc,
         getOrOpenSessionCode: async () => null,
         getAgentConfigById: async (id: string) =>
@@ -2835,6 +2841,7 @@ describe('SessionExecutionService Board maintenance turns', () => {
       metaWrites,
       retired,
       released,
+      draft,
       wakes: () => wakes,
     };
   };
@@ -2923,25 +2930,29 @@ describe('SessionExecutionService Board maintenance turns', () => {
     ]);
   });
 
-  it('stops on Stop although it has no Inbox execution to pause', async () => {
-    const h = createService({ holdPrompt: true });
-    const run = h.service.runBoardMaintenanceTurn(request);
-    await h.promptStarted.promise;
+  it.each([true, false])(
+    'stops maintenance without pausing ordinary drafts (Inbox %s)',
+    async (inbox) => {
+      const h = createService({ holdPrompt: true, inbox });
+      const run = h.service.runBoardMaintenanceTurn(request);
+      await h.promptStarted.promise;
 
-    const stopped = await h.service.cancelSession({
-      type: 'session/cancel',
-      sessionId,
-      machineId: 'machine-1',
-      workspaceId: 'workspace-1' as WorkspaceId,
-      turnId: 'turn-1',
-      // An Inbox-aware client's Stop asks to pause the Inbox too.
-      cancelId: '00000000-0000-4000-8000-000000000001',
-      pauseInbox: true,
-    });
+      const stopped = await h.service.cancelSession({
+        type: 'session/cancel',
+        sessionId,
+        machineId: 'machine-1',
+        workspaceId: 'workspace-1' as WorkspaceId,
+        turnId: 'turn-1',
+        // An Inbox-aware client's Stop asks to pause the Inbox too.
+        cancelId: '00000000-0000-4000-8000-000000000001',
+        pauseInbox: true,
+      });
 
-    expect(stopped).toEqual({ success: true });
-    expect(await run).toBe('cancelled');
-  });
+      expect(stopped).toEqual({ success: true });
+      expect(await run).toBe('cancelled');
+      expect(h.draft.paused).toBe(false);
+    }
+  );
 
   it('renews the Board instructions from the current Board row', async () => {
     const h = createService();

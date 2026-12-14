@@ -10,14 +10,17 @@ entry, Preferences), Workspace, Agent, Usage & billing, and an untitled About at
 the bottom. Groups are by purpose and frequency, not by who owns a setting; a
 group with no visible entry is not drawn. Settings opens on Preferences.
 
-A tab with `parent` is a sub-page: it keeps its route, tab id and deep-link name,
-is not a nav entry, and is opened from a `SettingsSubpageRow` on its parent page
-(Keyboard shortcuts from Preferences, Shared links and Import & export from
-workspace General). Git integrations (`github`) is a top-level entry under
-Workspace covering both GitHub and machine-scoped GitLab hosts. While a sub-page
-is open the nav highlights the parent, the desktop pane title names the parent as a way back,
-and mobile Back returns to the parent page. The row is absent wherever the
-sub-page could not open. Appearance is no longer a tab: its rows live in
+A tab with `parent` keeps its route, tab id and deep-link name. When both pages
+are visible, a `SettingsSubpageRow` opens the child from the parent (Keyboard
+shortcuts from Preferences, Shared links and Import & export from workspace
+General). The nav highlights the parent, the desktop title links back to it
+and mobile Back returns to it. When the parent is hidden, the child gets its
+own entry and mobile Back returns to the list. Local and LAN hosts can thus
+show Shared links and, on desktop with bundle support, Import & export.
+Switching desktop tabs resets the shared content viewport to the top.
+
+Git integrations (`github`) is a top-level entry under Workspace covering both
+GitHub and machine-scoped GitLab hosts. Appearance is no longer a tab: its rows live in
 Preferences, and `/settings/appearance` and `lody://settings/appearance` open
 Preferences. Members (`people`) and General (`workspace`) render the same
 `WorkspaceSettings` with different `AccountSettingsPure` surfaces. Rationale and

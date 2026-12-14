@@ -15,8 +15,13 @@ import {
   lowStimulusModeEnabledAtom,
 } from '../src/atoms/settings';
 import type { LodyPresenceStateMap, SessionId, SessionMeta } from '@lody/shared';
+import { createTestI18n, withTestI18n } from './test-i18n';
 import { foldedFamilyActivity } from '../src/components/sidebar-folded-family';
-import { SessionRowStatusIndicator, SidebarRowEndSlot } from '../src/components/sidebar-row-shared';
+import {
+  mergeSidebarGroupActivities,
+  SessionRowStatusIndicator,
+  SidebarRowEndSlot,
+} from '../src/components/sidebar-row-shared';
 import { useLowStimulusConversationSeen } from '../src/hooks/use-low-stimulus-conversation-seen';
 import {
   childTabActivity,
@@ -426,6 +431,38 @@ describe('the working mark of a row', () => {
     expect(grid()).toBe('still');
     act(() => store.set(lodyPresenceStatesAtom, runs('root')));
     expect(grid()).toBe('');
+  });
+
+  it('replaces the working mark immediately on family failure', () => {
+    mountStore(true);
+    draw(folded(1));
+    draw({ ...folded(0), failedTurn: 1 });
+    expect(host.querySelector('[data-session-failed-turn]')).not.toBeNull();
+    expect(grid()).toBeUndefined();
+  });
+
+  it('uses the filtered family label for background work', () => {
+    mountStore(true);
+    const task = { ...folded(0), background: 1 };
+    act(() =>
+      reactRoot.render(
+        withTestI18n(
+          createElement(
+            Provider,
+            { store },
+            createElement(SidebarRowEndSlot, {
+              sessionId: 'root',
+              familyActivity: mergeSidebarGroupActivities(task, task),
+              foldedChildrenActivity: { ...folded(0), unread: 1 },
+            })
+          ),
+          createTestI18n()
+        )
+      )
+    );
+    expect(host.querySelector('[data-session-row-indicator]')?.getAttribute('aria-label')).toBe(
+      '2 in background'
+    );
   });
 
   it('keeps a finishing mark as it was through the hand-over hold', () => {

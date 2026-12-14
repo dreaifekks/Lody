@@ -146,19 +146,21 @@ export function describeTrigger(
 }
 
 /** Where runs go, in words. */
-export function describeDestination(destination: ScheduleDestination, t: TFunction): string {
-  switch (destination.kind) {
-    case 'new_session':
-      return t('schedules.destination.newSession', 'New chat each run');
-    case 'own_session':
-      return t('schedules.destination.ownSession', 'One chat for this task');
-    case 'existing_session':
-      return t('schedules.destination.existingSession', 'An existing chat');
-    default: {
-      const unknown: never = destination;
-      return unknown;
-    }
-  }
+export function scheduleDestinationLabels(
+  t: TFunction,
+  board: boolean
+): Record<ScheduleDestination['kind'], string> {
+  return {
+    new_session: board
+      ? t('boards.schedules.newThread', 'New thread each run')
+      : t('schedules.destination.newSession', 'New chat each run'),
+    own_session: board
+      ? t('boards.schedules.ownThread', 'Dedicated thread')
+      : t('schedules.destination.ownSession', 'One chat for this task'),
+    existing_session: board
+      ? t('boards.schedules.existingThread', 'An existing Board thread')
+      : t('schedules.destination.existingSession', 'An existing chat'),
+  };
 }
 
 /** Which workspace MCP servers a run loads, and whether the list is pinned. */

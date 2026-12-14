@@ -140,8 +140,8 @@ export type SettingsTabConfig = {
   /** Shown only in an end-to-end encrypted workspace. */
   encryptedWorkspace?: boolean;
   /**
-   * A sub-page reached from a row on its parent page. It keeps its own route and
-   * tab id, is not a nav entry, and the nav highlights the parent while it is open.
+   * A sub-page shares its parent's nav entry while the parent is visible.
+   * It keeps its own route and tab id on every host.
    */
   parent?: SettingsTabId;
   path: SettingsPath;
@@ -384,9 +384,20 @@ export function useVisibleSettingsTabs(): SettingsTabConfig[] {
   );
 }
 
-/** The nav entry that stands for a tab: a sub-page's parent, else the tab itself. */
-export function getSettingsNavTabId(tab: SettingsTabConfig): SettingsTabId {
-  return tab.parent ?? tab.id;
+export function useMobileSettingsTabs() {
+  return useVisibleSettingsTabs().filter((tab) => !tab.desktopOnly);
+}
+
+/** A sub-page has its own entry when this host hides its parent. */
+export function getVisibleSettingsParent(
+  tab: SettingsTabConfig,
+  tabs: readonly SettingsTabConfig[]
+) {
+  return tab.parent ? tabs.find((candidate) => candidate.id === tab.parent) : undefined;
+}
+
+export function getSettingsNavTabs(tabs: readonly SettingsTabConfig[]) {
+  return tabs.filter((tab) => !getVisibleSettingsParent(tab, tabs));
 }
 
 export function getActiveSettingsTabId(pathname: string): SettingsTabId | null {

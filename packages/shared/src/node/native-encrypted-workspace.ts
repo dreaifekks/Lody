@@ -364,7 +364,7 @@ export interface NativeEncryptedWorkspace {
     stillCurrent: (writers: readonly string[]) => Promise<boolean>
   ): Promise<boolean>;
   /** Stops reinstalling on reconnect. Keys stay: another process may share the namespace. */
-  close(): void;
+  close(): Promise<void>;
 }
 
 type TokenSource = NativeEncryptedWorkspaceOptions['contentToken'];
@@ -560,7 +560,7 @@ export async function attachNativeEncryptedWorkspace(
       retireWriter: () => retireNativeWriter(client, workspaceId, options.writer),
       decideRevocation: (stillCurrent) =>
         options.identities.decideRevocation(options.writer, stillCurrent),
-      close: () => {},
+      close: () => Promise.resolve(),
     };
   };
   if (options.signal?.aborted) return abortedHandle();
@@ -784,10 +784,10 @@ export async function attachNativeEncryptedWorkspace(
       void holdLiveRooms(myLiveEpoch).catch(() => {});
     }
   };
+  let stopPromise: Promise<void> | undefined;
   const stopServing = () => {
-    if (closed) return;
+    if (stopPromise) return stopPromise;
     closed = true;
-    offWipe();
     options.signal?.removeEventListener('abort', onAbort);
     syncEpoch += 1;
     roostCapabilityChecked = false;
@@ -799,7 +799,8 @@ export async function attachNativeEncryptedWorkspace(
     if (slot?.source === options.contentToken) slot.source = undefined;
     setNativeNamespaceRemote(client, workspaceId, undefined, owner);
     setNativeNamespaceCloudSynced(client, workspaceId, false, owner);
-    return releaseLiveRoomsBestEffort();
+    stopPromise = releaseLiveRoomsBestEffort().finally(offWipe);
+    return stopPromise;
   };
   // A pending wipe may arrive through the shared client, outside handle.wipe().
   const offWipe = onNativeNamespaceWipe(client, workspaceId, async () => {
@@ -905,7 +906,7 @@ export async function attachNativeEncryptedWorkspace(
     retireWriter: () => run(() => retireNativeWriter(client, workspaceId, options.writer)),
     decideRevocation: (stillCurrent) =>
       options.identities.decideRevocation(options.writer, stillCurrent),
-    close: () => void stopServing(),
+    close: stopServing,
   };
 
   await run(install).catch((error: unknown) => options.onInstallFailure?.(error));

@@ -4297,7 +4297,9 @@ export function LoroAppSidebar({
     project: LocalProjectMeta,
     section: Pick<LocalProjectRowSection, 'canRemoveProject' | 'machineDisplayName'>,
     isPinned: boolean
-  ): LocalProjectItemProps => {
+  ): LocalProjectItemProps & {
+    onSetSessionParentConversation: typeof handleSetSessionParentConversation;
+  } => {
     const projectKey = `${machineId}:${project.id}`;
     const sessionGroupKey = getLocalProjectSessionGroupKey(machineId, project.id);
     const rootPath = typeof project.rootPath === 'string' ? project.rootPath.trim() : '';
@@ -4342,6 +4344,7 @@ export function LoroAppSidebar({
       onArchive: handleArchiveSession,
       onMarkSessionUnread: handleMarkSessionUnread,
       onRenameSession: handleRenameSession,
+      onSetSessionParentConversation: handleSetSessionParentConversation,
       onToggleSessionPinned: handleTogglePinSession,
       onCopySessionUrl: handleCopySessionUrl,
       onShareSessionWithTeam: handleRequestShareSession,

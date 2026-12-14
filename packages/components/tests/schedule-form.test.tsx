@@ -1281,6 +1281,41 @@ describe('ScheduleEditProposalNotice', () => {
     };
   };
 
+  it.each([true, false])(
+    'identifies the Board and dedicated thread before creation (Board loaded %s)',
+    async (loaded) => {
+      const { ScheduleProposalNotice } =
+        await import('@/components/schedules/schedule-proposal-notice');
+      const { TestCloudPlatformProvider } = await import('./test-platform');
+      if (loaded)
+        editProposalMocks.boards = [{ id: 'bd_release', name: 'Release Board' } as BoardMeta];
+      await act(async () => {
+        root.render(
+          <TestCloudPlatformProvider>
+            <JotaiProvider store={createStore()}>
+              <ScheduleProposalNotice
+                meta={{
+                  proposalId: 'p1',
+                  boardId: 'bd_release',
+                  title: 'Review',
+                  prompt: 'Check the release',
+                  rule: { kind: 'daily', hour: 9, minute: 0 },
+                  proposedBy: { kind: 'agent', name: 'Reviewer' },
+                }}
+                sessionId={'session-1' as SessionId}
+                entryId="entry-1"
+                itemIndex={0}
+              />
+            </JotaiProvider>
+          </TestCloudPlatformProvider>
+        );
+      });
+      expect(container.textContent).toContain(
+        `${loaded ? 'Release Board' : 'bd_release'} · Dedicated thread`
+      );
+    }
+  );
+
   it('validates destinationSession for existing_session schedules and allows Apply when available', async () => {
     const { getAgentConfigRoomId, getSessionRoomId } = await import('@lody/shared');
     const { ScheduleEditProposalNotice } =

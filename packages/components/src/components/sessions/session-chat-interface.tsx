@@ -6266,6 +6266,7 @@ export const SessionChatInterface = memo(
       },
       [
         runtime?.pendingSends,
+        isPaConversation,
         session.id,
         session.machineId,
         captureSessionEvent,

@@ -391,6 +391,32 @@ describe('LocalPreviewProxyManager', () => {
     }
   });
 
+  it.each([
+    ['http', 80],
+    ['https', 443],
+    ['http', 8081],
+  ] as const)('reuses %s port %i only for the same connection origin', async (protocol, port) => {
+    const manager = makeManager();
+    const options = {
+      sessionId: 'preview-origin' as SessionId,
+      target: { protocol: 'http' as const, host: '127.0.0.1', port: 8080 },
+    };
+    const connectTo = { protocol, host: '127.0.0.1', port };
+    const first = await manager.acquire({ ...options, connectTo });
+    expect((await manager.acquire({ ...options, connectTo })).endpointId).toBe(first.endpointId);
+    const changedHost = await manager.acquire({
+      ...options,
+      connectTo: { ...connectTo, host: '::1' },
+    });
+    expect(changedHost.endpointId).not.toBe(first.endpointId);
+    const changedProtocol = await manager.acquire({
+      ...options,
+      connectTo: { ...connectTo, host: '::1', protocol: protocol === 'http' ? 'https' : 'http' },
+    });
+    expect(changedProtocol.endpointId).not.toBe(changedHost.endpointId);
+    expect((await manager.acquire(options)).endpointId).not.toBe(changedProtocol.endpointId);
+  });
+
   it('enforces token/referer/cookie auth, same-origin reuse, relative/external redirects, and local/remote isolation', async () => {
     const refs: Array<string | undefined> = [];
     const { target } = await startServer((req, res) => {

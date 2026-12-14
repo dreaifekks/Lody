@@ -12602,7 +12602,11 @@ export class SessionExecutionService {
               const stoppedRuntime = handle.data;
               // Legacy and degraded hosts still retain ordinary queued drafts on Stop.
               // Interrupt-and-send and Edit & Resend opt out explicitly.
-              if ((!this.operationInbox || !pauseInbox) && shouldPauseLegacyDrafts) {
+              if (
+                !stoppedRuntime.maintenance &&
+                (!this.operationInbox || !pauseInbox) &&
+                shouldPauseLegacyDrafts
+              ) {
                 await this.pauseQueuedDrafts(sessionId);
               }
               if (
